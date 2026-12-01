@@ -59,7 +59,9 @@ def run_payload(payload: dict[str, Any], credential: str | None = None) -> dict[
     target = spec.get("target_url")
     policy = spec.get("network_policy") or {}
     if not target or policy.get("enabled") is not True:
-        raise ValueError("API checks require an explicitly approved target and enabled scoped network policy")
+        raise ValueError(
+            "API checks require an explicitly approved target and enabled scoped network policy"
+        )
     allowed = policy.get("allowed_targets") or []
     if not allowed:
         raise ValueError("API check has no approved target allowlist")
@@ -74,7 +76,9 @@ def run_payload(payload: dict[str, Any], credential: str | None = None) -> dict[
     )
     egress = EgressPolicyValidator(target_policy)
 
-    def request_fn(url: str, method: str, headers: dict[str, str], body: bytes | None, timeout: float) -> CheckedResponse:
+    def request_fn(
+        url: str, method: str, headers: dict[str, str], body: bytes | None, timeout: float
+    ) -> CheckedResponse:
         response = egress.request_http_checked(
             url,
             method=method,
@@ -83,7 +87,9 @@ def run_payload(payload: dict[str, Any], credential: str | None = None) -> dict[
             timeout=min(timeout, float(spec.get("limits", {}).get("timeout_seconds", 60))),
             max_response_bytes=1_048_576,
         )
-        return CheckedResponse(response.status_code, response.headers, response.body, response.elapsed_seconds)
+        return CheckedResponse(
+            response.status_code, response.headers, response.body, response.elapsed_seconds
+        )
 
     credential_settings = spec.get("credential_settings") or {}
     credential_header = credential_settings.get("header", "Authorization")
@@ -132,11 +138,17 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.write(json.dumps(output, sort_keys=True, separators=(",", ":")) + "\n")
         return 0 if output.get("raw_outcome") in {"passed", "no_tests_collected"} else 1
     except Exception as exc:
-        sys.stdout.write(json.dumps({
-            "adapter_id": "api_worker",
-            "raw_outcome": "malformed_output",
-            "failure_reason": f"{type(exc).__name__}: {exc}",
-        }, sort_keys=True) + "\n")
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "adapter_id": "api_worker",
+                    "raw_outcome": "malformed_output",
+                    "failure_reason": f"{type(exc).__name__}: {exc}",
+                },
+                sort_keys=True,
+            )
+            + "\n"
+        )
         return 2
     finally:
         credential = None

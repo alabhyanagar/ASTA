@@ -150,7 +150,9 @@ def sta_cancel():
             # carrying this run's Docker labels.
             cleanup_info = DockerSandbox.cleanup_by_run_id(active_run_id)
         audit = AuditFacade(db_path)
-        audit.run_cancelled(active_run_id, "cli-user", "user", "User requested cancellation via CLI")
+        audit.run_cancelled(
+            active_run_id, "cli-user", "user", "User requested cancellation via CLI"
+        )
         audit.logger.log_event(
             event_type=AuditEventType.RUN_CANCELLED,
             severity=(
@@ -179,7 +181,9 @@ def sta_cancel():
 
     if worker_pid is None:
         _update_run_json_for_cancel(workspace_path, active_run_id, cleanup_info)
-    click.echo("  Completed attempts and partial evidence preserved; unstarted checks marked Skipped.")
+    click.echo(
+        "  Completed attempts and partial evidence preserved; unstarted checks marked Skipped."
+    )
     if cleanup_info.get("cleanup_pending"):
         click.echo("  Cleanup delegated to the active in-process worker.")
     else:

@@ -7,13 +7,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 
 from asta.adapters.pytest_adapter import PytestExecutionOutput
 
 
-class AttemptStatus(str, Enum):
+class AttemptStatus(StrEnum):
     """Canonical attempt statuses per SRS FR-EVAL-001 and Data Contracts §3.1."""
 
     PASSED = "Passed"
@@ -26,7 +26,7 @@ class AttemptStatus(str, Enum):
     ERROR = "Error"
 
 
-class OverallVerdict(str, Enum):
+class OverallVerdict(StrEnum):
     """Canonical overall run verdicts per SRS FR-EVAL-008 and Data Contracts §3.2."""
 
     FAILURES_FOUND = "Failures found"
@@ -35,7 +35,7 @@ class OverallVerdict(str, Enum):
     NO_RESULT = "No result"
 
 
-class QualityDisposition(str, Enum):
+class QualityDisposition(StrEnum):
     """Separate suite quality disposition per SRS FR-EVAL-009."""
 
     ACCEPTED = "Accepted"
@@ -43,7 +43,7 @@ class QualityDisposition(str, Enum):
     REJECTED = "Rejected"
 
 
-class ExpectationSource(str, Enum):
+class ExpectationSource(StrEnum):
     """Expectation provenance categories per Data Contracts §4."""
 
     USER_CRITERIA = "user_criteria"
@@ -247,7 +247,9 @@ class DeterministicEvaluator:
                 authoritative_oracle=authoritative,
             )
 
-        raw = adapter_output.to_dict() if hasattr(adapter_output, "to_dict") else dict(adapter_output)
+        raw = (
+            adapter_output.to_dict() if hasattr(adapter_output, "to_dict") else dict(adapter_output)
+        )
         raw_outcome = raw.get("raw_outcome")
         failure_reason = raw.get("failure_reason")
 

@@ -50,13 +50,30 @@ SCHEMATHESIS_ADAPTER_MANIFEST = validate_manifest(
         "adapter_version": "1.0.0",
         "capabilities": ["schemathesis_api"],
         "taxonomy_tags": {
-            "test_levels": ["api"], "domains": ["api"], "techniques": ["contract_test"],
+            "test_levels": ["api"],
+            "domains": ["api"],
+            "techniques": ["contract_test"],
             "validation_intents": ["contract_compliance"],
         },
         "applicability_signals": [
-            {"name": "openapi_spec", "category": "api_spec", "required": True, "description": "OpenAPI 3.0 or 3.1 specification"},
-            {"name": "api_target_authorized", "category": "authorization", "required": True, "description": "Explicitly authorized API target"},
-            {"name": "network_access", "category": "network", "required": True, "description": "Target scoped egress policy"},
+            {
+                "name": "openapi_spec",
+                "category": "api_spec",
+                "required": True,
+                "description": "OpenAPI 3.0 or 3.1 specification",
+            },
+            {
+                "name": "api_target_authorized",
+                "category": "authorization",
+                "required": True,
+                "description": "Explicitly authorized API target",
+            },
+            {
+                "name": "network_access",
+                "category": "network",
+                "required": True,
+                "description": "Target scoped egress policy",
+            },
         ],
         "support_state": "supported",
         "risk_class": "Needs approval",
@@ -67,18 +84,26 @@ SCHEMATHESIS_ADAPTER_MANIFEST = validate_manifest(
         "supported_os": ["linux"],
         "supported_runtime": "python>=3.12",
         "command_template": {
-            "executable": "python", "base_args": ["-m", "asta.worker.api_worker"],
-            "allowed_flags": [], "allow_shell": False,
+            "executable": "python",
+            "base_args": ["-m", "asta.worker.api_worker"],
+            "allowed_flags": [],
+            "allow_shell": False,
         },
         "input_schema": SCHEMATHESIS_ADAPTER_INPUT_SCHEMA,
         "output_schema": SCHEMATHESIS_ADAPTER_OUTPUT_SCHEMA,
         "evidence_mapping": {
-            "all_contract_checks_pass": "Passed", "contract_violation": "Failed",
-            "invalid_spec_or_transport_error": "Error", "zero_operations": "Inconclusive",
+            "all_contract_checks_pass": "Passed",
+            "contract_violation": "Failed",
+            "invalid_spec_or_transport_error": "Error",
+            "zero_operations": "Inconclusive",
         },
         "limits": {
-            "timeout_seconds": 120, "cpu_cores": 1.0, "memory_mb": 1024,
-            "disk_mb": 128, "max_processes": 20, "output_mb": 3,
+            "timeout_seconds": 120,
+            "cpu_cores": 1.0,
+            "memory_mb": 1024,
+            "disk_mb": 128,
+            "max_processes": 20,
+            "output_mb": 3,
         },
         "unsupported_conditions": ["Unsupported OpenAPI version", "No operations in specification"],
     }
@@ -105,7 +130,10 @@ class SchemathesisAdapter:
         started = time.monotonic()
         try:
             _origin(target_url)
-            if not isinstance(schema, dict) or len(json.dumps(schema).encode("utf-8")) > MAX_SPEC_BYTES:
+            if (
+                not isinstance(schema, dict)
+                or len(json.dumps(schema).encode("utf-8")) > MAX_SPEC_BYTES
+            ):
                 raise ValueError("OpenAPI schema must be an object no larger than 2 MiB")
             version = str(schema.get("openapi", ""))
             if not (version.startswith("3.0.") or version.startswith("3.1.")):
@@ -114,7 +142,9 @@ class SchemathesisAdapter:
                 raise ValueError(f"max_operations must be between 1 and {MAX_OPERATIONS}")
             loaded = schemathesis.openapi.from_dict(schema)
         except Exception as exc:
-            return self._error_output(f"Invalid OpenAPI input: {type(exc).__name__}: {exc}", time.monotonic() - started)
+            return self._error_output(
+                f"Invalid OpenAPI input: {type(exc).__name__}: {exc}", time.monotonic() - started
+            )
 
         outcomes: list[dict[str, Any]] = []
         passed = failed = errors = 0
@@ -125,7 +155,9 @@ class SchemathesisAdapter:
                     operation = result.ok()
                 except Exception as exc:
                     errors += 1
-                    outcomes.append({"id": f"operation-{index + 1}", "status": "error", "error": str(exc)})
+                    outcomes.append(
+                        {"id": f"operation-{index + 1}", "status": "error", "error": str(exc)}
+                    )
                     continue
                 label = f"{operation.method.upper()} {operation.path}"
                 try:
@@ -135,11 +167,19 @@ class SchemathesisAdapter:
                     params = kwargs.get("params") or {}
                     if params:
                         parts = urlsplit(url)
-                        query = "&".join(item for item in (parts.query, urlencode(params, doseq=True)) if item)
-                        url = urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
+                        query = "&".join(
+                            item for item in (parts.query, urlencode(params, doseq=True)) if item
+                        )
+                        url = urlunsplit(
+                            (parts.scheme, parts.netloc, parts.path, query, parts.fragment)
+                        )
                     if _origin(url) != _origin(target_url):
-                        raise PermissionError("Generated operation escaped the approved target origin")
-                    headers = {str(key): str(value) for key, value in (kwargs.get("headers") or {}).items()}
+                        raise PermissionError(
+                            "Generated operation escaped the approved target origin"
+                        )
+                    headers = {
+                        str(key): str(value) for key, value in (kwargs.get("headers") or {}).items()
+                    }
                     if credential:
                         headers[credential_header] = credential_prefix + credential
                     body_value = getattr(case, "body", None)
@@ -147,12 +187,17 @@ class SchemathesisAdapter:
                     if body_value is not None and type(body_value).__name__ != "NotSet":
                         if isinstance(body_value, (dict, list)):
                             body = json.dumps(body_value, separators=(",", ":")).encode("utf-8")
-                            headers.setdefault("Content-Type", getattr(case, "media_type", None) or "application/json")
+                            headers.setdefault(
+                                "Content-Type",
+                                getattr(case, "media_type", None) or "application/json",
+                            )
                         elif isinstance(body_value, bytes):
                             body = body_value
                         else:
                             body = str(body_value).encode("utf-8")
-                    response_data = request_fn(url, str(kwargs["method"]).upper(), headers, body, timeout_seconds)
+                    response_data = request_fn(
+                        url, str(kwargs["method"]).upper(), headers, body, timeout_seconds
+                    )
                     response = requests.Response()
                     response.status_code = response_data.status_code
                     response.headers.update(response_data.headers)
@@ -160,7 +205,9 @@ class SchemathesisAdapter:
                     response.url = url
                     response.elapsed = timedelta(seconds=response_data.elapsed_seconds)
                     response.encoding = "utf-8"
-                    response.request = requests.Request(str(kwargs["method"]).upper(), url).prepare()
+                    response.request = requests.Request(
+                        str(kwargs["method"]).upper(), url
+                    ).prepare()
                     validation_error = None
                     try:
                         case.validate_response(response)
@@ -173,7 +220,9 @@ class SchemathesisAdapter:
                         "status_code": response_data.status_code,
                         "elapsed_ms": round(response_data.elapsed_seconds * 1000, 3),
                         "response_headers": _safe_response_headers(response_data.headers),
-                        "response_body": response_data.content[:1_048_576].decode("utf-8", errors="replace"),
+                        "response_body": response_data.content[:1_048_576].decode(
+                            "utf-8", errors="replace"
+                        ),
                         "status": "failed" if validation_error else "passed",
                     }
                     if validation_error:
@@ -187,9 +236,14 @@ class SchemathesisAdapter:
                     outcomes.append({"id": label, "status": "error", "error": str(exc)})
                 except Exception as exc:
                     errors += 1
-                    outcomes.append({"id": label, "status": "error", "error": f"{type(exc).__name__}: {exc}"})
+                    outcomes.append(
+                        {"id": label, "status": "error", "error": f"{type(exc).__name__}: {exc}"}
+                    )
         except Exception as exc:
-            return self._error_output(f"Schemathesis execution failed: {type(exc).__name__}: {exc}", time.monotonic() - started)
+            return self._error_output(
+                f"Schemathesis execution failed: {type(exc).__name__}: {exc}",
+                time.monotonic() - started,
+            )
 
         if not outcomes:
             raw_outcome = "no_tests_collected"
@@ -220,7 +274,9 @@ class SchemathesisAdapter:
         try:
             jsonschema.validate(output, self.manifest.output_schema)
         except jsonschema.ValidationError as exc:
-            return self._error_output(f"Malformed Schemathesis output: {exc.message}", output["duration_seconds"])
+            return self._error_output(
+                f"Malformed Schemathesis output: {exc.message}", output["duration_seconds"]
+            )
         return output
 
     def _error_output(self, reason: str, duration: float) -> dict[str, Any]:

@@ -8,27 +8,29 @@ future options, not part of the current local-first milestone.
 """
 
 from __future__ import annotations
-from typing import Dict, List, Optional, Any, Literal
-from dataclasses import dataclass, field, asdict
-from datetime import datetime, timedelta
-from pathlib import Path
-from enum import Enum
+
+import contextlib
 import hashlib
 import json
+import os
+import shutil
 import sqlite3
 import threading
-import contextlib
-import os
 import time
-import shutil
 import uuid
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from enum import StrEnum
+from pathlib import Path
 
 # ==============================================================================
 # Physical Data Contracts
 # ==============================================================================
 
-class EntityType(str, Enum):
+
+class EntityType(StrEnum):
     """Types of entities in the persistence layer."""
+
     PROJECT = "project"
     RUN = "run"
     CHECK = "check"
@@ -40,16 +42,20 @@ class EntityType(str, Enum):
     AUDIT_EVENT = "audit_event"
     CREDENTIAL_REF = "credential_ref"
 
-class IDFormat(str, Enum):
+
+class IDFormat(StrEnum):
     """ID format strategies."""
-    UUID = "uuid"                    # UUID v4
-    CONTENT_HASH = "content_hash"    # SHA256 of content
-    COMPOSITE = "composite"          # Type + hash prefix
-    SEQUENTIAL = "sequential"        # Sequential integer (for internal)
+
+    UUID = "uuid"  # UUID v4
+    CONTENT_HASH = "content_hash"  # SHA256 of content
+    COMPOSITE = "composite"  # Type + hash prefix
+    SEQUENTIAL = "sequential"  # Sequential integer (for internal)
+
 
 @dataclass
 class IDPolicy:
     """ID generation policy for each entity type."""
+
     entity_type: EntityType
     format: IDFormat
     prefix: str = ""
@@ -59,6 +65,7 @@ class IDPolicy:
         """Generate an ID according to policy."""
         if self.format == IDFormat.UUID:
             import uuid
+
             return f"{self.prefix}{uuid.uuid4().hex[:self.length]}"
         elif self.format == IDFormat.CONTENT_HASH:
             if content is None:
@@ -73,6 +80,7 @@ class IDPolicy:
             return f"{self.prefix}000001"
         return self.generate()
 
+
 # M1 ID Policies
 M1_ID_POLICIES = {
     EntityType.PROJECT: IDPolicy(EntityType.PROJECT, IDFormat.CONTENT_HASH, "proj_", 12),
@@ -82,28 +90,35 @@ M1_ID_POLICIES = {
     EntityType.FINDING: IDPolicy(EntityType.FINDING, IDFormat.CONTENT_HASH, "fnd_", 12),
     EntityType.ARTIFACT: IDPolicy(EntityType.ARTIFACT, IDFormat.CONTENT_HASH, "art_", 16),
     EntityType.APPROVAL: IDPolicy(EntityType.APPROVAL, IDFormat.CONTENT_HASH, "apr_", 12),
-    EntityType.RECOMMENDATION: IDPolicy(EntityType.RECOMMENDATION, IDFormat.CONTENT_HASH, "rec_", 12),
+    EntityType.RECOMMENDATION: IDPolicy(
+        EntityType.RECOMMENDATION, IDFormat.CONTENT_HASH, "rec_", 12
+    ),
     EntityType.AUDIT_EVENT: IDPolicy(EntityType.AUDIT_EVENT, IDFormat.CONTENT_HASH, "aud_", 12),
-    EntityType.CREDENTIAL_REF: IDPolicy(EntityType.CREDENTIAL_REF, IDFormat.CONTENT_HASH, "cred_", 12),
+    EntityType.CREDENTIAL_REF: IDPolicy(
+        EntityType.CREDENTIAL_REF, IDFormat.CONTENT_HASH, "cred_", 12
+    ),
 }
 
 # ==============================================================================
 # Immutable Snapshots
 # ==============================================================================
 
+
 @dataclass
 class SnapshotMetadata:
     """Metadata for an immutable snapshot."""
+
     snapshot_id: str
     entity_type: EntityType
     entity_id: str
     content_hash: str
     created_at: str
     schema_version: str
-    parent_snapshot_id: Optional[str] = None  # For lineage
+    parent_snapshot_id: str | None = None  # For lineage
 
-    def to_dict(self) -> Dict:
+    def to_dict(self) -> dict:
         return asdict(self)
+
 
 class SnapshotStore:
     """Stores immutable snapshots of entities."""
@@ -137,12 +152,14 @@ class SnapshotStore:
                 ON snapshots(content_hash)
             """)
 
-    def create_snapshot(self,
-                        entity_type: EntityType,
-                        entity_id: str,
-                        content: Dict,
-                        schema_version: str = "1.0",
-                        parent_snapshot_id: Optional[str] = None) -> 'SnapshotMetadata':
+    def create_snapshot(
+        self,
+        entity_type: EntityType,
+        entity_id: str,
+        content: dict,
+        schema_version: str = "1.0",
+        parent_snapshot_id: str | None = None,
+    ) -> SnapshotMetadata:
         """Create an immutable snapshot of an entity."""
         content_json = json.dumps(content, sort_keys=True)
         content_hash = hashlib.sha256(content_json.encode()).hexdigest()
@@ -157,42 +174,65 @@ class SnapshotStore:
             content_hash=content_hash,
             created_at=created_at,
             schema_version=schema_version,
-            parent_snapshot_id=parent_snapshot_id
+            parent_snapshot_id=parent_snapshot_id,
         )
 
         with sqlite3.connect(self.db_path) as conn:
-            conn.execute("""
+            conn.execute(
+                """
                 INSERT INTO snapshots
                 (snapshot_id, entity_type, entity_id, content_hash, content_json, created_at, schema_version, parent_snapshot_id)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """, (snapshot_id, entity_type.value, entity_id, content_hash, content_json, created_at, schema_version, parent_snapshot_id))
+            """,
+                (
+                    snapshot_id,
+                    entity_type.value,
+                    entity_id,
+                    content_hash,
+                    content_json,
+                    created_at,
+                    schema_version,
+                    parent_snapshot_id,
+                ),
+            )
 
         return metadata
 
-    def get_latest_snapshot(self, entity_type: EntityType, entity_id: str) -> Optional['SnapshotMetadata']:
+    def get_latest_snapshot(
+        self, entity_type: EntityType, entity_id: str
+    ) -> SnapshotMetadata | None:
         """Get the latest snapshot for an entity."""
         with sqlite3.connect(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
-            cursor = conn.execute("""
+            cursor = conn.execute(
+                """
                 SELECT * FROM snapshots
                 WHERE entity_type = ? AND entity_id = ?
                 ORDER BY created_at DESC LIMIT 1
-            """, (entity_type.value, entity_id))
+            """,
+                (entity_type.value, entity_id),
+            )
             row = cursor.fetchone()
             if row:
                 return SnapshotMetadata(**dict(row))
         return None
 
-    def get_snapshot_history(self, entity_type: EntityType, entity_id: str) -> List['SnapshotMetadata']:
+    def get_snapshot_history(
+        self, entity_type: EntityType, entity_id: str
+    ) -> list[SnapshotMetadata]:
         """Get all snapshots for an entity (lineage)."""
         with sqlite3.connect(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
-            cursor = conn.execute("""
+            cursor = conn.execute(
+                """
                 SELECT * FROM snapshots
                 WHERE entity_type = ? AND entity_id = ?
                 ORDER BY created_at ASC
-            """, (entity_type.value, entity_id))
+            """,
+                (entity_type.value, entity_id),
+            )
             return [SnapshotMetadata(**dict(row)) for row in cursor.fetchall()]
+
 
 # ==============================================================================
 # SQLite Schema (M1 Implementation)
@@ -378,24 +418,27 @@ CREATE INDEX IF NOT EXISTS idx_cred_project ON credential_refs(project_id);
 # Migration Management (Alembic-style)
 # ==============================================================================
 
+
 @dataclass
 class Migration:
     """Database migration definition."""
+
     version: str
     name: str
     up_sql: str
     down_sql: str
     created_at: str = field(default_factory=lambda: datetime.utcnow().isoformat() + "Z")
 
-    def to_dict(self) -> Dict:
+    def to_dict(self) -> dict:
         return asdict(self)
+
 
 class MigrationManager:
     """Manages database migrations."""
 
     def __init__(self, db_path: Path):
         self.db_path = db_path
-        self.migrations: List[Migration] = []
+        self.migrations: list[Migration] = []
         self._register_migrations()
         self._ensure_migration_table()
 
@@ -414,34 +457,41 @@ class MigrationManager:
     def _register_migrations(self):
         """Register all migrations."""
         # Migration 1: Initial schema
-        self.migrations.append(Migration(
-            version="1.0.0",
-            name="initial_schema",
-            up_sql=M1_SQLITE_SCHEMA,
-            down_sql="DROP TABLE IF EXISTS projects, runs, checks, attempts, artifacts, approvals, audit_events, snapshots, credential_refs;"
-        ))
+        self.migrations.append(
+            Migration(
+                version="1.0.0",
+                name="initial_schema",
+                up_sql=M1_SQLITE_SCHEMA,
+                down_sql="DROP TABLE IF EXISTS projects, runs, checks, attempts, artifacts, approvals, audit_events, snapshots, credential_refs;",
+            )
+        )
 
         # Migration 1.1: Add language_binding column to checks
-        self.migrations.append(Migration(
-            version="1.1.0",
-            name="add_language_binding",
-            up_sql="ALTER TABLE checks ADD COLUMN language_binding_json TEXT;",
-            down_sql="ALTER TABLE checks DROP COLUMN language_binding_json;"
-        ))
+        self.migrations.append(
+            Migration(
+                version="1.1.0",
+                name="add_language_binding",
+                up_sql="ALTER TABLE checks ADD COLUMN language_binding_json TEXT;",
+                down_sql="ALTER TABLE checks DROP COLUMN language_binding_json;",
+            )
+        )
 
         # Migration 1.2: Add risk_approval to runs (if missing)
-        self.migrations.append(Migration(
-            version="1.2.0",
-            name="add_risk_approval_to_runs",
-            up_sql="ALTER TABLE runs ADD COLUMN risk_approval TEXT DEFAULT 'high';",
-            down_sql="ALTER TABLE runs DROP COLUMN risk_approval;"
-        ))
+        self.migrations.append(
+            Migration(
+                version="1.2.0",
+                name="add_risk_approval_to_runs",
+                up_sql="ALTER TABLE runs ADD COLUMN risk_approval TEXT DEFAULT 'high';",
+                down_sql="ALTER TABLE runs DROP COLUMN risk_approval;",
+            )
+        )
 
         # Run-level artifacts (for example reports) are distinct from attempt evidence.
-        self.migrations.append(Migration(
-            version="1.3.0",
-            name="add_run_artifacts",
-            up_sql="""
+        self.migrations.append(
+            Migration(
+                version="1.3.0",
+                name="add_run_artifacts",
+                up_sql="""
                 CREATE TABLE IF NOT EXISTS run_artifacts (
                     id TEXT PRIMARY KEY,
                     run_id TEXT NOT NULL,
@@ -456,16 +506,17 @@ class MigrationManager:
                 CREATE INDEX IF NOT EXISTS idx_run_artifacts_run ON run_artifacts(run_id);
                 CREATE INDEX IF NOT EXISTS idx_run_artifacts_hash ON run_artifacts(content_hash);
             """,
-            down_sql="DROP TABLE IF EXISTS run_artifacts;"
-        ))
+                down_sql="DROP TABLE IF EXISTS run_artifacts;",
+            )
+        )
 
-    def get_applied_migrations(self) -> List[str]:
+    def get_applied_migrations(self) -> list[str]:
         """Get list of applied migration versions."""
         with sqlite3.connect(self.db_path) as conn:
             cursor = conn.execute("SELECT version FROM schema_migrations ORDER BY applied_at")
             return [row[0] for row in cursor.fetchall()]
 
-    def get_pending_migrations(self) -> List[Migration]:
+    def get_pending_migrations(self) -> list[Migration]:
         """Get migrations that haven't been applied."""
         applied = set(self.get_applied_migrations())
         return [m for m in self.migrations if m.version not in applied]
@@ -510,9 +561,11 @@ class MigrationManager:
         print("Rollback not supported in M1")
         return False
 
+
 # ==============================================================================
 # Artifact Digest and File/DB Consistency
 # ==============================================================================
+
 
 class ArtifactManager:
     """Manages artifacts with content-addressed storage."""
@@ -528,18 +581,18 @@ class ArtifactManager:
         (self.artifacts_dir / "by_hash").mkdir(exist_ok=True)
         (self.artifacts_dir / "by_attempt").mkdir(exist_ok=True)
 
-    def store_artifact(self,
-                       attempt_id: str,
-                       artifact_type: str,
-                       content: bytes,
-                       redaction_state: str = "none") -> Dict:
+    def store_artifact(
+        self, attempt_id: str, artifact_type: str, content: bytes, redaction_state: str = "none"
+    ) -> dict:
         """Atomically store one SHA-256 content-addressed artifact."""
         content_hash = hashlib.sha256(content).hexdigest()
-        hash_path = self.artifacts_dir / "by_hash" / content_hash[:2] / content_hash[2:4] / content_hash
+        hash_path = (
+            self.artifacts_dir / "by_hash" / content_hash[:2] / content_hash[2:4] / content_hash
+        )
         hash_path.parent.mkdir(parents=True, exist_ok=True)
         if hash_path.exists():
             if hashlib.sha256(hash_path.read_bytes()).hexdigest() != content_hash:
-                raise IOError(f"Artifact integrity mismatch at {hash_path}")
+                raise OSError(f"Artifact integrity mismatch at {hash_path}")
         else:
             temporary_path = hash_path.with_name(f".{hash_path.name}.{uuid.uuid4().hex}.tmp")
             try:
@@ -551,12 +604,23 @@ class ArtifactManager:
 
         artifact_id = f"art_{hashlib.sha256(f'{attempt_id}:{artifact_type}:{content_hash}'.encode()).hexdigest()[:16]}"
         with sqlite3.connect(self.db_path) as conn:
-            conn.execute("""
+            conn.execute(
+                """
                 INSERT OR IGNORE INTO artifacts
                 (id, attempt_id, artifact_type, file_path, content_hash, redaction_state, size_bytes, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """, (artifact_id, attempt_id, artifact_type, str(hash_path), content_hash,
-                  redaction_state, len(content), datetime.utcnow().isoformat() + "Z"))
+            """,
+                (
+                    artifact_id,
+                    attempt_id,
+                    artifact_type,
+                    str(hash_path),
+                    content_hash,
+                    redaction_state,
+                    len(content),
+                    datetime.utcnow().isoformat() + "Z",
+                ),
+            )
 
         return {
             "artifact_id": artifact_id,
@@ -566,16 +630,16 @@ class ArtifactManager:
             "artifact_type": artifact_type,
         }
 
-    def store_run_artifact(self,
-                           run_id: str,
-                           artifact_type: str,
-                           content: bytes,
-                           redaction_state: str = "none") -> dict:
+    def store_run_artifact(
+        self, run_id: str, artifact_type: str, content: bytes, redaction_state: str = "none"
+    ) -> dict:
         """Store a run-level artifact without fabricating an attempt record."""
         if not run_id or not artifact_type:
             raise ValueError("run_id and artifact_type are required")
         content_hash = hashlib.sha256(content).hexdigest()
-        hash_path = self.artifacts_dir / "by_hash" / content_hash[:2] / content_hash[2:4] / content_hash
+        hash_path = (
+            self.artifacts_dir / "by_hash" / content_hash[:2] / content_hash[2:4] / content_hash
+        )
         hash_path.parent.mkdir(parents=True, exist_ok=True)
         if hash_path.exists():
             if hashlib.sha256(hash_path.read_bytes()).hexdigest() != content_hash:
@@ -591,12 +655,23 @@ class ArtifactManager:
 
         artifact_id = f"art_{hashlib.sha256(f'run:{run_id}:{artifact_type}:{content_hash}'.encode()).hexdigest()[:16]}"
         with sqlite3.connect(self.db_path) as conn:
-            conn.execute("""
+            conn.execute(
+                """
                 INSERT OR IGNORE INTO run_artifacts
                 (id, run_id, artifact_type, file_path, content_hash, redaction_state, size_bytes, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """, (artifact_id, run_id, artifact_type, str(hash_path), content_hash,
-                  redaction_state, len(content), datetime.utcnow().isoformat() + "Z"))
+            """,
+                (
+                    artifact_id,
+                    run_id,
+                    artifact_type,
+                    str(hash_path),
+                    content_hash,
+                    redaction_state,
+                    len(content),
+                    datetime.utcnow().isoformat() + "Z",
+                ),
+            )
         return {
             "artifact_id": artifact_id,
             "content_hash": content_hash,
@@ -605,7 +680,7 @@ class ArtifactManager:
             "artifact_type": artifact_type,
         }
 
-    def get_artifact(self, artifact_id: str) -> Optional[bytes]:
+    def get_artifact(self, artifact_id: str) -> bytes | None:
         """Retrieve artifact content by ID."""
         with sqlite3.connect(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
@@ -621,7 +696,7 @@ class ArtifactManager:
                 content = Path(row[0]).read_bytes()
                 actual_hash = hashlib.sha256(content).hexdigest()
                 if actual_hash != row[1]:
-                    raise IOError(f"Artifact integrity verification failed: {artifact_id}")
+                    raise OSError(f"Artifact integrity verification failed: {artifact_id}")
                 return content
         return None
 
@@ -629,7 +704,9 @@ class ArtifactManager:
         """Verify artifact content matches its hash."""
         with sqlite3.connect(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
-            cursor = conn.execute("SELECT file_path, content_hash FROM artifacts WHERE id = ?", (artifact_id,))
+            cursor = conn.execute(
+                "SELECT file_path, content_hash FROM artifacts WHERE id = ?", (artifact_id,)
+            )
             row = cursor.fetchone()
             if row is None:
                 row = conn.execute(
@@ -641,9 +718,11 @@ class ArtifactManager:
                 return actual_hash == row[1]
         return False
 
+
 # ==============================================================================
 # Locking and Concurrency
 # ==============================================================================
+
 
 class DatabaseLock:
     """File-based database locking for SQLite concurrency."""
@@ -683,9 +762,11 @@ class DatabaseLock:
             self.lock_path.unlink()
             self._acquired = False
 
+
 # ==============================================================================
 # Backup, Deletion, Retention
 # ==============================================================================
+
 
 class RetentionPolicy:
     """Retention policy configuration."""
@@ -704,6 +785,7 @@ class RetentionPolicy:
 
     def get_retention_days(self, entity_type: str) -> int:
         return self.policies.get(entity_type, -1)
+
 
 class BackupManager:
     """Manages database and artifact backups."""
@@ -736,13 +818,13 @@ class BackupManager:
             "created_at": datetime.utcnow().isoformat() + "Z",
             "db_path": str(self.db_path),
             "artifacts_path": str(self.artifacts_dir),
-            "schema_version": "1.0"
+            "schema_version": "1.0",
         }
         (backup_path / "manifest.json").write_text(json.dumps(manifest, indent=2))
 
         return backup_path
 
-    def list_backups(self) -> List[Dict]:
+    def list_backups(self) -> list[dict]:
         """List available backups."""
         backups = []
         for path in self.backup_dir.iterdir():
@@ -769,6 +851,7 @@ class BackupManager:
 
         return True
 
+
 class RetentionManager:
     """Manages retention and cleanup of old data."""
 
@@ -777,7 +860,7 @@ class RetentionManager:
         self.artifacts_dir = artifacts_dir
         self.policy = policy
 
-    def cleanup_expired(self) -> Dict[str, int]:
+    def cleanup_expired(self) -> dict[str, int]:
         """No automatic deletion occurs until a retention period is approved."""
         return {
             "runs_deleted": 0,
@@ -785,6 +868,7 @@ class RetentionManager:
             "audit_events_deleted": 0,
             "snapshots_deleted": 0,
         }
+
 
 REPORT_SCHEMA_VERSION = "1.0"
 
@@ -802,7 +886,7 @@ REPORT_JSON_SCHEMA = {
         "findings",
         "evidence",
         "limitations",
-        "recommendations"
+        "recommendations",
     ],
     "properties": {
         "schema_version": {"type": "string", "const": "1.0"},
@@ -813,21 +897,25 @@ REPORT_JSON_SCHEMA = {
             "required": ["types", "authorized_targets"],
             "properties": {
                 "types": {"type": "array", "items": {"type": "string"}},
-                "authorized_targets": {"type": "array", "items": {"type": "string"}}
-            }
+                "authorized_targets": {"type": "array", "items": {"type": "string"}},
+            },
         },
-        "status": {"type": "string", "enum": ["Failures found", "Unreliable results", "Passed in tested scope", "No result"]},
+        "status": {
+            "type": "string",
+            "enum": ["Failures found", "Unreliable results", "Passed in tested scope", "No result"],
+        },
         "domains": {"type": "array", "items": {"type": "string"}},
         "findings": {"type": "array", "items": {"type": "object"}},
         "evidence": {"type": "object"},
         "limitations": {"type": "array", "items": {"type": "string"}},
-        "recommendations": {"type": "array", "items": {"type": "string"}}
-    }
+        "recommendations": {"type": "array", "items": {"type": "string"}},
+    },
 }
 
 # ==============================================================================
 # Persistence Manager (Main Entry Point)
 # ==============================================================================
+
 
 class PersistenceManager:
     """Main persistence manager coordinating all components."""
@@ -844,7 +932,9 @@ class PersistenceManager:
         self.snapshot_store = SnapshotStore(self.db_path)
         self.artifact_manager = ArtifactManager(self.artifacts_dir, self.db_path)
         self.backup_manager = BackupManager(self.db_path, self.artifacts_dir, self.backup_dir)
-        self.retention_manager = RetentionManager(self.db_path, self.artifacts_dir, RetentionPolicy())
+        self.retention_manager = RetentionManager(
+            self.db_path, self.artifacts_dir, RetentionPolicy()
+        )
 
         # Apply all schema migrations before exposing persistence services.
         if not self.migration_manager.migrate():
@@ -858,6 +948,7 @@ class PersistenceManager:
         """Cleanup resources."""
         pass
 
+
 # ==============================================================================
 # CLI Integration
 # ==============================================================================
@@ -868,6 +959,7 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "test":
         print("Testing persistence layer...")
         import tempfile
+
         with tempfile.TemporaryDirectory() as tmpdir:
             workspace = Path(tmpdir)
             pm = PersistenceManager(workspace)
@@ -878,18 +970,17 @@ if __name__ == "__main__":
 
             # Test artifact storage
             artifact = pm.artifact_manager.store_artifact("attempt1", "stdout", b"Hello World")
-            print(f"Stored artifact: {artifact['artifact_id']}, hash: {artifact['content_hash'][:16]}...")
+            print(
+                f"Stored artifact: {artifact['artifact_id']}, hash: {artifact['content_hash'][:16]}..."
+            )
 
             # Test snapshot
             snap = pm.snapshot_store.create_snapshot(
                 entity_type=EntityType.PROJECT,
                 entity_id="proj_test",
                 content={"name": "test", "value": "data"},
-                schema_version="1.0"
+                schema_version="1.0",
             )
             print(f"Created snapshot: {snap.snapshot_id}")
 
             print("All tests passed!")
-
-
-

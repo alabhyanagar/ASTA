@@ -243,7 +243,11 @@ def _matches_allowlist_entry(parsed: ParsedTarget, entry: str) -> bool:
             allowed = parse_and_normalize_url(raw)
         except ValueError:
             return False
-        if parsed.scheme != allowed.scheme or parsed.host != allowed.host or parsed.port != allowed.port:
+        if (
+            parsed.scheme != allowed.scheme
+            or parsed.host != allowed.host
+            or parsed.port != allowed.port
+        ):
             return False
         if allowed.path != "/" and not parsed.path.startswith(allowed.path):
             return False
@@ -432,7 +436,11 @@ class EgressPolicyValidator:
             following = parse_and_normalize_url(next_url)
         except ValueError as exc:
             return EgressDecision(allowed=False, reason=str(exc), normalized_url=str(next_url))
-        if (current.scheme, current.host, current.port) != (following.scheme, following.host, following.port):
+        if (current.scheme, current.host, current.port) != (
+            following.scheme,
+            following.host,
+            following.port,
+        ):
             reason = "Cross-origin redirects are denied by the approved target allowlist"
             self._audit_denied(following.normalized_url, following.scheme, reason)
             return EgressDecision(
@@ -498,9 +506,13 @@ class EgressPolicyValidator:
                     path_and_query += f"?{raw_q}"
                 request_headers = dict(current_headers)
                 host_value = f"[{parsed.host}]" if ":" in parsed.host else parsed.host
-                host_header = host_value if parsed.port in (80, 443) else f"{host_value}:{parsed.port}"
+                host_header = (
+                    host_value if parsed.port in (80, 443) else f"{host_value}:{parsed.port}"
+                )
                 request_headers["Host"] = host_header
-                conn.request(current_method, path_and_query, body=current_body, headers=request_headers)
+                conn.request(
+                    current_method, path_and_query, body=current_body, headers=request_headers
+                )
                 resp = conn.getresponse()
                 response_body = resp.read(max_response_bytes + 1)
                 if len(response_body) > max_response_bytes:
@@ -513,12 +525,16 @@ class EgressPolicyValidator:
                     if not redir.allowed:
                         raise PermissionError(redir.reason)
                     current_url = redir.normalized_url
-                    if resp.status == 303 or (resp.status in (301, 302) and current_method not in ("GET", "HEAD")):
+                    if resp.status == 303 or (
+                        resp.status in (301, 302) and current_method not in ("GET", "HEAD")
+                    ):
                         current_method = "GET"
                         current_body = None
                         current_headers = {
-                            key: value for key, value in current_headers.items()
-                            if key.lower() not in {"content-type", "content-length", "authorization", "cookie"}
+                            key: value
+                            for key, value in current_headers.items()
+                            if key.lower()
+                            not in {"content-type", "content-length", "authorization", "cookie"}
                         }
                     continue
                 return CheckedHTTPResponse(

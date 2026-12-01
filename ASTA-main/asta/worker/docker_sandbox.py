@@ -163,7 +163,9 @@ class DockerSandbox(BaseSandbox):
             self._client.ping()
             info = self._client.info()
             if str(info.get("OSType", "")).lower() != "linux":
-                logger.warning("Docker daemon OSType=%s; Linux containers required", info.get("OSType"))
+                logger.warning(
+                    "Docker daemon OSType=%s; Linux containers required", info.get("OSType")
+                )
                 return False
             try:
                 self._client.images.get(self._image)
@@ -225,7 +227,9 @@ class DockerSandbox(BaseSandbox):
         if self._container is not None:
             self._kill_container(self._container, "cancelled")
 
-    def read_output_file(self, relative_path: str, max_bytes: int = 5 * 1024 * 1024) -> bytes | None:
+    def read_output_file(
+        self, relative_path: str, max_bytes: int = 5 * 1024 * 1024
+    ) -> bytes | None:
         """Safely read an output file from the scratch directory before cleanup."""
         if self._scratch_dir is None or not self._scratch_dir.exists():
             return None
@@ -241,7 +245,9 @@ class DockerSandbox(BaseSandbox):
             except FileNotFoundError:
                 return None
             except OSError as exc:
-                raise ValueError(f"Symlink/unreadable output artifact rejected: {relative_path!r}") from exc
+                raise ValueError(
+                    f"Symlink/unreadable output artifact rejected: {relative_path!r}"
+                ) from exc
             if stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400):
                 raise ValueError(f"Symlink output artifact rejected: {relative_path!r}")
         try:
@@ -249,7 +255,9 @@ class DockerSandbox(BaseSandbox):
                 return None
             resolved = cur.resolve()
         except OSError as exc:
-            raise ValueError(f"Symlink/unreadable output artifact rejected: {relative_path!r}") from exc
+            raise ValueError(
+                f"Symlink/unreadable output artifact rejected: {relative_path!r}"
+            ) from exc
         if resolved != base and base not in resolved.parents:
             raise ValueError(f"Path traversal output artifact rejected: {relative_path!r}")
         if not resolved.is_file():
@@ -302,7 +310,11 @@ class DockerSandbox(BaseSandbox):
 
         host_config = self._build_host_config(request)
         api_worker_argv = [
-            "python", "-m", "asta.worker.api_worker", "--input", "/workspace/outputs/api_input.json"
+            "python",
+            "-m",
+            "asta.worker.api_worker",
+            "--input",
+            "/workspace/outputs/api_input.json",
         ]
         allow_api_credential = (
             request.command == api_worker_argv and request.network_policy.scoped_api_egress
@@ -380,7 +392,10 @@ class DockerSandbox(BaseSandbox):
             "container_removed": container_removed,
             "network_removed": network_removed,
             "temp_dirs_removed": temp_dirs_removed,
-            "cleanup_ok": container_removed and network_removed and temp_dirs_removed and not errors,
+            "cleanup_ok": container_removed
+            and network_removed
+            and temp_dirs_removed
+            and not errors,
             "errors": errors,
         }
 
@@ -393,13 +408,17 @@ class DockerSandbox(BaseSandbox):
     ) -> dict[str, Any]:
         """Kill and remove any Docker containers/networks labeled with asta.run_id."""
         owns_client = docker_client is None
-        client = docker_client or docker.DockerClient(base_url=resolve_docker_base_url(docker_socket))
+        client = docker_client or docker.DockerClient(
+            base_url=resolve_docker_base_url(docker_socket)
+        )
         removed_containers: list[str] = []
         removed_networks: list[str] = []
         errors: list[str] = []
 
         try:
-            containers = client.containers.list(all=True, filters={"label": f"asta.run_id={run_id}"})
+            containers = client.containers.list(
+                all=True, filters={"label": f"asta.run_id={run_id}"}
+            )
             for ct in containers:
                 try:
                     ct.kill(signal="SIGKILL")
@@ -451,7 +470,9 @@ class DockerSandbox(BaseSandbox):
 
             for token in DISALLOWED_MOUNT_TOKENS:
                 if token in source_lower or token in target_lower or token in raw_lower:
-                    raise ValueError(f"Disallowed sensitive mount rejected: {mount.source} -> {mount.target}")
+                    raise ValueError(
+                        f"Disallowed sensitive mount rejected: {mount.source} -> {mount.target}"
+                    )
 
             if source_path == home_dir:
                 raise ValueError("Mounting host home directory is disallowed")
@@ -495,10 +516,18 @@ class DockerSandbox(BaseSandbox):
             return "none"
 
         api_worker_argv = [
-            "python", "-m", "asta.worker.api_worker", "--input", "/workspace/outputs/api_input.json"
+            "python",
+            "-m",
+            "asta.worker.api_worker",
+            "--input",
+            "/workspace/outputs/api_input.json",
         ]
-        if policy.scoped_api_egress and (command != api_worker_argv or not policy.allowed_hosts or not policy.allow_dns):
-            raise ValueError("Scoped API egress is permitted only for the fixed API worker and a non-empty target allowlist")
+        if policy.scoped_api_egress and (
+            command != api_worker_argv or not policy.allowed_hosts or not policy.allow_dns
+        ):
+            raise ValueError(
+                "Scoped API egress is permitted only for the fixed API worker and a non-empty target allowlist"
+            )
 
         network_name = f"{self.DEFAULT_NETWORK_NAME_PREFIX}-{self.sandbox_id}"
         try:
@@ -599,7 +628,11 @@ class DockerSandbox(BaseSandbox):
                 timestamps=False,
             )
             for chunk in stream:
-                text = chunk.decode("utf-8", errors="replace") if isinstance(chunk, (bytes, bytearray)) else str(chunk)
+                text = (
+                    chunk.decode("utf-8", errors="replace")
+                    if isinstance(chunk, (bytes, bytearray))
+                    else str(chunk)
+                )
                 if collected >= output_limit:
                     truncated = True
                     break
@@ -635,12 +668,22 @@ class DockerSandbox(BaseSandbox):
 
         stdout_thread = threading.Thread(
             target=self._stream_container_logs,
-            kwargs={"container": container, "is_stdout": True, "output_limit": output_limit, "sink": stdout_chunks},
+            kwargs={
+                "container": container,
+                "is_stdout": True,
+                "output_limit": output_limit,
+                "sink": stdout_chunks,
+            },
             daemon=True,
         )
         stderr_thread = threading.Thread(
             target=self._stream_container_logs,
-            kwargs={"container": container, "is_stdout": False, "output_limit": output_limit, "sink": stderr_chunks},
+            kwargs={
+                "container": container,
+                "is_stdout": False,
+                "output_limit": output_limit,
+                "sink": stderr_chunks,
+            },
             daemon=True,
         )
         stdout_thread.start()
@@ -745,7 +788,9 @@ class DockerSandbox(BaseSandbox):
             redacted_stdout, _ = SecretRedactor.redact_text(
                 raw_stdout, extra_canaries=self._secret_canaries
             )
-        redacted_stderr, _ = SecretRedactor.redact_text(raw_stderr, extra_canaries=self._secret_canaries)
+        redacted_stderr, _ = SecretRedactor.redact_text(
+            raw_stderr, extra_canaries=self._secret_canaries
+        )
 
         artifacts = self._collect_artifacts()
 
@@ -814,8 +859,12 @@ class DockerSandbox(BaseSandbox):
             stats = container.stats(stream=False)
             cpu_stats = stats.get("cpu_stats", {})
             precpu_stats = stats.get("precpu_stats", {})
-            cpu_delta = cpu_stats.get("cpu_usage", {}).get("total_usage", 0) - precpu_stats.get("cpu_usage", {}).get("total_usage", 0)
-            system_delta = cpu_stats.get("system_cpu_usage", 0) - precpu_stats.get("system_cpu_usage", 0)
+            cpu_delta = cpu_stats.get("cpu_usage", {}).get("total_usage", 0) - precpu_stats.get(
+                "cpu_usage", {}
+            ).get("total_usage", 0)
+            system_delta = cpu_stats.get("system_cpu_usage", 0) - precpu_stats.get(
+                "system_cpu_usage", 0
+            )
             if system_delta > 0 and cpu_delta >= 0:
                 usage["cpu_percent"] = round((cpu_delta / system_delta) * 100.0, 2)
 

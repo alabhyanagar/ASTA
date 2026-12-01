@@ -23,11 +23,11 @@ import secrets
 import sqlite3
 import threading
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from enum import Enum
+from enum import StrEnum
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any
 
 from asta.audit import AuditActorType, AuditEventType, AuditFacade, AuditSeverity
 
@@ -35,16 +35,22 @@ from asta.audit import AuditActorType, AuditEventType, AuditFacade, AuditSeverit
 # Credential Types and References
 # ==============================================================================
 
-class CredentialReferenceType(str, Enum):
-    """Types of credential references."""
-    OS_KEYRING = "os-keyring"       # OS credential store (Windows Credential Manager, libsecret, keychain)
-    ENV_VAR = "env-var"             # Environment variable reference
-    FILE_REF = "file-ref"           # File path reference (encrypted file)
-    INTERACTIVE = "interactive"     # Interactive prompt at runtime
-    NONE = "none"                   # No credential needed
 
-class CredentialPurpose(str, Enum):
+class CredentialReferenceType(StrEnum):
+    """Types of credential references."""
+
+    OS_KEYRING = (
+        "os-keyring"  # OS credential store (Windows Credential Manager, libsecret, keychain)
+    )
+    ENV_VAR = "env-var"  # Environment variable reference
+    FILE_REF = "file-ref"  # File path reference (encrypted file)
+    INTERACTIVE = "interactive"  # Interactive prompt at runtime
+    NONE = "none"  # No credential needed
+
+
+class CredentialPurpose(StrEnum):
     """Purpose of the credential."""
+
     DATABASE = "database"
     API_AUTH = "api_auth"
     REGISTRY = "registry"
@@ -52,18 +58,22 @@ class CredentialPurpose(str, Enum):
     TLS_CERT = "tls_cert"
     GENERIC = "generic"
 
+
 @dataclass
 class CredentialReference:
     """Reference to a credential (never stores the actual secret)."""
+
     reference_id: str
     reference_type: CredentialReferenceType
-    reference_value: str           # e.g., "os-keyring:db-password", "ENV_VAR_NAME", "/path/to/encrypted/file"
+    reference_value: (
+        str  # e.g., "os-keyring:db-password", "ENV_VAR_NAME", "/path/to/encrypted/file"
+    )
     purpose: CredentialPurpose
-    allowed_targets: List[str] = field(default_factory=list)  # Targets this credential can access
+    allowed_targets: list[str] = field(default_factory=list)  # Targets this credential can access
     description: str = ""
     created_at: str = field(default_factory=lambda: datetime.utcnow().isoformat() + "Z")
 
-    def to_dict(self) -> Dict:
+    def to_dict(self) -> dict:
         return {
             "reference_id": self.reference_id,
             "reference_type": self.reference_type.value,
@@ -71,23 +81,25 @@ class CredentialReference:
             "purpose": self.purpose.value,
             "allowed_targets": self.allowed_targets,
             "description": self.description,
-            "created_at": self.created_at
+            "created_at": self.created_at,
         }
+
 
 @dataclass
 class InjectedCredential:
     """A credential injected into a check's environment (ephemeral)."""
+
     injection_id: str
     reference_id: str
     check_id: str
     run_id: str
-    secret_value: str              # The actual secret (only in memory during injection)
-    environment_variable: str      # Name of env var to inject
+    secret_value: str  # The actual secret (only in memory during injection)
+    environment_variable: str  # Name of env var to inject
     injected_at: str
-    expires_at: str                # When this injection expires
-    audit_event_id: str            # Audit trail
+    expires_at: str  # When this injection expires
+    audit_event_id: str  # Audit trail
 
-    def to_dict(self, include_secret: bool = False) -> Dict:
+    def to_dict(self, include_secret: bool = False) -> dict:
         data = {
             "injection_id": self.injection_id,
             "reference_id": self.reference_id,
@@ -96,15 +108,17 @@ class InjectedCredential:
             "environment_variable": self.environment_variable,
             "injected_at": self.injected_at,
             "expires_at": self.expires_at,
-            "audit_event_id": self.audit_event_id
+            "audit_event_id": self.audit_event_id,
         }
         if include_secret:
             data["secret_value"] = self.secret_value
         return data
 
+
 # ==============================================================================
 # Credential Store (References Only)
 # ==============================================================================
+
 
 class CredentialReferenceStore:
     """Stores credential references (never actual secrets)."""
@@ -128,28 +142,42 @@ class CredentialReferenceStore:
                     project_id TEXT REFERENCES projects(id)
                 )
             """)
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_cred_project ON credential_references(project_id)")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_cred_project ON credential_references(project_id)"
+            )
 
-    def add_reference(self, reference: 'CredentialReference', project_id: str) -> bool:
+    def add_reference(self, reference: CredentialReference, project_id: str) -> bool:
         """Add a credential reference."""
         with self._lock, self._db_transaction() as conn:
             try:
-                conn.execute("""
+                conn.execute(
+                    """
                     INSERT INTO credential_references
                     (reference_id, reference_type, reference_value, purpose, allowed_targets_json, description, created_at, project_id)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """, (reference.reference_id, reference.reference_type.value, reference.reference_value,
-                      reference.purpose.value, json.dumps(reference.allowed_targets), reference.description,
-                      reference.created_at, project_id))
+                """,
+                    (
+                        reference.reference_id,
+                        reference.reference_type.value,
+                        reference.reference_value,
+                        reference.purpose.value,
+                        json.dumps(reference.allowed_targets),
+                        reference.description,
+                        reference.created_at,
+                        project_id,
+                    ),
+                )
                 return True
             except sqlite3.IntegrityError:
                 return False
 
-    def get_reference(self, reference_id: str) -> Optional['CredentialReference']:
+    def get_reference(self, reference_id: str) -> CredentialReference | None:
         """Get a credential reference by ID."""
         with sqlite3.connect(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
-            row = conn.execute("SELECT * FROM credential_references WHERE reference_id = ?", (reference_id,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM credential_references WHERE reference_id = ?", (reference_id,)
+            ).fetchone()
             if row:
                 return CredentialReference(
                     reference_id=row["reference_id"],
@@ -158,33 +186,40 @@ class CredentialReferenceStore:
                     purpose=CredentialPurpose(row["purpose"]),
                     allowed_targets=json.loads(row["allowed_targets_json"]),
                     description=row["description"],
-                    created_at=row["created_at"]
+                    created_at=row["created_at"],
                 )
         return None
 
-    def list_references(self, project_id: str = None) -> List['CredentialReference']:
+    def list_references(self, project_id: str = None) -> list[CredentialReference]:
         """List all credential references."""
         with sqlite3.connect(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
             if project_id:
-                rows = conn.execute("SELECT * FROM credential_references WHERE project_id = ?", (project_id,)).fetchall()
+                rows = conn.execute(
+                    "SELECT * FROM credential_references WHERE project_id = ?", (project_id,)
+                ).fetchall()
             else:
                 rows = conn.execute("SELECT * FROM credential_references").fetchall()
 
-            return [CredentialReference(
-                reference_id=row["reference_id"],
-                reference_type=CredentialReferenceType(row["reference_type"]),
-                reference_value=row["reference_value"],
-                purpose=CredentialPurpose(row["purpose"]),
-                allowed_targets=json.loads(row["allowed_targets_json"]),
-                description=row["description"],
-                created_at=row["created_at"]
-            ) for row in rows]
+            return [
+                CredentialReference(
+                    reference_id=row["reference_id"],
+                    reference_type=CredentialReferenceType(row["reference_type"]),
+                    reference_value=row["reference_value"],
+                    purpose=CredentialPurpose(row["purpose"]),
+                    allowed_targets=json.loads(row["allowed_targets_json"]),
+                    description=row["description"],
+                    created_at=row["created_at"],
+                )
+                for row in rows
+            ]
 
     def delete_reference(self, reference_id: str) -> bool:
         """Delete a credential reference."""
         with self._lock, self._db_transaction() as conn:
-            cursor = conn.execute("DELETE FROM credential_references WHERE reference_id = ?", (reference_id,))
+            cursor = conn.execute(
+                "DELETE FROM credential_references WHERE reference_id = ?", (reference_id,)
+            )
             return cursor.rowcount > 0
 
     @contextmanager
@@ -200,20 +235,22 @@ class CredentialReferenceStore:
         finally:
             conn.close()
 
+
 # ==============================================================================
 # Credential Resolvers
 # ==============================================================================
+
 
 class CredentialResolver:
     """Resolves credential references to actual secret values."""
 
     def __init__(self, keyring_backend: Any = None):
         self.keyring_backend = keyring_backend
-        self._cache: Dict[str, str] = {}
+        self._cache: dict[str, str] = {}
         self._cache_lock = threading.Lock()
         self._cache_ttl = 0
 
-    def resolve(self, reference: 'CredentialReference', context: Dict = None) -> Optional[str]:
+    def resolve(self, reference: CredentialReference, context: dict = None) -> str | None:
         """Resolve a credential reference to its secret value."""
         # Resolve based on type
         secret = None
@@ -228,7 +265,7 @@ class CredentialResolver:
 
         return secret
 
-    def _resolve_os_keyring(self, keyring_path: str) -> Optional[str]:
+    def _resolve_os_keyring(self, keyring_path: str) -> str | None:
         """Resolve from OS keyring (Windows Credential Manager, libsecret, macOS Keychain)."""
         # Format: "os-keyring:service:account" or "os-keyring:label"
         try:
@@ -246,6 +283,7 @@ class CredentialResolver:
                     return backend.get((service, account)) or backend.get(f"{service}:{account}")
                 return None
             import keyring
+
             password = keyring.get_password(service, account)
             return password
         except ImportError:
@@ -254,31 +292,31 @@ class CredentialResolver:
         except Exception:
             return None
 
-    def _resolve_env_var(self, var_name: str) -> Optional[str]:
+    def _resolve_env_var(self, var_name: str) -> str | None:
         """Resolve from environment variable."""
         name = var_name[4:] if var_name.startswith("env:") else var_name
         if not name or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
             return None
         return os.environ.get(name)
 
-    def _resolve_file_ref(self, file_path: str) -> Optional[str]:
+    def _resolve_file_ref(self, file_path: str) -> str | None:
         """Resolve from encrypted file reference."""
         # Format: "file-ref:/path/to/encrypted/file"
-        path = file_path.replace("file-ref:", "")
+        path = file_path.removeprefix("file-ref:")
         try:
             # File should contain base64-encoded encrypted secret
             # In M1, we support plaintext files for development (with warning)
-            content = Path(file_path).read_text().strip()
+            content = Path(path).read_text().strip()
             # If base64, decode
             try:
                 return base64.b64decode(content).decode()
-            except:
+            except Exception:
                 # Assume plaintext for development
                 return content
         except Exception:
             return None
 
-    def _resolve_interactive(self, reference: 'CredentialReference') -> Optional[str]:
+    def _resolve_interactive(self, reference: CredentialReference) -> str | None:
         """Prompt user interactively for secret."""
         try:
             prompt = f"Enter {reference.purpose.value} credential ({reference.reference_value}): "
@@ -297,20 +335,24 @@ class CredentialResolver:
         with self._cache_lock:
             self._cache.clear()
 
+
 # ==============================================================================
 # Credential Injection Manager
 # ==============================================================================
 
+
 class CredentialInjectionManager:
     """Manages per-run, per-check credential injection."""
 
-    def __init__(self, db_path: Path, audit_facade: 'AuditFacade', keyring_backend: Any = None):
+    def __init__(self, db_path: Path, audit_facade: AuditFacade, keyring_backend: Any = None):
         self.db_path = db_path
         self.audit = audit_facade
         self.reference_store = CredentialReferenceStore(db_path)
         self.resolver = CredentialResolver(keyring_backend=keyring_backend)
         self._lock = threading.Lock()
-        self._active_injections: Dict[str, InjectedCredential] = {}  # injection_id -> InjectedCredential
+        self._active_injections: dict[str, InjectedCredential] = (
+            {}
+        )  # injection_id -> InjectedCredential
         self._init_schema()
 
     def _init_schema(self):
@@ -328,15 +370,21 @@ class CredentialInjectionManager:
                     -- secret_value NOT stored
                 )
             """)
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_injection_check ON credential_injections(check_id)")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_injection_run ON credential_injections(run_id)")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_injection_check ON credential_injections(check_id)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_injection_run ON credential_injections(run_id)"
+            )
 
-    def inject_credentials_for_check(self,
-                                     check_id: str,
-                                     run_id: str,
-                                     references: List['CredentialReference'],
-                                     worker_id: str,
-                                     target: str | None = None) -> List['InjectedCredential']:
+    def inject_credentials_for_check(
+        self,
+        check_id: str,
+        run_id: str,
+        references: list[CredentialReference],
+        worker_id: str,
+        target: str | None = None,
+    ) -> list[InjectedCredential]:
         """
         Inject credentials for a specific check.
         Returns list of injected credentials (with secret values for worker).
@@ -346,23 +394,31 @@ class CredentialInjectionManager:
         for ref in references:
             # Verify reference is allowed for this check's target
             if not self._is_reference_allowed(ref, check_id, target):
-                self._audit_credential_denied(ref.reference_id, check_id, "Reference not allowed for this check")
+                self._audit_credential_denied(
+                    ref.reference_id, check_id, "Reference not allowed for this check"
+                )
                 continue
 
             # Resolve secret
             secret = self.resolver.resolve(ref)
             if not secret:
-                self._audit_credential_denied(ref.reference_id, check_id, "Secret not found or could not be resolved")
+                self._audit_credential_denied(
+                    ref.reference_id, check_id, "Secret not found or could not be resolved"
+                )
                 continue
 
             # Create injection
             injection_id = f"inj_{secrets.token_hex(8)}"
             env_var = self._generate_env_var_name(ref)
             injected_at = datetime.utcnow().isoformat() + "Z"
-            expires_at = (datetime.utcnow() + timedelta(minutes=30)).isoformat() + "Z"  # Short-lived
+            expires_at = (
+                datetime.utcnow() + timedelta(minutes=30)
+            ).isoformat() + "Z"  # Short-lived
 
             # Audit the injection
-            audit_event_id = self._audit_credential_injected(ref.reference_id, check_id, ref.purpose.value)
+            audit_event_id = self._audit_credential_injected(
+                ref.reference_id, check_id, ref.purpose.value
+            )
 
             injection = InjectedCredential(
                 injection_id=injection_id,
@@ -373,7 +429,7 @@ class CredentialInjectionManager:
                 environment_variable=env_var,
                 injected_at=injected_at,
                 expires_at=expires_at,
-                audit_event_id=audit_event_id
+                audit_event_id=audit_event_id,
             )
 
             # Store injection record (without secret)
@@ -387,13 +443,15 @@ class CredentialInjectionManager:
 
         return injections
 
-    def _generate_env_var_name(self, reference: 'CredentialReference') -> str:
+    def _generate_env_var_name(self, reference: CredentialReference) -> str:
         """Generate environment variable name for injected credential."""
         # Format: ASTA_CREDS_<purpose>_<short_hash>
         hash_suffix = hashlib.sha256(reference.reference_id.encode()).hexdigest()[:8]
         return f"ASTA_CREDS_{reference.purpose.value.upper()}_{hash_suffix}"
 
-    def _is_reference_allowed(self, reference: 'CredentialReference', check_id: str, target: str | None = None) -> bool:
+    def _is_reference_allowed(
+        self, reference: CredentialReference, check_id: str, target: str | None = None
+    ) -> bool:
         """Check if reference is allowed for this check."""
         if target is None:
             return not reference.allowed_targets
@@ -410,23 +468,35 @@ class CredentialInjectionManager:
                 allowed = urlsplit(allowed_target)
                 allowed_port = allowed.port or (443 if allowed.scheme == "https" else 80)
                 if (actual.scheme.lower(), (actual.hostname or "").lower(), actual_port) == (
-                    allowed.scheme.lower(), (allowed.hostname or "").lower(), allowed_port
+                    allowed.scheme.lower(),
+                    (allowed.hostname or "").lower(),
+                    allowed_port,
                 ):
                     return True
         except ValueError:
             return False
         return False
 
-    def _store_injection(self, injection: 'InjectedCredential'):
+    def _store_injection(self, injection: InjectedCredential):
         """Store injection record (without secret)."""
         with sqlite3.connect(self.db_path) as conn:
-            conn.execute("""
+            conn.execute(
+                """
                 INSERT INTO credential_injections
                 (injection_id, reference_id, check_id, run_id, environment_variable, injected_at, expires_at, audit_event_id)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """, (injection.injection_id, injection.reference_id, injection.check_id,
-                  injection.run_id, injection.environment_variable, injection.injected_at,
-                  injection.expires_at, injection.audit_event_id))
+            """,
+                (
+                    injection.injection_id,
+                    injection.reference_id,
+                    injection.check_id,
+                    injection.run_id,
+                    injection.environment_variable,
+                    injection.injected_at,
+                    injection.expires_at,
+                    injection.audit_event_id,
+                ),
+            )
 
     def _audit_credential_injected(self, reference_id: str, check_id: str, purpose: str) -> str:
         """Audit credential injection."""
@@ -459,7 +529,7 @@ class CredentialInjectionManager:
             metadata={"check_id": check_id},
         )
 
-    def get_injected_environment(self, check_id: str) -> Dict[str, str]:
+    def get_injected_environment(self, check_id: str) -> dict[str, str]:
         """Get environment variables for a check's injected credentials."""
         env = {}
         with self._lock:
@@ -489,7 +559,9 @@ class CredentialInjectionManager:
                     injection.secret_value = ""
         self.resolver.clear_cache()
 
-    def get_injection_history(self, run_id: str = None, check_id: str = None) -> List['InjectedCredential']:
+    def get_injection_history(
+        self, run_id: str = None, check_id: str = None
+    ) -> list[InjectedCredential]:
         """Get injection history (without secrets)."""
         with sqlite3.connect(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
@@ -504,39 +576,46 @@ class CredentialInjectionManager:
             query += " ORDER BY injected_at DESC"
 
             rows = conn.execute(query, params).fetchall()
-            return [InjectedCredential(
-                injection_id=row["injection_id"],
-                reference_id=row["reference_id"],
-                check_id=row["check_id"],
-                run_id=row["run_id"],
-                secret_value="",  # Never return secrets from history
-                environment_variable=row["environment_variable"],
-                injected_at=row["injected_at"],
-                expires_at=row["expires_at"],
-                audit_event_id=row["audit_event_id"]
-            ) for row in rows]
+            return [
+                InjectedCredential(
+                    injection_id=row["injection_id"],
+                    reference_id=row["reference_id"],
+                    check_id=row["check_id"],
+                    run_id=row["run_id"],
+                    secret_value="",  # Never return secrets from history
+                    environment_variable=row["environment_variable"],
+                    injected_at=row["injected_at"],
+                    expires_at=row["expires_at"],
+                    audit_event_id=row["audit_event_id"],
+                )
+                for row in rows
+            ]
+
 
 # ==============================================================================
 # Credential Facade (High-Level API)
 # ==============================================================================
 
+
 class CredentialFacade:
     """High-level credential management facade."""
 
-    def __init__(self, db_path: Path, audit_facade: 'AuditFacade', keyring_backend: Any = None):
+    def __init__(self, db_path: Path, audit_facade: AuditFacade, keyring_backend: Any = None):
         self.reference_store = CredentialReferenceStore(db_path)
         self.injection_manager = CredentialInjectionManager(
             db_path, audit_facade, keyring_backend=keyring_backend
         )
         self.resolver = self.injection_manager.resolver
 
-    def add_credential_reference(self,
-                                 reference_type: CredentialReferenceType,
-                                 reference_value: str,
-                                 purpose: CredentialPurpose,
-                                 allowed_targets: List[str] = None,
-                                 description: str = "",
-                                 project_id: str = "default") -> 'CredentialReference':
+    def add_credential_reference(
+        self,
+        reference_type: CredentialReferenceType,
+        reference_value: str,
+        purpose: CredentialPurpose,
+        allowed_targets: list[str] = None,
+        description: str = "",
+        project_id: str = "default",
+    ) -> CredentialReference:
         """Add a new credential reference."""
         reference_id = f"cred_{secrets.token_hex(8)}"
         reference = CredentialReference(
@@ -545,24 +624,22 @@ class CredentialFacade:
             reference_value=reference_value,
             purpose=purpose,
             allowed_targets=allowed_targets or [],
-            description=description
+            description=description,
         )
 
         if self.reference_store.add_reference(reference, project_id):
             return reference
         raise ValueError(f"Credential reference {reference_id} already exists")
 
-    def list_credential_references(self, project_id: str = None) -> List['CredentialReference']:
+    def list_credential_references(self, project_id: str = None) -> list[CredentialReference]:
         return self.reference_store.list_references(project_id)
 
     def remove_credential_reference(self, reference_id: str) -> bool:
         return self.reference_store.delete_reference(reference_id)
 
-    def inject_for_check(self,
-                         check_id: str,
-                         run_id: str,
-                         reference_ids: List[str],
-                         worker_id: str) -> List['InjectedCredential']:
+    def inject_for_check(
+        self, check_id: str, run_id: str, reference_ids: list[str], worker_id: str
+    ) -> list[InjectedCredential]:
         """Inject credentials for a check."""
         references = []
         for ref_id in reference_ids:
@@ -577,7 +654,7 @@ class CredentialFacade:
             check_id, run_id, references, worker_id
         )
 
-    def get_injected_env(self, check_id: str) -> Dict[str, str]:
+    def get_injected_env(self, check_id: str) -> dict[str, str]:
         """Get injected environment variables for a check."""
         return self.injection_manager.get_injected_environment(check_id)
 
@@ -585,7 +662,9 @@ class CredentialFacade:
         self.injection_manager.cleanup_injections(run_id, check_id)
         self.resolver.clear_cache()
 
-    def get_injection_history(self, run_id: str = None, check_id: str = None) -> List['InjectedCredential']:
+    def get_injection_history(
+        self, run_id: str = None, check_id: str = None
+    ) -> list[InjectedCredential]:
         return self.injection_manager.get_injection_history(run_id, check_id)
 
 
@@ -598,12 +677,14 @@ if __name__ == "__main__":
 
     if len(sys.argv) > 1 and sys.argv[1] == "test":
         import tempfile
+
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = Path(tmpdir) / "test.db"
 
             # Mock audit facade
             class MockAudit:
-                def __init__(self): pass
+                def __init__(self):
+                    pass
 
             facade = CredentialFacade(db_path, MockAudit())
 
@@ -614,7 +695,7 @@ if __name__ == "__main__":
                 CredentialPurpose.DATABASE,
                 allowed_targets=["db.example.com"],
                 description="Production database password",
-                project_id="proj_test"
+                project_id="proj_test",
             )
             print(f"Added reference: {ref1.reference_id}")
 
@@ -624,7 +705,7 @@ if __name__ == "__main__":
                 CredentialPurpose.API_AUTH,
                 allowed_targets=["api.example.com"],
                 description="API service key",
-                project_id="proj_test"
+                project_id="proj_test",
             )
             print(f"Added reference: {ref2.reference_id}")
 
@@ -632,7 +713,9 @@ if __name__ == "__main__":
             refs = facade.list_credential_references("proj_test")
             print(f"Total references: {len(refs)}")
             for r in refs:
-                print(f"  {r.reference_id}: {r.reference_type.value}:{r.reference_value} ({r.purpose.value})")
+                print(
+                    f"  {r.reference_id}: {r.reference_type.value}:{r.reference_value} ({r.purpose.value})"
+                )
 
             # Test injection (mock)
             print("\nCredential injection test (requires actual secrets in environment/keyring)")

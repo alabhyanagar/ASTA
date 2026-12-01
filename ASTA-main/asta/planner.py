@@ -13,15 +13,14 @@ import hashlib
 import json
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
-from enum import Enum
+from enum import StrEnum
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any
 
 # Import from other modules
 from asta.capability import (
     ApplicabilityEvaluator,
     ApplicabilityResult,
-    ApplicabilityState,
     Capability,
     CapabilityRegistry,
 )
@@ -32,8 +31,10 @@ from asta.taxonomy import TAXONOMY_REGISTRY, CanonicalCheckID, TaxonomyRegistry,
 # Plan Data Structures
 # ==============================================================================
 
-class CheckState(str, Enum):
+
+class CheckState(StrEnum):
     """State of a check in the plan."""
+
     INCLUDED = "included"
     EXCLUDED = "excluded"
     BLOCKED = "blocked"
@@ -42,30 +43,32 @@ class CheckState(str, Enum):
     PENDING_RECOMMENDATION = "pending_recommendation"
     AWAITING_AUTHORIZATION = "awaiting_authorization"
 
+
 @dataclass
 class PlanCheck:
     """A check in the testing plan."""
-    key: str                          # Canonical check ID string
-    title: str                        # Human-readable title
-    description: str                  # What this check does
-    capability_id: str                # e.g., "pytest_unit"
-    test_type: str                    # e.g., "unit", "api"
-    domain: Optional[str] = None      # e.g., "backend"
-    protocol: Optional[str] = None    # e.g., "https"
-    technique: Optional[str] = None   # e.g., "api_test"
-    validation_intent: Optional[str] = None  # e.g., "contract_compliance"
-    state: str = "not_applicable"     # CheckState value as string
-    reason: str = ""                  # Why this state
-    prerequisites: List[str] = field(default_factory=list)
-    risk_level: str = "low"           # low, medium, high, critical
-    target: Optional[str] = None      # Target system/URL
-    limits: Dict[str, Any] = field(default_factory=dict)
-    evidence: List[str] = field(default_factory=list)
-    adapter_id: str = ""              # e.g., "pytest_adapter"
-    tool_versions: Dict[str, str] = field(default_factory=dict)
-    execution_spec: Dict[str, Any] = field(default_factory=dict)
 
-    def to_dict(self) -> Dict:
+    key: str  # Canonical check ID string
+    title: str  # Human-readable title
+    description: str  # What this check does
+    capability_id: str  # e.g., "pytest_unit"
+    test_type: str  # e.g., "unit", "api"
+    domain: str | None = None  # e.g., "backend"
+    protocol: str | None = None  # e.g., "https"
+    technique: str | None = None  # e.g., "api_test"
+    validation_intent: str | None = None  # e.g., "contract_compliance"
+    state: str = "not_applicable"  # CheckState value as string
+    reason: str = ""  # Why this state
+    prerequisites: list[str] = field(default_factory=list)
+    risk_level: str = "low"  # low, medium, high, critical
+    target: str | None = None  # Target system/URL
+    limits: dict[str, Any] = field(default_factory=dict)
+    evidence: list[str] = field(default_factory=list)
+    adapter_id: str = ""  # e.g., "pytest_adapter"
+    tool_versions: dict[str, str] = field(default_factory=dict)
+    execution_spec: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
         return {
             "key": self.key,
             "title": self.title,
@@ -89,44 +92,48 @@ class PlanCheck:
         }
 
     @classmethod
-    def from_dict(cls, data: Dict) -> "PlanCheck":
+    def from_dict(cls, data: dict) -> PlanCheck:
         return cls(**data)
 
 
 @dataclass
 class PlanProvenance:
     """Provenance information for the plan."""
+
     generated_at: str
     generated_by: str = "asta-planner"
-    scope_types: List[str] = field(default_factory=list)
+    scope_types: list[str] = field(default_factory=list)
     plan_revision: int = 1
     content_hash: str = ""
     ai_off: bool = True
-    evidence_sources: List[str] = field(default_factory=list)  # e.g., ["inspection", "capability_registry"]
+    evidence_sources: list[str] = field(
+        default_factory=list
+    )  # e.g., ["inspection", "capability_registry"]
     policy_version: str = "1.0"
 
-    def to_dict(self) -> Dict:
+    def to_dict(self) -> dict:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, data: Dict) -> "PlanProvenance":
+    def from_dict(cls, data: dict) -> PlanProvenance:
         return cls(**data)
 
 
 @dataclass
 class Plan:
     """Versioned testing plan with provenance."""
+
     project_name: str
     plan_revision: int
     content_hash: str
     generated_at: str
-    scope_types: List[str]
+    scope_types: list[str]
     risk_approval: str
-    checks: List['PlanCheck']
-    provenance: Dict
+    checks: list[PlanCheck]
+    provenance: dict
     ai_off: bool = True
 
-    def to_dict(self) -> Dict:
+    def to_dict(self) -> dict:
         prov = self.provenance.to_dict() if hasattr(self.provenance, "to_dict") else self.provenance
         return {
             "project_name": self.project_name,
@@ -137,11 +144,11 @@ class Plan:
             "risk_approval": self.risk_approval,
             "checks": [c.to_dict() for c in self.checks],
             "provenance": prov,
-            "ai_off": self.ai_off
+            "ai_off": self.ai_off,
         }
 
     @classmethod
-    def from_dict(cls, data: Dict) -> "Plan":
+    def from_dict(cls, data: dict) -> Plan:
         provenance_data = data.get("provenance", {})
         provenance = (
             provenance_data
@@ -170,25 +177,25 @@ class Plan:
         plan_file = runs_dir / f"plan_{self.plan_revision}.json"
         plan_file.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
 
-    def get_included_checks(self) -> List['PlanCheck']:
+    def get_included_checks(self) -> list[PlanCheck]:
         return [c for c in self.checks if c.state == "included"]
 
-    def get_excluded_checks(self) -> List['PlanCheck']:
+    def get_excluded_checks(self) -> list[PlanCheck]:
         return [c for c in self.checks if c.state == "excluded"]
 
-    def get_blocked_checks(self) -> List['PlanCheck']:
+    def get_blocked_checks(self) -> list[PlanCheck]:
         return [c for c in self.checks if c.state == "blocked"]
 
-    def get_unsupported_checks(self) -> List['PlanCheck']:
+    def get_unsupported_checks(self) -> list[PlanCheck]:
         return [c for c in self.checks if c.state == "unsupported"]
 
-    def get_not_applicable_checks(self) -> List['PlanCheck']:
+    def get_not_applicable_checks(self) -> list[PlanCheck]:
         return [c for c in self.checks if c.state == "not_applicable"]
 
-    def get_pending_recommendation_checks(self) -> List['PlanCheck']:
+    def get_pending_recommendation_checks(self) -> list[PlanCheck]:
         return [c for c in self.checks if c.state == "pending_recommendation"]
 
-    def get_awaiting_authorization_checks(self) -> List['PlanCheck']:
+    def get_awaiting_authorization_checks(self) -> list[PlanCheck]:
         return [c for c in self.checks if c.state == "awaiting_authorization"]
 
 
@@ -196,26 +203,29 @@ class Plan:
 # Planner
 # ==============================================================================
 
+
 class DeterministicPlanner:
     """
     Deterministic planner that creates testing plans from evidence.
     Identical inputs always produce identical plans.
     """
 
-    def __init__(self,
-                 capability_registry: 'CapabilityRegistry',
-                 taxonomy_registry: 'TaxonomyRegistry' = None):
+    def __init__(
+        self, capability_registry: CapabilityRegistry, taxonomy_registry: TaxonomyRegistry = None
+    ):
         self.capability_registry = capability_registry
         self.taxonomy_registry = taxonomy_registry or TAXONOMY_REGISTRY
         self.evaluator = ApplicabilityEvaluator(capability_registry)
 
-    def create_plan(self,
-                    project: 'Project',
-                    inspection_facts: List[Dict],
-                    project_scope: ProjectScope,
-                    authorization_manifest: Dict,
-                    plan_revision: int = 1,
-                    previous_plan_hash: str = None) -> 'Plan':
+    def create_plan(
+        self,
+        project: Project,
+        inspection_facts: list[dict],
+        project_scope: ProjectScope,
+        authorization_manifest: dict,
+        plan_revision: int = 1,
+        previous_plan_hash: str = None,
+    ) -> Plan:
         """
         Create a deterministic testing plan.
 
@@ -234,7 +244,7 @@ class DeterministicPlanner:
         applicability_results = self.evaluator.evaluate_all_capabilities(
             inspection_facts=inspection_facts,
             project_scope=project_scope.to_dict(),
-            authorization_manifest=authorization_manifest
+            authorization_manifest=authorization_manifest,
         )
 
         # Create plan checks from applicability results
@@ -253,14 +263,18 @@ class DeterministicPlanner:
             scope_types=project_scope.types,
             risk_approval=project_scope.risk_approval,
             inspection_facts=inspection_facts,
-            previous_plan_hash=previous_plan_hash
+            previous_plan_hash=previous_plan_hash,
         )
 
         # Compute content hash
         content_hash = self._compute_content_hash(checks, provenance)
 
         # Create plan
-        gen_at = provenance.generated_at if hasattr(provenance, "generated_at") else provenance["generated_at"]
+        gen_at = (
+            provenance.generated_at
+            if hasattr(provenance, "generated_at")
+            else provenance["generated_at"]
+        )
         provenance.content_hash = content_hash
         plan = Plan(
             project_name=project.name,
@@ -271,16 +285,15 @@ class DeterministicPlanner:
             risk_approval=project_scope.risk_approval,
             checks=checks,
             provenance=provenance,
-            ai_off=True
+            ai_off=True,
         )
 
         return plan
 
-    def _create_plan_checks(self,
-                            applicability_results: List['ApplicabilityResult'],
-                            project_scope: ProjectScope) -> List['PlanCheck']:
+    def _create_plan_checks(
+        self, applicability_results: list[ApplicabilityResult], project_scope: ProjectScope
+    ) -> list[PlanCheck]:
         """Create PlanCheck objects from applicability results."""
-        from asta.capability import ApplicabilityResult
         checks = []
 
         for result in applicability_results:
@@ -316,7 +329,9 @@ class DeterministicPlanner:
                 domain=canonical.domain.value if canonical.domain else None,
                 protocol=canonical.protocol.value if canonical.protocol else None,
                 technique=canonical.technique.value if canonical.technique else None,
-                validation_intent=canonical.validation_intent.value if canonical.validation_intent else None,
+                validation_intent=(
+                    canonical.validation_intent.value if canonical.validation_intent else None
+                ),
                 state=state,
                 reason=reason,
                 prerequisites=result.prerequisites,
@@ -325,7 +340,7 @@ class DeterministicPlanner:
                 limits=capability.limits,
                 evidence=result.evidence,
                 adapter_id=capability.adapter_id,
-                tool_versions=capability.tool_versions
+                tool_versions=capability.tool_versions,
             )
 
             checks.append(check)
@@ -343,23 +358,24 @@ class DeterministicPlanner:
         }
         return mapping.get(state, "not_applicable")
 
-    def _build_canonical_check_id(self, capability: 'Capability') -> 'CanonicalCheckID':
+    def _build_canonical_check_id(self, capability: Capability) -> CanonicalCheckID:
         """Build canonical check ID from capability."""
         # Use first test type as primary
-        test_level = TestLevel(capability.test_types[0]) if capability.test_types else TestLevel.UNIT
-
-        return CanonicalCheckID(
-            test_level=test_level,
-            taxonomy_version="1.0.0"
+        test_level = (
+            TestLevel(capability.test_types[0]) if capability.test_types else TestLevel.UNIT
         )
 
-    def _get_target(self, capability: 'Capability') -> Optional[str]:
+        return CanonicalCheckID(test_level=test_level, taxonomy_version="1.0.0")
+
+    def _get_target(self, capability: Capability) -> str | None:
         """Get target for capability."""
         if capability.capability_id in ["schemathesis_api", "httpx_api_assert"]:
             return "authorized_api_target"  # Will be resolved at execution
         return "local"
 
-    def _apply_scope_filter(self, checks: List['PlanCheck'], project_scope: ProjectScope) -> List['PlanCheck']:
+    def _apply_scope_filter(
+        self, checks: list[PlanCheck], project_scope: ProjectScope
+    ) -> list[PlanCheck]:
         """Filter checks to only those within user-approved scope."""
         filtered = []
         for check in checks:
@@ -370,17 +386,21 @@ class DeterministicPlanner:
             else:
                 # Outside user scope - mark as excluded
                 check.state = "excluded"
-                check.reason = f"Outside user-approved scope (types: {', '.join(project_scope.types)})"
+                check.reason = (
+                    f"Outside user-approved scope (types: {', '.join(project_scope.types)})"
+                )
                 filtered.append(check)
         return filtered
 
-    def _generate_provenance(self,
-                             project_name: str,
-                             plan_revision: int,
-                             scope_types: List[str],
-                             risk_approval: str,
-                             inspection_facts: List[Dict],
-                             previous_plan_hash: str = None) -> PlanProvenance:
+    def _generate_provenance(
+        self,
+        project_name: str,
+        plan_revision: int,
+        scope_types: list[str],
+        risk_approval: str,
+        inspection_facts: list[dict],
+        previous_plan_hash: str = None,
+    ) -> PlanProvenance:
         """Generate provenance information."""
         return PlanProvenance(
             generated_at=datetime.utcnow().isoformat() + "Z",
@@ -389,19 +409,19 @@ class DeterministicPlanner:
             plan_revision=plan_revision,
             evidence_sources=["inspection", "capability_registry"],
             policy_version="1.0",
-            ai_off=True
+            ai_off=True,
         )
 
     def _bind_execution_specs(
         self,
-        project: "Project",
-        checks: List["PlanCheck"],
-        authorization_manifest: Dict[str, Any] | None = None,
-    ) -> List["PlanCheck"]:
+        project: Project,
+        checks: list[PlanCheck],
+        authorization_manifest: dict[str, Any] | None = None,
+    ) -> list[PlanCheck]:
         """Bind deterministic execution inputs to approved pytest and API checks."""
+        from asta.adapters.httpx_adapter import HTTPX_ADAPTER_MANIFEST
         from asta.adapters.manifest import PYTEST_ADAPTER_MANIFEST
         from asta.adapters.pytest_adapter import PytestAdapter
-        from asta.adapters.httpx_adapter import HTTPX_ADAPTER_MANIFEST
         from asta.adapters.schemathesis_adapter import SCHEMATHESIS_ADAPTER_MANIFEST
 
         authorization_manifest = authorization_manifest or {}
@@ -468,7 +488,10 @@ class DeterministicPlanner:
                         "python": manifest.supported_runtime,
                     },
                     "command_argv": [
-                        "python", "-m", "asta.worker.api_worker", "--input",
+                        "python",
+                        "-m",
+                        "asta.worker.api_worker",
+                        "--input",
                         "/workspace/outputs/api_input.json",
                     ],
                     "source_path": resolved_source,
@@ -476,7 +499,9 @@ class DeterministicPlanner:
                     "target_url": target_url,
                     "openapi_spec": api.get("openapi_spec"),
                     "openapi_sha256": api.get("openapi_sha256"),
-                    "assertions": api.get("assertions", []) if check.adapter_id == "httpx_adapter" else [],
+                    "assertions": (
+                        api.get("assertions", []) if check.adapter_id == "httpx_adapter" else []
+                    ),
                     "max_operations": api.get("max_operations", 20),
                     "credential_reference": api.get("credential_reference"),
                     "credential_settings": {
@@ -511,7 +536,11 @@ class DeterministicPlanner:
                 selectors = list(sel_info["selectors"])
                 ignore_paths = list(sel_info.get("ignore_paths", []))
             else:
-                selectors = ["tests/integration"] if check.capability_id == "pytest_integration" else ["tests"]
+                selectors = (
+                    ["tests/integration"]
+                    if check.capability_id == "pytest_integration"
+                    else ["tests"]
+                )
                 ignore_paths = []
 
             if check.state != "included":
@@ -564,22 +593,34 @@ class DeterministicPlanner:
     @staticmethod
     def _resolve_pytest_selectors(
         source_path: Path,
-        included_caps: Set[str],
-    ) -> Dict[str, Dict[str, Any]]:
+        included_caps: set[str],
+    ) -> dict[str, dict[str, Any]]:
         """Compute non-overlapping test selectors for unit and integration pytest checks."""
         if not included_caps:
             return {}
 
         if not source_path.exists() or not source_path.is_dir():
-            result: Dict[str, Dict[str, Any]] = {}
+            result: dict[str, dict[str, Any]] = {}
             if "pytest_unit" in included_caps:
                 result["pytest_unit"] = {"selectors": ["tests"], "ignore_paths": []}
             if "pytest_integration" in included_caps:
-                result["pytest_integration"] = {"selectors": ["tests/integration"], "ignore_paths": []}
+                result["pytest_integration"] = {
+                    "selectors": ["tests/integration"],
+                    "ignore_paths": [],
+                }
             return result
 
-        ignore_dirs = {".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".ruff_cache", ".asta", "node_modules"}
-        all_tests: List[Path] = []
+        ignore_dirs = {
+            ".git",
+            ".venv",
+            "venv",
+            "__pycache__",
+            ".pytest_cache",
+            ".ruff_cache",
+            ".asta",
+            "node_modules",
+        }
+        all_tests: list[Path] = []
         for path in sorted(source_path.rglob("*.py")):
             rel = path.relative_to(source_path)
             if any(part in ignore_dirs for part in rel.parts):
@@ -600,20 +641,47 @@ class DeterministicPlanner:
         int_dir_exists = (source_path / "tests" / "integration").is_dir()
         tests_dir_exists = (source_path / "tests").is_dir()
 
-        def _all_under(files: List[Path], prefix: str) -> bool:
-            return bool(files) and all(f.as_posix().startswith(prefix.rstrip("/") + "/") for f in files)
+        def _all_under(files: list[Path], prefix: str) -> bool:
+            return bool(files) and all(
+                f.as_posix().startswith(prefix.rstrip("/") + "/") for f in files
+            )
 
         result = {}
         if "pytest_unit" in included_caps and "pytest_integration" in included_caps:
-            if unit_dir_exists and _all_under(unit_files, "tests/unit") and int_dir_exists and _all_under(integration_files, "tests/integration"):
+            if (
+                unit_dir_exists
+                and _all_under(unit_files, "tests/unit")
+                and int_dir_exists
+                and _all_under(integration_files, "tests/integration")
+            ):
                 result["pytest_unit"] = {"selectors": ["tests/unit"], "ignore_paths": []}
-                result["pytest_integration"] = {"selectors": ["tests/integration"], "ignore_paths": []}
-            elif int_dir_exists and _all_under(integration_files, "tests/integration") and tests_dir_exists and _all_under(unit_files, "tests"):
-                result["pytest_unit"] = {"selectors": ["tests"], "ignore_paths": ["tests/integration"]}
-                result["pytest_integration"] = {"selectors": ["tests/integration"], "ignore_paths": []}
+                result["pytest_integration"] = {
+                    "selectors": ["tests/integration"],
+                    "ignore_paths": [],
+                }
+            elif (
+                int_dir_exists
+                and _all_under(integration_files, "tests/integration")
+                and tests_dir_exists
+                and _all_under(unit_files, "tests")
+            ):
+                result["pytest_unit"] = {
+                    "selectors": ["tests"],
+                    "ignore_paths": ["tests/integration"],
+                }
+                result["pytest_integration"] = {
+                    "selectors": ["tests/integration"],
+                    "ignore_paths": [],
+                }
             elif unit_files and integration_files:
-                result["pytest_unit"] = {"selectors": sorted(f.as_posix() for f in unit_files), "ignore_paths": []}
-                result["pytest_integration"] = {"selectors": sorted(f.as_posix() for f in integration_files), "ignore_paths": []}
+                result["pytest_unit"] = {
+                    "selectors": sorted(f.as_posix() for f in unit_files),
+                    "ignore_paths": [],
+                }
+                result["pytest_integration"] = {
+                    "selectors": sorted(f.as_posix() for f in integration_files),
+                    "ignore_paths": [],
+                }
             else:
                 # Cannot separate non-overlapping test sets; keep suite once to avoid duplicate execution.
                 single_sel = ["tests"] if tests_dir_exists else ["."]
@@ -627,32 +695,64 @@ class DeterministicPlanner:
         elif "pytest_unit" in included_caps:
             if unit_dir_exists and _all_under(unit_files, "tests/unit"):
                 result["pytest_unit"] = {"selectors": ["tests/unit"], "ignore_paths": []}
-            elif int_dir_exists and _all_under(integration_files, "tests/integration") and tests_dir_exists and _all_under(unit_files, "tests"):
-                result["pytest_unit"] = {"selectors": ["tests"], "ignore_paths": ["tests/integration"]}
+            elif (
+                int_dir_exists
+                and _all_under(integration_files, "tests/integration")
+                and tests_dir_exists
+                and _all_under(unit_files, "tests")
+            ):
+                result["pytest_unit"] = {
+                    "selectors": ["tests"],
+                    "ignore_paths": ["tests/integration"],
+                }
             elif unit_files and integration_files:
-                result["pytest_unit"] = {"selectors": sorted(f.as_posix() for f in unit_files), "ignore_paths": []}
+                result["pytest_unit"] = {
+                    "selectors": sorted(f.as_posix() for f in unit_files),
+                    "ignore_paths": [],
+                }
             elif tests_dir_exists:
                 result["pytest_unit"] = {"selectors": ["tests"], "ignore_paths": []}
             elif all_tests:
-                result["pytest_unit"] = {"selectors": sorted(f.as_posix() for f in all_tests), "ignore_paths": []}
+                result["pytest_unit"] = {
+                    "selectors": sorted(f.as_posix() for f in all_tests),
+                    "ignore_paths": [],
+                }
             else:
                 result["pytest_unit"] = {"selectors": ["."], "ignore_paths": []}
         elif "pytest_integration" in included_caps:
             if int_dir_exists and _all_under(integration_files, "tests/integration"):
-                result["pytest_integration"] = {"selectors": ["tests/integration"], "ignore_paths": []}
+                result["pytest_integration"] = {
+                    "selectors": ["tests/integration"],
+                    "ignore_paths": [],
+                }
             elif integration_files:
-                result["pytest_integration"] = {"selectors": sorted(f.as_posix() for f in integration_files), "ignore_paths": []}
+                result["pytest_integration"] = {
+                    "selectors": sorted(f.as_posix() for f in integration_files),
+                    "ignore_paths": [],
+                }
             else:
                 result["pytest_integration"] = {
                     "unsupported_reason": "No distinct integration test selector found."
                 }
         return result
 
-    def _compute_content_hash(self, checks: List['PlanCheck'], provenance: Any) -> str:
+    def _compute_content_hash(self, checks: list[PlanCheck], provenance: Any) -> str:
         """Compute deterministic content hash of plan including bound execution details."""
-        rev = provenance.plan_revision if hasattr(provenance, "plan_revision") else provenance.get('plan_revision', 1)
-        scopes = provenance.scope_types if hasattr(provenance, "scope_types") else provenance.get('scope_types', [])
-        policy_ver = provenance.policy_version if hasattr(provenance, "policy_version") else provenance.get('policy_version', '1.0')
+        rev = (
+            provenance.plan_revision
+            if hasattr(provenance, "plan_revision")
+            else provenance.get("plan_revision", 1)
+        )
+        scopes = (
+            provenance.scope_types
+            if hasattr(provenance, "scope_types")
+            else provenance.get("scope_types", [])
+        )
+        policy_ver = (
+            provenance.policy_version
+            if hasattr(provenance, "policy_version")
+            else provenance.get("policy_version", "1.0")
+        )
         payload = {
             "plan_revision": rev,
             "scope_types": list(scopes),
@@ -679,12 +779,14 @@ class DeterministicPlanner:
 # Plan Change Detection
 # ==============================================================================
 
+
 class PlanChangeDetector:
     """Detects changes between plan revisions."""
 
     @staticmethod
-    def compare_plans(old_plan: Any, new_plan: Any) -> Dict[str, Any]:
+    def compare_plans(old_plan: Any, new_plan: Any) -> dict[str, Any]:
         """Compare two plans and return change summary."""
+
         def _get_checks(p):
             checks = p.checks if hasattr(p, "checks") else p["checks"]
             res = {}
@@ -722,11 +824,13 @@ class PlanChangeDetector:
                 or _get_val(old, "execution_spec", {}) != _get_val(new, "execution_spec", {})
                 or _get_val(old, "limits", {}) != _get_val(new, "limits", {})
             ):
-                changed.append({
-                    "key": key,
-                    "old_state": _get_val(old, "state"),
-                    "new_state": _get_val(new, "state")
-                })
+                changed.append(
+                    {
+                        "key": key,
+                        "old_state": _get_val(old, "state"),
+                        "new_state": _get_val(new, "state"),
+                    }
+                )
             else:
                 unchanged.append(key)
 
@@ -736,31 +840,33 @@ class PlanChangeDetector:
             "changed": changed,
             "unchanged": unchanged,
             "total_old": len(old_checks),
-            "total_new": len(new_checks)
+            "total_new": len(new_checks),
         }
 
     @staticmethod
-    def is_material_change(old_plan: Dict, new_plan: Dict) -> bool:
+    def is_material_change(old_plan: dict, new_plan: dict) -> bool:
         """Check if plan change is material (requires re-approval)."""
         changes = PlanChangeDetector.compare_plans(old_plan, new_plan)
         # Material if any checks added, removed, or state changed
-        return len(changes["added"]) > 0 or len(changes["removed"]) > 0 or len(changes["changed"]) > 0
+        return (
+            len(changes["added"]) > 0 or len(changes["removed"]) > 0 or len(changes["changed"]) > 0
+        )
 
 
 # ==============================================================================
 # Recommendation Engine
 # ==============================================================================
 
+
 class RecommendationEngine:
     """Generates evidence-backed recommendations for additional checks."""
 
-    def __init__(self, capability_registry: 'CapabilityRegistry'):
+    def __init__(self, capability_registry: CapabilityRegistry):
         self.capability_registry = capability_registry
 
-    def generate_recommendations(self,
-                                 applicability_results: Any,
-                                 project_scope: 'ProjectScope',
-                                 project_profile: Dict) -> List[Dict]:
+    def generate_recommendations(
+        self, applicability_results: Any, project_scope: ProjectScope, project_profile: dict
+    ) -> list[dict]:
         """Generate recommendations for additional checks."""
         recommendations = []
 
@@ -778,7 +884,11 @@ class RecommendationEngine:
                     continue
 
                 test_types = _get(capability, "test_types") or []
-                scope_types = project_scope.types if hasattr(project_scope, "types") else project_scope.get("types", [])
+                scope_types = (
+                    project_scope.types
+                    if hasattr(project_scope, "types")
+                    else project_scope.get("types", [])
+                )
                 scope_overlap = set(test_types) & set(scope_types)
                 if not scope_overlap:
                     continue
@@ -800,7 +910,7 @@ class RecommendationEngine:
                     "prerequisites": prereqs,
                     "estimated_effort": self._estimate_effort(capability),
                     "test_types": list(scope_overlap),
-                    "risk": risk_level
+                    "risk": risk_level,
                 }
                 recommendations.append(recommendation)
 
@@ -829,12 +939,15 @@ class RecommendationEngine:
 # Public API
 # ==============================================================================
 
-def create_plan(project: 'Project',
-                inspection_facts: List[Dict],
-                project_scope: 'ProjectScope',
-                authorization_manifest: Dict,
-                plan_revision: int = 1,
-                previous_plan_hash: str = None) -> Dict:
+
+def create_plan(
+    project: Project,
+    inspection_facts: list[dict],
+    project_scope: ProjectScope,
+    authorization_manifest: dict,
+    plan_revision: int = 1,
+    previous_plan_hash: str = None,
+) -> dict:
     """Main entry point for plan creation."""
     from asta.capability import CapabilityRegistry
 
@@ -846,12 +959,13 @@ def create_plan(project: 'Project',
         project_scope=project_scope,
         authorization_manifest=authorization_manifest,
         plan_revision=plan_revision,
-        previous_plan_hash=previous_plan_hash
+        previous_plan_hash=previous_plan_hash,
     )
 
-def generate_recommendations(plan: Dict,
-                             project_scope: 'ProjectScope',
-                             project_profile: Dict) -> List[Dict]:
+
+def generate_recommendations(
+    plan: dict, project_scope: ProjectScope, project_profile: dict
+) -> list[dict]:
     """Generate recommendations for a plan."""
     from asta.capability import ApplicabilityEvaluator, CapabilityRegistry
 
@@ -863,7 +977,7 @@ def generate_recommendations(plan: Dict,
     applicability_results = evaluator.evaluate_all_capabilities(
         inspection_facts=[],  # Would be passed in real usage
         project_scope=project_scope.to_dict(),
-        authorization_manifest={}
+        authorization_manifest={},
     )
 
     engine = RecommendationEngine(registry)
@@ -880,6 +994,7 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "test":
         # Simple test
         from asta.capability import CapabilityRegistry
+
         registry = CapabilityRegistry()
         print(f"Registry has {len(registry.capabilities)} capabilities")
         for cap in registry.list_all():

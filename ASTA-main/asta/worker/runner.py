@@ -43,7 +43,9 @@ from asta.state_machine import AttemptState, CheckState, RunState, RunStateMachi
 from asta.worker.docker_sandbox import DockerSandbox
 from asta.worker.sandbox import ExecutionRequest, MountSpec, NetworkPolicy, ResourceLimits
 
-IGNORED_HASH_DIRS = frozenset({".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".ruff_cache", ".asta"})
+IGNORED_HASH_DIRS = frozenset(
+    {".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".ruff_cache", ".asta"}
+)
 
 
 def _redact_api_worker_stdout(
@@ -196,7 +198,10 @@ def validate_approval_and_execution_bindings(
             "No worker was started and no run record was created. Re-approve the current plan."
         )
 
-    if binding.plan_content_hash != plan.content_hash or binding.plan_revision != plan.plan_revision:
+    if (
+        binding.plan_content_hash != plan.content_hash
+        or binding.plan_revision != plan.plan_revision
+    ):
         raise PreflightError(
             "Approval binding is stale: plan revision or content hash changed. "
             "No worker was started and no run record was created. Run 'asta approve' for the current plan."
@@ -272,13 +277,20 @@ def validate_approval_and_execution_bindings(
             validate_command_args(manifest, list(spec.get("command_argv", [])))
         elif check.adapter_id in {"httpx_adapter", "schemathesis_adapter"}:
             expected_argv = [
-                "python", "-m", "asta.worker.api_worker", "--input",
+                "python",
+                "-m",
+                "asta.worker.api_worker",
+                "--input",
                 "/workspace/outputs/api_input.json",
             ]
             if spec.get("command_argv") != expected_argv:
-                raise PreflightError(f"API check '{check.capability_id}' uses an unapproved worker command.")
+                raise PreflightError(
+                    f"API check '{check.capability_id}' uses an unapproved worker command."
+                )
             if net_policy.get("enabled") is not True or not net_policy.get("allowed_targets"):
-                raise PreflightError(f"API check '{check.capability_id}' lacks an explicit target-scoped egress policy.")
+                raise PreflightError(
+                    f"API check '{check.capability_id}' lacks an explicit target-scoped egress policy."
+                )
             if net_policy.get("allow_metadata_endpoints", False):
                 raise PreflightError("Cloud metadata endpoints cannot be enabled for API checks.")
             target_url = spec.get("target_url")
@@ -287,16 +299,31 @@ def validate_approval_and_execution_bindings(
             from urllib.parse import urlsplit
 
             parsed = urlsplit(target_url)
-            if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
+            if (
+                parsed.scheme not in {"http", "https"}
+                or not parsed.hostname
+                or parsed.username
+                or parsed.password
+            ):
                 raise PreflightError(f"API check '{check.capability_id}' target URL is invalid.")
-            host = f"[{parsed.hostname.lower()}]" if ":" in parsed.hostname else parsed.hostname.lower()
+            host = (
+                f"[{parsed.hostname.lower()}]"
+                if ":" in parsed.hostname
+                else parsed.hostname.lower()
+            )
             port = parsed.port
             default_port = 443 if parsed.scheme == "https" else 80
-            expected_origin = f"{parsed.scheme}://{host}" + (f":{port}" if port and port != default_port else "")
+            expected_origin = f"{parsed.scheme}://{host}" + (
+                f":{port}" if port and port != default_port else ""
+            )
             if net_policy.get("allowed_targets") != [expected_origin]:
-                raise PreflightError(f"API check '{check.capability_id}' target is not exactly bound to its approved origin.")
+                raise PreflightError(
+                    f"API check '{check.capability_id}' target is not exactly bound to its approved origin."
+                )
             if spec.get("source_path") != resolved_source:
-                raise PreflightError(f"API check '{check.capability_id}' source identity is stale; regenerate the plan.")
+                raise PreflightError(
+                    f"API check '{check.capability_id}' source identity is stale; regenerate the plan."
+                )
             if check.adapter_id == "httpx_adapter":
                 from asta.adapters.httpx_adapter import HttpxAdapter
 
@@ -306,11 +333,19 @@ def validate_approval_and_execution_bindings(
                     raise PreflightError(f"Invalid bound HTTPX assertions: {exc}") from exc
             if check.adapter_id == "schemathesis_adapter":
                 spec_path = spec.get("openapi_spec")
-                if not isinstance(spec_path, str) or Path(spec_path).is_absolute() or ".." in Path(spec_path).parts:
-                    raise PreflightError("OpenAPI specification must be bound as a safe relative source path.")
+                if (
+                    not isinstance(spec_path, str)
+                    or Path(spec_path).is_absolute()
+                    or ".." in Path(spec_path).parts
+                ):
+                    raise PreflightError(
+                        "OpenAPI specification must be bound as a safe relative source path."
+                    )
                 digest = spec.get("openapi_sha256")
                 if not isinstance(digest, str) or len(digest) != 64:
-                    raise PreflightError("OpenAPI specification SHA-256 binding is missing or malformed.")
+                    raise PreflightError(
+                        "OpenAPI specification SHA-256 binding is missing or malformed."
+                    )
         else:
             raise PreflightError(f"Adapter '{check.adapter_id}' is not permitted for M1 execution.")
 
@@ -323,9 +358,13 @@ def validate_approval_and_execution_bindings(
             capability_registry=cap_registry,
             project_scope=project.scope.to_dict(),
         )
-        valid_lang, lang_reason = boundary_engine.validate_binding(lang_binding, project.profile.to_dict())
+        valid_lang, lang_reason = boundary_engine.validate_binding(
+            lang_binding, project.profile.to_dict()
+        )
         if not valid_lang:
-            raise PreflightError(f"Language boundary check failed for '{check.capability_id}': {lang_reason}")
+            raise PreflightError(
+                f"Language boundary check failed for '{check.capability_id}': {lang_reason}"
+            )
 
     return included_checks
 
@@ -450,7 +489,9 @@ class WorkerRunner:
             reference_type=reference_type,
             reference_value=reference_value,
             purpose=CredentialPurpose.API_AUTH,
-            allowed_targets=list(execution_spec.get("network_policy", {}).get("allowed_targets", [])),
+            allowed_targets=list(
+                execution_spec.get("network_policy", {}).get("allowed_targets", [])
+            ),
         )
         injections = self.credential_manager.inject_credentials_for_check(
             check_id=check_id,
@@ -467,8 +508,14 @@ class WorkerRunner:
         return injections[0].secret_value, None
 
     def _record_blocked_credential_attempt(
-        self, *, run_id: str, worker_id: str, check_id: str, attempt_num: int,
-        execution_spec: dict[str, Any], reason: str,
+        self,
+        *,
+        run_id: str,
+        worker_id: str,
+        check_id: str,
+        attempt_num: int,
+        execution_spec: dict[str, Any],
+        reason: str,
     ) -> tuple[AttemptEvaluation, dict[str, Any]]:
         """Persist a blocked result and non-secret evidence without starting a container."""
         attempt_id = f"att_{uuid.uuid4().hex[:14]}"
@@ -481,8 +528,11 @@ class WorkerRunner:
             attempt_id, "credential_blocked", evidence, redaction_state="checked_clean"
         )
         self.audit.artifact_created(
-            artifact["artifact_id"], attempt_id, "credential_blocked",
-            artifact["content_hash"], artifact["size_bytes"],
+            artifact["artifact_id"],
+            attempt_id,
+            "credential_blocked",
+            artifact["content_hash"],
+            artifact["size_bytes"],
         )
         self.audit.logger.log_event(
             event_type=AuditEventType.ATTEMPT_COMPLETED,
@@ -562,7 +612,9 @@ class WorkerRunner:
         check_results: list[dict[str, Any]] = []
         for idx, c in enumerate(checks):
             cid = sm_checks[idx]["check_id"]
-            self.state_machine.engine.transition_check(cid, CheckState.BLOCKED, actor="system", reason=blocked_reason)
+            self.state_machine.engine.transition_check(
+                cid, CheckState.BLOCKED, actor="system", reason=blocked_reason
+            )
             check_results.append(
                 {
                     "check_id": cid,
@@ -714,7 +766,9 @@ class WorkerRunner:
         if not self.state_machine.start_checks(run_id, worker_id):
             raise RuntimeError(f"Failed to transition run {run_id} to RUNNING")
 
-        self.audit.run_started(run_id, project.id, worker_id, selected_types, project.scope.risk_approval)
+        self.audit.run_started(
+            run_id, project.id, worker_id, selected_types, project.scope.risk_approval
+        )
         self.state_machine.snapshot(run_id)
 
         check_evaluations: list[CheckEvaluation] = []
@@ -755,9 +809,13 @@ class WorkerRunner:
                         "capability_id": plan_check.capability_id,
                         "test_type": plan_check.test_type,
                         "domain": plan_check.domain,
-                        "target": (plan_check.execution_spec or {}).get("target") or plan_check.target,
-                        "tool_versions": (plan_check.execution_spec or {}).get("tool_versions") or plan_check.tool_versions,
-                        "expectation_source": (plan_check.execution_spec or {}).get("expectation_source", "not recorded"),
+                        "target": (plan_check.execution_spec or {}).get("target")
+                        or plan_check.target,
+                        "tool_versions": (plan_check.execution_spec or {}).get("tool_versions")
+                        or plan_check.tool_versions,
+                        "expectation_source": (plan_check.execution_spec or {}).get(
+                            "expectation_source", "not recorded"
+                        ),
                         "status": chk_eval.status.value,
                         "reason": chk_eval.reason,
                         "attempts": [],
@@ -843,8 +901,11 @@ class WorkerRunner:
                     "test_type": plan_check.test_type,
                     "domain": plan_check.domain,
                     "target": (plan_check.execution_spec or {}).get("target") or plan_check.target,
-                    "tool_versions": (plan_check.execution_spec or {}).get("tool_versions") or plan_check.tool_versions,
-                    "expectation_source": (plan_check.execution_spec or {}).get("expectation_source", "not recorded"),
+                    "tool_versions": (plan_check.execution_spec or {}).get("tool_versions")
+                    or plan_check.tool_versions,
+                    "expectation_source": (plan_check.execution_spec or {}).get(
+                        "expectation_source", "not recorded"
+                    ),
                     "status": chk_eval.status.value,
                     "reason": chk_eval.reason,
                     "attempts": attempt_records,
@@ -852,9 +913,15 @@ class WorkerRunner:
             )
 
             if cancelled:
-                if self.state_machine.engine.get_check_state(check_id)["state"] == CheckState.RUNNING.value:
+                if (
+                    self.state_machine.engine.get_check_state(check_id)["state"]
+                    == CheckState.RUNNING.value
+                ):
                     self.state_machine.engine.transition_check(
-                        check_id, CheckState.CANCELLED, actor=worker_id, reason="Cancelled during execution"
+                        check_id,
+                        CheckState.CANCELLED,
+                        actor=worker_id,
+                        reason="Cancelled during execution",
                     )
             else:
                 target_check_state = (
@@ -1079,7 +1146,11 @@ class WorkerRunner:
 
             prior_attempts = self.state_machine.engine.get_attempts_for_check(cid)
             pending_att = next(
-                (att for att in reversed(prior_attempts) if att["state"] == AttemptState.PENDING.value),
+                (
+                    att
+                    for att in reversed(prior_attempts)
+                    if att["state"] == AttemptState.PENDING.value
+                ),
                 None,
             )
             completed_prior = [
@@ -1087,14 +1158,17 @@ class WorkerRunner:
             ]
             prior_evals = [
                 AttemptEvaluation(
-                    status=AttemptStatus(att["state"])
-                    if att["state"] in {s.value for s in AttemptStatus}
-                    else AttemptStatus.ERROR,
+                    status=(
+                        AttemptStatus(att["state"])
+                        if att["state"] in {s.value for s in AttemptStatus}
+                        else AttemptStatus.ERROR
+                    ),
                     expectation_source=self.evaluator.evaluate_attempt(
                         adapter_output=None,
                         expectation_source=plan_check.execution_spec.get("expectation_source"),
                     ).expectation_source,
-                    reason=att.get("error_message") or f"Prior attempt {att['attempt_number']}: {att['state']}",
+                    reason=att.get("error_message")
+                    or f"Prior attempt {att['attempt_number']}: {att['state']}",
                     evidence_verified=bool(att.get("evidence_hash")),
                     authoritative_oracle=True,
                 )
@@ -1113,7 +1187,9 @@ class WorkerRunner:
 
             if db_chk["state"] in (CheckState.QUEUED.value, CheckState.PENDING.value):
                 if db_chk["state"] == CheckState.PENDING.value:
-                    self.state_machine.engine.transition_check(cid, CheckState.QUEUED, actor=worker_id)
+                    self.state_machine.engine.transition_check(
+                        cid, CheckState.QUEUED, actor=worker_id
+                    )
                 self.state_machine.engine.transition_check(
                     cid, CheckState.RUNNING, actor=worker_id, reason="Resuming check"
                 )
@@ -1140,17 +1216,25 @@ class WorkerRunner:
                 prior_evals.append(ev)
                 attempt_records.append(rec)
                 chk_eval = self.evaluator.evaluate_check_attempts(
-                    check_id=cid, check_key=plan_check.key, capability_id=cap_id, attempts=prior_evals
+                    check_id=cid,
+                    check_key=plan_check.key,
+                    capability_id=cap_id,
+                    attempts=prior_evals,
                 )
                 target_state = (
                     CheckState.FAILED
                     if chk_eval.status in (AttemptStatus.FAILED, AttemptStatus.ERROR)
                     else CheckState.COMPLETED
                 )
-                self.state_machine.engine.transition_check(cid, target_state, actor=worker_id, reason=chk_eval.reason)
+                self.state_machine.engine.transition_check(
+                    cid, target_state, actor=worker_id, reason=chk_eval.reason
+                )
             else:
                 chk_eval = self.evaluator.evaluate_check_attempts(
-                    check_id=cid, check_key=plan_check.key, capability_id=cap_id, attempts=prior_evals
+                    check_id=cid,
+                    check_key=plan_check.key,
+                    capability_id=cap_id,
+                    attempts=prior_evals,
                 )
 
             check_evaluations.append(chk_eval)
@@ -1162,8 +1246,11 @@ class WorkerRunner:
                     "test_type": plan_check.test_type,
                     "domain": plan_check.domain,
                     "target": (plan_check.execution_spec or {}).get("target") or plan_check.target,
-                    "tool_versions": (plan_check.execution_spec or {}).get("tool_versions") or plan_check.tool_versions,
-                    "expectation_source": (plan_check.execution_spec or {}).get("expectation_source", "not recorded"),
+                    "tool_versions": (plan_check.execution_spec or {}).get("tool_versions")
+                    or plan_check.tool_versions,
+                    "expectation_source": (plan_check.execution_spec or {}).get(
+                        "expectation_source", "not recorded"
+                    ),
                     "status": chk_eval.status.value,
                     "reason": chk_eval.reason,
                     "attempts": attempt_records,
@@ -1211,7 +1298,10 @@ class WorkerRunner:
             source_hash_after=source_hash_after,
             source_unchanged=True,
             worker_started=True,
-            cleanup={"cleanup_ok": all(r.get("cleanup_ok", False) for r in cleanup_reports), "attempts": cleanup_reports},
+            cleanup={
+                "cleanup_ok": all(r.get("cleanup_ok", False) for r in cleanup_reports),
+                "attempts": cleanup_reports,
+            },
             unmeasured=run_eval.unmeasured,
             checks=check_details,
             exit_code=exit_code,
@@ -1306,7 +1396,9 @@ class WorkerRunner:
                 except ValueError as exc:
                     sandbox_error = str(exc)
             try:
-                worker_meta_bytes = sandbox.read_output_file("worker_meta.json", max_bytes=64 * 1024)
+                worker_meta_bytes = sandbox.read_output_file(
+                    "worker_meta.json", max_bytes=64 * 1024
+                )
             except ValueError:
                 pass
         except Exception as exc:
@@ -1323,7 +1415,9 @@ class WorkerRunner:
                     if (exec_result and exec_result.cancelled)
                     else AuditEventType.ATTEMPT_COMPLETED
                 ),
-                severity=AuditSeverity.INFO if cleanup_report.get("cleanup_ok") else AuditSeverity.ERROR,
+                severity=(
+                    AuditSeverity.INFO if cleanup_report.get("cleanup_ok") else AuditSeverity.ERROR
+                ),
                 actor_type=AuditActorType.SYSTEM,
                 actor_id=worker_id,
                 actor_source="docker_sandbox",
@@ -1375,10 +1469,18 @@ class WorkerRunner:
             artifact_refs["stdout"] = stdout_art
             artifact_refs["stderr"] = stderr_art
             self.audit.artifact_created(
-                stdout_art["artifact_id"], attempt_id, "stdout", stdout_art["content_hash"], stdout_art["size_bytes"]
+                stdout_art["artifact_id"],
+                attempt_id,
+                "stdout",
+                stdout_art["content_hash"],
+                stdout_art["size_bytes"],
             )
             self.audit.artifact_created(
-                stderr_art["artifact_id"], attempt_id, "stderr", stderr_art["content_hash"], stderr_art["size_bytes"]
+                stderr_art["artifact_id"],
+                attempt_id,
+                "stderr",
+                stderr_art["content_hash"],
+                stderr_art["size_bytes"],
             )
             if redacted_junit is not None:
                 junit_art = self.persistence.artifact_manager.store_artifact(
@@ -1389,7 +1491,11 @@ class WorkerRunner:
                 )
                 artifact_refs["junit_xml"] = junit_art
                 self.audit.artifact_created(
-                    junit_art["artifact_id"], attempt_id, "junit_xml", junit_art["content_hash"], junit_art["size_bytes"]
+                    junit_art["artifact_id"],
+                    attempt_id,
+                    "junit_xml",
+                    junit_art["content_hash"],
+                    junit_art["size_bytes"],
                 )
             if worker_meta_bytes is not None:
                 meta_art = self.persistence.artifact_manager.store_artifact(
@@ -1398,7 +1504,9 @@ class WorkerRunner:
                 artifact_refs["worker_meta"] = meta_art
 
             for ref in artifact_refs.values():
-                if not self.persistence.artifact_manager.verify_artifact_integrity(ref["artifact_id"]):
+                if not self.persistence.artifact_manager.verify_artifact_integrity(
+                    ref["artifact_id"]
+                ):
                     evidence_integrity_ok = False
         except Exception:
             evidence_persisted = False
@@ -1470,7 +1578,9 @@ class WorkerRunner:
             stderr=redacted_stderr,
             duration_seconds=int(round(duration)),
             evidence_hash=evidence_hash,
-            error_message=None if attempt_eval.status == AttemptStatus.PASSED else attempt_eval.reason,
+            error_message=(
+                None if attempt_eval.status == AttemptStatus.PASSED else attempt_eval.reason
+            ),
         )
         if not saved:
             persisted_attempt = self.state_machine.engine.get_attempt_state(attempt_id)
@@ -1536,9 +1646,13 @@ class WorkerRunner:
                 if manifest is None:
                     raise ValueError(f"Adapter '{adapter_id}' is not registered")
                 if not isinstance(payload, dict) or payload.get("adapter_id") != adapter_id:
-                    raise ValueError("API worker output adapter identity does not match the approved plan")
+                    raise ValueError(
+                        "API worker output adapter identity does not match the approved plan"
+                    )
                 if payload.get("exit_code") != exit_code:
-                    raise ValueError("API worker output exit code does not match the container exit code")
+                    raise ValueError(
+                        "API worker output exit code does not match the container exit code"
+                    )
                 jsonschema.validate(payload, manifest.output_schema)
                 payload = dict(payload)
                 payload["artifact_refs"] = artifact_refs

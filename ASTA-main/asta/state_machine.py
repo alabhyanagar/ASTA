@@ -8,20 +8,19 @@ Idempotent cancel/rerun. Immutable snapshots.
 """
 
 from __future__ import annotations
-from typing import Dict, List, Optional, Any, Set, Tuple, Callable
-from dataclasses import dataclass, field, asdict
-from datetime import datetime
-from enum import Enum
-from pathlib import Path
+
+import ctypes
+import hashlib
 import json
+import os
 import sqlite3
 import threading
-import time
-import os
-import hashlib
 import uuid
-import ctypes
-from contextlib import contextmanager, closing
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import StrEnum
+from pathlib import Path
 
 
 def _worker_process_is_alive(pid: int) -> bool:
@@ -65,24 +64,29 @@ def _worker_process_is_alive(pid: int) -> bool:
         return False
     return True
 
+
 # ==============================================================================
 # Run States
 # ==============================================================================
 
-class RunState(str, Enum):
-    """Run lifecycle states."""
-    PENDING = "pending"           # Plan approved, waiting for worker
-    INITIALIZING = "initializing" # Worker starting up
-    RUNNING = "running"           # Checks executing
-    PAUSED = "paused"             # Paused by user
-    COMPLETED = "completed"       # All checks finished
-    FAILED = "failed"             # Critical failure
-    BLOCKED = "blocked"           # Preflight/isolation blocked before execution
-    CANCELLED = "cancelled"       # Cancelled by user
-    NO_RESULT = "no_result"       # No checks executed
 
-class CheckState(str, Enum):
+class RunState(StrEnum):
+    """Run lifecycle states."""
+
+    PENDING = "pending"  # Plan approved, waiting for worker
+    INITIALIZING = "initializing"  # Worker starting up
+    RUNNING = "running"  # Checks executing
+    PAUSED = "paused"  # Paused by user
+    COMPLETED = "completed"  # All checks finished
+    FAILED = "failed"  # Critical failure
+    BLOCKED = "blocked"  # Preflight/isolation blocked before execution
+    CANCELLED = "cancelled"  # Cancelled by user
+    NO_RESULT = "no_result"  # No checks executed
+
+
+class CheckState(StrEnum):
     """Individual check states."""
+
     PENDING = "pending"
     QUEUED = "queued"
     RUNNING = "running"
@@ -93,8 +97,10 @@ class CheckState(str, Enum):
     BLOCKED = "blocked"
     UNSUPPORTED = "unsupported"
 
-class AttemptState(str, Enum):
+
+class AttemptState(StrEnum):
     """Individual attempt states."""
+
     PENDING = "Pending"
     RUNNING = "Running"
     PASSED = "Passed"
@@ -106,6 +112,7 @@ class AttemptState(str, Enum):
     UNSUPPORTED = "Unsupported"
     ERROR = "Error"
 
+
 # ==============================================================================
 # State Transition Definitions
 # ==============================================================================
@@ -113,8 +120,20 @@ class AttemptState(str, Enum):
 # Valid state transitions: from_state -> set of valid to_states
 VALID_RUN_TRANSITIONS = {
     RunState.PENDING: {RunState.INITIALIZING, RunState.BLOCKED, RunState.CANCELLED},
-    RunState.INITIALIZING: {RunState.RUNNING, RunState.FAILED, RunState.BLOCKED, RunState.PAUSED, RunState.CANCELLED},
-    RunState.RUNNING: {RunState.COMPLETED, RunState.FAILED, RunState.BLOCKED, RunState.PAUSED, RunState.CANCELLED},
+    RunState.INITIALIZING: {
+        RunState.RUNNING,
+        RunState.FAILED,
+        RunState.BLOCKED,
+        RunState.PAUSED,
+        RunState.CANCELLED,
+    },
+    RunState.RUNNING: {
+        RunState.COMPLETED,
+        RunState.FAILED,
+        RunState.BLOCKED,
+        RunState.PAUSED,
+        RunState.CANCELLED,
+    },
     RunState.PAUSED: {RunState.INITIALIZING, RunState.CANCELLED},
     RunState.COMPLETED: set(),  # Terminal
     RunState.FAILED: {RunState.CANCELLED},  # Can cancel cleanup
@@ -124,9 +143,27 @@ VALID_RUN_TRANSITIONS = {
 }
 
 VALID_CHECK_TRANSITIONS = {
-    CheckState.PENDING: {CheckState.QUEUED, CheckState.SKIPPED, CheckState.CANCELLED, CheckState.BLOCKED, CheckState.UNSUPPORTED},
-    CheckState.QUEUED: {CheckState.RUNNING, CheckState.CANCELLED, CheckState.SKIPPED, CheckState.BLOCKED, CheckState.UNSUPPORTED},
-    CheckState.RUNNING: {CheckState.COMPLETED, CheckState.FAILED, CheckState.CANCELLED, CheckState.BLOCKED, CheckState.UNSUPPORTED},
+    CheckState.PENDING: {
+        CheckState.QUEUED,
+        CheckState.SKIPPED,
+        CheckState.CANCELLED,
+        CheckState.BLOCKED,
+        CheckState.UNSUPPORTED,
+    },
+    CheckState.QUEUED: {
+        CheckState.RUNNING,
+        CheckState.CANCELLED,
+        CheckState.SKIPPED,
+        CheckState.BLOCKED,
+        CheckState.UNSUPPORTED,
+    },
+    CheckState.RUNNING: {
+        CheckState.COMPLETED,
+        CheckState.FAILED,
+        CheckState.CANCELLED,
+        CheckState.BLOCKED,
+        CheckState.UNSUPPORTED,
+    },
     CheckState.COMPLETED: {CheckState.QUEUED},
     CheckState.FAILED: {CheckState.QUEUED},
     CheckState.CANCELLED: {CheckState.QUEUED},
@@ -139,35 +176,39 @@ VALID_CHECK_TRANSITIONS = {
 # State Machine Core
 # ==============================================================================
 
+
 @dataclass
 class StateTransition:
     """Record of a state transition."""
-    entity_type: str          # "run", "check", "attempt"
+
+    entity_type: str  # "run", "check", "attempt"
     entity_id: str
     from_state: str
     to_state: str
     timestamp: str
-    actor: str                # "system", "user", "worker"
+    actor: str  # "system", "user", "worker"
     reason: str = ""
-    metadata: Dict = field(default_factory=dict)
+    metadata: dict = field(default_factory=dict)
+
 
 @dataclass
 class RunSnapshot:
     """Immutable snapshot of run state."""
+
     run_id: str
     project_id: str
     plan_revision: int
     content_hash: str
     state: RunState
-    scope_types: List[str]
+    scope_types: list[str]
     risk_approval: str
     checks_total: int
     checks_completed: int
     checks_failed: int
     checks_blocked: int
     checks_unsupported: int
-    started_at: Optional[str]
-    completed_at: Optional[str]
+    started_at: str | None
+    completed_at: str | None
     snapshot_at: str
     snapshot_hash: str
 
@@ -175,6 +216,7 @@ class RunSnapshot:
 # ==============================================================================
 # State Machine Engine
 # ==============================================================================
+
 
 class StateMachineEngine:
     """
@@ -185,7 +227,7 @@ class StateMachineEngine:
     def __init__(self, db_path: Path):
         self.db_path = db_path
         self._lock = threading.RLock()
-        self._active_run: Optional[str] = None  # Track single active run per machine
+        self._active_run: str | None = None  # Track single active run per machine
         self._worker_lock = threading.Lock()
         self._init_tables()
         self.recover_interrupted_workers()
@@ -309,79 +351,139 @@ class StateMachineEngine:
                     redacted_fields_json TEXT NOT NULL
                 )
             """)
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_events(timestamp)")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_events(entity_type, entity_id)")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_events(timestamp)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_events(entity_type, entity_id)"
+            )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_type ON audit_events(event_type)")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit_events(actor_type, actor_id)")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit_events(actor_type, actor_id)"
+            )
 
             # Create indexes
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_transitions_entity ON state_transitions(entity_type, entity_id)")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_transitions_entity ON state_transitions(entity_type, entity_id)"
+            )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_check_run ON check_state_machine(run_id)")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_attempt_check ON attempt_state_machine(check_id)")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_attempt_check ON attempt_state_machine(check_id)"
+            )
 
     # ==========================================================================
     # Run Lifecycle
     # ==========================================================================
 
-    def create_run(self,
-                   run_id: str,
-                   project_id: str,
-                   plan_revision: int,
-                   content_hash: str,
-                   scope_types: List[str],
-                   risk_approval: str,
-                   checks_total: int) -> bool:
+    def create_run(
+        self,
+        run_id: str,
+        project_id: str,
+        plan_revision: int,
+        content_hash: str,
+        scope_types: list[str],
+        risk_approval: str,
+        checks_total: int,
+    ) -> bool:
         """Create a new run in PENDING state."""
         with self._lock, self._db_transaction() as conn:
             # Check for existing run
-            existing = conn.execute("SELECT run_id FROM run_state_machine WHERE run_id = ?", (run_id,)).fetchone()
+            existing = conn.execute(
+                "SELECT run_id FROM run_state_machine WHERE run_id = ?", (run_id,)
+            ).fetchone()
             if existing:
                 return False
 
             now = datetime.utcnow().isoformat() + "Z"
-            conn.execute("""
+            conn.execute(
+                """
                 INSERT INTO run_state_machine
                 (run_id, project_id, plan_revision, content_hash, state, scope_types_json,
                  risk_approval, checks_total, created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (run_id, project_id, plan_revision, content_hash, RunState.PENDING.value,
-                  json.dumps(scope_types), risk_approval, checks_total, now, now))
+            """,
+                (
+                    run_id,
+                    project_id,
+                    plan_revision,
+                    content_hash,
+                    RunState.PENDING.value,
+                    json.dumps(scope_types),
+                    risk_approval,
+                    checks_total,
+                    now,
+                    now,
+                ),
+            )
 
-            self._log_transition(conn, "run", run_id, None, RunState.PENDING.value, "system", "Run created")
+            self._log_transition(
+                conn, "run", run_id, None, RunState.PENDING.value, "system", "Run created"
+            )
             return True
 
-    def create_run_with_checks(self, run_id: str, project_id: str, plan_revision: int,
-                               content_hash: str, scope_types: List[str],
-                               risk_approval: str, checks: List[Dict]) -> bool:
+    def create_run_with_checks(
+        self,
+        run_id: str,
+        project_id: str,
+        plan_revision: int,
+        content_hash: str,
+        scope_types: list[str],
+        risk_approval: str,
+        checks: list[dict],
+    ) -> bool:
         """Persist a run and its complete check snapshot in one transaction."""
         with self._lock, self._db_transaction() as conn:
-            if conn.execute("SELECT 1 FROM run_state_machine WHERE run_id = ?", (run_id,)).fetchone():
+            if conn.execute(
+                "SELECT 1 FROM run_state_machine WHERE run_id = ?", (run_id,)
+            ).fetchone():
                 return False
             now = datetime.utcnow().isoformat() + "Z"
             conn.execute(
                 "INSERT INTO run_state_machine (run_id, project_id, plan_revision, content_hash, state, scope_types_json, risk_approval, checks_total, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (run_id, project_id, plan_revision, content_hash, RunState.PENDING.value,
-                 json.dumps(scope_types), risk_approval, len(checks), now, now),
+                (
+                    run_id,
+                    project_id,
+                    plan_revision,
+                    content_hash,
+                    RunState.PENDING.value,
+                    json.dumps(scope_types),
+                    risk_approval,
+                    len(checks),
+                    now,
+                    now,
+                ),
             )
-            self._log_transition(conn, "run", run_id, None, RunState.PENDING.value, "system", "Run created")
+            self._log_transition(
+                conn, "run", run_id, None, RunState.PENDING.value, "system", "Run created"
+            )
             for check in checks:
                 conn.execute(
                     "INSERT INTO check_state_machine (check_id, run_id, check_key, capability_id, state) VALUES (?, ?, ?, ?, ?)",
-                    (check["check_id"], run_id, check["check_key"], check["capability_id"], CheckState.PENDING.value),
+                    (
+                        check["check_id"],
+                        run_id,
+                        check["check_key"],
+                        check["capability_id"],
+                        CheckState.PENDING.value,
+                    ),
                 )
             return True
 
-    def transition_run(self,
-                       run_id: str,
-                       to_state: RunState,
-                       actor: str = "system",
-                       reason: str = "",
-                       worker_id: str = None,
-                       metadata: Dict = None) -> Tuple[bool, str]:
+    def transition_run(
+        self,
+        run_id: str,
+        to_state: RunState,
+        actor: str = "system",
+        reason: str = "",
+        worker_id: str = None,
+        metadata: dict = None,
+    ) -> tuple[bool, str]:
         """Transition run state with validation and persistence."""
         with self._lock, self._db_transaction() as conn:
             # Get current state
-            row = conn.execute("SELECT state, worker_id FROM run_state_machine WHERE run_id = ?", (run_id,)).fetchone()
+            row = conn.execute(
+                "SELECT state, worker_id FROM run_state_machine WHERE run_id = ?", (run_id,)
+            ).fetchone()
             if not row:
                 return False, f"Run {run_id} not found"
 
@@ -398,7 +500,9 @@ class StateMachineEngine:
             if to_state == RunState.INITIALIZING:
                 if not worker_id:
                     return False, "A worker ID is required to initialize a run"
-                active = conn.execute("SELECT worker_id, run_id FROM active_worker LIMIT 1").fetchone()
+                active = conn.execute(
+                    "SELECT worker_id, run_id FROM active_worker LIMIT 1"
+                ).fetchone()
                 if active and (active[0] != worker_id or active[1] != run_id):
                     return False, f"Worker slot is occupied by {active[0]} for run {active[1]}"
 
@@ -413,7 +517,12 @@ class StateMachineEngine:
                 if worker_id:
                     updates.append("worker_id = ?")
                     params.append(worker_id)
-            elif to_state in (RunState.COMPLETED, RunState.FAILED, RunState.BLOCKED, RunState.CANCELLED):
+            elif to_state in (
+                RunState.COMPLETED,
+                RunState.FAILED,
+                RunState.BLOCKED,
+                RunState.CANCELLED,
+            ):
                 updates.append("completed_at = ?")
                 params.append(now)
 
@@ -422,51 +531,75 @@ class StateMachineEngine:
                 params.append(json.dumps(metadata))
 
             params.append(run_id)
-            conn.execute(f"UPDATE run_state_machine SET {', '.join(updates)} WHERE run_id = ?", params)
+            conn.execute(
+                f"UPDATE run_state_machine SET {', '.join(updates)} WHERE run_id = ?", params
+            )
 
             # Log transition
-            self._log_transition(conn, "run", run_id, from_state.value, to_state.value, actor, reason, metadata)
+            self._log_transition(
+                conn, "run", run_id, from_state.value, to_state.value, actor, reason, metadata
+            )
 
             # Update active worker tracking
             if to_state == RunState.INITIALIZING and worker_id:
                 self._register_worker(conn, worker_id, run_id)
-            elif to_state in (RunState.PAUSED, RunState.COMPLETED, RunState.FAILED, RunState.BLOCKED, RunState.CANCELLED):
+            elif to_state in (
+                RunState.PAUSED,
+                RunState.COMPLETED,
+                RunState.FAILED,
+                RunState.BLOCKED,
+                RunState.CANCELLED,
+            ):
                 self._unregister_worker(conn, worker_id or current_worker)
 
             return True, "Transition successful"
 
-    def get_run_state(self, run_id: str) -> Optional[Dict]:
+    def get_run_state(self, run_id: str) -> dict | None:
         """Get current run state."""
         with closing(sqlite3.connect(self.db_path)) as conn:
             conn.row_factory = sqlite3.Row
-            row = conn.execute("SELECT * FROM run_state_machine WHERE run_id = ?", (run_id,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM run_state_machine WHERE run_id = ?", (run_id,)
+            ).fetchone()
             return dict(row) if row else None
 
     # ==========================================================================
     # Check Lifecycle
     # ==========================================================================
 
-    def create_checks(self, run_id: str, checks: List[Dict]) -> bool:
+    def create_checks(self, run_id: str, checks: list[dict]) -> bool:
         """Create check entries for a run."""
         with self._lock, self._db_transaction() as conn:
             for check in checks:
-                conn.execute("""
+                conn.execute(
+                    """
                     INSERT INTO check_state_machine
                     (check_id, run_id, check_key, capability_id, state)
                     VALUES (?, ?, ?, ?, ?)
-                """, (check["check_id"], run_id, check["check_key"],
-                      check["capability_id"], CheckState.PENDING.value))
+                """,
+                    (
+                        check["check_id"],
+                        run_id,
+                        check["check_key"],
+                        check["capability_id"],
+                        CheckState.PENDING.value,
+                    ),
+                )
             return True
 
-    def transition_check(self,
-                         check_id: str,
-                         to_state: CheckState,
-                         actor: str = "system",
-                         reason: str = "",
-                         metadata: Dict = None) -> Tuple[bool, str]:
+    def transition_check(
+        self,
+        check_id: str,
+        to_state: CheckState,
+        actor: str = "system",
+        reason: str = "",
+        metadata: dict = None,
+    ) -> tuple[bool, str]:
         """Transition check state."""
         with self._lock, self._db_transaction() as conn:
-            row = conn.execute("SELECT run_id, state FROM check_state_machine WHERE check_id = ?", (check_id,)).fetchone()
+            row = conn.execute(
+                "SELECT run_id, state FROM check_state_machine WHERE check_id = ?", (check_id,)
+            ).fetchone()
             if not row:
                 return False, f"Check {check_id} not found"
 
@@ -485,58 +618,81 @@ class StateMachineEngine:
             elif to_state == CheckState.RUNNING:
                 updates.append("started_at = ?")
                 params.append(now)
-            elif to_state in (CheckState.COMPLETED, CheckState.FAILED, CheckState.CANCELLED, CheckState.SKIPPED):
+            elif to_state in (
+                CheckState.COMPLETED,
+                CheckState.FAILED,
+                CheckState.CANCELLED,
+                CheckState.SKIPPED,
+            ):
                 updates.append("completed_at = ?")
                 params.append(now)
 
             params.append(check_id)
-            conn.execute(f"UPDATE check_state_machine SET {', '.join(updates)} WHERE check_id = ?", params)
+            conn.execute(
+                f"UPDATE check_state_machine SET {', '.join(updates)} WHERE check_id = ?", params
+            )
 
             self._recount_run(conn, row["run_id"])
-            self._log_transition(conn, "check", check_id, from_state.value, to_state.value, actor, reason, metadata)
+            self._log_transition(
+                conn, "check", check_id, from_state.value, to_state.value, actor, reason, metadata
+            )
             return True, "Transition successful"
 
     # ==========================================================================
     def _recount_run(self, conn, run_id: str) -> None:
-        states = [row[0] for row in conn.execute(
-            "SELECT state FROM check_state_machine WHERE run_id = ?", (run_id,)
-        ).fetchall()]
+        states = [
+            row[0]
+            for row in conn.execute(
+                "SELECT state FROM check_state_machine WHERE run_id = ?", (run_id,)
+            ).fetchall()
+        ]
         terminal = {
-            CheckState.COMPLETED.value, CheckState.FAILED.value, CheckState.CANCELLED.value,
-            CheckState.SKIPPED.value, CheckState.BLOCKED.value, CheckState.UNSUPPORTED.value,
+            CheckState.COMPLETED.value,
+            CheckState.FAILED.value,
+            CheckState.CANCELLED.value,
+            CheckState.SKIPPED.value,
+            CheckState.BLOCKED.value,
+            CheckState.UNSUPPORTED.value,
         }
         conn.execute(
             "UPDATE run_state_machine SET checks_completed = ?, checks_failed = ?, checks_blocked = ?, checks_unsupported = ?, updated_at = ? WHERE run_id = ?",
-            (sum(state in terminal for state in states),
-             sum(state == CheckState.FAILED.value for state in states),
-             sum(state == CheckState.BLOCKED.value for state in states),
-             sum(state == CheckState.UNSUPPORTED.value for state in states),
-             datetime.utcnow().isoformat() + "Z", run_id),
+            (
+                sum(state in terminal for state in states),
+                sum(state == CheckState.FAILED.value for state in states),
+                sum(state == CheckState.BLOCKED.value for state in states),
+                sum(state == CheckState.UNSUPPORTED.value for state in states),
+                datetime.utcnow().isoformat() + "Z",
+                run_id,
+            ),
         )
 
     # Attempt Tracking
     # ==========================================================================
 
-    def create_attempt(self,
-                       attempt_id: str,
-                       check_id: str,
-                       attempt_number: int,
-                       worker_id: str) -> bool:
+    def create_attempt(
+        self, attempt_id: str, check_id: str, attempt_number: int, worker_id: str
+    ) -> bool:
         """Create a new attempt."""
         with self._lock, self._db_transaction() as conn:
             now = datetime.utcnow().isoformat() + "Z"
-            conn.execute("""
+            conn.execute(
+                """
                 INSERT INTO attempt_state_machine
                 (attempt_id, check_id, attempt_number, state, started_at, worker_id)
                 VALUES (?, ?, ?, ?, ?, ?)
-            """, (attempt_id, check_id, attempt_number, AttemptState.RUNNING.value, now, worker_id))
+            """,
+                (attempt_id, check_id, attempt_number, AttemptState.RUNNING.value, now, worker_id),
+            )
 
             # Update check attempt count
-            conn.execute("""
+            conn.execute(
+                """
                 UPDATE check_state_machine
                 SET attempt_count = attempt_count + 1, last_attempt_id = ?
                 WHERE check_id = ?
-            """, (attempt_id, check_id))
+            """,
+                (attempt_id, check_id),
+            )
             return True
 
     def complete_attempt(
@@ -615,7 +771,7 @@ class StateMachineEngine:
     # Single Active Worker Enforcement
     # ==========================================================================
 
-    def acquire_worker_slot(self, worker_id: str, run_id: str) -> Tuple[bool, str]:
+    def acquire_worker_slot(self, worker_id: str, run_id: str) -> tuple[bool, str]:
         """Acquire exclusive worker slot for a run."""
         with self._worker_lock, self._db_transaction() as conn:
             # Check if another worker is active
@@ -625,11 +781,14 @@ class StateMachineEngine:
 
             # Register this worker
             now = datetime.utcnow().isoformat() + "Z"
-            conn.execute("""
+            conn.execute(
+                """
                 INSERT OR REPLACE INTO active_worker
                 (worker_id, run_id, started_at, heartbeat_at, pid)
                 VALUES (?, ?, ?, ?, ?)
-            """, (worker_id, run_id, datetime.utcnow().isoformat() + "Z", now, os.getpid()))
+            """,
+                (worker_id, run_id, datetime.utcnow().isoformat() + "Z", now, os.getpid()),
+            )
             return True, "Worker slot acquired"
 
     def release_worker_slot(self, worker_id: str) -> bool:
@@ -641,15 +800,17 @@ class StateMachineEngine:
     def heartbeat(self, worker_id: str) -> bool:
         """Update worker heartbeat."""
         with self._db_transaction() as conn:
-            conn.execute("UPDATE active_worker SET heartbeat_at = ? WHERE worker_id = ?",
-                        (datetime.utcnow().isoformat() + "Z", worker_id))
+            conn.execute(
+                "UPDATE active_worker SET heartbeat_at = ? WHERE worker_id = ?",
+                (datetime.utcnow().isoformat() + "Z", worker_id),
+            )
             return True
 
     # ==========================================================================
     # Restart/Resume
     # ==========================================================================
 
-    def get_audit_events(self, entity_type: str, entity_id: str) -> List[Dict]:
+    def get_audit_events(self, entity_type: str, entity_id: str) -> list[dict]:
         with closing(sqlite3.connect(self.db_path)) as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
@@ -658,7 +819,7 @@ class StateMachineEngine:
             ).fetchall()
             return [dict(row) for row in rows]
 
-    def get_checks_for_run(self, run_id: str) -> List[Dict]:
+    def get_checks_for_run(self, run_id: str) -> list[dict]:
         with closing(sqlite3.connect(self.db_path)) as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
@@ -667,7 +828,7 @@ class StateMachineEngine:
             ).fetchall()
             return [dict(row) for row in rows]
 
-    def get_attempts_for_check(self, check_id: str) -> List[Dict]:
+    def get_attempts_for_check(self, check_id: str) -> list[dict]:
         with closing(sqlite3.connect(self.db_path)) as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
@@ -676,7 +837,7 @@ class StateMachineEngine:
             ).fetchall()
             return [dict(row) for row in rows]
 
-    def get_latest_run(self, project_id: Optional[str] = None) -> Optional[Dict]:
+    def get_latest_run(self, project_id: str | None = None) -> dict | None:
         with closing(sqlite3.connect(self.db_path)) as conn:
             conn.row_factory = sqlite3.Row
             if project_id:
@@ -690,19 +851,23 @@ class StateMachineEngine:
                 ).fetchone()
             return dict(row) if row else None
 
-    def get_check_state(self, check_id: str) -> Optional[Dict]:
+    def get_check_state(self, check_id: str) -> dict | None:
         with closing(sqlite3.connect(self.db_path)) as conn:
             conn.row_factory = sqlite3.Row
-            row = conn.execute("SELECT * FROM check_state_machine WHERE check_id = ?", (check_id,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM check_state_machine WHERE check_id = ?", (check_id,)
+            ).fetchone()
             return dict(row) if row else None
 
-    def get_attempt_state(self, attempt_id: str) -> Optional[Dict]:
+    def get_attempt_state(self, attempt_id: str) -> dict | None:
         with closing(sqlite3.connect(self.db_path)) as conn:
             conn.row_factory = sqlite3.Row
-            row = conn.execute("SELECT * FROM attempt_state_machine WHERE attempt_id = ?", (attempt_id,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM attempt_state_machine WHERE attempt_id = ?", (attempt_id,)
+            ).fetchone()
             return dict(row) if row else None
 
-    def recover_interrupted_workers(self) -> List[str]:
+    def recover_interrupted_workers(self) -> list[str]:
         """Pause runs whose recorded process exited, preserving the last checkpoint."""
         recovered = []
         with self._db_transaction() as conn:
@@ -712,10 +877,16 @@ class StateMachineEngine:
                 alive = _worker_process_is_alive(pid) if pid else False
                 if alive:
                     continue
-                run = conn.execute("SELECT state FROM run_state_machine WHERE run_id = ?",
-                                   (worker["run_id"],)).fetchone()
-                if not run or RunState(run["state"]) not in (RunState.INITIALIZING, RunState.RUNNING):
-                    conn.execute("DELETE FROM active_worker WHERE worker_id = ?", (worker["worker_id"],))
+                run = conn.execute(
+                    "SELECT state FROM run_state_machine WHERE run_id = ?", (worker["run_id"],)
+                ).fetchone()
+                if not run or RunState(run["state"]) not in (
+                    RunState.INITIALIZING,
+                    RunState.RUNNING,
+                ):
+                    conn.execute(
+                        "DELETE FROM active_worker WHERE worker_id = ?", (worker["worker_id"],)
+                    )
                     continue
                 now = datetime.utcnow().isoformat() + "Z"
                 running_checks = conn.execute(
@@ -725,35 +896,58 @@ class StateMachineEngine:
                 for check in running_checks:
                     conn.execute(
                         "UPDATE attempt_state_machine SET state = ?, error_message = ?, completed_at = ? WHERE check_id = ? AND state = ?",
-                        (AttemptState.ERROR.value, "Worker stopped before attempt completed.", now,
-                         check["check_id"], "Running"),
+                        (
+                            AttemptState.ERROR.value,
+                            "Worker stopped before attempt completed.",
+                            now,
+                            check["check_id"],
+                            "Running",
+                        ),
                     )
                     conn.execute(
                         "UPDATE check_state_machine SET state = ?, queued_at = ?, started_at = NULL, completed_at = NULL, error_message = ? WHERE check_id = ?",
-                        (CheckState.QUEUED.value, now, "Worker stopped; check is ready for explicit resume.",
-                         check["check_id"]),
+                        (
+                            CheckState.QUEUED.value,
+                            now,
+                            "Worker stopped; check is ready for explicit resume.",
+                            check["check_id"],
+                        ),
                     )
                     self._log_transition(
-                        conn, "check", check["check_id"], CheckState.RUNNING.value,
-                        CheckState.QUEUED.value, "system", "Worker stopped; checkpoint preserved.",
+                        conn,
+                        "check",
+                        check["check_id"],
+                        CheckState.RUNNING.value,
+                        CheckState.QUEUED.value,
+                        "system",
+                        "Worker stopped; checkpoint preserved.",
                     )
                 conn.execute(
                     "UPDATE run_state_machine SET state = ?, worker_id = NULL, updated_at = ? WHERE run_id = ?",
                     (RunState.PAUSED.value, now, worker["run_id"]),
                 )
-                conn.execute("DELETE FROM active_worker WHERE worker_id = ?", (worker["worker_id"],))
+                conn.execute(
+                    "DELETE FROM active_worker WHERE worker_id = ?", (worker["worker_id"],)
+                )
                 self._log_transition(
-                    conn, "run", worker["run_id"], run["state"], RunState.PAUSED.value,
-                    "system", "Worker process stopped; run paused at the last durable checkpoint.",
+                    conn,
+                    "run",
+                    worker["run_id"],
+                    run["state"],
+                    RunState.PAUSED.value,
+                    "system",
+                    "Worker process stopped; run paused at the last durable checkpoint.",
                 )
                 recovered.append(worker["run_id"])
         return recovered
 
-    def resume_run(self, run_id: str, worker_id: str) -> Tuple[bool, str, Optional[Dict]]:
+    def resume_run(self, run_id: str, worker_id: str) -> tuple[bool, str, dict | None]:
         """Resume only from an explicit paused checkpoint."""
         with closing(sqlite3.connect(self.db_path)) as conn:
             conn.row_factory = sqlite3.Row
-            run = conn.execute("SELECT * FROM run_state_machine WHERE run_id = ?", (run_id,)).fetchone()
+            run = conn.execute(
+                "SELECT * FROM run_state_machine WHERE run_id = ?", (run_id,)
+            ).fetchone()
             if not run:
                 return False, "Run not found", None
             state = RunState(run["state"])
@@ -761,23 +955,35 @@ class StateMachineEngine:
                 return False, f"Cannot resume from state {state.value}; run must be paused", None
             rows = conn.execute(
                 "SELECT check_id, state FROM check_state_machine WHERE run_id = ? AND state IN (?, ?, ?)",
-                (run_id, CheckState.QUEUED.value, CheckState.RUNNING.value, CheckState.PENDING.value),
+                (
+                    run_id,
+                    CheckState.QUEUED.value,
+                    CheckState.RUNNING.value,
+                    CheckState.PENDING.value,
+                ),
             ).fetchall()
-            info = {"run_id": run_id, "state": state.value,
-                    "incomplete_checks": [{"check_id": row[0], "state": row[1]} for row in rows],
-                    "checks_total": run["checks_total"], "checks_completed": run["checks_completed"]}
-        success, message = self.transition_run(run_id, RunState.INITIALIZING,
-                                               "system", "Explicit resume", worker_id)
+            info = {
+                "run_id": run_id,
+                "state": state.value,
+                "incomplete_checks": [{"check_id": row[0], "state": row[1]} for row in rows],
+                "checks_total": run["checks_total"],
+                "checks_completed": run["checks_completed"],
+            }
+        success, message = self.transition_run(
+            run_id, RunState.INITIALIZING, "system", "Explicit resume", worker_id
+        )
         return (success, "Run resumed" if success else message, info if success else None)
 
-    def cancel_run(self, run_id: str, actor: str = "user", reason: str = "") -> Tuple[bool, str]:
+    def cancel_run(self, run_id: str, actor: str = "user", reason: str = "") -> tuple[bool, str]:
         """Cancel a run while preserving attempts that completed before cancellation.
 
         Running attempts become Skipped, not-started checks become Skipped, and a
         check whose last attempt already completed is finalized from that attempt.
         """
         with self._lock, self._db_transaction() as conn:
-            run = conn.execute("SELECT state FROM run_state_machine WHERE run_id = ?", (run_id,)).fetchone()
+            run = conn.execute(
+                "SELECT state FROM run_state_machine WHERE run_id = ?", (run_id,)
+            ).fetchone()
             if not run:
                 return False, "Run not found"
             state = RunState(run[0])
@@ -788,7 +994,12 @@ class StateMachineEngine:
 
             checks = conn.execute(
                 "SELECT check_id, state FROM check_state_machine WHERE run_id = ? AND state IN (?, ?, ?)",
-                (run_id, CheckState.PENDING.value, CheckState.QUEUED.value, CheckState.RUNNING.value),
+                (
+                    run_id,
+                    CheckState.PENDING.value,
+                    CheckState.QUEUED.value,
+                    CheckState.RUNNING.value,
+                ),
             ).fetchall()
             now = datetime.utcnow().isoformat() + "Z"
             for check in checks:
@@ -800,8 +1011,10 @@ class StateMachineEngine:
                         (check_id,),
                     ).fetchall()
                     active_attempts = [
-                        attempt for attempt in attempts
-                        if attempt["state"] in (AttemptState.RUNNING.value, AttemptState.PENDING.value)
+                        attempt
+                        for attempt in attempts
+                        if attempt["state"]
+                        in (AttemptState.RUNNING.value, AttemptState.PENDING.value)
                     ]
                     if active_attempts:
                         conn.execute(
@@ -821,7 +1034,8 @@ class StateMachineEngine:
                         latest_attempt_state = attempts[0]["state"]
                         target_check_state = (
                             CheckState.FAILED.value
-                            if latest_attempt_state in (AttemptState.FAILED.value, AttemptState.ERROR.value)
+                            if latest_attempt_state
+                            in (AttemptState.FAILED.value, AttemptState.ERROR.value)
                             else CheckState.COMPLETED.value
                         )
                     else:
@@ -871,7 +1085,7 @@ class StateMachineEngine:
             )
             return True, "Run cancelled"
 
-    def rerun_check(self, check_id: str, worker_id: str = "") -> Tuple[bool, str, Optional[str]]:
+    def rerun_check(self, check_id: str, worker_id: str = "") -> tuple[bool, str, str | None]:
         """Queue one rerun attempt and return the same attempt for duplicate requests."""
         with self._lock, self._db_transaction() as conn:
             check = conn.execute(
@@ -882,14 +1096,22 @@ class StateMachineEngine:
                 return False, "Check not found", None
             state = CheckState(check["state"])
             if state == CheckState.QUEUED and check["last_attempt_id"]:
-                attempt = conn.execute("SELECT state FROM attempt_state_machine WHERE attempt_id = ?",
-                                       (check["last_attempt_id"],)).fetchone()
+                attempt = conn.execute(
+                    "SELECT state FROM attempt_state_machine WHERE attempt_id = ?",
+                    (check["last_attempt_id"],),
+                ).fetchone()
                 if attempt and attempt[0] in ("Pending", AttemptState.RUNNING.value):
                     return True, "Rerun already queued", check["last_attempt_id"]
             if state not in (CheckState.COMPLETED, CheckState.FAILED, CheckState.CANCELLED):
                 return False, f"Cannot rerun check in state {state.value}", None
-            run = conn.execute("SELECT state FROM run_state_machine WHERE run_id = ?", (check["run_id"],)).fetchone()
-            if run and RunState(run[0]) in (RunState.COMPLETED, RunState.CANCELLED, RunState.NO_RESULT):
+            run = conn.execute(
+                "SELECT state FROM run_state_machine WHERE run_id = ?", (check["run_id"],)
+            ).fetchone()
+            if run and RunState(run[0]) in (
+                RunState.COMPLETED,
+                RunState.CANCELLED,
+                RunState.NO_RESULT,
+            ):
                 return False, "Create a new run to rerun checks from a terminal run", None
             number = int(check["attempt_count"]) + 1
             attempt_id = f"att_{hashlib.sha256(f'{check_id}:{number}:{datetime.utcnow().isoformat()}'.encode()).hexdigest()[:16]}"
@@ -902,34 +1124,57 @@ class StateMachineEngine:
                 "INSERT INTO attempt_state_machine (attempt_id, check_id, attempt_number, state, started_at, worker_id) VALUES (?, ?, ?, ?, ?, ?)",
                 (attempt_id, check_id, number, "Pending", now, worker_id),
             )
-            self._log_transition(conn, "check", check_id, state.value, CheckState.QUEUED.value,
-                                 "user", "Rerun requested")
+            self._log_transition(
+                conn,
+                "check",
+                check_id,
+                state.value,
+                CheckState.QUEUED.value,
+                "user",
+                "Rerun requested",
+            )
             return True, "Check queued for rerun", attempt_id
 
-    def create_run_snapshot(self, run_id: str) -> Optional[RunSnapshot]:
+    def create_run_snapshot(self, run_id: str) -> RunSnapshot | None:
         """Create an immutable, content-hashed snapshot in SQLite."""
         with self._db_transaction() as conn:
-            run = conn.execute("SELECT * FROM run_state_machine WHERE run_id = ?", (run_id,)).fetchone()
+            run = conn.execute(
+                "SELECT * FROM run_state_machine WHERE run_id = ?", (run_id,)
+            ).fetchone()
             if not run:
                 return None
-            check_states = [row[0] for row in conn.execute(
-                "SELECT state FROM check_state_machine WHERE run_id = ?", (run_id,)
-            ).fetchall()]
+            check_states = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT state FROM check_state_machine WHERE run_id = ?", (run_id,)
+                ).fetchall()
+            ]
             terminal = {
-                CheckState.COMPLETED.value, CheckState.FAILED.value, CheckState.CANCELLED.value,
-                CheckState.SKIPPED.value, CheckState.BLOCKED.value, CheckState.UNSUPPORTED.value,
+                CheckState.COMPLETED.value,
+                CheckState.FAILED.value,
+                CheckState.CANCELLED.value,
+                CheckState.SKIPPED.value,
+                CheckState.BLOCKED.value,
+                CheckState.UNSUPPORTED.value,
             }
             timestamp = datetime.utcnow().isoformat() + "Z"
             payload = {
-                "run_id": run_id, "project_id": run["project_id"],
-                "plan_revision": run["plan_revision"], "content_hash": run["content_hash"],
-                "state": run["state"], "scope_types": json.loads(run["scope_types_json"]),
-                "risk_approval": run["risk_approval"], "checks_total": run["checks_total"],
+                "run_id": run_id,
+                "project_id": run["project_id"],
+                "plan_revision": run["plan_revision"],
+                "content_hash": run["content_hash"],
+                "state": run["state"],
+                "scope_types": json.loads(run["scope_types_json"]),
+                "risk_approval": run["risk_approval"],
+                "checks_total": run["checks_total"],
                 "checks_completed": sum(state in terminal for state in check_states),
                 "checks_failed": sum(state == CheckState.FAILED.value for state in check_states),
                 "checks_blocked": sum(state == CheckState.BLOCKED.value for state in check_states),
-                "checks_unsupported": sum(state == CheckState.UNSUPPORTED.value for state in check_states),
-                "started_at": run["started_at"], "completed_at": run["completed_at"],
+                "checks_unsupported": sum(
+                    state == CheckState.UNSUPPORTED.value for state in check_states
+                ),
+                "started_at": run["started_at"],
+                "completed_at": run["completed_at"],
                 "snapshot_at": timestamp,
             }
             content = json.dumps(payload, sort_keys=True, separators=(",", ":"))
@@ -940,17 +1185,25 @@ class StateMachineEngine:
                 (snapshot_id, run_id, timestamp, digest, content),
             )
             return RunSnapshot(
-                run_id=run_id, project_id=run["project_id"],
-                plan_revision=run["plan_revision"], content_hash=run["content_hash"],
-                state=RunState(run["state"]), scope_types=json.loads(run["scope_types_json"]),
-                risk_approval=run["risk_approval"], checks_total=run["checks_total"],
-                checks_completed=payload["checks_completed"], checks_failed=payload["checks_failed"],
-                checks_blocked=payload["checks_blocked"], checks_unsupported=payload["checks_unsupported"],
-                started_at=run["started_at"], completed_at=run["completed_at"],
-                snapshot_at=timestamp, snapshot_hash=digest,
+                run_id=run_id,
+                project_id=run["project_id"],
+                plan_revision=run["plan_revision"],
+                content_hash=run["content_hash"],
+                state=RunState(run["state"]),
+                scope_types=json.loads(run["scope_types_json"]),
+                risk_approval=run["risk_approval"],
+                checks_total=run["checks_total"],
+                checks_completed=payload["checks_completed"],
+                checks_failed=payload["checks_failed"],
+                checks_blocked=payload["checks_blocked"],
+                checks_unsupported=payload["checks_unsupported"],
+                started_at=run["started_at"],
+                completed_at=run["completed_at"],
+                snapshot_at=timestamp,
+                snapshot_hash=digest,
             )
 
-    def get_run_snapshot_history(self, run_id: str) -> List[Dict]:
+    def get_run_snapshot_history(self, run_id: str) -> list[dict]:
         with closing(sqlite3.connect(self.db_path)) as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
@@ -977,19 +1230,39 @@ class StateMachineEngine:
         finally:
             conn.close()
 
-    def _log_transition(self, conn, entity_type: str, entity_id: str,
-                        from_state: Optional[str], to_state: str,
-                        actor: str, reason: str, metadata: Dict = None):
+    def _log_transition(
+        self,
+        conn,
+        entity_type: str,
+        entity_id: str,
+        from_state: str | None,
+        to_state: str,
+        actor: str,
+        reason: str,
+        metadata: dict = None,
+    ):
         """Log state transition to audit log."""
         transition_id = f"trans_{hashlib.sha256(f'{entity_type}{entity_id}{to_state}{datetime.utcnow().isoformat()}'.encode()).hexdigest()[:12]}"
         timestamp = datetime.utcnow().isoformat() + "Z"
         safe_metadata = metadata or {}
-        conn.execute("""
+        conn.execute(
+            """
             INSERT INTO state_transitions
             (id, entity_type, entity_id, from_state, to_state, timestamp, actor, reason, metadata_json)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (transition_id, entity_type, entity_id, from_state, to_state,
-              timestamp, actor, reason, json.dumps(safe_metadata, sort_keys=True)))
+        """,
+            (
+                transition_id,
+                entity_type,
+                entity_id,
+                from_state,
+                to_state,
+                timestamp,
+                actor,
+                reason,
+                json.dumps(safe_metadata, sort_keys=True),
+            ),
+        )
         event_types = {
             ("run", "initializing"): "run_started",
             ("run", "running"): "run_started",
@@ -1004,27 +1277,50 @@ class StateMachineEngine:
         }
         event_type = event_types.get((entity_type, to_state))
         if event_type:
-            actor_type = "worker" if actor == "worker" or actor.startswith("worker") else (
-                "user" if actor in ("user", "cli-user") else "system")
+            actor_type = (
+                "worker"
+                if actor == "worker" or actor.startswith("worker")
+                else ("user" if actor in ("user", "cli-user") else "system")
+            )
             event_id = f"audit_{hashlib.sha256(f'{entity_id}:{timestamp}:{to_state}'.encode()).hexdigest()[:16]}"
-            conn.execute("""
+            conn.execute(
+                """
                 INSERT INTO audit_events
                 (event_id, event_type, severity, timestamp, actor_type, actor_id, actor_source,
                  entity_type, entity_id, action, reason, policy_version, outcome,
                  metadata_json, redacted_fields_json)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (event_id, event_type, "info", timestamp, actor_type, actor,
-                  "state_machine", entity_type, entity_id, f"{entity_type}_{to_state}",
-                  reason, "1.0", "success", json.dumps(safe_metadata, sort_keys=True), "[]"))
+            """,
+                (
+                    event_id,
+                    event_type,
+                    "info",
+                    timestamp,
+                    actor_type,
+                    actor,
+                    "state_machine",
+                    entity_type,
+                    entity_id,
+                    f"{entity_type}_{to_state}",
+                    reason,
+                    "1.0",
+                    "success",
+                    json.dumps(safe_metadata, sort_keys=True),
+                    "[]",
+                ),
+            )
 
     def _register_worker(self, conn, worker_id: str, run_id: str):
         """Register active worker."""
         now = datetime.utcnow().isoformat() + "Z"
-        conn.execute("""
+        conn.execute(
+            """
             INSERT OR REPLACE INTO active_worker
             (worker_id, run_id, started_at, heartbeat_at, pid)
             VALUES (?, ?, ?, ?, ?)
-        """, (worker_id, run_id, now, now, os.getpid()))
+        """,
+            (worker_id, run_id, now, now, os.getpid()),
+        )
 
     def _unregister_worker(self, conn, worker_id: str):
         """Unregister worker."""
@@ -1035,52 +1331,86 @@ class StateMachineEngine:
 # Run State Machine Facade
 # ==============================================================================
 
+
 class RunStateMachine:
     """High-level facade for run state management."""
 
     def __init__(self, db_path: Path):
         self.engine = StateMachineEngine(db_path)
 
-    def start_run(self,
-                  run_id: str,
-                  project_id: str,
-                  plan_revision: int,
-                  content_hash: str,
-                  scope_types: List[str],
-                  risk_approval: str,
-                  checks: List[Dict]) -> bool:
+    def start_run(
+        self,
+        run_id: str,
+        project_id: str,
+        plan_revision: int,
+        content_hash: str,
+        scope_types: list[str],
+        risk_approval: str,
+        checks: list[dict],
+    ) -> bool:
         """Start a new run."""
-        return self.engine.create_run_with_checks(run_id, project_id, plan_revision, content_hash, scope_types, risk_approval, checks)
+        return self.engine.create_run_with_checks(
+            run_id, project_id, plan_revision, content_hash, scope_types, risk_approval, checks
+        )
 
-    def start_worker(self, run_id: str, worker_id: str) -> Tuple[bool, str]:
+    def start_worker(self, run_id: str, worker_id: str) -> tuple[bool, str]:
         """Start worker for run."""
-        return self.engine.transition_run(run_id, RunState.INITIALIZING, "worker", "Worker starting", worker_id)
+        return self.engine.transition_run(
+            run_id, RunState.INITIALIZING, "worker", "Worker starting", worker_id
+        )
 
     def start_checks(self, run_id: str, worker_id: str) -> bool:
         """Queue pending checks and move the owned run into RUNNING."""
         with self.engine._db_transaction() as conn:
-            run = conn.execute("SELECT state, worker_id FROM run_state_machine WHERE run_id = ?", (run_id,)).fetchone()
-            if not run or run["state"] != RunState.INITIALIZING.value or run["worker_id"] != worker_id:
+            run = conn.execute(
+                "SELECT state, worker_id FROM run_state_machine WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if (
+                not run
+                or run["state"] != RunState.INITIALIZING.value
+                or run["worker_id"] != worker_id
+            ):
                 return False
-            checks = conn.execute("SELECT check_id, state FROM check_state_machine WHERE run_id = ?", (run_id,)).fetchall()
+            checks = conn.execute(
+                "SELECT check_id, state FROM check_state_machine WHERE run_id = ?", (run_id,)
+            ).fetchall()
             now = datetime.utcnow().isoformat() + "Z"
             for check in checks:
                 if check["state"] == CheckState.PENDING.value:
-                    conn.execute("UPDATE check_state_machine SET state = ?, queued_at = ? WHERE check_id = ?",
-                                 (CheckState.QUEUED.value, now, check["check_id"]))
-                    self.engine._log_transition(conn, "check", check["check_id"],
-                                                CheckState.PENDING.value, CheckState.QUEUED.value,
-                                                worker_id, "Check queued for execution")
-            conn.execute("UPDATE run_state_machine SET state = ?, updated_at = ? WHERE run_id = ?",
-                         (RunState.RUNNING.value, now, run_id))
-            self.engine._log_transition(conn, "run", run_id, RunState.INITIALIZING.value,
-                                        RunState.RUNNING.value, worker_id, "Checks started")
+                    conn.execute(
+                        "UPDATE check_state_machine SET state = ?, queued_at = ? WHERE check_id = ?",
+                        (CheckState.QUEUED.value, now, check["check_id"]),
+                    )
+                    self.engine._log_transition(
+                        conn,
+                        "check",
+                        check["check_id"],
+                        CheckState.PENDING.value,
+                        CheckState.QUEUED.value,
+                        worker_id,
+                        "Check queued for execution",
+                    )
+            conn.execute(
+                "UPDATE run_state_machine SET state = ?, updated_at = ? WHERE run_id = ?",
+                (RunState.RUNNING.value, now, run_id),
+            )
+            self.engine._log_transition(
+                conn,
+                "run",
+                run_id,
+                RunState.INITIALIZING.value,
+                RunState.RUNNING.value,
+                worker_id,
+                "Checks started",
+            )
             return True
 
-    def complete_run(self, run_id: str, worker_id: str, success: bool) -> Tuple[bool, str]:
+    def complete_run(self, run_id: str, worker_id: str, success: bool) -> tuple[bool, str]:
         """Finish only after every check has a terminal disposition."""
         with self.engine._db_transaction() as conn:
-            run = conn.execute("SELECT state, worker_id FROM run_state_machine WHERE run_id = ?", (run_id,)).fetchone()
+            run = conn.execute(
+                "SELECT state, worker_id FROM run_state_machine WHERE run_id = ?", (run_id,)
+            ).fetchone()
             if not run:
                 return False, "Run not found"
             if run["worker_id"] != worker_id:
@@ -1089,7 +1419,12 @@ class RunStateMachine:
                 return False, f"Cannot complete run from state {run['state']}"
             unfinished = conn.execute(
                 "SELECT COUNT(*) FROM check_state_machine WHERE run_id = ? AND state IN (?, ?, ?)",
-                (run_id, CheckState.PENDING.value, CheckState.QUEUED.value, CheckState.RUNNING.value),
+                (
+                    run_id,
+                    CheckState.PENDING.value,
+                    CheckState.QUEUED.value,
+                    CheckState.RUNNING.value,
+                ),
             ).fetchone()[0]
             if unfinished:
                 return False, "Cannot complete while checks remain pending or running"
@@ -1097,7 +1432,9 @@ class RunStateMachine:
                 "SELECT COUNT(*) FROM check_state_machine WHERE run_id = ? AND state = ?",
                 (run_id, CheckState.BLOCKED.value),
             ).fetchone()[0]
-            total = conn.execute("SELECT COUNT(*) FROM check_state_machine WHERE run_id = ?", (run_id,)).fetchone()[0]
+            total = conn.execute(
+                "SELECT COUNT(*) FROM check_state_machine WHERE run_id = ?", (run_id,)
+            ).fetchone()[0]
             if total == 0:
                 to_state = RunState.NO_RESULT
             elif blocked == total and not success:
@@ -1107,26 +1444,37 @@ class RunStateMachine:
             else:
                 to_state = RunState.FAILED
             now = datetime.utcnow().isoformat() + "Z"
-            conn.execute("UPDATE run_state_machine SET state = ?, completed_at = ?, updated_at = ?, worker_id = NULL WHERE run_id = ?",
-                         (to_state.value, now, now, run_id))
-            conn.execute("DELETE FROM active_worker WHERE worker_id = ? AND run_id = ?", (worker_id, run_id))
-            self.engine._log_transition(conn, "run", run_id, run["state"], to_state.value,
-                                        "worker", "Run completed" if success else "Run failed")
+            conn.execute(
+                "UPDATE run_state_machine SET state = ?, completed_at = ?, updated_at = ?, worker_id = NULL WHERE run_id = ?",
+                (to_state.value, now, now, run_id),
+            )
+            conn.execute(
+                "DELETE FROM active_worker WHERE worker_id = ? AND run_id = ?", (worker_id, run_id)
+            )
+            self.engine._log_transition(
+                conn,
+                "run",
+                run_id,
+                run["state"],
+                to_state.value,
+                "worker",
+                "Run completed" if success else "Run failed",
+            )
             return True, "Run completed" if success else "Run failed"
 
-    def cancel_run(self, run_id: str, reason: str = "") -> Tuple[bool, str]:
+    def cancel_run(self, run_id: str, reason: str = "") -> tuple[bool, str]:
         return self.engine.cancel_run(run_id, "user", reason)
 
-    def rerun_check(self, check_id: str, worker_id: str = "") -> Tuple[bool, str, Optional[str]]:
+    def rerun_check(self, check_id: str, worker_id: str = "") -> tuple[bool, str, str | None]:
         return self.engine.rerun_check(check_id, worker_id)
 
-    def get_run_status(self, run_id: str) -> Optional[Dict]:
+    def get_run_status(self, run_id: str) -> dict | None:
         return self.engine.get_run_state(run_id)
 
-    def resume(self, run_id: str, worker_id: str) -> Tuple[bool, str, Optional[Dict]]:
+    def resume(self, run_id: str, worker_id: str) -> tuple[bool, str, dict | None]:
         return self.engine.resume_run(run_id, worker_id)
 
-    def snapshot(self, run_id: str) -> Optional[RunSnapshot]:
+    def snapshot(self, run_id: str) -> RunSnapshot | None:
         return self.engine.create_run_snapshot(run_id)
 
 
@@ -1135,11 +1483,12 @@ class RunStateMachine:
 # ==============================================================================
 
 if __name__ == "__main__":
-    import sys
     import os
+    import sys
 
     if len(sys.argv) > 1 and sys.argv[1] == "test":
         import tempfile
+
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = Path(tmpdir) / "test.db"
             sm = RunStateMachine(db_path)
@@ -1149,11 +1498,17 @@ if __name__ == "__main__":
 
             checks = [
                 {"check_id": "chk_1", "check_key": "pytest_unit", "capability_id": "pytest_unit"},
-                {"check_id": "chk_2", "check_key": "schemathesis_api", "capability_id": "schemathesis_api"}
+                {
+                    "check_id": "chk_2",
+                    "check_key": "schemathesis_api",
+                    "capability_id": "schemathesis_api",
+                },
             ]
 
             # Start run
-            success = sm.start_run(run_id, project_id, 1, "hash123", ["unit", "api"], "high", checks)
+            success = sm.start_run(
+                run_id, project_id, 1, "hash123", ["unit", "api"], "high", checks
+            )
             print(f"Start run: {success}")
 
             # Start worker

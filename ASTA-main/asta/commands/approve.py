@@ -14,10 +14,14 @@ from asta.models import resolve_workspace_path
 from asta.recommendation import approve_command
 
 
-@click.command('approve', help='Review and approve checks; high-risk checks await separate authorization')
-@click.argument('path', type=click.Path(exists=True), required=False)
-@click.option('--confirm-all', is_flag=True, help='Approve all included checks without individual review')
-@click.option('--show-plan', is_flag=True, help='Show plan without prompting for approval')
+@click.command(
+    "approve", help="Review and approve checks; high-risk checks await separate authorization"
+)
+@click.argument("path", type=click.Path(exists=True), required=False)
+@click.option(
+    "--confirm-all", is_flag=True, help="Approve all included checks without individual review"
+)
+@click.option("--show-plan", is_flag=True, help="Show plan without prompting for approval")
 def sta_approve(path, confirm_all, show_plan):
     """Review and approve checks; high-risk checks await separate authorization.
 
@@ -27,7 +31,7 @@ def sta_approve(path, confirm_all, show_plan):
         asta approve
     """
     if path is None:
-        path = click.prompt('Project path', type=click.Path(exists=True))
+        path = click.prompt("Project path", type=click.Path(exists=True))
 
     workspace_path = resolve_workspace_path()
     approve_command(

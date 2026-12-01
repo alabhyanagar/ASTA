@@ -6,20 +6,20 @@ Core data models for projects, runs, checks, and evidence.
 All models are deterministic, serializable, and AI-off compatible.
 """
 
-import json
 import hashlib
-import uuid
-from pathlib import Path
-from typing import Dict, List, Optional, Any
-from dataclasses import dataclass, field, asdict
+import json
+from dataclasses import dataclass, field
 from datetime import datetime
-from enum import Enum
+from enum import StrEnum
+from pathlib import Path
+from typing import Optional
 
 # ==============================================================================
 # Enums
 # ==============================================================================
 
-class ProjectType(str, Enum):
+
+class ProjectType(StrEnum):
     PYTHON = "python"
     JAVASCRIPT = "javascript"
     TYPESCRIPT = "typescript"
@@ -28,7 +28,8 @@ class ProjectType(str, Enum):
     RUST = "rust"
     UNKNOWN = "unknown"
 
-class RunStatus(str, Enum):
+
+class RunStatus(StrEnum):
     PENDING = "pending"
     RUNNING = "running"
     COMPLETED = "completed"
@@ -36,7 +37,8 @@ class RunStatus(str, Enum):
     CANCELLED = "cancelled"
     NO_RESULT = "no_result"
 
-class CheckStatus(str, Enum):
+
+class CheckStatus(StrEnum):
     PASSED = "Passed"
     FAILED = "Failed"
     FLAKY = "Flaky"
@@ -46,91 +48,101 @@ class CheckStatus(str, Enum):
     UNSUPPORTED = "Unsupported"
     ERROR = "Error"
 
+
 # ==============================================================================
 # Core Models
 # ==============================================================================
 
+
 @dataclass
 class ProjectScope:
     """Project testing scope configuration."""
-    types: List[str] = field(default_factory=list)
+
+    types: list[str] = field(default_factory=list)
     risk_approval: str = "high"  # low, medium, high, critical
 
-    def to_dict(self) -> Dict:
+    def to_dict(self) -> dict:
         return {"types": self.types, "risk_approval": self.risk_approval}
 
     @classmethod
-    def from_dict(cls, data: Dict) -> 'ProjectScope':
+    def from_dict(cls, data: dict) -> "ProjectScope":
         return cls(types=data.get("types", []), risk_approval=data.get("risk_approval", "high"))
+
 
 @dataclass
 class ProjectConfig:
     """Project execution configuration."""
+
     timeout_seconds: int = 300
     max_workers: int = 1
 
-    def to_dict(self) -> Dict:
+    def to_dict(self) -> dict:
         return {"timeout_seconds": self.timeout_seconds, "max_workers": self.max_workers}
 
     @classmethod
-    def from_dict(cls, data: Dict) -> 'ProjectConfig':
+    def from_dict(cls, data: dict) -> "ProjectConfig":
         return cls(
-            timeout_seconds=data.get("timeout_seconds", 300),
-            max_workers=data.get("max_workers", 1)
+            timeout_seconds=data.get("timeout_seconds", 300), max_workers=data.get("max_workers", 1)
         )
+
 
 @dataclass
 class ProjectCredentials:
     """Project credential references (never stores actual secrets)."""
-    reference: Optional[str] = None  # e.g., "os-keyring:my-secret"
 
-    def to_dict(self) -> Dict:
+    reference: str | None = None  # e.g., "os-keyring:my-secret"
+
+    def to_dict(self) -> dict:
         return {"reference": self.reference} if self.reference else {}
 
     @classmethod
-    def from_dict(cls, data: Dict) -> 'ProjectCredentials':
+    def from_dict(cls, data: dict) -> "ProjectCredentials":
         return cls(reference=data.get("reference"))
+
 
 @dataclass
 class ProjectDependencies:
     """Pinned project dependencies."""
+
     pytest: str = ">=8.2.0,<9.0.0"
     requests: str = "==2.32.3"
     schemathesis: str = "==5.6.0"
     httpx: str = "==0.27.0"
 
-    def to_dict(self) -> Dict:
+    def to_dict(self) -> dict:
         return {
             "pytest": self.pytest,
             "requests": self.requests,
             "schemathesis": self.schemathesis,
-            "httpx": self.httpx
+            "httpx": self.httpx,
         }
 
     @classmethod
-    def from_dict(cls, data: Dict) -> 'ProjectDependencies':
+    def from_dict(cls, data: dict) -> "ProjectDependencies":
         return cls(
             pytest=data.get("pytest", ">=8.2.0,<9.0.0"),
             requests=data.get("requests", "==2.32.3"),
             schemathesis=data.get("schemathesis", "==5.6.0"),
-            httpx=data.get("httpx", "==0.27.0")
+            httpx=data.get("httpx", "==0.27.0"),
         )
+
 
 @dataclass
 class ProjectProfile:
     """Detected project profile from static inspection."""
+
     detected_type: ProjectType = ProjectType.UNKNOWN
     language: str = "unknown"
-    version: Optional[str] = None
-    frameworks: List[str] = field(default_factory=list)
-    manifests: List[str] = field(default_factory=list)
-    build_commands: List[str] = field(default_factory=list)
-    test_commands: List[str] = field(default_factory=list)
-    dependencies: List[str] = field(default_factory=list)
+    version: str | None = None
+    frameworks: list[str] = field(default_factory=list)
+    manifests: list[str] = field(default_factory=list)
+    build_commands: list[str] = field(default_factory=list)
+    test_commands: list[str] = field(default_factory=list)
+    dependencies: list[str] = field(default_factory=list)
     confidence: float = 0.0  # 0.0 to 1.0
-    unknown: List[str] = field(default_factory=list)  # Unknown facts with reasons
+    unknown: list[str] = field(default_factory=list)  # Unknown facts with reasons
 
-    def to_dict(self) -> Dict:
+    def to_dict(self) -> dict:
         return {
             "detected_type": self.detected_type.value,
             "language": self.language,
@@ -141,11 +153,11 @@ class ProjectProfile:
             "test_commands": self.test_commands,
             "dependencies": self.dependencies,
             "confidence": self.confidence,
-            "unknown": self.unknown
+            "unknown": self.unknown,
         }
 
     @classmethod
-    def from_dict(cls, data: Dict) -> 'ProjectProfile':
+    def from_dict(cls, data: dict) -> "ProjectProfile":
         return cls(
             detected_type=ProjectType(data.get("detected_type", "unknown")),
             language=data.get("language", "unknown"),
@@ -156,12 +168,14 @@ class ProjectProfile:
             test_commands=data.get("test_commands", []),
             dependencies=data.get("dependencies", []),
             confidence=data.get("confidence", 0.0),
-            unknown=data.get("unknown", [])
+            unknown=data.get("unknown", []),
         )
+
 
 @dataclass
 class Project:
     """ASTA Project - core entity for testing."""
+
     id: str
     name: str
     source_path: str
@@ -172,15 +186,15 @@ class Project:
     config: ProjectConfig
     credentials: ProjectCredentials
     dependencies: ProjectDependencies
-    checks_included: List[str] = field(default_factory=list)
-    checks_excluded: List[str] = field(default_factory=list)
-    checks_blocked: List[str] = field(default_factory=list)
-    checks_unsupported: List[str] = field(default_factory=list)
-    checks_awaiting_authorization: List[str] = field(default_factory=list)
+    checks_included: list[str] = field(default_factory=list)
+    checks_excluded: list[str] = field(default_factory=list)
+    checks_blocked: list[str] = field(default_factory=list)
+    checks_unsupported: list[str] = field(default_factory=list)
+    checks_awaiting_authorization: list[str] = field(default_factory=list)
     authorization_confirmed: bool = False
     ownership_confirmed: bool = False
 
-    def to_dict(self) -> Dict:
+    def to_dict(self) -> dict:
         return {
             "id": self.id,
             "name": self.name,
@@ -198,11 +212,11 @@ class Project:
             "checks_unsupported": self.checks_unsupported,
             "checks_awaiting_authorization": self.checks_awaiting_authorization,
             "authorization_confirmed": self.authorization_confirmed,
-            "ownership_confirmed": self.ownership_confirmed
+            "ownership_confirmed": self.ownership_confirmed,
         }
 
     @classmethod
-    def from_dict(cls, data: Dict) -> 'Project':
+    def from_dict(cls, data: dict) -> "Project":
         return cls(
             id=data["id"],
             name=data["name"],
@@ -220,7 +234,7 @@ class Project:
             checks_unsupported=data.get("checks_unsupported", []),
             checks_awaiting_authorization=data.get("checks_awaiting_authorization", []),
             authorization_confirmed=data.get("authorization_confirmed", False),
-            ownership_confirmed=data.get("ownership_confirmed", False)
+            ownership_confirmed=data.get("ownership_confirmed", False),
         )
 
     def save(self, workspace_path: Path) -> None:
@@ -232,7 +246,7 @@ class Project:
         project_file.write_text(json.dumps(self.to_dict(), indent=2))
 
     @classmethod
-    def load(cls, source_path: str, workspace_path: Path) -> Optional['Project']:
+    def load(cls, source_path: str, workspace_path: Path) -> Optional["Project"]:
         """Load project from source path."""
         projects_dir = workspace_path / ".asta" / "projects"
         if not projects_dir.exists():
@@ -262,10 +276,17 @@ class Project:
         return None
 
     @classmethod
-    def create(cls, path: str, workspace_path: Path,
-               scope_types: List[str] = None, risk_approval: str = "high",
-               config: ProjectConfig = None, credentials: ProjectCredentials = None,
-               dependencies: ProjectDependencies = None, name: Optional[str] = None) -> 'Project':
+    def create(
+        cls,
+        path: str,
+        workspace_path: Path,
+        scope_types: list[str] = None,
+        risk_approval: str = "high",
+        config: ProjectConfig = None,
+        credentials: ProjectCredentials = None,
+        dependencies: ProjectDependencies = None,
+        name: str | None = None,
+    ) -> "Project":
         """Create a new project from source path."""
         path_obj = Path(path).resolve()
 
@@ -319,9 +340,10 @@ class Project:
         """Get project approvals directory."""
         return self.get_workspace(workspace_path) / "approvals"
 
-    def get_current_plan(self, workspace_path: Path) -> Optional['Plan']:
+    def get_current_plan(self, workspace_path: Path) -> Optional["Plan"]:
         """Get the current plan for this project."""
         from .planner import Plan
+
         runs_dir = self.get_runs_dir(workspace_path)
         if not runs_dir.exists():
             return None
@@ -344,6 +366,7 @@ class Project:
 # ==============================================================================
 # Profile Detection
 # ==============================================================================
+
 
 def detect_project_profile(path: Path) -> ProjectProfile:
     """Detect project profile from static inspection (no module execution)."""
@@ -433,6 +456,7 @@ def detect_project_profile(path: Path) -> ProjectProfile:
 
     return profile
 
+
 def _detect_python_frameworks(path: Path, profile: ProjectProfile):
     """Detect Python frameworks from project files."""
     # Check pyproject.toml
@@ -466,6 +490,7 @@ def _detect_python_frameworks(path: Path, profile: ProjectProfile):
                 if name not in profile.frameworks:
                     profile.frameworks.append(name)
 
+
 def _detect_test_commands(path: Path, profile: ProjectProfile):
     """Detect test commands from project configuration."""
     # pytest
@@ -483,8 +508,8 @@ def _detect_test_commands(path: Path, profile: ProjectProfile):
             content = json.loads(package_json.read_text())
             scripts = content.get("scripts", {})
             if "test" in scripts:
-                profile.test_commands.append(f"npm test")
-        except:
+                profile.test_commands.append("npm test")
+        except Exception:
             pass
 
     # Default pytest if nothing found and Python project
@@ -516,7 +541,7 @@ class Workspace:
         (self.global_dir / "config").mkdir(parents=True, exist_ok=True)
         (self.global_dir / "cache").mkdir(parents=True, exist_ok=True)
 
-    def get_project(self, project_id: str) -> Optional[Project]:
+    def get_project(self, project_id: str) -> Project | None:
         """Get project by ID."""
         project_file = self.projects_dir / project_id / "project.json"
         if project_file.exists():
@@ -524,7 +549,7 @@ class Workspace:
             return Project.from_dict(data)
         return None
 
-    def list_projects(self) -> List[Project]:
+    def list_projects(self) -> list[Project]:
         """List all projects in workspace."""
         projects = []
         if self.projects_dir.exists():
@@ -540,7 +565,8 @@ class Workspace:
 # Project Intake Validation
 # ==============================================================================
 
-def validate_project_intake(path: str, workspace_path: Optional[Path] = None) -> List[str]:
+
+def validate_project_intake(path: str, workspace_path: Path | None = None) -> list[str]:
     """Validate project intake path. Returns list of errors (empty = valid)."""
     errors = []
 
@@ -573,7 +599,7 @@ def confirm_project_ownership(path: str) -> bool:
     path_obj = Path(path).resolve()
 
     click.echo(f"Project intake: {path_obj}")
-    click.echo(f"Detected project type: will be determined by inspection")
+    click.echo("Detected project type: will be determined by inspection")
     click.echo("")
     click.echo("By proceeding, you confirm:")
     click.echo("  - You own or are authorized to test this project")
@@ -588,9 +614,10 @@ def confirm_project_ownership(path: str) -> bool:
 # CLI Integration
 # ==============================================================================
 
+
 def project_add_command(
     path: str,
-    scope_types: List[str] = None,
+    scope_types: list[str] = None,
     risk_approval: str = None,
     workspace_path: Path = None,
 ) -> Project:
@@ -604,7 +631,9 @@ def project_add_command(
     # All read-only validation happens before workspace creation or authorization prompts.
     errors = validate_project_intake(path, workspace_path=workspace_path)
     if errors:
-        raise ValueError("Project intake validation failed:\n" + "\n".join(f"  - {e}" for e in errors))
+        raise ValueError(
+            "Project intake validation failed:\n" + "\n".join(f"  - {e}" for e in errors)
+        )
 
     project_path = Path(path).resolve()
     config_data = load_project_configuration(project_path) or {}
@@ -635,6 +664,7 @@ def project_add_command(
     # Do not create ASTA state until after explicit authorization.
     Workspace(workspace_path).initialize()
     from asta.persistence import PersistenceManager
+
     PersistenceManager(workspace_path)
     project = Project.create(
         path=str(project_path),
@@ -651,6 +681,7 @@ def project_add_command(
     project.save(workspace_path)
 
     from asta.audit import AuditFacade
+
     audit = AuditFacade(workspace_path / ".asta" / "asta.db")
     audit.target_authorized(
         actor_id="cli-user",
@@ -666,19 +697,21 @@ def project_add_command(
 # Run/Plan Management (simplified for M1a)
 # ==============================================================================
 
+
 @dataclass
 class Plan:
     """Versioned testing plan with provenance."""
+
     project_name: str
     plan_revision: int
     content_hash: str
     generated_at: str
-    scope_types: List[str]
+    scope_types: list[str]
     risk_approval: str
-    checks: List[Dict] = field(default_factory=list)
+    checks: list[dict] = field(default_factory=list)
     ai_off: bool = True
 
-    def to_dict(self) -> Dict:
+    def to_dict(self) -> dict:
         return {
             "project_name": self.project_name,
             "plan_revision": self.plan_revision,
@@ -687,11 +720,11 @@ class Plan:
             "scope_types": self.scope_types,
             "risk_approval": self.risk_approval,
             "checks": self.checks,
-            "ai_off": self.ai_off
+            "ai_off": self.ai_off,
         }
 
     @classmethod
-    def from_dict(cls, data: Dict) -> 'Plan':
+    def from_dict(cls, data: dict) -> "Plan":
         return cls(
             project_name=data["project_name"],
             plan_revision=data["plan_revision"],
@@ -700,7 +733,7 @@ class Plan:
             scope_types=data["scope_types"],
             risk_approval=data["risk_approval"],
             checks=data["checks"],
-            ai_off=data.get("ai_off", True)
+            ai_off=data.get("ai_off", True),
         )
 
     def save(self, workspace_path: Path, project_id: str) -> None:
@@ -715,7 +748,8 @@ class Plan:
 # Project.get_runs (static method)
 # ==============================================================================
 
-def get_all_runs(workspace_path: Path) -> List[Dict]:
+
+def get_all_runs(workspace_path: Path) -> list[dict]:
     """Get all runs across all projects."""
     runs = []
     projects_dir = workspace_path / ".asta" / "projects"
@@ -732,6 +766,7 @@ def get_all_runs(workspace_path: Path) -> List[Dict]:
                 runs.append(data)
     return runs
 
+
 # Add to Project class
 Project.get_runs = staticmethod(get_all_runs)
 
@@ -741,7 +776,6 @@ Project.get_runs = staticmethod(get_all_runs)
 # ==============================================================================
 
 if __name__ == "__main__":
-    import sys
     print("ASTA Models Module")
     print("Use: from asta.models import Project, ProjectProfile, Workspace")
     print("Project intake: project_add_command('/path/to/project')")

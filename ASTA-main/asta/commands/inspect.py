@@ -4,10 +4,12 @@ ASTA M1 Inspect Command
 """
 
 import click
+
 from asta.inspection import inspect_project
 
-@click.command('inspect', help='Inspect project profile')
-@click.argument('path', type=click.Path(exists=True), required=False)
+
+@click.command("inspect", help="Inspect project profile")
+@click.argument("path", type=click.Path(exists=True), required=False)
 def sta_inspect(path):
     """Inspect project profile without executing project modules.
 
@@ -17,12 +19,12 @@ def sta_inspect(path):
         asta inspect
     """
     if path is None:
-        path = click.prompt('Project path', type=click.Path(exists=True))
+        path = click.prompt("Project path", type=click.Path(exists=True))
 
     # Detect project profile (deterministic, no module import)
     result = inspect_project(path)
 
-    click.echo(f"--- Project Profile ---")
+    click.echo("--- Project Profile ---")
     click.echo(f"Path: {result.project_path}")
 
     # Language facts

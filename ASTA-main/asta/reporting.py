@@ -20,11 +20,16 @@ from asta.persistence import PersistenceManager
 
 REPORT_SCHEMA_VERSION = "1.0.0"
 ATTEMPT_STATUSES = (
-    "Passed", "Failed", "Flaky", "Skipped", "Blocked", "Inconclusive", "Unsupported", "Error"
+    "Passed",
+    "Failed",
+    "Flaky",
+    "Skipped",
+    "Blocked",
+    "Inconclusive",
+    "Unsupported",
+    "Error",
 )
-RUN_VERDICTS = (
-    "Failures found", "Unreliable results", "Passed in tested scope", "No result"
-)
+RUN_VERDICTS = ("Failures found", "Unreliable results", "Passed in tested scope", "No result")
 SCOPE_NOTICE = (
     "Results apply only to the checks and scope recorded in this report. They do not certify "
     "the software as bug-free, secure, or release-ready."
@@ -37,10 +42,28 @@ REPORT_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
     "required": [
-        "schema_version", "run_id", "run_status", "verdict", "quality_disposition",
-        "timestamps", "project", "plan", "scope", "environment", "timings",
-        "status_counts", "attempt_status_counts", "dispositions", "unmeasured_metrics", "checks", "findings",
-        "evidence", "integrity_issues", "limitations", "recommendations", "scope_notice",
+        "schema_version",
+        "run_id",
+        "run_status",
+        "verdict",
+        "quality_disposition",
+        "timestamps",
+        "project",
+        "plan",
+        "scope",
+        "environment",
+        "timings",
+        "status_counts",
+        "attempt_status_counts",
+        "dispositions",
+        "unmeasured_metrics",
+        "checks",
+        "findings",
+        "evidence",
+        "integrity_issues",
+        "limitations",
+        "recommendations",
+        "scope_notice",
     ],
     "properties": {
         "schema_version": {"const": REPORT_SCHEMA_VERSION},
@@ -49,7 +72,8 @@ REPORT_JSON_SCHEMA: dict[str, Any] = {
         "verdict": {"enum": list(RUN_VERDICTS)},
         "quality_disposition": {"enum": ["Accepted", "Needs review", "Rejected"]},
         "timestamps": {
-            "type": "object", "additionalProperties": False,
+            "type": "object",
+            "additionalProperties": False,
             "required": ["started_at", "completed_at"],
             "properties": {
                 "started_at": {"type": ["string", "null"]},
@@ -57,8 +81,18 @@ REPORT_JSON_SCHEMA: dict[str, Any] = {
             },
         },
         "project": {
-            "type": "object", "additionalProperties": False,
-            "required": ["id", "name", "source_path", "detected_type", "language", "source_hash_before", "source_hash_after", "source_unchanged"],
+            "type": "object",
+            "additionalProperties": False,
+            "required": [
+                "id",
+                "name",
+                "source_path",
+                "detected_type",
+                "language",
+                "source_hash_before",
+                "source_hash_after",
+                "source_unchanged",
+            ],
             "properties": {
                 "id": {"type": ["string", "null"]},
                 "name": {"type": "string"},
@@ -71,7 +105,8 @@ REPORT_JSON_SCHEMA: dict[str, Any] = {
             },
         },
         "plan": {
-            "type": "object", "additionalProperties": False,
+            "type": "object",
+            "additionalProperties": False,
             "required": ["revision", "content_hash", "approval_binding_id"],
             "properties": {
                 "revision": {"type": ["integer", "null"], "minimum": 0},
@@ -80,7 +115,8 @@ REPORT_JSON_SCHEMA: dict[str, Any] = {
             },
         },
         "scope": {
-            "type": "object", "additionalProperties": False,
+            "type": "object",
+            "additionalProperties": False,
             "required": ["types", "authorized_targets"],
             "properties": {
                 "types": {"type": "array", "items": {"type": "string"}},
@@ -88,7 +124,8 @@ REPORT_JSON_SCHEMA: dict[str, Any] = {
             },
         },
         "environment": {
-            "type": "object", "additionalProperties": False,
+            "type": "object",
+            "additionalProperties": False,
             "required": ["detected_profile", "tool_versions"],
             "properties": {
                 "detected_profile": {"type": "object"},
@@ -96,30 +133,59 @@ REPORT_JSON_SCHEMA: dict[str, Any] = {
             },
         },
         "timings": {
-            "type": "object", "additionalProperties": False,
-            "required": ["planning_seconds", "queue_seconds", "execution_seconds", "evaluation_seconds", "reporting_seconds"],
+            "type": "object",
+            "additionalProperties": False,
+            "required": [
+                "planning_seconds",
+                "queue_seconds",
+                "execution_seconds",
+                "evaluation_seconds",
+                "reporting_seconds",
+            ],
             "properties": {
                 name: {"type": ["number", "string"], "minimum": 0}
-                for name in ("planning_seconds", "queue_seconds", "execution_seconds", "evaluation_seconds", "reporting_seconds")
+                for name in (
+                    "planning_seconds",
+                    "queue_seconds",
+                    "execution_seconds",
+                    "evaluation_seconds",
+                    "reporting_seconds",
+                )
             },
         },
         "status_counts": {
-            "type": "object", "additionalProperties": False,
+            "type": "object",
+            "additionalProperties": False,
             "required": list(ATTEMPT_STATUSES),
-            "properties": {status: {"type": "integer", "minimum": 0} for status in ATTEMPT_STATUSES},
+            "properties": {
+                status: {"type": "integer", "minimum": 0} for status in ATTEMPT_STATUSES
+            },
         },
         "attempt_status_counts": {
-            "type": "object", "additionalProperties": False,
+            "type": "object",
+            "additionalProperties": False,
             "required": list(ATTEMPT_STATUSES),
-            "properties": {status: {"type": "integer", "minimum": 0} for status in ATTEMPT_STATUSES},
+            "properties": {
+                status: {"type": "integer", "minimum": 0} for status in ATTEMPT_STATUSES
+            },
         },
         "dispositions": {
             "type": "array",
             "items": {
-                "type": "object", "additionalProperties": False,
+                "type": "object",
+                "additionalProperties": False,
                 "required": ["status", "known", "check_ids", "note"],
                 "properties": {
-                    "status": {"enum": ["Pending", "Declined", "Unsupported", "Not applicable", "Blocked", "Awaiting authorization"]},
+                    "status": {
+                        "enum": [
+                            "Pending",
+                            "Declined",
+                            "Unsupported",
+                            "Not applicable",
+                            "Blocked",
+                            "Awaiting authorization",
+                        ]
+                    },
                     "known": {"type": "boolean"},
                     "check_ids": {"type": "array", "items": {"type": "string"}},
                     "note": {"type": "string"},
@@ -137,17 +203,27 @@ REPORT_JSON_SCHEMA: dict[str, Any] = {
     },
     "$defs": {
         "evidence": {
-            "type": "object", "additionalProperties": False,
+            "type": "object",
+            "additionalProperties": False,
             "required": ["artifact_id", "artifact_type", "sha256", "integrity"],
             "properties": {
-                "artifact_id": {"type": "string"}, "artifact_type": {"type": "string"},
+                "artifact_id": {"type": "string"},
+                "artifact_type": {"type": "string"},
                 "sha256": {"type": ["string", "null"]},
                 "integrity": {"enum": ["verified", "missing", "corrupt"]},
             },
         },
         "attempt": {
-            "type": "object", "additionalProperties": False,
-            "required": ["attempt_id", "attempt_number", "status", "exit_code", "duration_seconds", "evidence"],
+            "type": "object",
+            "additionalProperties": False,
+            "required": [
+                "attempt_id",
+                "attempt_number",
+                "status",
+                "exit_code",
+                "duration_seconds",
+                "evidence",
+            ],
             "properties": {
                 "attempt_id": {"type": ["string", "null"]},
                 "attempt_number": {"type": ["integer", "null"], "minimum": 0},
@@ -158,27 +234,56 @@ REPORT_JSON_SCHEMA: dict[str, Any] = {
             },
         },
         "check": {
-            "type": "object", "additionalProperties": False,
-            "required": ["check_id", "check_key", "capability_id", "test_type", "target", "tool_versions", "status", "reason", "expectation_source", "attempts"],
+            "type": "object",
+            "additionalProperties": False,
+            "required": [
+                "check_id",
+                "check_key",
+                "capability_id",
+                "test_type",
+                "target",
+                "tool_versions",
+                "status",
+                "reason",
+                "expectation_source",
+                "attempts",
+            ],
             "properties": {
-                "check_id": {"type": ["string", "null"]}, "check_key": {"type": "string"},
-                "capability_id": {"type": "string"}, "test_type": {"type": "string"},
+                "check_id": {"type": ["string", "null"]},
+                "check_key": {"type": "string"},
+                "capability_id": {"type": "string"},
+                "test_type": {"type": "string"},
                 "target": {"type": ["string", "null"]},
                 "tool_versions": {"type": "object", "additionalProperties": {"type": "string"}},
-                "status": {"enum": list(ATTEMPT_STATUSES)}, "reason": {"type": "string"},
+                "status": {"enum": list(ATTEMPT_STATUSES)},
+                "reason": {"type": "string"},
                 "expectation_source": {"type": "string"},
                 "attempts": {"type": "array", "items": {"$ref": "#/$defs/attempt"}},
             },
         },
         "finding": {
-            "type": "object", "additionalProperties": False,
-            "required": ["check_id", "title", "kind", "severity", "status", "expected", "actual", "reproduction_command", "expectation_source", "evidence"],
+            "type": "object",
+            "additionalProperties": False,
+            "required": [
+                "check_id",
+                "title",
+                "kind",
+                "severity",
+                "status",
+                "expected",
+                "actual",
+                "reproduction_command",
+                "expectation_source",
+                "evidence",
+            ],
             "properties": {
-                "check_id": {"type": ["string", "null"]}, "title": {"type": "string"},
+                "check_id": {"type": ["string", "null"]},
+                "title": {"type": "string"},
                 "kind": {"enum": ["test_failure", "flaky_result", "execution_error"]},
                 "severity": {"enum": ["critical", "high", "medium", "low", "info", "unknown"]},
                 "status": {"enum": list(ATTEMPT_STATUSES)},
-                "expected": {"type": ["string", "null"]}, "actual": {"type": ["string", "null"]},
+                "expected": {"type": ["string", "null"]},
+                "actual": {"type": ["string", "null"]},
                 "reproduction_command": {"type": ["string", "null"]},
                 "expectation_source": {"type": "string"},
                 "evidence": {"type": "array", "items": {"$ref": "#/$defs/evidence"}},
@@ -241,9 +346,14 @@ def _domain_for_check(check: dict[str, Any]) -> str:
 
 def _summary_count(summary: dict[str, Any], status: str, checks: list[dict[str, Any]]) -> int:
     field = {
-        "Passed": "passed_count", "Failed": "failed_count", "Flaky": "flaky_count",
-        "Skipped": "skipped_count", "Blocked": "blocked_count", "Inconclusive": "inconclusive_count",
-        "Unsupported": "unsupported_count", "Error": "error_count",
+        "Passed": "passed_count",
+        "Failed": "failed_count",
+        "Flaky": "flaky_count",
+        "Skipped": "skipped_count",
+        "Blocked": "blocked_count",
+        "Inconclusive": "inconclusive_count",
+        "Unsupported": "unsupported_count",
+        "Error": "error_count",
     }[status]
     if isinstance(summary.get("status_counts"), dict) and status in summary["status_counts"]:
         try:
@@ -297,14 +407,24 @@ class ReportComposer:
         if project_path is not None:
             requested = os.path.normcase(os.path.normpath(str(Path(project_path).resolve())))
             records = [
-                item for item in records
-                if os.path.normcase(os.path.normpath(str(item[1].get("source_path", "")))) == requested
+                item
+                for item in records
+                if os.path.normcase(os.path.normpath(str(item[1].get("source_path", ""))))
+                == requested
             ]
         if run_id is not None:
             records = [item for item in records if str(item[0].get("run_id", "")) == run_id]
         if not records:
             return None
-        records.sort(key=lambda item: str(item[0].get("completed_at") or item[0].get("completed") or item[0].get("started_at") or item[0].get("started") or ""))
+        records.sort(
+            key=lambda item: str(
+                item[0].get("completed_at")
+                or item[0].get("completed")
+                or item[0].get("started_at")
+                or item[0].get("started")
+                or ""
+            )
+        )
         summary, project, _ = records[-1]
         return summary, project
 
@@ -330,7 +450,9 @@ class ReportComposer:
             attempts: list[dict[str, Any]] = []
             for raw_attempt in raw.get("attempts") or []:
                 if not isinstance(raw_attempt, dict):
-                    integrity_issues.append(f"Malformed attempt record in check {raw.get('check_id', 'unknown')}.")
+                    integrity_issues.append(
+                        f"Malformed attempt record in check {raw.get('check_id', 'unknown')}."
+                    )
                     continue
                 attempt_evidence: list[dict[str, Any]] = []
                 refs = raw_attempt.get("artifacts") or {}
@@ -346,11 +468,17 @@ class ReportComposer:
                                 content = artifact_manager.get_artifact(artifact_id)
                                 if content is not None:
                                     digest = hashlib.sha256(content).hexdigest()
-                                    state = "verified" if not expected_hash or digest == expected_hash else "corrupt"
+                                    state = (
+                                        "verified"
+                                        if not expected_hash or digest == expected_hash
+                                        else "corrupt"
+                                    )
                             except (OSError, ValueError):
                                 state = "corrupt"
                         if state != "verified":
-                            integrity_issues.append(f"Artifact {artifact_id} is {state}; its contents are not trusted.")
+                            integrity_issues.append(
+                                f"Artifact {artifact_id} is {state}; its contents are not trusted."
+                            )
                         evidence = {
                             "artifact_id": artifact_id,
                             "artifact_type": str(ref.get("artifact_type") or kind),
@@ -360,78 +488,127 @@ class ReportComposer:
                         evidence_by_id[artifact_id] = evidence
                         attempt_evidence.append(evidence)
                 status = _canonical_status(raw_attempt.get("status", raw_attempt.get("state")))
-                attempts.append({
-                    "attempt_id": raw_attempt.get("attempt_id"),
-                    "attempt_number": raw_attempt.get("attempt_number"),
-                    "status": status,
-                    "exit_code": raw_attempt.get("exit_code"),
-                    "duration_seconds": raw_attempt.get("duration_seconds"),
-                    "evidence": attempt_evidence,
-                })
+                attempts.append(
+                    {
+                        "attempt_id": raw_attempt.get("attempt_id"),
+                        "attempt_number": raw_attempt.get("attempt_number"),
+                        "status": status,
+                        "exit_code": raw_attempt.get("exit_code"),
+                        "duration_seconds": raw_attempt.get("duration_seconds"),
+                        "evidence": attempt_evidence,
+                    }
+                )
             check_id = raw.get("check_id")
             check_key = str(raw.get("check_key") or raw.get("capability_id") or "unknown")
             capability_id = str(raw.get("capability_id") or check_key)
             status = _canonical_status(raw.get("status"))
             expectation_source = str(raw.get("expectation_source") or "not recorded")
-            tool_versions = raw.get("tool_versions") if isinstance(raw.get("tool_versions"), dict) else {}
+            tool_versions = (
+                raw.get("tool_versions") if isinstance(raw.get("tool_versions"), dict) else {}
+            )
             for attempt in raw.get("attempts") or []:
-                adapter_output = attempt.get("adapter_output") if isinstance(attempt, dict) else None
-                if expectation_source == "not recorded" and isinstance(adapter_output, dict) and adapter_output.get("expectation_source"):
+                adapter_output = (
+                    attempt.get("adapter_output") if isinstance(attempt, dict) else None
+                )
+                if (
+                    expectation_source == "not recorded"
+                    and isinstance(adapter_output, dict)
+                    and adapter_output.get("expectation_source")
+                ):
                     expectation_source = str(adapter_output["expectation_source"])
-                elif expectation_source == "not recorded" and isinstance(attempt, dict) and attempt.get("expectation_source"):
+                elif (
+                    expectation_source == "not recorded"
+                    and isinstance(attempt, dict)
+                    and attempt.get("expectation_source")
+                ):
                     expectation_source = str(attempt["expectation_source"])
-            checks.append({
-                "check_id": str(check_id) if check_id is not None else None,
-                "check_key": check_key,
-                "capability_id": capability_id,
-                "test_type": check_type,
-                "target": raw.get("target"),
-                "tool_versions": {str(key): str(value) for key, value in tool_versions.items()},
-                "status": status,
-                "reason": str(raw.get("reason") or ""),
-                "expectation_source": expectation_source,
-                "attempts": attempts,
-            })
+            checks.append(
+                {
+                    "check_id": str(check_id) if check_id is not None else None,
+                    "check_key": check_key,
+                    "capability_id": capability_id,
+                    "test_type": check_type,
+                    "target": raw.get("target"),
+                    "tool_versions": {str(key): str(value) for key, value in tool_versions.items()},
+                    "status": status,
+                    "reason": str(raw.get("reason") or ""),
+                    "expectation_source": expectation_source,
+                    "attempts": attempts,
+                }
+            )
 
         profile = project.get("profile") if isinstance(project.get("profile"), dict) else {}
-        types = summary.get("scope_types") or summary.get("types") or (project.get("scope") or {}).get("types", [])
+        types = (
+            summary.get("scope_types")
+            or summary.get("types")
+            or (project.get("scope") or {}).get("types", [])
+        )
         targets = summary.get("authorized_targets") or summary.get("targets") or []
         if not targets:
             targets = sorted({check["target"] for check in checks if check["target"]})
         counts = {status: _summary_count(summary, status, checks) for status in ATTEMPT_STATUSES}
         attempt_counts = {
-            status: sum(attempt["status"] == status for check in checks for attempt in check["attempts"])
+            status: sum(
+                attempt["status"] == status for check in checks for attempt in check["attempts"]
+            )
             for status in ATTEMPT_STATUSES
         }
         dispositions = []
-        for disposition in ("Pending", "Declined", "Unsupported", "Not applicable", "Blocked", "Awaiting authorization"):
-            ids = [check["check_id"] for check in checks if check["status"] == disposition and check["check_id"]]
+        for disposition in (
+            "Pending",
+            "Declined",
+            "Unsupported",
+            "Not applicable",
+            "Blocked",
+            "Awaiting authorization",
+        ):
+            ids = [
+                check["check_id"]
+                for check in checks
+                if check["status"] == disposition and check["check_id"]
+            ]
             mapped_status = disposition if disposition in ATTEMPT_STATUSES else None
             observed_count = counts.get(mapped_status, 0) if mapped_status else 0
             known = bool(ids) or observed_count > 0
-            note = "Disposition recorded in run checks." if known else "Not represented in this run snapshot."
-            dispositions.append({"status": disposition, "known": known, "check_ids": ids, "note": note})
+            note = (
+                "Disposition recorded in run checks."
+                if known
+                else "Not represented in this run snapshot."
+            )
+            dispositions.append(
+                {"status": disposition, "known": known, "check_ids": ids, "note": note}
+            )
 
         findings = []
         for check in checks:
             status = check["status"]
             if status not in ("Failed", "Flaky", "Error"):
                 continue
-            kind = {"Failed": "test_failure", "Flaky": "flaky_result", "Error": "execution_error"}[status]
-            findings.append({
-                "check_id": check["check_id"],
-                "title": f"{check['check_key']} reported {status}",
-                "kind": kind,
-                "severity": "unknown",
-                "status": status,
-                "expected": None,
-                "actual": check["reason"] or None,
-                "reproduction_command": None,
-                "expectation_source": check["expectation_source"],
-                "evidence": [evidence for attempt in check["attempts"] for evidence in attempt["evidence"]],
-            })
+            kind = {"Failed": "test_failure", "Flaky": "flaky_result", "Error": "execution_error"}[
+                status
+            ]
+            findings.append(
+                {
+                    "check_id": check["check_id"],
+                    "title": f"{check['check_key']} reported {status}",
+                    "kind": kind,
+                    "severity": "unknown",
+                    "status": status,
+                    "expected": None,
+                    "actual": check["reason"] or None,
+                    "reproduction_command": None,
+                    "expectation_source": check["expectation_source"],
+                    "evidence": [
+                        evidence
+                        for attempt in check["attempts"]
+                        for evidence in attempt["evidence"]
+                    ],
+                }
+            )
 
-        unmeasured = summary.get("unmeasured") if isinstance(summary.get("unmeasured"), dict) else {}
+        unmeasured = (
+            summary.get("unmeasured") if isinstance(summary.get("unmeasured"), dict) else {}
+        )
         unmeasured_metrics = {
             "coverage": "not measured",
             "mutation_score": "not measured",
@@ -439,7 +616,9 @@ class ReportComposer:
         for key in unmeasured_metrics:
             if str(unmeasured.get(key, "not measured")).casefold() != "not measured":
                 # This version reports measurements only when a verified metric source is added.
-                integrity_issues.append(f"Stored {key} metric was not included because report v1.0.0 has no verified metric contract.")
+                integrity_issues.append(
+                    f"Stored {key} metric was not included because report v1.0.0 has no verified metric contract."
+                )
 
         limitations = []
         if not checks:
@@ -450,35 +629,53 @@ class ReportComposer:
             limitations.append("One or more evidence artifacts could not be integrity-verified.")
         if any(check["expectation_source"] == "not recorded" for check in checks):
             limitations.append("Expectation provenance was not recorded for every check.")
-        if findings and any(item["expected"] is None or item["actual"] is None for item in findings):
-            limitations.append("Expected versus actual behavior and reproduction commands were not fully recorded for every finding.")
+        if findings and any(
+            item["expected"] is None or item["actual"] is None for item in findings
+        ):
+            limitations.append(
+                "Expected versus actual behavior and reproduction commands were not fully recorded for every finding."
+            )
         limitations.extend(integrity_issues)
         recommendations = []
         if any(check["status"] == "Failed" for check in checks):
-            recommendations.append("Review failed check evidence and confirm the expected behavior against an authoritative requirement or existing test.")
+            recommendations.append(
+                "Review failed check evidence and confirm the expected behavior against an authoritative requirement or existing test."
+            )
         if any(check["status"] == "Blocked" for check in checks):
-            recommendations.append("Resolve the recorded prerequisites or authorization and create a newly approved run.")
+            recommendations.append(
+                "Resolve the recorded prerequisites or authorization and create a newly approved run."
+            )
         if integrity_issues:
-            recommendations.append("Resolve evidence integrity issues before relying on the affected results.")
+            recommendations.append(
+                "Resolve evidence integrity issues before relying on the affected results."
+            )
         if not recommendations:
-            recommendations.append("Review the tested scope and limitations before using this report for a release decision.")
+            recommendations.append(
+                "Review the tested scope and limitations before using this report for a release decision."
+            )
 
         execution_seconds = sum(
             float(attempt["duration_seconds"])
-            for check in checks for attempt in check["attempts"]
-            if isinstance(attempt["duration_seconds"], (int, float)) and attempt["duration_seconds"] >= 0
+            for check in checks
+            for attempt in check["attempts"]
+            if isinstance(attempt["duration_seconds"], (int, float))
+            and attempt["duration_seconds"] >= 0
         )
         tool_versions = {
-            name: version
-            for check in checks
-            for name, version in check["tool_versions"].items()
+            name: version for check in checks for name, version in check["tool_versions"].items()
         }
         report = {
             "schema_version": REPORT_SCHEMA_VERSION,
             "run_id": run_id,
             "run_status": str(summary.get("status") or "unknown"),
-            "verdict": summary.get("verdict") if summary.get("verdict") in RUN_VERDICTS else "No result",
-            "quality_disposition": summary.get("quality_disposition") if summary.get("quality_disposition") in ("Accepted", "Needs review", "Rejected") else "Needs review",
+            "verdict": (
+                summary.get("verdict") if summary.get("verdict") in RUN_VERDICTS else "No result"
+            ),
+            "quality_disposition": (
+                summary.get("quality_disposition")
+                if summary.get("quality_disposition") in ("Accepted", "Needs review", "Rejected")
+                else "Needs review"
+            ),
             "timestamps": {
                 "started_at": summary.get("started_at") or summary.get("started"),
                 "completed_at": summary.get("completed_at") or summary.get("completed"),
@@ -523,9 +720,17 @@ class ReportComposer:
             "scope_notice": SCOPE_NOTICE,
         }
         report = _redact(report, extra_canaries)
-        errors = sorted(Draft202012Validator(REPORT_JSON_SCHEMA, format_checker=FormatChecker()).iter_errors(report), key=lambda e: list(e.absolute_path))
+        errors = sorted(
+            Draft202012Validator(REPORT_JSON_SCHEMA, format_checker=FormatChecker()).iter_errors(
+                report
+            ),
+            key=lambda e: list(e.absolute_path),
+        )
         if errors:
-            details = "; ".join(f"{'/'.join(map(str, error.absolute_path)) or '<root>'}: {error.message}" for error in errors)
+            details = "; ".join(
+                f"{'/'.join(map(str, error.absolute_path)) or '<root>'}: {error.message}"
+                for error in errors
+            )
             raise ReportError(f"Generated report failed schema validation: {details}")
         return report
 
@@ -542,8 +747,17 @@ class ReportComposer:
             raise ValueError("report_format must be 'all', 'markdown', or 'json'")
         run_id = _safe_run_id(summary.get("run_id"))
         persistence = PersistenceManager(self.workspace_path)
-        report = self.build_report(summary, project, extra_canaries=extra_canaries, artifact_manager=persistence.artifact_manager)
-        base = Path(output_dir).expanduser().resolve() if output_dir else self.workspace_path / "reports"
+        report = self.build_report(
+            summary,
+            project,
+            extra_canaries=extra_canaries,
+            artifact_manager=persistence.artifact_manager,
+        )
+        base = (
+            Path(output_dir).expanduser().resolve()
+            if output_dir
+            else self.workspace_path / "reports"
+        )
         run_dir = base / run_id
         if run_dir.exists() and run_dir.is_symlink():
             raise ReportError("Refusing to write reports through a run-directory symlink")
@@ -551,15 +765,31 @@ class ReportComposer:
         outputs: list[tuple[str, str, bytes]] = []
 
         if report_format in {"all", "json"}:
-            content = (json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            content = (
+                json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+            ).encode("utf-8")
             outputs.append(("report.json", "report_json", content))
         if report_format in {"all", "markdown"}:
-            domains = sorted(set(report["scope"]["types"]) or {check["test_type"] for check in report["checks"]})
+            domains = sorted(
+                set(report["scope"]["types"]) or {check["test_type"] for check in report["checks"]}
+            )
             domains = [domain for domain in domains if domain and domain != "unknown"]
             for domain in domains:
                 slug = re.sub(r"[^a-z0-9_-]+", "_", domain.casefold()).strip("_") or "unknown"
-                outputs.append((f"report_{slug}.md", f"report_markdown_{slug}", self.render_markdown(report, domain=domain).encode("utf-8")))
-            outputs.append(("report_consolidated.md", "report_markdown_consolidated", self.render_markdown(report).encode("utf-8")))
+                outputs.append(
+                    (
+                        f"report_{slug}.md",
+                        f"report_markdown_{slug}",
+                        self.render_markdown(report, domain=domain).encode("utf-8"),
+                    )
+                )
+            outputs.append(
+                (
+                    "report_consolidated.md",
+                    "report_markdown_consolidated",
+                    self.render_markdown(report).encode("utf-8"),
+                )
+            )
 
         generated: list[GeneratedReport] = []
         for filename, artifact_type, content in outputs:
@@ -574,12 +804,14 @@ class ReportComposer:
             stored = persistence.artifact_manager.store_run_artifact(
                 run_id, artifact_type, content, redaction_state="checked_clean"
             )
-            generated.append(GeneratedReport(
-                path=target,
-                artifact_id=stored["artifact_id"],
-                sha256=stored["content_hash"],
-                artifact_type=artifact_type,
-            ))
+            generated.append(
+                GeneratedReport(
+                    path=target,
+                    artifact_id=stored["artifact_id"],
+                    sha256=stored["content_hash"],
+                    artifact_type=artifact_type,
+                )
+            )
         return generated
 
     @staticmethod
@@ -589,11 +821,20 @@ class ReportComposer:
 
         checks = report["checks"]
         if domain is not None:
-            checks = [check for check in checks if check["test_type"].casefold() == domain.casefold()]
-        counts = {status: sum(check["status"] == status for check in checks) for status in ATTEMPT_STATUSES}
-        heading = f"ASTA {md(domain).title()} Test Report" if domain else "ASTA Consolidated Test Report"
+            checks = [
+                check for check in checks if check["test_type"].casefold() == domain.casefold()
+            ]
+        counts = {
+            status: sum(check["status"] == status for check in checks)
+            for status in ATTEMPT_STATUSES
+        }
+        heading = (
+            f"ASTA {md(domain).title()} Test Report" if domain else "ASTA Consolidated Test Report"
+        )
         lines = [
-            f"# {heading}", "", f"- **Run ID:** `{md(report['run_id'])}`",
+            f"# {heading}",
+            "",
+            f"- **Run ID:** `{md(report['run_id'])}`",
             f"- **Project:** {md(report['project']['name'])}",
             f"- **Run status:** {md(report['run_status'])}",
             f"- **Overall verdict:** **{md(report['verdict'])}**",
@@ -601,29 +842,47 @@ class ReportComposer:
             f"- **Report schema:** {md(report['schema_version'])}",
             f"- **Tested scope:** {md(', '.join(report['scope']['types']) or 'not recorded')}",
             f"- **Authorized targets:** {md(', '.join(report['scope']['authorized_targets']) or 'not recorded')}",
-            "", f"> {md(report['scope_notice'])}", "", "## Provenance", "",
+            "",
+            f"> {md(report['scope_notice'])}",
+            "",
+            "## Provenance",
+            "",
             f"- Source: {md(report['project']['source_path'] or 'not recorded')}",
             f"- Source hash before: {md(report['project']['source_hash_before'] or 'not recorded')}",
             f"- Source hash after: {md(report['project']['source_hash_after'] or 'not recorded')}",
             f"- Plan revision/hash: {md(report['plan']['revision'] or 'not recorded')} / {md(report['plan']['content_hash'] or 'not recorded')}",
             f"- Approval binding: {md(report['plan']['approval_binding_id'] or 'not recorded')}",
-            "", "## Final check status counts (used for the run verdict)", "", "| Status | Count |", "|---|---:|",
+            "",
+            "## Final check status counts (used for the run verdict)",
+            "",
+            "| Status | Count |",
+            "|---|---:|",
         ]
         lines.extend(f"| {status} | {counts[status]} |" for status in ATTEMPT_STATUSES)
         attempt_counts = {
-            status: sum(attempt["status"] == status for check in checks for attempt in check["attempts"])
+            status: sum(
+                attempt["status"] == status for check in checks for attempt in check["attempts"]
+            )
             for status in ATTEMPT_STATUSES
         }
-        lines.extend(["", "## Recorded attempt counts", "", "| Attempt status | Count |", "|---|---:|"])
+        lines.extend(
+            ["", "## Recorded attempt counts", "", "| Attempt status | Count |", "|---|---:|"]
+        )
         lines.extend(f"| {status} | {attempt_counts[status]} |" for status in ATTEMPT_STATUSES)
         lines.extend(["", "## Non-executed dispositions", ""])
         for item in report["dispositions"]:
             if domain is not None:
-                mapped = [check["check_id"] for check in checks if check["status"] == item["status"]]
+                mapped = [
+                    check["check_id"] for check in checks if check["status"] == item["status"]
+                ]
                 known = bool(mapped)
             else:
                 mapped, known = item["check_ids"], item["known"]
-            state = ", ".join(mapped) if mapped else ("none recorded" if known else "not represented in run snapshot")
+            state = (
+                ", ".join(mapped)
+                if mapped
+                else ("none recorded" if known else "not represented in run snapshot")
+            )
             lines.append(f"- **{item['status']}:** {state}")
         lines.extend(["", "## Checks", ""])
         if not checks:
@@ -639,14 +898,29 @@ class ReportComposer:
                             f"({evidence['integrity']})."
                         )
         lines.extend(["", "## Findings", ""])
-        findings = [finding for finding in report["findings"] if domain is None or any(check["check_id"] == finding["check_id"] for check in checks)]
+        findings = [
+            finding
+            for finding in report["findings"]
+            if domain is None or any(check["check_id"] == finding["check_id"] for check in checks)
+        ]
         if not findings:
             lines.append("No failed, flaky, or execution-error findings were recorded.")
         else:
             for finding in findings:
                 actual = md(finding["actual"] or "details not recorded")
-                lines.append(f"- **{md(finding['title'])}** (severity: {md(finding['severity'])}; {md(finding['kind'])}). {actual}")
-        lines.extend(["", "## Measurements", "", "- Coverage: not measured", "- Mutation score: not measured", ""])
+                lines.append(
+                    f"- **{md(finding['title'])}** (severity: {md(finding['severity'])}; {md(finding['kind'])}). {actual}"
+                )
+        lines.extend(
+            [
+                "",
+                "## Measurements",
+                "",
+                "- Coverage: not measured",
+                "- Mutation score: not measured",
+                "",
+            ]
+        )
         lines.extend(["## Limitations", ""])
         lines.extend(f"- {md(item)}" for item in report["limitations"])
         if not report["limitations"]:

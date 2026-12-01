@@ -8,86 +8,95 @@ Project signals do not authorize execution.
 """
 
 from __future__ import annotations
-from typing import Dict, List, Optional, Any, Set, Tuple
-from dataclasses import dataclass, field, asdict
-from enum import Enum
-from pathlib import Path
+
 import json
+from dataclasses import dataclass, field
 from datetime import datetime
+from enum import StrEnum
+from typing import Any
 
 # ==============================================================================
 # Capability State Enum
 # ==============================================================================
 
-class ApplicabilityState(str, Enum):
+
+class ApplicabilityState(StrEnum):
     """Applicability state of a capability for a given project."""
+
     APPLICABLE = "Applicable"
     NOT_APPLICABLE = "Not applicable"
     UNSUPPORTED = "Unsupported"
     BLOCKED = "Blocked"
     AWAITING_AUTHORIZATION = "Awaiting authorization"
 
+
 @dataclass
 class ApplicabilityResult:
     """Result of applicability evaluation for a capability."""
+
     capability_id: str
     state: str
     reason: str
-    prerequisites: List[str] = field(default_factory=list)
-    evidence: List[str] = field(default_factory=list)
+    prerequisites: list[str] = field(default_factory=list)
+    evidence: list[str] = field(default_factory=list)
     evaluated_at: str = field(default_factory=lambda: datetime.utcnow().isoformat() + "Z")
 
-    def to_dict(self) -> Dict:
+    def to_dict(self) -> dict:
         return {
             "capability_id": self.capability_id,
             "state": self.state,
             "reason": self.reason,
             "prerequisites": self.prerequisites,
             "evidence": self.evidence,
-            "evaluated_at": self.evaluated_at
+            "evaluated_at": self.evaluated_at,
         }
+
 
 # ==============================================================================
 # Capability Definition
 # ==============================================================================
 
+
 @dataclass
 class CapabilitySignal:
     """A signal required for a capability to be applicable."""
-    name: str                    # e.g., "python_manifest", "openapi_spec", "pytest_config"
-    category: str                # e.g., "manifest", "framework", "tool", "config"
-    required: bool = True        # If False, optional signal
+
+    name: str  # e.g., "python_manifest", "openapi_spec", "pytest_config"
+    category: str  # e.g., "manifest", "framework", "tool", "config"
+    required: bool = True  # If False, optional signal
     description: str = ""
 
-    def to_dict(self) -> Dict:
+    def to_dict(self) -> dict:
         return {
             "name": self.name,
             "category": self.category,
             "required": self.required,
-            "description": self.description
+            "description": self.description,
         }
+
 
 @dataclass
 class Capability:
     """A testing capability provided by an adapter."""
-    capability_id: str                    # e.g., "pytest_unit", "schemathesis_api"
-    name: str                             # Human-readable name
+
+    capability_id: str  # e.g., "pytest_unit", "schemathesis_api"
+    name: str  # Human-readable name
     description: str
-    adapter_id: str                       # e.g., "pytest_adapter", "schemathesis_adapter"
-    test_types: List[str]                 # e.g., ["unit"], ["api"]
-    risk_level: str                       # low, medium, high, critical
-    signals: List[Dict] = field(default_factory=list)  # Required/optional signals
-    prerequisites: List[str] = field(default_factory=list)  # External prerequisites
-    supported_os: List[str] = field(default_factory=lambda: ["linux", "windows", "macos"])
+    adapter_id: str  # e.g., "pytest_adapter", "schemathesis_adapter"
+    test_types: list[str]  # e.g., ["unit"], ["api"]
+    risk_level: str  # low, medium, high, critical
+    signals: list[dict] = field(default_factory=list)  # Required/optional signals
+    prerequisites: list[str] = field(default_factory=list)  # External prerequisites
+    supported_os: list[str] = field(default_factory=lambda: ["linux", "windows", "macos"])
     supported_python: str = ">=3.12"
     version: str = "1.0.0"
     license: str = "MIT"
-    tool_versions: Dict[str, str] = field(default_factory=dict)  # e.g., {"pytest": "8.2.0"}
-    evidence_mapping: Dict[str, str] = field(default_factory=dict)  # How evidence maps to verdict
-    limits: Dict[str, Any] = field(default_factory=dict)  # Resource limits
-    unsupported_conditions: List[str] = field(default_factory=list)  # Known unsupported cases
+    tool_versions: dict[str, str] = field(default_factory=dict)  # e.g., {"pytest": "8.2.0"}
+    evidence_mapping: dict[str, str] = field(default_factory=dict)  # How evidence maps to verdict
+    limits: dict[str, Any] = field(default_factory=dict)  # Resource limits
+    unsupported_conditions: list[str] = field(default_factory=list)  # Known unsupported cases
 
-    def to_dict(self) -> Dict:
+    def to_dict(self) -> dict:
         return {
             "capability_id": self.capability_id,
             "name": self.name,
@@ -95,7 +104,7 @@ class Capability:
             "adapter_id": self.adapter_id,
             "test_types": self.test_types,
             "risk_level": self.risk_level,
-            "signals": [s.to_dict() if hasattr(s, 'to_dict') else s for s in self.signals],
+            "signals": [s.to_dict() if hasattr(s, "to_dict") else s for s in self.signals],
             "prerequisites": self.prerequisites,
             "supported_os": self.supported_os,
             "supported_python": self.supported_python,
@@ -104,18 +113,20 @@ class Capability:
             "tool_versions": self.tool_versions,
             "evidence_mapping": self.evidence_mapping,
             "limits": self.limits,
-            "unsupported_conditions": self.unsupported_conditions
+            "unsupported_conditions": self.unsupported_conditions,
         }
+
 
 # ==============================================================================
 # Capability Registry
 # ==============================================================================
 
+
 class CapabilityRegistry:
     """Registry of all available capabilities with applicability evaluation."""
 
     def __init__(self):
-        self.capabilities: Dict[str, Capability] = {}
+        self.capabilities: dict[str, Capability] = {}
         self._register_builtin_capabilities()
 
     def _register_builtin_capabilities(self):
@@ -124,250 +135,255 @@ class CapabilityRegistry:
         # ================================================================
         # Pytest Unit Testing Capability
         # ================================================================
-        self.register(Capability(
-            capability_id="pytest_unit",
-            name="Python Unit Testing (pytest)",
-            description="Execute existing pytest unit tests in isolated worker",
-            adapter_id="pytest_adapter",
-            test_types=["unit"],
-            risk_level="low",
-            signals=[
-                CapabilitySignal(
-                    name="python_manifest",
-                    category="manifest",
-                    required=True,
-                    description="Python project manifest (pyproject.toml, setup.py, requirements.txt)"
-                ),
-                CapabilitySignal(
-                    name="pytest_config",
-                    category="tool",
-                    required=True,
-                    description="pytest configuration (pytest.ini, pyproject.toml [tool.pytest])"
-                ),
-                CapabilitySignal(
-                    name="test_files",
-                    category="test_file",
-                    required=True,
-                    description="Test files detected (test_*.py, *_test.py)"
-                )
-            ],
-            prerequisites=["pytest>=8.2.0", "Python 3.12+"],
-            supported_os=["linux"],
-            supported_python=">=3.12",
-            version="1.0.0",
-            license="MIT",
-            tool_versions={"pytest": "8.2.0"},
-            evidence_mapping={
-                "exit_code_0": "Passed",
-                "exit_code_1": "Failed",
-                "exit_code_5": "Skipped",
-                "exit_code_2": "Error"
-            },
-            limits={
-                "timeout_seconds": 300,
-                "memory_mb": 2048,
-                "cpu_cores": 2.0,
-                "process_limit": 50,
-                "output_mb": 5
-            },
-            unsupported_conditions=[
-                "No Python project manifest found",
-                "No pytest configuration found",
-                "No test files found",
-                "Python version < 3.12"
-            ]
-        ))
+        self.register(
+            Capability(
+                capability_id="pytest_unit",
+                name="Python Unit Testing (pytest)",
+                description="Execute existing pytest unit tests in isolated worker",
+                adapter_id="pytest_adapter",
+                test_types=["unit"],
+                risk_level="low",
+                signals=[
+                    CapabilitySignal(
+                        name="python_manifest",
+                        category="manifest",
+                        required=True,
+                        description="Python project manifest (pyproject.toml, setup.py, requirements.txt)",
+                    ),
+                    CapabilitySignal(
+                        name="pytest_config",
+                        category="tool",
+                        required=True,
+                        description="pytest configuration (pytest.ini, pyproject.toml [tool.pytest])",
+                    ),
+                    CapabilitySignal(
+                        name="test_files",
+                        category="test_file",
+                        required=True,
+                        description="Test files detected (test_*.py, *_test.py)",
+                    ),
+                ],
+                prerequisites=["pytest>=8.2.0", "Python 3.12+"],
+                supported_os=["linux"],
+                supported_python=">=3.12",
+                version="1.0.0",
+                license="MIT",
+                tool_versions={"pytest": "8.2.0"},
+                evidence_mapping={
+                    "exit_code_0": "Passed",
+                    "exit_code_1": "Failed",
+                    "exit_code_5": "Skipped",
+                    "exit_code_2": "Error",
+                },
+                limits={
+                    "timeout_seconds": 300,
+                    "memory_mb": 2048,
+                    "cpu_cores": 2.0,
+                    "process_limit": 50,
+                    "output_mb": 5,
+                },
+                unsupported_conditions=[
+                    "No Python project manifest found",
+                    "No pytest configuration found",
+                    "No test files found",
+                    "Python version < 3.12",
+                ],
+            )
+        )
 
         # ================================================================
         # Pytest Integration Testing Capability
         # ================================================================
-        self.register(Capability(
-            capability_id="pytest_integration",
-            name="Python Integration Testing (pytest)",
-            description="Execute existing pytest integration tests in isolated worker",
-            adapter_id="pytest_adapter",
-            test_types=["integration"],
-            risk_level="medium",
-            signals=[
-                CapabilitySignal(
-                    name="python_manifest",
-                    category="manifest",
-                    required=True,
-                    description="Python project manifest"
-                ),
-                CapabilitySignal(
-                    name="pytest_config",
-                    category="tool",
-                    required=True,
-                    description="pytest configuration"
-                ),
-                CapabilitySignal(
-                    name="integration_test_files",
-                    category="test_file",
-                    required=True,
-                    description="Integration test files (tests/integration/, test_integration.py)"
-                ),
-                CapabilitySignal(
-                    name="service_dependencies",
-                    category="config",
-                    required=False,
-                    description="Service dependencies (databases, message queues) in docker-compose"
-                )
-            ],
-            prerequisites=["pytest>=8.2.0", "Python 3.12+", "Docker (for service deps)"],
-            supported_os=["linux"],
-            supported_python=">=3.12",
-            version="1.0.0",
-            license="MIT",
-            tool_versions={"pytest": "8.2.0"},
-            evidence_mapping={
-                "exit_code_0": "Passed",
-                "exit_code_1": "Failed",
-                "exit_code_5": "Skipped",
-                "exit_code_2": "Error"
-            },
-            limits={
-                "timeout_seconds": 300,
-                "memory_mb": 2048,
-                "cpu_cores": 2.0,
-                "process_limit": 50,
-                "output_mb": 5
-            },
-            unsupported_conditions=[
-                "No integration test files found",
-                "Required service dependencies not available",
-                "Python version < 3.12"
-            ]
-        ))
+        self.register(
+            Capability(
+                capability_id="pytest_integration",
+                name="Python Integration Testing (pytest)",
+                description="Execute existing pytest integration tests in isolated worker",
+                adapter_id="pytest_adapter",
+                test_types=["integration"],
+                risk_level="medium",
+                signals=[
+                    CapabilitySignal(
+                        name="python_manifest",
+                        category="manifest",
+                        required=True,
+                        description="Python project manifest",
+                    ),
+                    CapabilitySignal(
+                        name="pytest_config",
+                        category="tool",
+                        required=True,
+                        description="pytest configuration",
+                    ),
+                    CapabilitySignal(
+                        name="integration_test_files",
+                        category="test_file",
+                        required=True,
+                        description="Integration test files (tests/integration/, test_integration.py)",
+                    ),
+                    CapabilitySignal(
+                        name="service_dependencies",
+                        category="config",
+                        required=False,
+                        description="Service dependencies (databases, message queues) in docker-compose",
+                    ),
+                ],
+                prerequisites=["pytest>=8.2.0", "Python 3.12+", "Docker (for service deps)"],
+                supported_os=["linux"],
+                supported_python=">=3.12",
+                version="1.0.0",
+                license="MIT",
+                tool_versions={"pytest": "8.2.0"},
+                evidence_mapping={
+                    "exit_code_0": "Passed",
+                    "exit_code_1": "Failed",
+                    "exit_code_5": "Skipped",
+                    "exit_code_2": "Error",
+                },
+                limits={
+                    "timeout_seconds": 300,
+                    "memory_mb": 2048,
+                    "cpu_cores": 2.0,
+                    "process_limit": 50,
+                    "output_mb": 5,
+                },
+                unsupported_conditions=[
+                    "No integration test files found",
+                    "Required service dependencies not available",
+                    "Python version < 3.12",
+                ],
+            )
+        )
 
         # ================================================================
         # Schemathesis API Testing Capability
         # ================================================================
-        self.register(Capability(
-            capability_id="schemathesis_api",
-            name="API Contract Testing (Schemathesis)",
-            description="Generate and execute API tests from OpenAPI specification",
-            adapter_id="schemathesis_adapter",
-            test_types=["api"],
-            risk_level="medium",
-            signals=[
-                CapabilitySignal(
-                    name="openapi_spec",
-                    category="api_spec",
-                    required=True,
-                    description="OpenAPI 3.0 specification file (openapi.json/yaml, swagger.json/yaml)"
-                ),
-                CapabilitySignal(
-                    name="api_target_authorized",
-                    category="authorization",
-                    required=True,
-                    description="API target explicitly authorized in scope manifest"
-                ),
-                CapabilitySignal(
-                    name="network_access",
-                    category="network",
-                    required=True,
-                    description="Network egress to target API permitted"
-                )
-            ],
-            prerequisites=["schemathesis>=4.34.2", "httpx>=0.28.1", "Python 3.12+"],
-            supported_os=["linux"],
-            supported_python=">=3.12",
-            version="1.0.0",
-            license="MIT",
-            tool_versions={"schemathesis": "4.34.2", "httpx": "0.28.1"},
-            evidence_mapping={
-                "status_pass": "Passed",
-                "status_fail": "Failed",
-                "status_error": "Error",
-                "no_test_cases": "Inconclusive"
-            },
-            limits={
-                "timeout_seconds": 300,
-                "memory_mb": 2048,
-                "cpu_cores": 2.0,
-                "process_limit": 50,
-                "output_mb": 5,
-                "api_rate_limit": 60  # requests/minute
-            },
-            unsupported_conditions=[
-                "OpenAPI version not 3.0.x",
-                "Schemathesis version incompatible"
-            ]
-        ))
+        self.register(
+            Capability(
+                capability_id="schemathesis_api",
+                name="API Contract Testing (Schemathesis)",
+                description="Generate and execute API tests from OpenAPI specification",
+                adapter_id="schemathesis_adapter",
+                test_types=["api"],
+                risk_level="medium",
+                signals=[
+                    CapabilitySignal(
+                        name="openapi_spec",
+                        category="api_spec",
+                        required=True,
+                        description="OpenAPI 3.0 specification file (openapi.json/yaml, swagger.json/yaml)",
+                    ),
+                    CapabilitySignal(
+                        name="api_target_authorized",
+                        category="authorization",
+                        required=True,
+                        description="API target explicitly authorized in scope manifest",
+                    ),
+                    CapabilitySignal(
+                        name="network_access",
+                        category="network",
+                        required=True,
+                        description="Network egress to target API permitted",
+                    ),
+                ],
+                prerequisites=["schemathesis>=4.34.2", "httpx>=0.28.1", "Python 3.12+"],
+                supported_os=["linux"],
+                supported_python=">=3.12",
+                version="1.0.0",
+                license="MIT",
+                tool_versions={"schemathesis": "4.34.2", "httpx": "0.28.1"},
+                evidence_mapping={
+                    "status_pass": "Passed",
+                    "status_fail": "Failed",
+                    "status_error": "Error",
+                    "no_test_cases": "Inconclusive",
+                },
+                limits={
+                    "timeout_seconds": 300,
+                    "memory_mb": 2048,
+                    "cpu_cores": 2.0,
+                    "process_limit": 50,
+                    "output_mb": 5,
+                    "api_rate_limit": 60,  # requests/minute
+                },
+                unsupported_conditions=[
+                    "OpenAPI version not 3.0.x",
+                    "Schemathesis version incompatible",
+                ],
+            )
+        )
 
         # ================================================================
         # HTTPX API Assertion Capability (fallback)
         # ================================================================
-        self.register(Capability(
-            capability_id="httpx_api_assert",
-            name="API Assertion Testing (HTTPX)",
-            description="Execute deterministic HTTP assertions against authorized API endpoints",
-            adapter_id="httpx_adapter",
-            test_types=["api"],
-            risk_level="low",
-            signals=[
-                CapabilitySignal(
-                    name="api_target_authorized",
-                    category="authorization",
-                    required=True,
-                    description="API target explicitly authorized"
-                ),
-                CapabilitySignal(
-                    name="assertion_definitions",
-                    category="config",
-                    required=True,
-                    description="Assertion definitions in asta.toml or separate config"
-                ),
-                CapabilitySignal(
-                    name="network_access",
-                    category="network",
-                    required=True,
-                    description="Network egress to target API permitted"
-                )
-            ],
-            prerequisites=["httpx>=0.28.1", "Python 3.12+"],
-            supported_os=["linux"],
-            supported_python=">=3.12",
-            version="1.0.0",
-            license="MIT",
-            tool_versions={"httpx": "0.28.1"},
-            evidence_mapping={
-                "all_assertions_pass": "Passed",
-                "any_assertion_fail": "Failed",
-                "assertion_error": "Error"
-            },
-            limits={
-                "timeout_seconds": 300,
-                "memory_mb": 512,
-                "cpu_cores": 1.0,
-                "process_limit": 10,
-                "output_mb": 2,
-                "api_rate_limit": 60
-            },
-            unsupported_conditions=[
-                "No authorized API target",
-                "No assertion definitions"
-            ]
-        ))
+        self.register(
+            Capability(
+                capability_id="httpx_api_assert",
+                name="API Assertion Testing (HTTPX)",
+                description="Execute deterministic HTTP assertions against authorized API endpoints",
+                adapter_id="httpx_adapter",
+                test_types=["api"],
+                risk_level="low",
+                signals=[
+                    CapabilitySignal(
+                        name="api_target_authorized",
+                        category="authorization",
+                        required=True,
+                        description="API target explicitly authorized",
+                    ),
+                    CapabilitySignal(
+                        name="assertion_definitions",
+                        category="config",
+                        required=True,
+                        description="Assertion definitions in asta.toml or separate config",
+                    ),
+                    CapabilitySignal(
+                        name="network_access",
+                        category="network",
+                        required=True,
+                        description="Network egress to target API permitted",
+                    ),
+                ],
+                prerequisites=["httpx>=0.28.1", "Python 3.12+"],
+                supported_os=["linux"],
+                supported_python=">=3.12",
+                version="1.0.0",
+                license="MIT",
+                tool_versions={"httpx": "0.28.1"},
+                evidence_mapping={
+                    "all_assertions_pass": "Passed",
+                    "any_assertion_fail": "Failed",
+                    "assertion_error": "Error",
+                },
+                limits={
+                    "timeout_seconds": 300,
+                    "memory_mb": 512,
+                    "cpu_cores": 1.0,
+                    "process_limit": 10,
+                    "output_mb": 2,
+                    "api_rate_limit": 60,
+                },
+                unsupported_conditions=["No authorized API target", "No assertion definitions"],
+            )
+        )
 
     def register(self, capability: Capability) -> None:
         """Register a capability in the registry."""
         self.capabilities[capability.capability_id] = capability
 
-    def get(self, capability_id: str) -> Optional[Capability]:
+    def get(self, capability_id: str) -> Capability | None:
         """Get a capability by ID."""
         return self.capabilities.get(capability_id)
 
-    def list_all(self) -> List[Capability]:
+    def list_all(self) -> list[Capability]:
         """List all registered capabilities."""
         return list(self.capabilities.values())
 
-    def list_by_test_type(self, test_type: str) -> List[Capability]:
+    def list_by_test_type(self, test_type: str) -> list[Capability]:
         """List capabilities supporting a test type."""
         return [c for c in self.capabilities.values() if test_type in c.test_types]
 
-    def list_by_adapter(self, adapter_id: str) -> List[Capability]:
+    def list_by_adapter(self, adapter_id: str) -> list[Capability]:
         """List capabilities provided by an adapter."""
         return [c for c in self.capabilities.values() if c.adapter_id == adapter_id]
 
@@ -376,32 +392,6 @@ class CapabilityRegistry:
 # Applicability Evaluation
 # ==============================================================================
 
-class ApplicabilityState(str, Enum):
-    APPLICABLE = "Applicable"
-    NOT_APPLICABLE = "Not applicable"
-    UNSUPPORTED = "Unsupported"
-    BLOCKED = "Blocked"
-    AWAITING_AUTHORIZATION = "Awaiting authorization"
-
-@dataclass
-class ApplicabilityResult:
-    capability_id: str
-    state: str
-    reason: str
-    prerequisites: List[str] = field(default_factory=list)
-    evidence: List[str] = field(default_factory=list)
-    evaluated_at: str = field(default_factory=lambda: datetime.utcnow().isoformat() + "Z")
-
-    def to_dict(self) -> Dict:
-        return {
-            "capability_id": self.capability_id,
-            "state": self.state,
-            "reason": self.reason,
-            "prerequisites": self.prerequisites,
-            "evidence": self.evidence,
-            "evaluated_at": self.evaluated_at
-        }
-
 
 class ApplicabilityEvaluator:
     """Evaluates capability applicability against project inspection results."""
@@ -409,18 +399,20 @@ class ApplicabilityEvaluator:
     def __init__(self, registry: CapabilityRegistry):
         self.registry = registry
 
-    def evaluate(self,
-                 capability_id: str,
-                 inspection_facts: List[Dict],
-                 project_scope: Dict,
-                 authorization_manifest: Dict) -> 'ApplicabilityResult':
+    def evaluate(
+        self,
+        capability_id: str,
+        inspection_facts: list[dict],
+        project_scope: dict,
+        authorization_manifest: dict,
+    ) -> ApplicabilityResult:
         """Evaluate a single capability's applicability."""
         capability = self.registry.get(capability_id)
         if not capability:
             return ApplicabilityResult(
                 capability_id=capability_id,
                 state="Unsupported",
-                reason=f"Capability {capability_id} not registered"
+                reason=f"Capability {capability_id} not registered",
             )
 
         # Convert facts to lookup dict
@@ -438,7 +430,9 @@ class ApplicabilityEvaluator:
         evidence = []
 
         for signal in capability.signals:
-            found = self._check_signal(signal, facts_by_category, project_scope, authorization_manifest)
+            found = self._check_signal(
+                signal, facts_by_category, project_scope, authorization_manifest
+            )
             if found:
                 satisfied.append(signal.name)
                 # Collect evidence
@@ -458,7 +452,7 @@ class ApplicabilityEvaluator:
                     capability_id=capability.capability_id,
                     state="Unsupported",
                     reason=condition,
-                    evidence=evidence
+                    evidence=evidence,
                 )
 
         # Check prerequisites (external)
@@ -469,7 +463,7 @@ class ApplicabilityEvaluator:
                 state="Blocked",
                 reason=f"Missing prerequisites: {', '.join(missing_prereqs)}",
                 prerequisites=missing_prereqs,
-                evidence=evidence
+                evidence=evidence,
             )
 
         # Check risk authorization
@@ -483,7 +477,7 @@ class ApplicabilityEvaluator:
                 capability_id=capability.capability_id,
                 state="Not applicable",
                 reason=f"Missing required signals: {', '.join(missing_required)}",
-                evidence=evidence
+                evidence=evidence,
             )
 
         if missing_optional:
@@ -491,7 +485,7 @@ class ApplicabilityEvaluator:
                 capability_id=capability.capability_id,
                 state="Applicable",
                 reason=f"Applicable with optional signals missing: {', '.join(missing_optional)}",
-                evidence=evidence
+                evidence=evidence,
             )
 
         # All required signals satisfied
@@ -499,18 +493,28 @@ class ApplicabilityEvaluator:
             capability_id=capability.capability_id,
             state="Applicable",
             reason="All required signals satisfied",
-            evidence=evidence
+            evidence=evidence,
         )
 
-    def _check_signal(self, signal: CapabilitySignal,
-                      facts_by_category: Dict,
-                      project_scope: Dict,
-                      authorization_manifest: Dict) -> bool:
+    def _check_signal(
+        self,
+        signal: CapabilitySignal,
+        facts_by_category: dict,
+        project_scope: dict,
+        authorization_manifest: dict,
+    ) -> bool:
         """Check if a signal is satisfied by inspection facts."""
 
         if signal.name == "python_manifest":
             manifests = facts_by_category.get("manifest", [])
-            python_manifests = ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "poetry.lock"]
+            python_manifests = [
+                "pyproject.toml",
+                "setup.py",
+                "setup.cfg",
+                "requirements.txt",
+                "Pipfile",
+                "poetry.lock",
+            ]
             return any(f.get("name") in python_manifests for f in manifests)
 
         elif signal.name == "pytest_config":
@@ -563,9 +567,9 @@ class ApplicabilityEvaluator:
 
         return False
 
-    def _check_unsupported_condition(self, condition: str,
-                                     facts_by_category: Dict,
-                                     project_scope: Dict) -> bool:
+    def _check_unsupported_condition(
+        self, condition: str, facts_by_category: dict, project_scope: dict
+    ) -> bool:
         """Check if an unsupported condition applies."""
         condition_lower = condition.lower()
 
@@ -578,7 +582,14 @@ class ApplicabilityEvaluator:
 
         if "no python project manifest" in condition_lower:
             manifests = facts_by_category.get("manifest", [])
-            python_manifests = ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "poetry.lock"]
+            python_manifests = [
+                "pyproject.toml",
+                "setup.py",
+                "setup.cfg",
+                "requirements.txt",
+                "Pipfile",
+                "poetry.lock",
+            ]
             return not any(f.get("name") in python_manifests for f in manifests)
 
         if "no pytest configuration" in condition_lower:
@@ -612,7 +623,7 @@ class ApplicabilityEvaluator:
 
         return False
 
-    def _check_prerequisites(self, prerequisites: List[str]) -> List[str]:
+    def _check_prerequisites(self, prerequisites: list[str]) -> list[str]:
         """Check external prerequisites."""
         missing = []
         for prereq in prerequisites:
@@ -628,8 +639,9 @@ class ApplicabilityEvaluator:
                 pass
         return missing
 
-    def _check_risk_authorization(self, capability: Capability,
-                                  authorization_manifest: Dict) -> Optional[ApplicabilityResult]:
+    def _check_risk_authorization(
+        self, capability: Capability, authorization_manifest: dict
+    ) -> ApplicabilityResult | None:
         """Check if risk authorization is required and granted."""
         risk_level = capability.risk_level
 
@@ -641,19 +653,20 @@ class ApplicabilityEvaluator:
                     capability_id=capability.capability_id,
                     state="Awaiting authorization",
                     reason=f"Risk level '{risk_level}' requires explicit authorization",
-                    prerequisites=[f"Authorization for {risk_level} risk"]
+                    prerequisites=[f"Authorization for {risk_level} risk"],
                 )
 
         return None
 
-    def evaluate_all_capabilities(self,
-                                  inspection_facts: List[Dict],
-                                  project_scope: Dict,
-                                  authorization_manifest: Dict) -> List[ApplicabilityResult]:
+    def evaluate_all_capabilities(
+        self, inspection_facts: list[dict], project_scope: dict, authorization_manifest: dict
+    ) -> list[ApplicabilityResult]:
         """Evaluate all registered capabilities against project."""
         results = []
         for capability in self.registry.list_all():
-            result = self.evaluate(capability.capability_id, inspection_facts, project_scope, authorization_manifest)
+            result = self.evaluate(
+                capability.capability_id, inspection_facts, project_scope, authorization_manifest
+            )
             results.append(result)
         return results
 
@@ -662,33 +675,48 @@ class ApplicabilityEvaluator:
 # Public API
 # ==============================================================================
 
-def evaluate_all_capabilities(inspection_facts: List[Dict],
-                              project_scope: Dict,
-                              authorization_manifest: Dict,
-                              registry: Optional[CapabilityRegistry] = None) -> List[ApplicabilityResult]:
+
+def evaluate_all_capabilities(
+    inspection_facts: list[dict],
+    project_scope: dict,
+    authorization_manifest: dict,
+    registry: CapabilityRegistry | None = None,
+) -> list[ApplicabilityResult]:
     """Evaluate all registered capabilities against project."""
     registry = registry or CapabilityRegistry()
     evaluator = ApplicabilityEvaluator(registry)
-    return evaluator.evaluate_all_capabilities(inspection_facts, project_scope, authorization_manifest)
+    return evaluator.evaluate_all_capabilities(
+        inspection_facts, project_scope, authorization_manifest
+    )
 
-def get_applicable_capabilities(inspection_facts: List[Dict],
-                                project_scope: Dict,
-                                authorization_manifest: Dict,
-                                registry: Optional[CapabilityRegistry] = None) -> List[str]:
+
+def get_applicable_capabilities(
+    inspection_facts: list[dict],
+    project_scope: dict,
+    authorization_manifest: dict,
+    registry: CapabilityRegistry | None = None,
+) -> list[str]:
     """Get list of applicable capability IDs."""
     registry = registry or CapabilityRegistry()
     evaluator = ApplicabilityEvaluator(registry)
-    results = evaluator.evaluate_all_capabilities(inspection_facts, project_scope, authorization_manifest)
+    results = evaluator.evaluate_all_capabilities(
+        inspection_facts, project_scope, authorization_manifest
+    )
     return [r.capability_id for r in results if r.state == "Applicable"]
 
-def get_capability_states(inspection_facts: List[Dict],
-                          project_scope: Dict,
-                          authorization_manifest: Dict,
-                          registry: Optional[CapabilityRegistry] = None) -> Dict[str, 'ApplicabilityResult']:
+
+def get_capability_states(
+    inspection_facts: list[dict],
+    project_scope: dict,
+    authorization_manifest: dict,
+    registry: CapabilityRegistry | None = None,
+) -> dict[str, ApplicabilityResult]:
     """Get full applicability state for all capabilities."""
     registry = registry or CapabilityRegistry()
     evaluator = ApplicabilityEvaluator(registry)
-    results = evaluator.evaluate_all_capabilities(inspection_facts, project_scope, authorization_manifest)
+    results = evaluator.evaluate_all_capabilities(
+        inspection_facts, project_scope, authorization_manifest
+    )
     return {r.capability_id: r for r in results}
 
 
@@ -697,8 +725,8 @@ def get_capability_states(inspection_facts: List[Dict],
 # ==============================================================================
 
 if __name__ == "__main__":
-    import sys
     import json
+    import sys
 
     if len(sys.argv) > 1:
         # Load inspection facts from file
@@ -712,10 +740,12 @@ if __name__ == "__main__":
         results = evaluate_all_capabilities(
             inspection_facts=facts.get("facts", []),
             project_scope=project_scope,
-            authorization_manifest=auth_manifest
+            authorization_manifest=auth_manifest,
         )
 
         for r in results:
             print(f"{r['capability_id']}: {r['state']} - {r['reason']}")
     else:
-        print("Usage: python -m asta.capability <inspection_facts.json> [project_scope.json] [auth_manifest.json]")
+        print(
+            "Usage: python -m asta.capability <inspection_facts.json> [project_scope.json] [auth_manifest.json]"
+        )

@@ -57,10 +57,22 @@ HTTPX_ADAPTER_INPUT_SCHEMA: dict[str, Any] = {
 HTTPX_ADAPTER_OUTPUT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "required": [
-        "adapter_id", "adapter_version", "tool_name", "tool_version", "exit_code",
-        "duration_seconds", "raw_outcome", "tests_total", "tests_executed",
-        "passed_count", "failed_count", "error_count", "skipped_count", "junit_valid",
-        "cases", "artifact_refs",
+        "adapter_id",
+        "adapter_version",
+        "tool_name",
+        "tool_version",
+        "exit_code",
+        "duration_seconds",
+        "raw_outcome",
+        "tests_total",
+        "tests_executed",
+        "passed_count",
+        "failed_count",
+        "error_count",
+        "skipped_count",
+        "junit_valid",
+        "cases",
+        "artifact_refs",
     ],
     "properties": {
         "adapter_id": {"const": "httpx_adapter"},
@@ -69,7 +81,9 @@ HTTPX_ADAPTER_OUTPUT_SCHEMA: dict[str, Any] = {
         "tool_version": {"type": "string"},
         "exit_code": {"type": "integer"},
         "duration_seconds": {"type": "number", "minimum": 0},
-        "raw_outcome": {"enum": ["passed", "failed", "error", "no_tests_collected", "malformed_output"]},
+        "raw_outcome": {
+            "enum": ["passed", "failed", "error", "no_tests_collected", "malformed_output"]
+        },
         "tests_total": {"type": "integer", "minimum": 0},
         "tests_executed": {"type": "integer", "minimum": 0},
         "passed_count": {"type": "integer", "minimum": 0},
@@ -91,13 +105,30 @@ HTTPX_ADAPTER_MANIFEST = validate_manifest(
         "adapter_version": "1.0.0",
         "capabilities": ["httpx_api_assert"],
         "taxonomy_tags": {
-            "test_levels": ["api"], "domains": ["api"], "techniques": ["api_assertion"],
+            "test_levels": ["api"],
+            "domains": ["api"],
+            "techniques": ["api_assertion"],
             "validation_intents": ["contract_compliance", "functional_correctness"],
         },
         "applicability_signals": [
-            {"name": "api_target_authorized", "category": "authorization", "required": True, "description": "Explicitly authorized API target"},
-            {"name": "assertion_definitions", "category": "config", "required": True, "description": "Declarative endpoint assertions"},
-            {"name": "network_access", "category": "network", "required": True, "description": "Target scoped egress policy"},
+            {
+                "name": "api_target_authorized",
+                "category": "authorization",
+                "required": True,
+                "description": "Explicitly authorized API target",
+            },
+            {
+                "name": "assertion_definitions",
+                "category": "config",
+                "required": True,
+                "description": "Declarative endpoint assertions",
+            },
+            {
+                "name": "network_access",
+                "category": "network",
+                "required": True,
+                "description": "Target scoped egress policy",
+            },
         ],
         "support_state": "supported",
         "risk_class": "Needs approval",
@@ -108,18 +139,26 @@ HTTPX_ADAPTER_MANIFEST = validate_manifest(
         "supported_os": ["linux"],
         "supported_runtime": "python>=3.12",
         "command_template": {
-            "executable": "python", "base_args": ["-m", "asta.worker.api_worker"],
-            "allowed_flags": [], "allow_shell": False,
+            "executable": "python",
+            "base_args": ["-m", "asta.worker.api_worker"],
+            "allowed_flags": [],
+            "allow_shell": False,
         },
         "input_schema": HTTPX_ADAPTER_INPUT_SCHEMA,
         "output_schema": HTTPX_ADAPTER_OUTPUT_SCHEMA,
         "evidence_mapping": {
-            "all_assertions_pass": "Passed", "any_assertion_fail": "Failed",
-            "transport_or_output_error": "Error", "zero_assertions": "Inconclusive",
+            "all_assertions_pass": "Passed",
+            "any_assertion_fail": "Failed",
+            "transport_or_output_error": "Error",
+            "zero_assertions": "Inconclusive",
         },
         "limits": {
-            "timeout_seconds": 60, "cpu_cores": 1.0, "memory_mb": 512,
-            "disk_mb": 64, "max_processes": 10, "output_mb": 2,
+            "timeout_seconds": 60,
+            "cpu_cores": 1.0,
+            "memory_mb": 512,
+            "disk_mb": 64,
+            "max_processes": 10,
+            "output_mb": 2,
         },
         "unsupported_conditions": ["No authorized target", "No HTTPX assertions"],
     }
@@ -128,9 +167,18 @@ HTTPX_ADAPTER_MANIFEST = validate_manifest(
 
 def _origin(url: str) -> tuple[str, str, int]:
     parsed = urlsplit(url)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+    ):
         raise ValueError("Target URL must be an absolute HTTP(S) URL without embedded credentials")
-    return parsed.scheme, parsed.hostname.lower(), parsed.port or (443 if parsed.scheme == "https" else 80)
+    return (
+        parsed.scheme,
+        parsed.hostname.lower(),
+        parsed.port or (443 if parsed.scheme == "https" else 80),
+    )
 
 
 def _path_value(document: Any, dotted_path: str) -> Any:
@@ -156,7 +204,17 @@ class HttpxAdapter:
     def validate_assertions(self, assertions: list[dict[str, Any]]) -> None:
         if not isinstance(assertions, list) or not assertions or len(assertions) > MAX_ASSERTIONS:
             raise ValueError(f"assertions must contain 1..{MAX_ASSERTIONS} items")
-        allowed = {"id", "method", "path", "headers", "json_body", "expected_status", "json_equals", "body_contains", "max_response_ms"}
+        allowed = {
+            "id",
+            "method",
+            "path",
+            "headers",
+            "json_body",
+            "expected_status",
+            "json_equals",
+            "body_contains",
+            "max_response_ms",
+        }
         for index, item in enumerate(assertions):
             if not isinstance(item, dict) or set(item) - allowed:
                 raise ValueError(f"assertion {index} contains unsupported fields")
@@ -165,23 +223,32 @@ class HttpxAdapter:
                 raise ValueError(f"assertion {index} has unsupported HTTP method")
             path = item.get("path")
             if not isinstance(path, str) or not path.startswith("/") or path.startswith("//"):
-                raise ValueError(f"assertion {index} path must be an absolute path on the authorized origin")
+                raise ValueError(
+                    f"assertion {index} path must be an absolute path on the authorized origin"
+                )
             if any(part in {".", ".."} for part in path.split("/")):
                 raise ValueError(f"assertion {index} path traversal is not allowed")
             headers = item.get("headers", {})
             if not isinstance(headers, dict) or len(headers) > 20:
                 raise ValueError(f"assertion {index} headers must be a small object")
             if any(str(name).lower() in SENSITIVE_HEADERS for name in headers):
-                raise ValueError("Authentication and cookie headers must come from scoped credentials")
+                raise ValueError(
+                    "Authentication and cookie headers must come from scoped credentials"
+                )
             if not any(
-                key in item for key in ("expected_status", "json_equals", "body_contains", "max_response_ms")
+                key in item
+                for key in ("expected_status", "json_equals", "body_contains", "max_response_ms")
             ):
                 raise ValueError(f"assertion {index} must define at least one expected result")
             if "expected_status" in item:
                 value = item["expected_status"]
                 values = value if isinstance(value, list) else [value]
-                if not values or any(not isinstance(code, int) or not 100 <= code <= 599 for code in values):
-                    raise ValueError(f"assertion {index} expected_status must contain HTTP status codes")
+                if not values or any(
+                    not isinstance(code, int) or not 100 <= code <= 599 for code in values
+                ):
+                    raise ValueError(
+                        f"assertion {index} expected_status must contain HTTP status codes"
+                    )
             if "json_equals" in item and not isinstance(item["json_equals"], dict):
                 raise ValueError(f"assertion {index} json_equals must be an object")
             if "body_contains" in item and not isinstance(item["body_contains"], str):
@@ -217,11 +284,16 @@ class HttpxAdapter:
             method = str(assertion.get("method", "GET")).upper()
             url = urljoin(target_url.rstrip("/") + "/", assertion["path"].lstrip("/"))
             if _origin(url) != _origin(target_url):
-                return self._error_output("Assertion path escaped the approved target origin", time.monotonic() - started)
+                return self._error_output(
+                    "Assertion path escaped the approved target origin", time.monotonic() - started
+                )
             headers = {str(key): str(value) for key, value in assertion.get("headers", {}).items()}
             if credential:
                 if credential_header.lower() in {key.lower() for key in headers}:
-                    return self._error_output("Credential header cannot be overridden by an assertion", time.monotonic() - started)
+                    return self._error_output(
+                        "Credential header cannot be overridden by an assertion",
+                        time.monotonic() - started,
+                    )
                 headers[credential_header] = credential_prefix + credential
             body = None
             if "json_body" in assertion:
@@ -262,29 +334,40 @@ class HttpxAdapter:
                         for field, expected in assertion["json_equals"].items():
                             actual = _path_value(payload, field)
                             if actual is _MISSING or actual != expected:
-                                failures.append(f"JSON field {field!r} did not equal configured value")
+                                failures.append(
+                                    f"JSON field {field!r} did not equal configured value"
+                                )
                     except (json.JSONDecodeError, UnicodeDecodeError):
                         failures.append("response was not valid JSON")
                 elapsed_ms = round(response.elapsed_seconds * 1000, 3)
                 if "max_response_ms" in assertion and elapsed_ms > assertion["max_response_ms"]:
                     failures.append(f"response time {elapsed_ms}ms exceeded configured maximum")
-                case.update({
-                    "status_code": response.status_code,
-                    "elapsed_ms": elapsed_ms,
-                    "expected": {
-                        key: assertion[key]
-                        for key in ("expected_status", "json_equals", "body_contains", "max_response_ms")
-                        if key in assertion
-                    },
-                    "actual": {
+                case.update(
+                    {
                         "status_code": response.status_code,
                         "elapsed_ms": elapsed_ms,
-                    },
-                    "response_headers": _safe_response_headers(response.headers),
-                    "response_body": response.content[:MAX_RESPONSE_BYTES].decode("utf-8", errors="replace"),
-                    "assertions_failed": failures,
-                    "status": "failed" if failures else "passed",
-                })
+                        "expected": {
+                            key: assertion[key]
+                            for key in (
+                                "expected_status",
+                                "json_equals",
+                                "body_contains",
+                                "max_response_ms",
+                            )
+                            if key in assertion
+                        },
+                        "actual": {
+                            "status_code": response.status_code,
+                            "elapsed_ms": elapsed_ms,
+                        },
+                        "response_headers": _safe_response_headers(response.headers),
+                        "response_body": response.content[:MAX_RESPONSE_BYTES].decode(
+                            "utf-8", errors="replace"
+                        ),
+                        "assertions_failed": failures,
+                        "status": "failed" if failures else "passed",
+                    }
+                )
                 if failures:
                     failed += 1
                 else:
@@ -297,7 +380,11 @@ class HttpxAdapter:
                 case.update({"status": "error", "error": f"{type(exc).__name__}: {exc}"})
             outcomes.append(case)
 
-        raw_outcome = "passed" if outcomes and failed == 0 and errors == 0 else ("failed" if failed else "error")
+        raw_outcome = (
+            "passed"
+            if outcomes and failed == 0 and errors == 0
+            else ("failed" if failed else "error")
+        )
         if not outcomes:
             raw_outcome = "no_tests_collected"
         output: dict[str, Any] = {
@@ -321,7 +408,9 @@ class HttpxAdapter:
         try:
             jsonschema.validate(output, self.manifest.output_schema)
         except jsonschema.ValidationError as exc:
-            return self._error_output(f"Malformed HTTPX adapter output: {exc.message}", output["duration_seconds"])
+            return self._error_output(
+                f"Malformed HTTPX adapter output: {exc.message}", output["duration_seconds"]
+            )
         return output
 
     def _error_output(self, reason: str, duration: float) -> dict[str, Any]:

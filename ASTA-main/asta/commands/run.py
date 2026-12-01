@@ -77,7 +77,9 @@ def sta_run(path, types):
         f"unsupported={summary.unsupported_count}, inconclusive={summary.inconclusive_count}, "
         f"error={summary.error_count}"
     )
-    click.echo(f"  Source Unchanged: {summary.source_unchanged} (sha256={summary.source_hash_after[:12]}...)")
+    click.echo(
+        f"  Source Unchanged: {summary.source_unchanged} (sha256={summary.source_hash_after[:12]}...)"
+    )
     click.echo(f"  Cleanup Verified: {summary.cleanup.get('cleanup_ok', False)}")
     click.echo(
         f"  Unmeasured: coverage={summary.unmeasured.get('coverage')}, "

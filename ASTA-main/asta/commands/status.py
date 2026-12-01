@@ -38,8 +38,12 @@ def sta_status():
             click.echo(f"  Overall Verdict: {latest_run['verdict']}")
         if latest_run.get("quality_disposition"):
             click.echo(f"  Quality Disposition: {latest_run['quality_disposition']}")
-        click.echo(f"  Started: {latest_run.get('started', latest_run.get('started_at', 'unknown'))}")
-        click.echo(f"  Completed: {latest_run.get('completed', latest_run.get('completed_at', 'unknown'))}")
+        click.echo(
+            f"  Started: {latest_run.get('started', latest_run.get('started_at', 'unknown'))}"
+        )
+        click.echo(
+            f"  Completed: {latest_run.get('completed', latest_run.get('completed_at', 'unknown'))}"
+        )
         click.echo(f"  Checks: {latest_run.get('checks_total', 0)} total")
         click.echo(f"  Passed: {latest_run.get('passed_count', 0)}")
         click.echo(f"  Failed: {latest_run.get('failed_count', 0)}")
@@ -53,7 +57,9 @@ def sta_status():
             click.echo(f"  Cleanup Verified: {latest_run['cleanup'].get('cleanup_ok', False)}")
         for chk in latest_run.get("checks", []):
             attempts = chk.get("attempts", [])
-            click.echo(f"  - {chk.get('capability_id')}: {chk.get('status')} (attempts={len(attempts)})")
+            click.echo(
+                f"  - {chk.get('capability_id')}: {chk.get('status')} (attempts={len(attempts)})"
+            )
     elif latest_db_run:
         click.echo("--- Run State ---")
         click.echo(f"  Run ID: {latest_db_run['run_id']}")
@@ -62,7 +68,9 @@ def sta_status():
         click.echo(f"  Completed: {latest_db_run.get('completed_at', 'unknown')}")
         click.echo(f"  Checks: {latest_db_run.get('checks_total', 0)} total")
         for chk in db_checks:
-            click.echo(f"  - {chk['capability_id']}: {chk['state']} (attempts={chk['attempt_count']})")
+            click.echo(
+                f"  - {chk['capability_id']}: {chk['state']} (attempts={chk['attempt_count']})"
+            )
     else:
         click.echo("--- Run State ---")
         click.echo("  No run records found.")

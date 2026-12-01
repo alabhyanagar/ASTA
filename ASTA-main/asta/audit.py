@@ -27,8 +27,10 @@ from typing import Any
 # Audit Event Types
 # ==============================================================================
 
+
 class AuditEventType(StrEnum):
     """Types of audit events."""
+
     # Target/Authorization
     TARGET_AUTHORIZED = "target_authorized"
     TARGET_REVOKED = "target_revoked"
@@ -113,15 +115,19 @@ class AuditEventType(StrEnum):
     BACKUP_RESTORED = "backup_restored"
     RETENTION_CLEANUP = "retention_cleanup"
 
+
 class AuditSeverity(StrEnum):
     """Audit event severity."""
+
     INFO = "info"
     WARNING = "warning"
     ERROR = "error"
     CRITICAL = "critical"
 
+
 class AuditActorType(StrEnum):
     """Type of actor that triggered the event."""
+
     USER = "user"
     SYSTEM = "system"
     WORKER = "worker"
@@ -129,22 +135,24 @@ class AuditActorType(StrEnum):
     EXTERNAL = "external"
     SCHEDULED = "scheduled"
 
+
 @dataclass
 class AuditEvent:
     """A single audit event record."""
+
     event_id: str
     event_type: AuditEventType
     severity: AuditSeverity
     timestamp: str
     actor_type: AuditActorType
-    actor_id: str                    # User ID, worker ID, system component
-    actor_source: str                # IP, hostname, component name
-    entity_type: str                 # run, check, attempt, artifact, project, etc.
+    actor_id: str  # User ID, worker ID, system component
+    actor_source: str  # IP, hostname, component name
+    entity_type: str  # run, check, attempt, artifact, project, etc.
     entity_id: str
-    action: str                      # What was done
-    reason: str                      # Why it was done
+    action: str  # What was done
+    reason: str  # Why it was done
     policy_version: str = "1.0"
-    outcome: str = "success"         # success, failure, partial
+    outcome: str = "success"  # success, failure, partial
     metadata: dict = field(default_factory=dict)
     # No secret values - redacted before storage
     redacted_fields: list[str] = field(default_factory=list)
@@ -165,7 +173,7 @@ class AuditEvent:
             "policy_version": self.policy_version,
             "outcome": self.outcome,
             "metadata": self.metadata,
-            "redacted_fields": self.redacted_fields
+            "redacted_fields": self.redacted_fields,
         }
 
     def to_json(self) -> str:
@@ -188,26 +196,28 @@ class AuditEvent:
             policy_version=data.get("policy_version", "1.0"),
             outcome=data.get("outcome", "success"),
             metadata=data.get("metadata", {}),
-            redacted_fields=data.get("redacted_fields", [])
+            redacted_fields=data.get("redacted_fields", []),
         )
+
 
 # ==============================================================================
 # Secret Redaction
 # ==============================================================================
+
 
 class SecretRedactor:
     """Redacts secret values from audit event metadata, logs, and artifacts."""
 
     # Patterns that indicate secret values
     SECRET_PATTERNS = [
-        r'(?i)(password|passwd|pwd)\s*[=:]\s*\S+',
-        r'(?i)(secret|token|key|apikey|api_key)\s*[=:]\s*\S+',
-        r'(?i)(authorization|auth)\s*[=:]\s*\S+',
-        r'(?i)(bearer|basic)\s+\S+',
-        r'(?i)(private_key|privkey)\s*[=:]\s*\S+',
-        r'(?i)(ssh_key|sshkey)\s*[=:]\s*\S+',
-        r'(?i)(database_url|db_url)\s*[=:]\s*\S+',
-        r'(?i)(connection_string|conn_str)\s*[=:]\s*\S+',
+        r"(?i)(password|passwd|pwd)\s*[=:]\s*\S+",
+        r"(?i)(secret|token|key|apikey|api_key)\s*[=:]\s*\S+",
+        r"(?i)(authorization|auth)\s*[=:]\s*\S+",
+        r"(?i)(bearer|basic)\s+\S+",
+        r"(?i)(private_key|privkey)\s*[=:]\s*\S+",
+        r"(?i)(ssh_key|sshkey)\s*[=:]\s*\S+",
+        r"(?i)(database_url|db_url)\s*[=:]\s*\S+",
+        r"(?i)(connection_string|conn_str)\s*[=:]\s*\S+",
     ]
 
     INLINE_KEY_VALUE_RE = __import__("re").compile(
@@ -221,9 +231,17 @@ class SecretRedactor:
 
     # Known secret prefixes
     SECRET_PREFIXES = [
-        "sk-", "pk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
-        "aws_access_key_id", "aws_secret_access_key",
-        "google_api_key", "azure_key",
+        "sk-",
+        "pk-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "aws_access_key_id",
+        "aws_secret_access_key",
+        "google_api_key",
+        "azure_key",
     ]
 
     @classmethod
@@ -291,7 +309,9 @@ class SecretRedactor:
                     result[safe_key] = replace_canaries(child, child_path)
                 return result
             if isinstance(value, list):
-                return [replace_canaries(child, f"{path}[{index}]") for index, child in enumerate(value)]
+                return [
+                    replace_canaries(child, f"{path}[{index}]") for index, child in enumerate(value)
+                ]
             if isinstance(value, str):
                 redacted_value = value
                 for canary in extra_canaries:
@@ -348,6 +368,7 @@ class SecretRedactor:
             # Check for secret patterns
             for pattern in cls.SECRET_PATTERNS:
                 import re
+
                 if re.search(pattern, data):
                     return "[REDACTED]", [path]
 
@@ -357,15 +378,22 @@ class SecretRedactor:
                     return "[REDACTED]", [path]
 
             # Check for long random strings (potential secrets)
-            if len(data) >= 32 and data.isalnum() and any(c.isupper() for c in data) and any(c.islower() for c in data):
+            if (
+                len(data) >= 32
+                and data.isalnum()
+                and any(c.isupper() for c in data)
+                and any(c.islower() for c in data)
+            ):
                 # Looks like a token/key
                 return "[REDACTED]", [path]
 
         return data, redacted_paths
 
+
 # ==============================================================================
 # Audit Logger
 # ==============================================================================
+
 
 class AuditLogger:
     """Main audit logger with persistence and redaction."""
@@ -386,16 +414,29 @@ class AuditLogger:
         if not legacy_path.exists() or legacy_path.resolve() == self.db_path.resolve():
             return
         columns = (
-            "event_id", "event_type", "severity", "timestamp", "actor_type", "actor_id",
-            "actor_source", "entity_type", "entity_id", "action", "reason", "policy_version",
-            "outcome", "metadata_json", "redacted_fields_json",
+            "event_id",
+            "event_type",
+            "severity",
+            "timestamp",
+            "actor_type",
+            "actor_id",
+            "actor_source",
+            "entity_type",
+            "entity_id",
+            "action",
+            "reason",
+            "policy_version",
+            "outcome",
+            "metadata_json",
+            "redacted_fields_json",
         )
         source = sqlite3.connect(legacy_path)
         target = sqlite3.connect(self.db_path)
         try:
-            source_tables = {row[0] for row in source.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table'"
-            )}
+            source_tables = {
+                row[0]
+                for row in source.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+            }
             if "audit_events" not in source_tables:
                 return
             source_columns = {row[1] for row in source.execute("PRAGMA table_info(audit_events)")}
@@ -485,50 +526,55 @@ class AuditLogger:
             policy_version=event.policy_version,
             outcome=event.outcome,
             metadata=redacted_metadata,
-            redacted_fields=redacted_paths
+            redacted_fields=redacted_paths,
         )
 
         # Persist to database
         with self._lock, self._db_transaction() as conn:
-            conn.execute("""
+            conn.execute(
+                """
                 INSERT INTO audit_events
                 (event_id, event_type, severity, timestamp, actor_type, actor_id,
                  actor_source, entity_type, entity_id, action, reason, policy_version,
                  outcome, metadata_json, redacted_fields_json)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                redacted_event.event_id,
-                redacted_event.event_type.value,
-                redacted_event.severity.value,
-                redacted_event.timestamp,
-                redacted_event.actor_type.value,
-                redacted_event.actor_id,
-                redacted_event.actor_source,
-                redacted_event.entity_type,
-                redacted_event.entity_id,
-                redacted_event.action,
-                redacted_event.reason,
-                redacted_event.policy_version,
-                redacted_event.outcome,
-                json.dumps(redacted_event.metadata),
-                json.dumps(redacted_event.redacted_fields)
-            ))
+            """,
+                (
+                    redacted_event.event_id,
+                    redacted_event.event_type.value,
+                    redacted_event.severity.value,
+                    redacted_event.timestamp,
+                    redacted_event.actor_type.value,
+                    redacted_event.actor_id,
+                    redacted_event.actor_source,
+                    redacted_event.entity_type,
+                    redacted_event.entity_id,
+                    redacted_event.action,
+                    redacted_event.reason,
+                    redacted_event.policy_version,
+                    redacted_event.outcome,
+                    json.dumps(redacted_event.metadata),
+                    json.dumps(redacted_event.redacted_fields),
+                ),
+            )
 
         return redacted_event.event_id
 
-    def log_event(self,
-                  event_type: AuditEventType,
-                  severity: AuditSeverity,
-                  actor_type: AuditActorType,
-                  actor_id: str,
-                  actor_source: str,
-                  entity_type: str,
-                  entity_id: str,
-                  action: str,
-                  reason: str,
-                  policy_version: str = "1.0",
-                  outcome: str = "success",
-                  metadata: dict = None) -> str:
+    def log_event(
+        self,
+        event_type: AuditEventType,
+        severity: AuditSeverity,
+        actor_type: AuditActorType,
+        actor_id: str,
+        actor_source: str,
+        entity_type: str,
+        entity_id: str,
+        action: str,
+        reason: str,
+        policy_version: str = "1.0",
+        outcome: str = "success",
+        metadata: dict = None,
+    ) -> str:
         """Convenience method to create and log an event."""
         event = AuditEvent(
             event_id=f"audit_{uuid.uuid4().hex[:16]}",
@@ -544,18 +590,20 @@ class AuditLogger:
             reason=reason,
             policy_version=policy_version,
             outcome=outcome,
-            metadata=metadata or {}
+            metadata=metadata or {},
         )
         return self.log(event)
 
-    def query_events(self,
-                     entity_type: str = None,
-                     entity_id: str = None,
-                     event_type: AuditEventType = None,
-                     actor_id: str = None,
-                     start_time: str = None,
-                     end_time: str = None,
-                     limit: int = 100) -> list[dict]:
+    def query_events(
+        self,
+        entity_type: str = None,
+        entity_id: str = None,
+        event_type: AuditEventType = None,
+        actor_id: str = None,
+        start_time: str = None,
+        end_time: str = None,
+        limit: int = 100,
+    ) -> list[dict]:
         """Query audit events with filters."""
         query = "SELECT * FROM audit_events WHERE 1=1"
         params = []
@@ -591,7 +639,9 @@ class AuditLogger:
         """Get a single audit event by ID."""
         with sqlite3.connect(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
-            row = conn.execute("SELECT * FROM audit_events WHERE event_id = ?", (event_id,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM audit_events WHERE event_id = ?", (event_id,)
+            ).fetchone()
             return dict(row) if row else None
 
     def get_audit_trail(self, entity_type: str, entity_id: str) -> list[dict]:
@@ -611,9 +661,11 @@ class AuditLogger:
         finally:
             conn.close()
 
+
 # ==============================================================================
 # High-Level Audit Helpers
 # ==============================================================================
+
 
 class AuditFacade:
     """High-level audit logging facade for common operations."""
@@ -622,8 +674,15 @@ class AuditFacade:
         self.logger = AuditLogger(db_path)
 
     # Target Authorization
-    def target_authorized(self, actor_id: str, actor_source: str, target: str,
-                          reason: str, policy_version: str = "1.0", metadata: dict = None):
+    def target_authorized(
+        self,
+        actor_id: str,
+        actor_source: str,
+        target: str,
+        reason: str,
+        policy_version: str = "1.0",
+        metadata: dict = None,
+    ):
         return self.logger.log_event(
             event_type=AuditEventType.TARGET_AUTHORIZED,
             severity=AuditSeverity.INFO,
@@ -635,11 +694,17 @@ class AuditFacade:
             action="authorize",
             reason=reason,
             policy_version=policy_version,
-            metadata=metadata or {"target": target}
+            metadata=metadata or {"target": target},
         )
 
-    def target_access_denied(self, actor_id: str, actor_source: str, target: str,
-                             reason: str, policy_version: str = "1.0"):
+    def target_access_denied(
+        self,
+        actor_id: str,
+        actor_source: str,
+        target: str,
+        reason: str,
+        policy_version: str = "1.0",
+    ):
         return self.logger.log_event(
             event_type=AuditEventType.TARGET_ACCESS_DENIED,
             severity=AuditSeverity.WARNING,
@@ -652,13 +717,20 @@ class AuditFacade:
             reason=reason,
             policy_version=policy_version,
             outcome="failure",
-            metadata={"target": target, "denied_reason": reason}
+            metadata={"target": target, "denied_reason": reason},
         )
 
     # Approvals
-    def plan_approved(self, actor_id: str, actor_source: str, plan_id: str,
-                      plan_hash: str, approved_checks: list[str],
-                      approved_recommendations: list[str], reason: str):
+    def plan_approved(
+        self,
+        actor_id: str,
+        actor_source: str,
+        plan_id: str,
+        plan_hash: str,
+        approved_checks: list[str],
+        approved_recommendations: list[str],
+        reason: str,
+    ):
         return self.logger.log_event(
             event_type=AuditEventType.PLAN_APPROVED,
             severity=AuditSeverity.INFO,
@@ -672,14 +744,25 @@ class AuditFacade:
             metadata={
                 "plan_hash": plan_hash,
                 "approved_checks": approved_checks,
-                "approved_recommendations": approved_recommendations
-            }
+                "approved_recommendations": approved_recommendations,
+            },
         )
 
-    def check_authorized(self, actor_id: str, actor_source: str, check_id: str,
-                         risk_level: str, authorized: bool, reason: str):
+    def check_authorized(
+        self,
+        actor_id: str,
+        actor_source: str,
+        check_id: str,
+        risk_level: str,
+        authorized: bool,
+        reason: str,
+    ):
         return self.logger.log_event(
-            event_type=AuditEventType.CHECK_AUTHORIZED if authorized else AuditEventType.CHECK_AUTHORIZATION_DENIED,
+            event_type=(
+                AuditEventType.CHECK_AUTHORIZED
+                if authorized
+                else AuditEventType.CHECK_AUTHORIZATION_DENIED
+            ),
             severity=AuditSeverity.INFO if authorized else AuditSeverity.WARNING,
             actor_type=AuditActorType.USER,
             actor_id=actor_id,
@@ -688,11 +771,12 @@ class AuditFacade:
             entity_id=check_id,
             action="authorize" if authorized else "deny_authorization",
             reason=reason,
-            metadata={"risk_level": risk_level, "authorized": authorized}
+            metadata={"risk_level": risk_level, "authorized": authorized},
         )
 
-    def high_risk_authorized(self, actor_id: str, actor_source: str, check_id: str,
-                             risk_level: str, reason: str):
+    def high_risk_authorized(
+        self, actor_id: str, actor_source: str, check_id: str, risk_level: str, reason: str
+    ):
         return self.logger.log_event(
             event_type=AuditEventType.HIGH_RISK_AUTHORIZED,
             severity=AuditSeverity.WARNING,
@@ -703,12 +787,19 @@ class AuditFacade:
             entity_id=check_id,
             action="high_risk_authorize",
             reason=reason,
-            metadata={"risk_level": risk_level}
+            metadata={"risk_level": risk_level},
         )
 
     # Scope/Config
-    def scope_modified(self, actor_id: str, actor_source: str, plan_id: str,
-                       old_scope: list[str], new_scope: list[str], reason: str):
+    def scope_modified(
+        self,
+        actor_id: str,
+        actor_source: str,
+        plan_id: str,
+        old_scope: list[str],
+        new_scope: list[str],
+        reason: str,
+    ):
         return self.logger.log_event(
             event_type=AuditEventType.SCOPE_MODIFIED,
             severity=AuditSeverity.INFO,
@@ -719,11 +810,12 @@ class AuditFacade:
             entity_id=plan_id,
             action="modify_scope",
             reason=reason,
-            metadata={"old_scope": old_scope, "new_scope": new_scope}
+            metadata={"old_scope": old_scope, "new_scope": new_scope},
         )
 
-    def config_changed(self, actor_id: str, actor_source: str, config_path: str,
-                       changes: dict, reason: str):
+    def config_changed(
+        self, actor_id: str, actor_source: str, config_path: str, changes: dict, reason: str
+    ):
         return self.logger.log_event(
             event_type=AuditEventType.CONFIG_CHANGED,
             severity=AuditSeverity.INFO,
@@ -734,12 +826,13 @@ class AuditFacade:
             entity_id=config_path,
             action="modify_config",
             reason=reason,
-            metadata={"changes": changes}
+            metadata={"changes": changes},
         )
 
     # Egress
-    def egress_allowed(self, worker_id: str, target: str, protocol: str,
-                       reason: str, metadata: dict = None):
+    def egress_allowed(
+        self, worker_id: str, target: str, protocol: str, reason: str, metadata: dict = None
+    ):
         return self.logger.log_event(
             event_type=AuditEventType.EGRESS_ALLOWED,
             severity=AuditSeverity.INFO,
@@ -750,11 +843,12 @@ class AuditFacade:
             entity_id=f"{worker_id}:{target}",
             action="allow",
             reason=reason,
-            metadata=metadata or {"target": target, "protocol": protocol}
+            metadata=metadata or {"target": target, "protocol": protocol},
         )
 
-    def egress_denied(self, worker_id: str, target: str, protocol: str,
-                      reason: str, metadata: dict = None):
+    def egress_denied(
+        self, worker_id: str, target: str, protocol: str, reason: str, metadata: dict = None
+    ):
         return self.logger.log_event(
             event_type=AuditEventType.EGRESS_DENIED,
             severity=AuditSeverity.WARNING,
@@ -766,12 +860,13 @@ class AuditFacade:
             action="deny",
             reason=reason,
             outcome="failure",
-            metadata=metadata or {"target": target, "protocol": protocol, "denied_reason": reason}
+            metadata=metadata or {"target": target, "protocol": protocol, "denied_reason": reason},
         )
 
     # Credentials
-    def credential_referenced(self, actor_id: str, actor_source: str,
-                              credential_ref: str, purpose: str, target: str):
+    def credential_referenced(
+        self, actor_id: str, actor_source: str, credential_ref: str, purpose: str, target: str
+    ):
         return self.logger.log_event(
             event_type=AuditEventType.CREDENTIAL_REFERENCED,
             severity=AuditSeverity.INFO,
@@ -782,11 +877,10 @@ class AuditFacade:
             entity_id=credential_ref,
             action="reference",
             reason=purpose,
-            metadata={"purpose": purpose, "target": target}
+            metadata={"purpose": purpose, "target": target},
         )
 
-    def secret_redacted(self, actor_id: str, actor_source: str,
-                        field_path: str, value_type: str):
+    def secret_redacted(self, actor_id: str, actor_source: str, field_path: str, value_type: str):
         return self.logger.log_event(
             event_type=AuditEventType.SECRET_REDACTED,
             severity=AuditSeverity.INFO,
@@ -797,12 +891,18 @@ class AuditFacade:
             entity_id=field_path,
             action="redact",
             reason="Secret value redacted from logs/artifacts",
-            metadata={"field_path": field_path, "value_type": value_type}
+            metadata={"field_path": field_path, "value_type": value_type},
         )
 
     # Execution
-    def run_started(self, run_id: str, project_id: str, worker_id: str,
-                    scope_types: list[str], risk_approval: str):
+    def run_started(
+        self,
+        run_id: str,
+        project_id: str,
+        worker_id: str,
+        scope_types: list[str],
+        risk_approval: str,
+    ):
         return self.logger.log_event(
             event_type=AuditEventType.RUN_STARTED,
             severity=AuditSeverity.INFO,
@@ -813,13 +913,20 @@ class AuditFacade:
             entity_id=run_id,
             action="start",
             reason="Run started",
-            metadata={"project_id": project_id, "scope_types": scope_types, "risk_approval": risk_approval}
+            metadata={
+                "project_id": project_id,
+                "scope_types": scope_types,
+                "risk_approval": risk_approval,
+            },
         )
 
-    def run_completed(self, run_id: str, status: str, checks_total: int,
-                      passed: int, failed: int, worker_id: str):
+    def run_completed(
+        self, run_id: str, status: str, checks_total: int, passed: int, failed: int, worker_id: str
+    ):
         return self.logger.log_event(
-            event_type=AuditEventType.RUN_COMPLETED if status == "completed" else AuditEventType.RUN_FAILED,
+            event_type=(
+                AuditEventType.RUN_COMPLETED if status == "completed" else AuditEventType.RUN_FAILED
+            ),
             severity=AuditSeverity.INFO if status == "completed" else AuditSeverity.ERROR,
             actor_type=AuditActorType.WORKER,
             actor_id=worker_id,
@@ -829,11 +936,7 @@ class AuditFacade:
             action="complete" if status == "completed" else "fail",
             reason=f"Run {status}",
             outcome="success" if status == "completed" else "failure",
-            metadata={
-                "checks_total": checks_total,
-                "passed": passed,
-                "failed": failed
-            }
+            metadata={"checks_total": checks_total, "passed": passed, "failed": failed},
         )
 
     def run_cancelled(self, run_id: str, actor_id: str, actor_source: str, reason: str):
@@ -846,7 +949,7 @@ class AuditFacade:
             entity_type="run",
             entity_id=run_id,
             action="cancel",
-            reason=reason
+            reason=reason,
         )
 
     def check_started(self, run_id: str, check_id: str, worker_id: str, capability_id: str):
@@ -860,13 +963,18 @@ class AuditFacade:
             entity_id=check_id,
             action="start",
             reason="Check execution started",
-            metadata={"run_id": run_id, "capability_id": capability_id}
+            metadata={"run_id": run_id, "capability_id": capability_id},
         )
 
-    def check_completed(self, run_id: str, check_id: str, status: str,
-                        worker_id: str, duration_seconds: int):
+    def check_completed(
+        self, run_id: str, check_id: str, status: str, worker_id: str, duration_seconds: int
+    ):
         return self.logger.log_event(
-            event_type=AuditEventType.CHECK_COMPLETED if status == "completed" else AuditEventType.CHECK_FAILED,
+            event_type=(
+                AuditEventType.CHECK_COMPLETED
+                if status == "completed"
+                else AuditEventType.CHECK_FAILED
+            ),
             severity=AuditSeverity.INFO if status == "completed" else AuditSeverity.ERROR,
             actor_type=AuditActorType.WORKER,
             actor_id=worker_id,
@@ -876,12 +984,18 @@ class AuditFacade:
             action="complete" if status == "completed" else "fail",
             reason=f"Check {status}",
             outcome="success" if status == "completed" else "failure",
-            metadata={"run_id": run_id, "duration_seconds": duration_seconds}
+            metadata={"run_id": run_id, "duration_seconds": duration_seconds},
         )
 
     # Artifacts
-    def artifact_created(self, artifact_id: str, attempt_id: str,
-                         artifact_type: str, content_hash: str, size_bytes: int):
+    def artifact_created(
+        self,
+        artifact_id: str,
+        attempt_id: str,
+        artifact_type: str,
+        content_hash: str,
+        size_bytes: int,
+    ):
         return self.logger.log_event(
             event_type=AuditEventType.ARTIFACT_CREATED,
             severity=AuditSeverity.INFO,
@@ -892,11 +1006,14 @@ class AuditFacade:
             entity_id=artifact_id,
             action="create",
             reason="Artifact created",
-            metadata={"attempt_id": attempt_id, "type": artifact_type, "content_hash": content_hash}
+            metadata={
+                "attempt_id": attempt_id,
+                "type": artifact_type,
+                "content_hash": content_hash,
+            },
         )
 
-    def artifact_accessed(self, artifact_id: str, actor_id: str,
-                          actor_source: str, purpose: str):
+    def artifact_accessed(self, artifact_id: str, actor_id: str, actor_source: str, purpose: str):
         return self.logger.log_event(
             event_type=AuditEventType.ARTIFACT_ACCESSED,
             severity=AuditSeverity.INFO,
@@ -906,7 +1023,7 @@ class AuditFacade:
             entity_type="artifact",
             entity_id=artifact_id,
             action="access",
-            reason=purpose
+            reason=purpose,
         )
 
     def secret_redacted_event(self, artifact_id: str, field_path: str, value_type: str):
@@ -920,12 +1037,13 @@ class AuditFacade:
             entity_id=artifact_id,
             action="redact_secret",
             reason="Secret value redacted from artifact",
-            metadata={"field_path": field_path, "value_type": value_type}
+            metadata={"field_path": field_path, "value_type": value_type},
         )
 
     # AI
-    def ai_model_invoked(self, provider: str, model: str, purpose: str,
-                         data_shared: bool, metadata: dict = None):
+    def ai_model_invoked(
+        self, provider: str, model: str, purpose: str, data_shared: bool, metadata: dict = None
+    ):
         return self.logger.log_event(
             event_type=AuditEventType.AI_MODEL_INVOKED,
             severity=AuditSeverity.INFO,
@@ -936,7 +1054,7 @@ class AuditFacade:
             entity_id=model,
             action="invoke",
             reason=purpose,
-            metadata=metadata or {"model": model, "data_shared": data_shared}
+            metadata=metadata or {"model": model, "data_shared": data_shared},
         )
 
     def ai_data_sharing_enabled(self, actor_id: str, provider: str, model: str):
@@ -950,15 +1068,20 @@ class AuditFacade:
             entity_id=f"{provider}:{model}",
             action="enable_data_sharing",
             reason="AI data sharing enabled for provider",
-            metadata={"provider": provider, "model": model}
+            metadata={"provider": provider, "model": model},
         )
 
     # Security
-    def vulnerability_detected(self, vulnerability_id: str, severity: str,
-                               component: str, version: str, description: str):
+    def vulnerability_detected(
+        self, vulnerability_id: str, severity: str, component: str, version: str, description: str
+    ):
         return self.logger.log_event(
             event_type=AuditEventType.VULNERABILITY_DETECTED,
-            severity=AuditSeverity(severity.upper()) if severity.upper() in ["INFO", "WARNING", "ERROR", "CRITICAL"] else AuditSeverity.WARNING,
+            severity=(
+                AuditSeverity(severity.upper())
+                if severity.upper() in ["INFO", "WARNING", "ERROR", "CRITICAL"]
+                else AuditSeverity.WARNING
+            ),
             actor_type=AuditActorType.SYSTEM,
             actor_id="vulnerability_scanner",
             actor_source="vulnerability_scanner",
@@ -966,11 +1089,12 @@ class AuditFacade:
             entity_id=vulnerability_id,
             action="detect",
             reason=description,
-            metadata={"component": component, "version": version}
+            metadata={"component": component, "version": version},
         )
 
-    def path_traversal_attempt(self, actor_id: str, actor_source: str,
-                               attempted_path: str, blocked: bool):
+    def path_traversal_attempt(
+        self, actor_id: str, actor_source: str, attempted_path: str, blocked: bool
+    ):
         return self.logger.log_event(
             event_type=AuditEventType.PATH_TRAVERSAL_ATTEMPT,
             severity=AuditSeverity.CRITICAL if not blocked else AuditSeverity.WARNING,
@@ -982,7 +1106,7 @@ class AuditFacade:
             action="traverse" if not blocked else "attempt_blocked",
             reason="Path traversal attempt detected",
             outcome="failure" if not blocked else "success",
-            metadata={"attempted_path": attempted_path, "blocked": blocked}
+            metadata={"attempted_path": attempted_path, "blocked": blocked},
         )
 
 
@@ -995,41 +1119,59 @@ if __name__ == "__main__":
 
     if len(sys.argv) > 1 and sys.argv[1] == "test":
         import tempfile
+
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = Path(tmpdir) / "audit.db"
             audit = AuditFacade(db_path)
 
             # Test logging various events
-            audit.target_authorized("user1", "cli", "https://api.example.com", "API testing authorized")
-            audit.plan_approved("user1", "cli", "plan_123", "hash123", ["pytest_unit"], ["rec_1"], "Plan approved for testing")
-            audit.check_authorized("user1", "cli", "check_1", "high", True, "High risk check authorized")
+            audit.target_authorized(
+                "user1", "cli", "https://api.example.com", "API testing authorized"
+            )
+            audit.plan_approved(
+                "user1",
+                "cli",
+                "plan_123",
+                "hash123",
+                ["pytest_unit"],
+                ["rec_1"],
+                "Plan approved for testing",
+            )
+            audit.check_authorized(
+                "user1", "cli", "check_1", "high", True, "High risk check authorized"
+            )
             audit.egress_allowed("worker1", "https://api.example.com", "https", "API testing")
-            audit.egress_denied("worker1", "http://internal.service", "http", "Internal services blocked")
-            audit.credential_referenced("user1", "cli", "os-keyring:db-password", "database access", "db.example.com")
+            audit.egress_denied(
+                "worker1", "http://internal.service", "http", "Internal services blocked"
+            )
+            audit.credential_referenced(
+                "user1", "cli", "os-keyring:db-password", "database access", "db.example.com"
+            )
             audit.run_started("run_123", "proj_456", "worker_1", ["unit", "api"], "high")
             audit.check_started("run_123", "chk_1", "worker1", "pytest_unit")
             audit.check_completed("run_123", "chk_1", "completed", "worker1", 45)
             audit.run_completed("run_123", "completed", 10, 8, 2, "worker1")
             audit.secret_redacted_event("art_123", "metadata.password", "password")
             audit.ai_model_invoked("ollama", "llama3", "test_generation", True, {"tokens": 100})
-            audit.vulnerability_detected("CVE-2024-1234", "HIGH", "requests", "2.31.0", "CRLF injection")
+            audit.vulnerability_detected(
+                "CVE-2024-1234", "HIGH", "requests", "2.31.0", "CRLF injection"
+            )
             audit.path_traversal_attempt("attacker", "192.168.1.1", "../../../etc/passwd", True)
 
             # Query events
             events = audit.logger.query_events(limit=20)
             print(f"Logged {len(events)} events")
             for e in events[:5]:
-                print(f"  {e['timestamp']} | {e['event_type']} | {e['entity_type']}:{e['entity_id']} | {e['action']}")
+                print(
+                    f"  {e['timestamp']} | {e['event_type']} | {e['entity_type']}:{e['entity_id']} | {e['action']}"
+                )
 
             # Test secret redaction
             test_metadata = {
                 "password": "secret123",
                 "api_key": "sk-1234567890abcdef",
                 "normal_field": "normal_value",
-                "nested": {
-                    "token": "ghp_abcdefghijklmnopqrstuvwxyz",
-                    "normal": "value"
-                }
+                "nested": {"token": "ghp_abcdefghijklmnopqrstuvwxyz", "normal": "value"},
             }
             redacted, paths = SecretRedactor.redact(test_metadata)
             print(f"\nRedacted paths: {paths}")

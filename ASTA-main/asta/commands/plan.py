@@ -39,7 +39,9 @@ def _resolve_api_plan_inputs(
             or parsed.query
             or parsed.fragment
         ):
-            raise click.ClickException("API target URL must be an absolute HTTP(S) base URL without credentials, query, or fragment.")
+            raise click.ClickException(
+                "API target URL must be an absolute HTTP(S) base URL without credentials, query, or fragment."
+            )
         try:
             port = parsed.port
         except ValueError as exc:
@@ -63,18 +65,32 @@ def _resolve_api_plan_inputs(
             resolved = candidate.resolve(strict=True)
             relative = resolved.relative_to(source).as_posix()
         except (OSError, ValueError) as exc:
-            raise click.ClickException("OpenAPI specification must resolve to a readable file inside the project source directory.") from exc
+            raise click.ClickException(
+                "OpenAPI specification must resolve to a readable file inside the project source directory."
+            ) from exc
         if not resolved.is_file() or resolved.suffix.lower() not in {".json", ".yaml", ".yml"}:
-            raise click.ClickException("OpenAPI specification must be a .json, .yaml, or .yml file.")
+            raise click.ClickException(
+                "OpenAPI specification must be a .json, .yaml, or .yml file."
+            )
         raw = resolved.read_bytes()
         if not raw or len(raw) > MAX_OPENAPI_BYTES:
-            raise click.ClickException("OpenAPI specification must be non-empty and no larger than 2 MiB.")
+            raise click.ClickException(
+                "OpenAPI specification must be non-empty and no larger than 2 MiB."
+            )
         try:
-            document = yaml.safe_load(raw) if resolved.suffix.lower() in {".yaml", ".yml"} else json.loads(raw)
+            document = (
+                yaml.safe_load(raw)
+                if resolved.suffix.lower() in {".yaml", ".yml"}
+                else json.loads(raw)
+            )
         except (yaml.YAMLError, json.JSONDecodeError) as exc:
             raise click.ClickException(f"OpenAPI specification is invalid: {exc}") from exc
-        if not isinstance(document, dict) or not str(document.get("openapi", "")).startswith(("3.0.", "3.1.")):
-            raise click.ClickException("Only valid OpenAPI 3.0.x and 3.1.x object documents are supported.")
+        if not isinstance(document, dict) or not str(document.get("openapi", "")).startswith(
+            ("3.0.", "3.1.")
+        ):
+            raise click.ClickException(
+                "Only valid OpenAPI 3.0.x and 3.1.x object documents are supported."
+            )
         resolved_spec = relative
         spec_hash = hashlib.sha256(raw).hexdigest()
         fact_list.append(
@@ -105,15 +121,23 @@ def _resolve_api_plan_inputs(
 
 @click.command("plan", help="Present versioned plan with expectation provenance and limits")
 @click.argument("path", type=click.Path(exists=True), required=False)
-@click.option("--risk-approval", type=click.Choice(["low", "medium", "high", "critical"]), help="Override configured risk approval level.")
+@click.option(
+    "--risk-approval",
+    type=click.Choice(["low", "medium", "high", "critical"]),
+    help="Override configured risk approval level.",
+)
 @click.option(
     "--types",
     "scope_types",
     multiple=True,
     help="Select or replace test scope (repeat the option or use a comma-separated list).",
 )
-@click.option("--target-url", default=None, help="Explicitly authorize an API target for this plan revision.")
-@click.option("--openapi-spec", default=None, help="OpenAPI JSON/YAML file inside the project source tree.")
+@click.option(
+    "--target-url", default=None, help="Explicitly authorize an API target for this plan revision."
+)
+@click.option(
+    "--openapi-spec", default=None, help="OpenAPI JSON/YAML file inside the project source tree."
+)
 def sta_plan(path, scope_types, risk_approval, target_url, openapi_spec):
     """Create and persist a versioned plan from the explicit project scope."""
     if path is None:
@@ -140,7 +164,9 @@ def sta_plan(path, scope_types, risk_approval, target_url, openapi_spec):
             project.scope.risk_approval = configured_scope["risk_approval"]
         if config_data:
             execution = config_data.get("execution", {})
-            project.config.timeout_seconds = execution.get("timeout_seconds", project.config.timeout_seconds)
+            project.config.timeout_seconds = execution.get(
+                "timeout_seconds", project.config.timeout_seconds
+            )
             project.config.max_workers = execution.get("max_workers", project.config.max_workers)
             project.name = config_data["project"]["name"]
     except ValueError as exc:
@@ -149,7 +175,7 @@ def sta_plan(path, scope_types, risk_approval, target_url, openapi_spec):
     if not project.scope.types:
         raise click.ClickException(
             "No test scope is selected. Use --types or configure [scope].types in asta.toml, "
-            f"for example: asta plan \"{resolved_path}\" --types unit,integration"
+            f'for example: asta plan "{resolved_path}" --types unit,integration'
         )
 
     facts = inspect_project(resolved_path)
@@ -197,6 +223,7 @@ def sta_plan(path, scope_types, risk_approval, target_url, openapi_spec):
                 workflow._save_to_workspace()
 
     from asta.audit import AuditActorType, AuditEventType, AuditFacade, AuditSeverity
+
     audit = AuditFacade(workspace_path / ".asta" / "asta.db")
     if old_scope_types != list(project.scope.types):
         audit.scope_modified(

@@ -28,7 +28,11 @@ ASTA_TOML_SCHEMA = {
             "type": "object",
             "required": ["types", "risk_approval"],
             "properties": {
-                "types": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+                "types": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {"type": "string", "minLength": 1},
+                },
                 "risk_approval": {"type": "string", "enum": ["low", "medium", "high", "critical"]},
             },
             "additionalProperties": False,
@@ -79,18 +83,60 @@ ASTA_TOML_SCHEMA = {
                         "required": ["path"],
                         "properties": {
                             "id": {"type": "string", "minLength": 1, "maxLength": 120},
-                            "method": {"type": "string", "enum": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "get", "head", "post", "put", "patch", "delete", "options"]},
+                            "method": {
+                                "type": "string",
+                                "enum": [
+                                    "GET",
+                                    "HEAD",
+                                    "POST",
+                                    "PUT",
+                                    "PATCH",
+                                    "DELETE",
+                                    "OPTIONS",
+                                    "get",
+                                    "head",
+                                    "post",
+                                    "put",
+                                    "patch",
+                                    "delete",
+                                    "options",
+                                ],
+                            },
                             "path": {"type": "string", "pattern": "^/(?!/)"},
-                            "headers": {"type": "object", "maxProperties": 20, "additionalProperties": {"type": "string", "maxLength": 2048}},
+                            "headers": {
+                                "type": "object",
+                                "maxProperties": 20,
+                                "additionalProperties": {"type": "string", "maxLength": 2048},
+                            },
                             "json_body": {},
-                            "expected_status": {"oneOf": [{"type": "integer", "minimum": 100, "maximum": 599}, {"type": "array", "minItems": 1, "maxItems": 10, "items": {"type": "integer", "minimum": 100, "maximum": 599}}]},
+                            "expected_status": {
+                                "oneOf": [
+                                    {"type": "integer", "minimum": 100, "maximum": 599},
+                                    {
+                                        "type": "array",
+                                        "minItems": 1,
+                                        "maxItems": 10,
+                                        "items": {
+                                            "type": "integer",
+                                            "minimum": 100,
+                                            "maximum": 599,
+                                        },
+                                    },
+                                ]
+                            },
                             "json_equals": {"type": "object", "maxProperties": 50},
                             "body_contains": {"type": "string", "maxLength": 4096},
-                            "max_response_ms": {"type": "number", "exclusiveMinimum": 0, "maximum": 300000},
+                            "max_response_ms": {
+                                "type": "number",
+                                "exclusiveMinimum": 0,
+                                "maximum": 300000,
+                            },
                         },
                         "anyOf": [
-                            {"required": ["expected_status"]}, {"required": ["json_equals"]},
-                            {"required": ["body_contains"]}, {"required": ["max_response_ms"]},
+                            {"required": ["expected_status"]},
+                            {"required": ["json_equals"]},
+                            {"required": ["body_contains"]},
+                            {"required": ["max_response_ms"]},
                         ],
                         "additionalProperties": False,
                     },
@@ -118,7 +164,9 @@ def load_toml(config_path: Path) -> tuple[dict[str, Any] | None, list[str]]:
 
     validator = jsonschema.Draft7Validator(ASTA_TOML_SCHEMA)
     errors = []
-    for error in sorted(validator.iter_errors(config), key=lambda err: list(map(str, err.absolute_path))):
+    for error in sorted(
+        validator.iter_errors(config), key=lambda err: list(map(str, err.absolute_path))
+    ):
         location = ".".join(str(part) for part in error.absolute_path) or "<root>"
         errors.append(f"Invalid asta.toml field '{location}': {error.message}")
     if errors:
@@ -126,19 +174,29 @@ def load_toml(config_path: Path) -> tuple[dict[str, Any] | None, list[str]]:
 
     try:
         from asta.scope import normalize_scope_types
+
         config["scope"]["types"] = normalize_scope_types(config["scope"]["types"])
     except ValueError as exc:
         return None, [f"Invalid asta.toml scope.types: {exc}"]
 
     reference = config.get("credentials", {}).get("reference")
     if reference and not reference.startswith(("env:", "os-keyring:", "file:")):
-        return None, ["Invalid asta.toml credentials.reference: use env:, os-keyring:, or file: reference; do not put a secret value in configuration."]
+        return None, [
+            "Invalid asta.toml credentials.reference: use env:, os-keyring:, or file: reference; do not put a secret value in configuration."
+        ]
     api_reference = config.get("api", {}).get("credential_reference")
     if api_reference and not api_reference.startswith(("env:", "os-keyring:")):
-        return None, ["Invalid asta.toml api.credential_reference: use env:NAME or os-keyring:SERVICE:ACCOUNT; do not put a secret value in configuration."]
+        return None, [
+            "Invalid asta.toml api.credential_reference: use env:NAME or os-keyring:SERVICE:ACCOUNT; do not put a secret value in configuration."
+        ]
     for index, assertion in enumerate(config.get("api", {}).get("assertions", [])):
-        if any(name.lower() in {"authorization", "proxy-authorization", "cookie", "set-cookie"} for name in assertion.get("headers", {})):
-            return None, [f"Invalid asta.toml api.assertions[{index}].headers: authentication and cookie headers must use api.credential_reference."]
+        if any(
+            name.lower() in {"authorization", "proxy-authorization", "cookie", "set-cookie"}
+            for name in assertion.get("headers", {})
+        ):
+            return None, [
+                f"Invalid asta.toml api.assertions[{index}].headers: authentication and cookie headers must use api.credential_reference."
+            ]
     return config, []
 
 

@@ -26,6 +26,7 @@ from typing_extensions import runtime_checkable
 
 class SandboxBackend(StrEnum):
     """Supported sandbox backends."""
+
     DOCKER = "docker"
     SUBPROCESS = "subprocess"
 
@@ -33,42 +34,46 @@ class SandboxBackend(StrEnum):
 @dataclass(frozen=True)
 class ResourceLimits:
     """Resource limits for sandbox execution."""
-    cpu_cores: float = 2.0           # CPU quota (cores)
-    memory_mb: int = 2048            # Memory limit (megabytes)
-    disk_mb: int = 10240             # Disk limit (megabytes)
-    max_processes: int = 50          # Process count limit
-    wall_clock_seconds: int = 300    # Wall-clock timeout
-    output_mb: int = 5               # Stdout/stderr capture limit (megabytes)
+
+    cpu_cores: float = 2.0  # CPU quota (cores)
+    memory_mb: int = 2048  # Memory limit (megabytes)
+    disk_mb: int = 10240  # Disk limit (megabytes)
+    max_processes: int = 50  # Process count limit
+    wall_clock_seconds: int = 300  # Wall-clock timeout
+    output_mb: int = 5  # Stdout/stderr capture limit (megabytes)
 
 
 @dataclass(frozen=True)
 class NetworkPolicy:
     """Network access policy for sandbox."""
+
     enabled: bool = False
     allowed_hosts: list[str] = field(default_factory=list)  # Explicit allowlist (host:port or CIDR)
-    allow_dns: bool = False          # Allow DNS resolution
+    allow_dns: bool = False  # Allow DNS resolution
     scoped_api_egress: bool = False  # Only the fixed ASTA API worker may use its checked transport
 
 
 @dataclass(frozen=True)
 class MountSpec:
     """Mount specification for sandbox."""
-    source: str                      # Host path
-    target: str                      # Container/sandbox path
+
+    source: str  # Host path
+    target: str  # Container/sandbox path
     read_only: bool = True
-    mount_type: str = "bind"         # bind, tmpfs, volume
+    mount_type: str = "bind"  # bind, tmpfs, volume
 
 
 @dataclass(frozen=True)
 class ExecutionRequest:
     """Request to execute a command in the sandbox."""
-    command: list[str]               # Command + args (argv style)
-    workdir: str                     # Working directory inside sandbox
-    env: dict[str, str]              # Environment variables
+
+    command: list[str]  # Command + args (argv style)
+    workdir: str  # Working directory inside sandbox
+    env: dict[str, str]  # Environment variables
     resource_limits: ResourceLimits
     network_policy: NetworkPolicy
     mounts: list[MountSpec]
-    timeout_seconds: int             # Per-command timeout (≤ wall_clock_seconds)
+    timeout_seconds: int  # Per-command timeout (≤ wall_clock_seconds)
     stdin_input: str | None = None
     output_format: str | None = None  # "json" enables syntax-preserving secret redaction
 
@@ -76,14 +81,15 @@ class ExecutionRequest:
 @dataclass(frozen=True)
 class ExecutionResult:
     """Result of sandbox execution."""
-    exit_code: int                   # -1 if timed out / killed
-    stdout: str                      # Truncated to output_mb
-    stderr: str                      # Truncated to output_mb
+
+    exit_code: int  # -1 if timed out / killed
+    stdout: str  # Truncated to output_mb
+    stderr: str  # Truncated to output_mb
     timed_out: bool
-    killed: bool                     # True if killed for resource violation
+    killed: bool  # True if killed for resource violation
     duration_seconds: float
-    resource_usage: dict[str, Any]   # Actual CPU, memory, disk, processes used
-    artifacts: list[str]             # Paths to output artifacts (relative to workdir)
+    resource_usage: dict[str, Any]  # Actual CPU, memory, disk, processes used
+    artifacts: list[str]  # Paths to output artifacts (relative to workdir)
     cancelled: bool = False
     cleanup_verified: bool = True
     cleanup_details: dict[str, Any] = field(default_factory=dict)
@@ -92,6 +98,7 @@ class ExecutionResult:
 @runtime_checkable
 class ProgressCallback(Protocol):
     """Progress callback protocol for long-running executions."""
+
     def __call__(self, phase: str, message: str, progress: float) -> None: ...
 
 
@@ -150,9 +157,7 @@ class BaseSandbox(ABC):
 
     @abstractmethod
     def execute(
-        self,
-        request: ExecutionRequest,
-        progress: ProgressCallback | None = None
+        self, request: ExecutionRequest, progress: ProgressCallback | None = None
     ) -> ExecutionResult:
         """Execute the prepared command in the sandbox.
 
@@ -230,10 +235,26 @@ class BaseSandbox(ABC):
         """
         scrubbed = {}
         blocked_patterns = [
-            "SECRET", "TOKEN", "KEY", "PASSWORD", "CREDENTIAL",
-            "AWS_", "AZURE_", "GCP_", "DOCKER_", "KUBE_",
-            "SSH_", "GPG_", "PRIVATE", "ACCESS_", "CLIENT_",
-            "AUTH_", "BEARER", "OAUTH", "JWT", "API_KEY",
+            "SECRET",
+            "TOKEN",
+            "KEY",
+            "PASSWORD",
+            "CREDENTIAL",
+            "AWS_",
+            "AZURE_",
+            "GCP_",
+            "DOCKER_",
+            "KUBE_",
+            "SSH_",
+            "GPG_",
+            "PRIVATE",
+            "ACCESS_",
+            "CLIENT_",
+            "AUTH_",
+            "BEARER",
+            "OAUTH",
+            "JWT",
+            "API_KEY",
         ]
 
         for key, value in env.items():
@@ -275,6 +296,7 @@ class SandboxFactory:
         """Lazy import for subprocess sandbox."""
         if cls._subprocess_sandbox_class is None:
             from asta.worker.subprocess_sandbox import SubprocessSandbox
+
             cls._subprocess_sandbox_class = SubprocessSandbox
         return cls._subprocess_sandbox_class
 
@@ -284,7 +306,7 @@ class SandboxFactory:
         preferred: SandboxBackend = SandboxBackend.DOCKER,
         config: Any | None = None,  # SandboxConfig when available
         fallback: bool = True,
-        **kwargs
+        **kwargs,
     ) -> BaseSandbox:
         """Create sandbox instance, falling back if preferred unavailable.
 

@@ -91,7 +91,9 @@ def _parse_non_negative_int(raw: str | None, field_name: str) -> int:
     try:
         value = int(raw)
     except ValueError as exc:
-        raise JUnitValidationError(f"Invalid integer for JUnit attribute '{field_name}': {raw!r}") from exc
+        raise JUnitValidationError(
+            f"Invalid integer for JUnit attribute '{field_name}': {raw!r}"
+        ) from exc
     if value < 0:
         raise JUnitValidationError(f"Negative JUnit count '{field_name}': {value}")
     return value
@@ -103,7 +105,9 @@ def _parse_non_negative_float(raw: str | None, field_name: str) -> float:
     try:
         value = float(raw)
     except ValueError as exc:
-        raise JUnitValidationError(f"Invalid float for JUnit attribute '{field_name}': {raw!r}") from exc
+        raise JUnitValidationError(
+            f"Invalid float for JUnit attribute '{field_name}': {raw!r}"
+        ) from exc
     if value < 0.0:
         raise JUnitValidationError(f"Negative JUnit duration '{field_name}': {value}")
     return value
@@ -125,7 +129,9 @@ def parse_junit_xml(
     if not isinstance(xml_bytes, (bytes, bytearray)) or not xml_bytes.strip():
         raise JUnitValidationError("JUnit XML output is empty or missing")
     if len(xml_bytes) > max_bytes:
-        raise JUnitValidationError(f"JUnit XML exceeds size limit ({len(xml_bytes)} > {max_bytes} bytes)")
+        raise JUnitValidationError(
+            f"JUnit XML exceeds size limit ({len(xml_bytes)} > {max_bytes} bytes)"
+        )
     if DOCTYPE_OR_ENTITY_RE.search(bytes(xml_bytes)):
         raise JUnitValidationError("JUnit XML contains disallowed DOCTYPE or ENTITY declarations")
 

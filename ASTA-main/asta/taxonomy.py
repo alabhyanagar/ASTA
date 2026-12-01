@@ -7,20 +7,20 @@ One check can carry multiple tags. Stable IDs/alias policy versioned before pers
 """
 
 from __future__ import annotations
-from typing import Dict, List, Optional, Set, Tuple, Any, Union
-from dataclasses import dataclass, field, asdict
-from enum import Enum
-from pathlib import Path
+
 import json
-from datetime import datetime
-import hashlib
+from dataclasses import dataclass, field
+from enum import StrEnum
+from pathlib import Path
 
 # ==============================================================================
 # Dimension Enums (Canonical Values)
 # ==============================================================================
 
-class TestLevel(str, Enum):
+
+class TestLevel(StrEnum):
     """Test execution level/strategy — the 'what' of testing."""
+
     UNIT = "unit"
     INTEGRATION = "integration"
     COMPONENT = "component"
@@ -40,8 +40,10 @@ class TestLevel(str, Enum):
     SECURITY = "security"
     COMPLIANCE = "compliance"
 
-class Domain(str, Enum):
+
+class Domain(StrEnum):
     """Software domain/category — the 'where' of testing."""
+
     BACKEND = "backend"
     FRONTEND = "frontend"
     FULL_STACK = "full-stack"
@@ -55,8 +57,10 @@ class Domain(str, Enum):
     DATABASE = "database"
     INFRASTRUCTURE = "infrastructure"
 
-class Protocol(str, Enum):
+
+class Protocol(StrEnum):
     """Communication protocol — the 'how' of communication."""
+
     HTTP = "http"
     HTTPS = "https"
     GRPC = "grpc"
@@ -73,8 +77,10 @@ class Protocol(str, Enum):
     UDP = "udp"
     UNIX_SOCKET = "unix_socket"
 
-class Technique(str, Enum):
+
+class Technique(StrEnum):
     """Testing technique/approach — the 'method' of testing."""
+
     UNIT_TEST = "unit_test"
     INTEGRATION_TEST = "integration_test"
     COMPONENT_TEST = "component_test"
@@ -105,8 +111,10 @@ class Technique(str, Enum):
     CROSS_BROWSER_TEST = "cross_browser_test"
     MOBILE_TEST = "mobile_test"
 
-class ValidationIntent(str, Enum):
+
+class ValidationIntent(StrEnum):
     """Validation intent — the 'why' of testing."""
+
     FUNCTIONAL_CORRECTNESS = "functional_correctness"
     PERFORMANCE = "performance"
     SECURITY = "security"
@@ -124,9 +132,11 @@ class ValidationIntent(str, Enum):
     REGRESSION_PREVENTION = "regression_prevention"
     CONTRACT_COMPLIANCE = "contract_compliance"
 
+
 # ==============================================================================
 # Taxonomy Versioning
 # ==============================================================================
+
 
 class TaxonomyVersion:
     """Taxonomy version with release metadata."""
@@ -139,16 +149,18 @@ class TaxonomyVersion:
     def __str__(self):
         return f"Taxonomy v{self.version} ({self.released_at})"
 
+
 # Current M1 taxonomy version
 M1_TAXONOMY_VERSION = TaxonomyVersion(
     version="1.0.0",
     released_at="2026-11-23T00:00:00Z",
-    description="Initial M1 taxonomy with 5 dimensions"
+    description="Initial M1 taxonomy with 5 dimensions",
 )
 
 # ==============================================================================
 # Canonical Check ID
 # ==============================================================================
+
 
 @dataclass(frozen=True)
 class CanonicalCheckID:
@@ -157,25 +169,26 @@ class CanonicalCheckID:
     Combines dimension values into a stable, hashable identifier.
     One check can carry multiple tags across dimensions.
     """
+
     test_level: TestLevel
-    domain: Optional[Domain] = None
-    protocol: Optional[Protocol] = None
-    technique: Optional[Technique] = None
-    validation_intent: Optional[ValidationIntent] = None
+    domain: Domain | None = None
+    protocol: Protocol | None = None
+    technique: Technique | None = None
+    validation_intent: ValidationIntent | None = None
     taxonomy_version: str = "1.0.0"
 
     def __post_init__(self):
         if not self.taxonomy_version:
-            object.__setattr__(self, 'taxonomy_version', "1.0.0")
+            object.__setattr__(self, "taxonomy_version", "1.0.0")
 
-    def to_tuple(self) -> Tuple:
+    def to_tuple(self) -> tuple:
         return (
             self.test_level,
             self.domain,
             self.protocol,
             self.technique,
             self.validation_intent,
-            self.taxonomy_version
+            self.taxonomy_version,
         )
 
     def __str__(self) -> str:
@@ -190,17 +203,17 @@ class CanonicalCheckID:
             parts.append(f"validation_intent={self.validation_intent.value}")
         return "Check(" + ", ".join(parts) + ")"
 
-    def to_dict(self) -> Dict:
+    def to_dict(self) -> dict:
         return {
             "test_level": self.test_level.value,
             "domain": self.domain.value if self.domain else None,
             "protocol": self.protocol.value if self.protocol else None,
             "technique": self.technique.value if self.technique else None,
             "validation_intent": self.validation_intent.value if self.validation_intent else None,
-            "taxonomy_version": self.taxonomy_version
+            "taxonomy_version": self.taxonomy_version,
         }
 
-    def get_tags(self) -> List[str]:
+    def get_tags(self) -> list[str]:
         tags = [self.test_level.value]
         if self.domain:
             tags.append(self.domain.value)
@@ -212,30 +225,37 @@ class CanonicalCheckID:
             tags.append(self.validation_intent.value)
         return tags
 
-    def matches_scope(self, scope_types: List[str]) -> bool:
+    def matches_scope(self, scope_types: list[str]) -> bool:
         return self.test_level.value in scope_types
 
     @classmethod
-    def from_dict(cls, data: Dict) -> 'CanonicalCheckID':
+    def from_dict(cls, data: dict) -> CanonicalCheckID:
         return cls(
             test_level=TestLevel(data["test_level"]),
             domain=Domain(data["domain"]) if data.get("domain") else None,
             protocol=Protocol(data["protocol"]) if data.get("protocol") else None,
             technique=Technique(data["technique"]) if data.get("technique") else None,
-            validation_intent=ValidationIntent(data["validation_intent"]) if data.get("validation_intent") else None,
-            taxonomy_version=data.get("taxonomy_version", "1.0.0")
+            validation_intent=(
+                ValidationIntent(data["validation_intent"])
+                if data.get("validation_intent")
+                else None
+            ),
+            taxonomy_version=data.get("taxonomy_version", "1.0.0"),
         )
+
 
 # ==============================================================================
 # Alias Registry (Versioned)
 # ==============================================================================
 
+
 @dataclass
 class AliasRegistry:
     """Versioned alias mapping — user-friendly aliases → canonical IDs."""
+
     version: str
-    aliases: Dict[str, 'CanonicalCheckID'] = field(default_factory=dict)
-    reverse_aliases: Dict[str, List[str]] = field(default_factory=dict)
+    aliases: dict[str, CanonicalCheckID] = field(default_factory=dict)
+    reverse_aliases: dict[str, list[str]] = field(default_factory=dict)
 
     def __post_init__(self):
         self._build_reverse_index()
@@ -249,7 +269,7 @@ class AliasRegistry:
             self.reverse_aliases[key].append(alias)
 
     @classmethod
-    def create_v1(cls) -> 'AliasRegistry':
+    def create_v1(cls) -> AliasRegistry:
         registry = cls(version="1.0.0")
 
         # Test level aliases
@@ -365,26 +385,36 @@ class AliasRegistry:
             registry._add_alias(alias, CanonicalCheckID(test_level=dims[0], technique=dims[1]))
 
         for alias, intent in intent_aliases.items():
-            level = TestLevel.SECURITY if alias == "security" else (TestLevel.REGRESSION if alias == "regression" else (TestLevel.PERFORMANCE if alias == "performance" else TestLevel.UNIT))
+            level = (
+                TestLevel.SECURITY
+                if alias == "security"
+                else (
+                    TestLevel.REGRESSION
+                    if alias == "regression"
+                    else (TestLevel.PERFORMANCE if alias == "performance" else TestLevel.UNIT)
+                )
+            )
             registry._add_alias(alias, CanonicalCheckID(test_level=level, validation_intent=intent))
 
         return registry
 
-    def _add_alias(self, alias: str, canonical: 'CanonicalCheckID'):
+    def _add_alias(self, alias: str, canonical: CanonicalCheckID):
         self.aliases[alias.lower()] = canonical
         key = str(canonical)
         if key not in self.reverse_aliases:
             self.reverse_aliases[key] = []
         self.reverse_aliases[key].append(alias)
 
-    def resolve(self, alias: str) -> Optional['CanonicalCheckID']:
+    def resolve(self, alias: str) -> CanonicalCheckID | None:
         return self.aliases.get(alias.lower())
 
-    def resolve_many(self, *alias_lists: Union[List[str], str]) -> Tuple[List['CanonicalCheckID'], List[str]]:
+    def resolve_many(
+        self, *alias_lists: list[str] | str
+    ) -> tuple[list[CanonicalCheckID], list[str]]:
         canonical = []
         seen = set()
         unrecognized = []
-        
+
         flat_aliases = []
         for item in alias_lists:
             if isinstance(item, list):
@@ -403,7 +433,7 @@ class AliasRegistry:
                 unrecognized.append(alias)
         return canonical, unrecognized
 
-    def get_aliases_for(self, canonical: 'CanonicalCheckID') -> List[str]:
+    def get_aliases_for(self, canonical: CanonicalCheckID) -> list[str]:
         return self.reverse_aliases.get(str(canonical), [])
 
     def __contains__(self, alias: str) -> bool:
@@ -414,18 +444,21 @@ class AliasRegistry:
 # Taxonomy Registry
 # ==============================================================================
 
+
 class TaxonomyRegistry:
     """Complete taxonomy registry with versioned dimensions, aliases, and canonical IDs."""
 
     def __init__(self, version: str = "1.0.0"):
         self.version = version
         self.alias_registry = AliasRegistry.create_v1()
-        self._canonical_cache: Dict[str, 'CanonicalCheckID'] = {}
+        self._canonical_cache: dict[str, CanonicalCheckID] = {}
 
-    def parse_scope_input(self,
-                          cli_types: Optional[List[str]] = None,
-                          toml_types: Optional[List[str]] = None,
-                          nl_request: Optional[str] = None) -> Tuple[List['CanonicalCheckID'], Dict]:
+    def parse_scope_input(
+        self,
+        cli_types: list[str] | None = None,
+        toml_types: list[str] | None = None,
+        nl_request: str | None = None,
+    ) -> tuple[list[CanonicalCheckID], dict]:
         """
         Parse scope from three input channels into canonical CheckIDs.
         Returns (canonical_ids, unrecognized_info).
@@ -445,22 +478,42 @@ class TaxonomyRegistry:
             # Simple NL keyword extraction
             nl_lower = nl_request.lower()
             keyword_map = {
-                "unit": "unit", "pyunit": "unit", "unit test": "unit",
-                "integration": "integration", "integration test": "integration",
-                "component": "component", "component test": "component",
-                "system": "system", "system test": "system",
-                "api": "api", "api test": "api", "rest": "api", "graphql": "api", "grpc": "api",
-                "regression": "regression", "regression test": "regression",
-                "smoke": "smoke", "smoke test": "smoke",
-                "sanity": "sanity", "sanity test": "sanity",
-                "exploratory": "exploratory", "exploratory test": "exploratory",
-                "acceptance": "acceptance", "acceptance test": "acceptance",
-                "performance": "performance", "perf": "performance",
-                "load": "load", "load test": "load",
-                "stress": "stress", "stress test": "stress",
-                "endurance": "endurance", "endurance test": "endurance",
-                "spike": "spike", "spike test": "spike",
-                "security": "security", "security test": "security",
+                "unit": "unit",
+                "pyunit": "unit",
+                "unit test": "unit",
+                "integration": "integration",
+                "integration test": "integration",
+                "component": "component",
+                "component test": "component",
+                "system": "system",
+                "system test": "system",
+                "api": "api",
+                "api test": "api",
+                "rest": "api",
+                "graphql": "api",
+                "grpc": "api",
+                "regression": "regression",
+                "regression test": "regression",
+                "smoke": "smoke",
+                "smoke test": "smoke",
+                "sanity": "sanity",
+                "sanity test": "sanity",
+                "exploratory": "exploratory",
+                "exploratory test": "exploratory",
+                "acceptance": "acceptance",
+                "acceptance test": "acceptance",
+                "performance": "performance",
+                "perf": "performance",
+                "load": "load",
+                "load test": "load",
+                "stress": "stress",
+                "stress test": "stress",
+                "endurance": "endurance",
+                "endurance test": "endurance",
+                "spike": "spike",
+                "spike test": "spike",
+                "security": "security",
+                "security test": "security",
                 "compliance": "compliance",
             }
 
@@ -488,12 +541,12 @@ class TaxonomyRegistry:
             "all_aliases": all_aliases,
             "unrecognized": unrecognized,
             "resolved_count": len(unique_canonical),
-            "taxonomy_version": self.version
+            "taxonomy_version": self.version,
         }
 
         return unique_canonical, info
 
-    def get_canonical(self, test_level: TestLevel, **dims) -> 'CanonicalCheckID':
+    def get_canonical(self, test_level: TestLevel, **dims) -> CanonicalCheckID:
         """Get or create a canonical check ID."""
         canonical = CanonicalCheckID(
             test_level=test_level,
@@ -501,32 +554,32 @@ class TaxonomyRegistry:
             protocol=dims.get("protocol"),
             technique=dims.get("technique"),
             validation_intent=dims.get("validation_intent"),
-            taxonomy_version=self.version
+            taxonomy_version=self.version,
         )
         key = str(canonical)
         if key not in self._canonical_cache:
             self._canonical_cache[key] = canonical
         return self._canonical_cache[key]
 
-    def list_all_test_levels(self) -> List[str]:
+    def list_all_test_levels(self) -> list[str]:
         return [t.value for t in TestLevel]
 
-    def list_all_domains(self) -> List[str]:
+    def list_all_domains(self) -> list[str]:
         return [d.value for d in Domain]
 
-    def list_all_protocols(self) -> List[str]:
+    def list_all_protocols(self) -> list[str]:
         return [p.value for p in Protocol]
 
-    def list_all_techniques(self) -> List[str]:
+    def list_all_techniques(self) -> list[str]:
         return [t.value for t in Technique]
 
-    def list_all_intents(self) -> List[str]:
+    def list_all_intents(self) -> list[str]:
         return [i.value for i in ValidationIntent]
 
-    def validate_canonical(self, canonical: 'CanonicalCheckID') -> bool:
+    def validate_canonical(self, canonical: CanonicalCheckID) -> bool:
         return canonical.taxonomy_version == self.version
 
-    def get_taxonomy_info(self) -> Dict:
+    def get_taxonomy_info(self) -> dict:
         return {
             "version": self.version,
             "dimensions": {
@@ -534,10 +587,10 @@ class TaxonomyRegistry:
                 "domain": self.list_all_domains(),
                 "protocol": self.list_all_protocols(),
                 "technique": self.list_all_techniques(),
-                "validation_intent": self.list_all_intents()
+                "validation_intent": self.list_all_intents(),
             },
             "alias_count": len(self.alias_registry.aliases),
-            "canonical_count": len(self._canonical_cache)
+            "canonical_count": len(self._canonical_cache),
         }
 
 
@@ -551,17 +604,21 @@ TAXONOMY_REGISTRY = TaxonomyRegistry(version="1.0.0")
 # Serialization
 # ==============================================================================
 
+
 def save_taxonomy_registry(registry: TaxonomyRegistry, path: Path):
     """Save taxonomy registry to file."""
     data = {
         "version": registry.version,
-        "aliases": {alias: str(canonical) for alias, canonical in registry.alias_registry.aliases.items()},
+        "aliases": {
+            alias: str(canonical) for alias, canonical in registry.alias_registry.aliases.items()
+        },
         "canonicals": [canonical.to_dict() for canonical in registry._canonical_cache.values()],
         "taxonomy_version": M1_TAXONOMY_VERSION.version,
         "taxonomy_released_at": M1_TAXONOMY_VERSION.released_at,
-        "taxonomy_description": M1_TAXONOMY_VERSION.description
+        "taxonomy_description": M1_TAXONOMY_VERSION.description,
     }
     path.write_text(json.dumps(data, indent=2))
+
 
 def load_taxonomy_registry(path: Path) -> TaxonomyRegistry:
     """Load taxonomy registry from file."""
@@ -569,20 +626,22 @@ def load_taxonomy_registry(path: Path) -> TaxonomyRegistry:
     registry = TaxonomyRegistry(version=data.get("version", "1.0.0"))
     return registry
 
+
 # ==============================================================================
 # Scope Normalization Functions
 # ==============================================================================
 
+
 def normalize_scope(
-    cli_types: Optional[List[str]] = None,
-    toml_types: Optional[List[str]] = None,
-    nl_request: Optional[str] = None
-) -> Tuple[List['CanonicalCheckID'], Dict]:
+    cli_types: list[str] | None = None,
+    toml_types: list[str] | None = None,
+    nl_request: str | None = None,
+) -> tuple[list[CanonicalCheckID], dict]:
     """Normalize scope from three input channels into canonical CheckIDs."""
     return TAXONOMY_REGISTRY.parse_scope_input(cli_types, toml_types, nl_request)
 
 
-def format_scope_for_display(canonical_checks: List['CanonicalCheckID'], info: Dict) -> str:
+def format_scope_for_display(canonical_checks: list[CanonicalCheckID], info: dict) -> str:
     lines = []
 
     if canonical_checks:

@@ -44,7 +44,9 @@ class CommandTemplateSpec(BaseModel):
     @classmethod
     def _validate_executable(cls, value: str) -> str:
         if value not in ALLOWED_EXECUTABLES:
-            raise ValueError(f"Executable '{value}' is not in allowlist {sorted(ALLOWED_EXECUTABLES)}")
+            raise ValueError(
+                f"Executable '{value}' is not in allowlist {sorted(ALLOWED_EXECUTABLES)}"
+            )
         if SHELL_META_RE.search(value):
             raise ValueError("Executable contains disallowed shell metacharacters")
         return value
@@ -176,12 +178,20 @@ def validate_command_args(manifest: AdapterManifest, argv: list[str]) -> list[st
         if arg in allowed_flags:
             idx += 1
             continue
-        if arg in ("--junitxml=/workspace/outputs/junit.xml", "--basetemp=/workspace/outputs/pytest_tmp"):
+        if arg in (
+            "--junitxml=/workspace/outputs/junit.xml",
+            "--basetemp=/workspace/outputs/pytest_tmp",
+        ):
             idx += 1
             continue
         if arg == "-o":
-            if idx + 1 >= len(argv) or argv[idx + 1] != "cache_dir=/workspace/outputs/.pytest_cache":
-                raise ManifestValidationError("Only '-o cache_dir=/workspace/outputs/.pytest_cache' is allowed")
+            if (
+                idx + 1 >= len(argv)
+                or argv[idx + 1] != "cache_dir=/workspace/outputs/.pytest_cache"
+            ):
+                raise ManifestValidationError(
+                    "Only '-o cache_dir=/workspace/outputs/.pytest_cache' is allowed"
+                )
             idx += 2
             continue
         if arg == "-m":

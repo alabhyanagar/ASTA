@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from asta.schema import ASTA_TOML_SCHEMA, load_toml
+from asta.schema import load_toml
 
 
 @dataclass
