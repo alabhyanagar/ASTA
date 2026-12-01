@@ -1,0 +1,1575 @@
+"""M1b isolated execution runner integrating DockerSandbox, PytestAdapter, Persistence, and Evaluator.
+
+This module must never import or invoke any AI/LLM module and must never fall back to SubprocessSandbox.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import uuid
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import jsonschema
+
+from asta.adapters.manifest import AdapterRegistry, validate_command_args
+from asta.adapters.pytest_adapter import PytestAdapter, PytestExecutionOutput
+from asta.audit import AuditActorType, AuditEventType, AuditFacade, AuditSeverity, SecretRedactor
+from asta.credentials import (
+    CredentialInjectionManager,
+    CredentialPurpose,
+    CredentialReference,
+    CredentialReferenceType,
+)
+from asta.evaluator import (
+    AttemptEvaluation,
+    AttemptStatus,
+    CheckEvaluation,
+    DeterministicEvaluator,
+    RetryPolicy,
+    RunEvaluation,
+)
+from asta.language_boundary import LanguageBoundaryEngine
+from asta.models import Plan, Project
+from asta.persistence import PersistenceManager
+from asta.planner import PlanCheck
+from asta.recommendation import ApprovalBinding, RecommendationReviewWorkflow
+from asta.state_machine import AttemptState, CheckState, RunState, RunStateMachine
+from asta.worker.docker_sandbox import DockerSandbox
+from asta.worker.sandbox import ExecutionRequest, MountSpec, NetworkPolicy, ResourceLimits
+
+IGNORED_HASH_DIRS = frozenset({".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".ruff_cache", ".asta"})
+
+
+def _redact_api_worker_stdout(
+    stdout: str, extra_canaries: tuple[str, ...] | list[str] = ()
+) -> tuple[str, bool]:
+    """Redact API worker JSON structurally so secret removal cannot corrupt JSON syntax."""
+    redacted, findings = SecretRedactor.redact_json_text(stdout, extra_canaries=extra_canaries)
+    return redacted, bool(findings)
+
+
+class PreflightError(ValueError):
+    """Raised when plan, approval, scope, or policy preflight fails before execution."""
+
+    def __init__(self, message: str, exit_code: int = 2) -> None:
+        super().__init__(message)
+        self.exit_code = exit_code
+
+
+class BlockedExecutionError(RuntimeError):
+    """Raised when isolation worker or prerequisites are unavailable (no worker started)."""
+
+    def __init__(self, message: str, run_id: str | None = None, exit_code: int = 2) -> None:
+        super().__init__(message)
+        self.run_id = run_id
+        self.exit_code = exit_code
+
+
+def utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def compute_source_tree_hash(source_path: Path) -> str:
+    """Compute a deterministic SHA-256 hash of the target source tree without modifying files."""
+    root = Path(source_path).resolve()
+    hasher = hashlib.sha256()
+    if not root.exists() or not root.is_dir():
+        raise ValueError(f"Source path is not an accessible directory: {root}")
+
+    entries: list[Path] = []
+    for current_root, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d not in IGNORED_HASH_DIRS)
+        for filename in sorted(files):
+            entries.append(Path(current_root) / filename)
+
+    for file_path in sorted(entries, key=lambda p: p.relative_to(root).as_posix()):
+        rel = file_path.relative_to(root).as_posix()
+        hasher.update(rel.encode("utf-8"))
+        hasher.update(b"\x00")
+        if file_path.is_symlink():
+            hasher.update(b"SYMLINK:")
+            hasher.update(os.readlink(file_path).encode("utf-8", errors="replace"))
+        else:
+            with file_path.open("rb") as handle:
+                while chunk := handle.read(65536):
+                    hasher.update(chunk)
+        hasher.update(b"\x00")
+    return hasher.hexdigest()
+
+
+@dataclass
+class RunExecutionSummary:
+    """Structured summary returned by WorkerRunner and persisted to run_<n>.json."""
+
+    run_id: str
+    project_id: str
+    project_name: str
+    plan_revision: int
+    content_hash: str
+    binding_id: str
+    status: str
+    verdict: str
+    quality_disposition: str
+    started_at: str
+    completed_at: str
+    scope_types: list[str]
+    checks_total: int
+    passed_count: int
+    failed_count: int
+    flaky_count: int
+    skipped_count: int
+    blocked_count: int
+    unsupported_count: int
+    inconclusive_count: int
+    error_count: int
+    source_hash_before: str
+    source_hash_after: str
+    source_unchanged: bool
+    worker_started: bool
+    cleanup: dict[str, Any]
+    unmeasured: dict[str, str]
+    checks: list[dict[str, Any]] = field(default_factory=list)
+    exit_code: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _serialize_adapter_output(
+    adapter_output: PytestExecutionOutput | dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Serialize the two supported adapter result contracts for persisted attempts."""
+    if adapter_output is None:
+        return None
+    if isinstance(adapter_output, PytestExecutionOutput):
+        return adapter_output.to_dict()
+    if isinstance(adapter_output, dict):
+        return dict(adapter_output)
+    raise TypeError(
+        "Adapter output must be PytestExecutionOutput, a validated API result dictionary, or None; "
+        f"got {type(adapter_output).__name__}"
+    )
+
+
+def validate_approval_and_execution_bindings(
+    *,
+    project: Project,
+    plan: Plan,
+    binding: ApprovalBinding | None,
+    selected_types: list[str],
+    adapter_registry: AdapterRegistry,
+) -> list[PlanCheck]:
+    """Verify exact plan, approval binding, execution specs, and scope before any worker starts."""
+    if not project.ownership_confirmed or not project.authorization_confirmed:
+        raise PreflightError(
+            "Project ownership/authorization is not confirmed. Run 'asta project add' first."
+        )
+
+    if list(plan.scope_types) != list(project.scope.types):
+        raise PreflightError(
+            "Saved plan scope is stale relative to project scope. Regenerate with 'asta plan' and re-approve."
+        )
+
+    outside_scope = sorted(set(selected_types) - set(project.scope.types))
+    if outside_scope:
+        raise PreflightError(
+            "Requested types are outside the saved project scope: "
+            + ", ".join(outside_scope)
+            + ". Update and review the plan before running."
+        )
+
+    if binding is None:
+        raise PreflightError(
+            "Approval missing: no approval binding found for the current plan. "
+            "No worker was started and no run record was created. Run 'asta approve' first."
+        )
+
+    if not binding.valid:
+        raise PreflightError(
+            f"Approval binding '{binding.binding_id}' is invalidated ({binding.invalidation_reason}). "
+            "No worker was started and no run record was created. Re-approve the current plan."
+        )
+
+    if binding.plan_content_hash != plan.content_hash or binding.plan_revision != plan.plan_revision:
+        raise PreflightError(
+            "Approval binding is stale: plan revision or content hash changed. "
+            "No worker was started and no run record was created. Run 'asta approve' for the current plan."
+        )
+
+    if set(binding.scope_types) != set(plan.scope_types):
+        raise PreflightError(
+            "Approval binding scope does not match the current plan. Re-approve with 'asta approve'."
+        )
+
+    plan_policy = (
+        plan.provenance.policy_version
+        if hasattr(plan.provenance, "policy_version")
+        else plan.provenance.get("policy_version", "1.0")
+    )
+    if binding.policy_version != plan_policy:
+        raise PreflightError(
+            "Approval binding policy version does not match the current plan. Re-approve with 'asta approve'."
+        )
+
+    resolved_source = str(Path(project.source_path).resolve())
+    if not binding.source_path or binding.source_path != resolved_source:
+        raise PreflightError(
+            "Approval binding does not bind the current execution source identity (stale M1a or mismatched binding). "
+            "Regenerate the plan with 'asta plan' and re-approve with 'asta approve'."
+        )
+
+    selected_set = set(selected_types)
+    included_checks = [
+        check for check in plan.get_included_checks() if check.test_type in selected_set
+    ]
+    if not included_checks:
+        raise PreflightError(
+            f"No included executable checks match selected types ({', '.join(selected_types)})."
+        )
+
+    boundary_engine = LanguageBoundaryEngine()
+    from asta.capability import CapabilityRegistry
+
+    cap_registry = CapabilityRegistry()
+
+    for check in included_checks:
+        if check.capability_id not in binding.approved_checks:
+            raise PreflightError(
+                f"Check '{check.capability_id}' is not covered by approval binding '{binding.binding_id}'. "
+                "Re-approve with 'asta approve'."
+            )
+        spec = check.execution_spec
+        if not spec:
+            raise PreflightError(
+                f"Plan check '{check.capability_id}' lacks M1b execution bindings. "
+                "Regenerate the plan with 'asta plan' and create a fresh approval with 'asta approve'."
+            )
+        bound_spec = binding.execution_bindings.get(check.capability_id)
+        if bound_spec != spec:
+            raise PreflightError(
+                f"Approval binding does not match execution specification for '{check.capability_id}'. "
+                "Regenerate the plan and re-approve."
+            )
+        if spec.get("source_path") != resolved_source:
+            raise PreflightError(
+                f"Source identity mismatch in plan check '{check.capability_id}'. Regenerate and re-approve."
+            )
+        net_policy = spec.get("network_policy", {})
+        manifest = adapter_registry.get(check.adapter_id)
+        if manifest is None:
+            raise PreflightError(f"Adapter '{check.adapter_id}' is not registered.")
+        if check.adapter_id == "pytest_adapter":
+            if net_policy.get("enabled", False):
+                raise PreflightError(
+                    f"Pytest check '{check.capability_id}' must enforce network disabled (network_policy.enabled=False)."
+                )
+            validate_command_args(manifest, list(spec.get("command_argv", [])))
+        elif check.adapter_id in {"httpx_adapter", "schemathesis_adapter"}:
+            expected_argv = [
+                "python", "-m", "asta.worker.api_worker", "--input",
+                "/workspace/outputs/api_input.json",
+            ]
+            if spec.get("command_argv") != expected_argv:
+                raise PreflightError(f"API check '{check.capability_id}' uses an unapproved worker command.")
+            if net_policy.get("enabled") is not True or not net_policy.get("allowed_targets"):
+                raise PreflightError(f"API check '{check.capability_id}' lacks an explicit target-scoped egress policy.")
+            if net_policy.get("allow_metadata_endpoints", False):
+                raise PreflightError("Cloud metadata endpoints cannot be enabled for API checks.")
+            target_url = spec.get("target_url")
+            if not isinstance(target_url, str):
+                raise PreflightError(f"API check '{check.capability_id}' has no target URL.")
+            from urllib.parse import urlsplit
+
+            parsed = urlsplit(target_url)
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
+                raise PreflightError(f"API check '{check.capability_id}' target URL is invalid.")
+            host = f"[{parsed.hostname.lower()}]" if ":" in parsed.hostname else parsed.hostname.lower()
+            port = parsed.port
+            default_port = 443 if parsed.scheme == "https" else 80
+            expected_origin = f"{parsed.scheme}://{host}" + (f":{port}" if port and port != default_port else "")
+            if net_policy.get("allowed_targets") != [expected_origin]:
+                raise PreflightError(f"API check '{check.capability_id}' target is not exactly bound to its approved origin.")
+            if spec.get("source_path") != resolved_source:
+                raise PreflightError(f"API check '{check.capability_id}' source identity is stale; regenerate the plan.")
+            if check.adapter_id == "httpx_adapter":
+                from asta.adapters.httpx_adapter import HttpxAdapter
+
+                try:
+                    HttpxAdapter().validate_assertions(spec.get("assertions") or [])
+                except ValueError as exc:
+                    raise PreflightError(f"Invalid bound HTTPX assertions: {exc}") from exc
+            if check.adapter_id == "schemathesis_adapter":
+                spec_path = spec.get("openapi_spec")
+                if not isinstance(spec_path, str) or Path(spec_path).is_absolute() or ".." in Path(spec_path).parts:
+                    raise PreflightError("OpenAPI specification must be bound as a safe relative source path.")
+                digest = spec.get("openapi_sha256")
+                if not isinstance(digest, str) or len(digest) != 64:
+                    raise PreflightError("OpenAPI specification SHA-256 binding is missing or malformed.")
+        else:
+            raise PreflightError(f"Adapter '{check.adapter_id}' is not permitted for M1 execution.")
+
+        if check.adapter_id != "pytest_adapter":
+            continue
+
+        lang_binding = boundary_engine.determine_binding(
+            capability_id=check.capability_id,
+            project_profile=project.profile.to_dict(),
+            capability_registry=cap_registry,
+            project_scope=project.scope.to_dict(),
+        )
+        valid_lang, lang_reason = boundary_engine.validate_binding(lang_binding, project.profile.to_dict())
+        if not valid_lang:
+            raise PreflightError(f"Language boundary check failed for '{check.capability_id}': {lang_reason}")
+
+    return included_checks
+
+
+def write_run_json_summary(workspace_path: Path, project: Project, summary: dict[str, Any]) -> Path:
+    """Atomically persist run summary JSON alongside SQLite state."""
+    runs_dir = project.get_runs_dir(workspace_path)
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    run_id = summary["run_id"]
+    existing_files = sorted(runs_dir.glob("run_*.json"))
+    target = None
+    for path in existing_files:
+        try:
+            if json.loads(path.read_text(encoding="utf-8")).get("run_id") == run_id:
+                target = path
+                break
+        except Exception:
+            pass
+    if target is None:
+        next_idx = 1
+        for path in existing_files:
+            stem = path.stem
+            if stem.startswith("run_") and stem[4:].isdigit():
+                next_idx = max(next_idx, int(stem[4:]) + 1)
+        target = runs_dir / f"run_{next_idx}.json"
+
+    tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    tmp.write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, target)
+    return target
+
+
+class WorkerRunner:
+    """Executes approved pytest checks exclusively through the isolated DockerSandbox."""
+
+    def __init__(
+        self,
+        workspace_path: Path,
+        *,
+        sandbox_factory: Callable[..., DockerSandbox] | None = None,
+        adapter_registry: AdapterRegistry | None = None,
+        evaluator: DeterministicEvaluator | None = None,
+        retry_policy: RetryPolicy | None = None,
+        worker_image: str = DockerSandbox.DEFAULT_IMAGE,
+        keyring_backend: Any = None,
+    ) -> None:
+        self.workspace_path = Path(workspace_path)
+        self.persistence = PersistenceManager(self.workspace_path)
+        self.state_machine = RunStateMachine(self.persistence.db_path)
+        self.audit = AuditFacade(self.persistence.db_path)
+        self.credential_manager = CredentialInjectionManager(
+            self.persistence.db_path, self.audit, keyring_backend=keyring_backend
+        )
+        self.adapter_registry = adapter_registry or AdapterRegistry()
+        self.pytest_adapter = PytestAdapter()
+        self.evaluator = evaluator or DeterministicEvaluator()
+        self.retry_policy = retry_policy or RetryPolicy(max_retries=0)
+        self.worker_image = worker_image
+        self._sandbox_factory = sandbox_factory or self._default_sandbox_factory
+
+    def _default_sandbox_factory(
+        self,
+        *,
+        run_id: str,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> DockerSandbox:
+        return DockerSandbox(
+            image=self.worker_image,
+            artifact_dir=self.persistence.artifacts_dir / "worker_scratch",
+            pull_policy="never",
+            labels={"asta.run_id": run_id},
+            cancel_check=cancel_check,
+        )
+
+    def _check_docker_worker_ready(self, run_id: str) -> tuple[bool, str, dict[str, Any]]:
+        probe = self._sandbox_factory(run_id=run_id)
+        try:
+            if not isinstance(probe, DockerSandbox):
+                return False, "Non-Docker sandbox rejected; Docker worker is required.", {}
+            if not probe.is_available:
+                return (
+                    False,
+                    f"Docker worker unavailable (Linux Docker daemon unreachable or image '{self.worker_image}' missing). "
+                    "Start Docker Desktop (WSL2 backend) and build the worker image.",
+                    {},
+                )
+            return True, "Docker worker ready", probe.get_image_provenance()
+        finally:
+            probe.cleanup()
+
+    def _check_target_prerequisites(self, project: Project, checks: list[PlanCheck]) -> str | None:
+        source_root = Path(project.source_path).resolve()
+        if not source_root.exists() or not source_root.is_dir():
+            return f"Target source directory is inaccessible: {source_root}"
+
+        for check in checks:
+            if check.state == "blocked":
+                return check.reason or f"Check '{check.capability_id}' is blocked"
+            spec = check.execution_spec or {}
+            for sel in spec.get("selectors", []):
+                sel_path = sel.split("::", 1)[0]
+                if not (source_root / sel_path).exists():
+                    return f"Configured test selector '{sel}' does not exist in target project"
+        return None
+
+    def _resolve_api_credential(
+        self, *, run_id: str, check_id: str, worker_id: str, execution_spec: dict[str, Any]
+    ) -> tuple[str | None, str | None]:
+        """Resolve one configured API credential for one approved check and target."""
+        reference_value = execution_spec.get("credential_reference")
+        if not reference_value:
+            return None, None
+        if reference_value.startswith("os-keyring:"):
+            reference_type = CredentialReferenceType.OS_KEYRING
+        elif reference_value.startswith("env:"):
+            reference_type = CredentialReferenceType.ENV_VAR
+        else:
+            return None, "Configured API credential reference is unsupported; check blocked."
+
+        reference = CredentialReference(
+            reference_id="cred_" + hashlib.sha256(reference_value.encode("utf-8")).hexdigest()[:16],
+            reference_type=reference_type,
+            reference_value=reference_value,
+            purpose=CredentialPurpose.API_AUTH,
+            allowed_targets=list(execution_spec.get("network_policy", {}).get("allowed_targets", [])),
+        )
+        injections = self.credential_manager.inject_credentials_for_check(
+            check_id=check_id,
+            run_id=run_id,
+            references=[reference],
+            worker_id=worker_id,
+            target=execution_spec.get("target_url"),
+        )
+        if not injections:
+            return None, (
+                "Configured API credential is unavailable or not authorized for this target; "
+                "check blocked before worker execution."
+            )
+        return injections[0].secret_value, None
+
+    def _record_blocked_credential_attempt(
+        self, *, run_id: str, worker_id: str, check_id: str, attempt_num: int,
+        execution_spec: dict[str, Any], reason: str,
+    ) -> tuple[AttemptEvaluation, dict[str, Any]]:
+        """Persist a blocked result and non-secret evidence without starting a container."""
+        attempt_id = f"att_{uuid.uuid4().hex[:14]}"
+        self.state_machine.engine.create_attempt(attempt_id, check_id, attempt_num, worker_id)
+        evidence = json.dumps(
+            {"status": "Blocked", "reason": reason, "worker_started": False},
+            sort_keys=True,
+        ).encode("utf-8")
+        artifact = self.persistence.artifact_manager.store_artifact(
+            attempt_id, "credential_blocked", evidence, redaction_state="checked_clean"
+        )
+        self.audit.artifact_created(
+            artifact["artifact_id"], attempt_id, "credential_blocked",
+            artifact["content_hash"], artifact["size_bytes"],
+        )
+        self.audit.logger.log_event(
+            event_type=AuditEventType.ATTEMPT_COMPLETED,
+            severity=AuditSeverity.WARNING,
+            actor_type=AuditActorType.SYSTEM,
+            actor_id=worker_id,
+            actor_source="credential_manager",
+            entity_type="attempt",
+            entity_id=attempt_id,
+            action="blocked_before_worker_start",
+            reason=reason,
+            outcome="blocked",
+            metadata={"run_id": run_id, "check_id": check_id},
+        )
+        evaluation = self.evaluator.evaluate_attempt(
+            adapter_output=None,
+            expectation_source=execution_spec.get("expectation_source"),
+            blocked_reason=reason,
+            evidence_persisted=True,
+            evidence_integrity_ok=self.persistence.artifact_manager.verify_artifact_integrity(
+                artifact["artifact_id"]
+            ),
+        )
+        self.state_machine.engine.complete_attempt(
+            attempt_id=attempt_id,
+            state=AttemptStatus.BLOCKED.value,
+            exit_code=2,
+            stdout="",
+            stderr=reason,
+            duration_seconds=0,
+            evidence_hash=artifact["content_hash"],
+            error_message=reason,
+        )
+        return evaluation, {
+            "attempt_id": attempt_id,
+            "attempt_number": attempt_num,
+            "status": AttemptStatus.BLOCKED.value,
+            "reason": reason,
+            "exit_code": 2,
+            "duration_seconds": 0,
+            "cancelled": False,
+            "timed_out": False,
+            "worker_started": False,
+            "artifacts": {"credential_blocked": artifact},
+        }
+
+    def _record_blocked_run(
+        self,
+        *,
+        run_id: str,
+        project: Project,
+        plan: Plan,
+        binding: ApprovalBinding,
+        selected_types: list[str],
+        checks: list[PlanCheck],
+        blocked_reason: str,
+        source_hash: str,
+    ) -> RunExecutionSummary:
+        started_at = utc_now_iso()
+        sm_checks = [
+            {
+                "check_id": f"chk_{hashlib.sha256(f'{run_id}:{c.capability_id}'.encode()).hexdigest()[:12]}",
+                "check_key": c.key,
+                "capability_id": c.capability_id,
+            }
+            for c in checks
+        ]
+        self.state_machine.start_run(
+            run_id=run_id,
+            project_id=project.id,
+            plan_revision=plan.plan_revision,
+            content_hash=plan.content_hash,
+            scope_types=selected_types,
+            risk_approval=project.scope.risk_approval,
+            checks=sm_checks,
+        )
+        check_results: list[dict[str, Any]] = []
+        for idx, c in enumerate(checks):
+            cid = sm_checks[idx]["check_id"]
+            self.state_machine.engine.transition_check(cid, CheckState.BLOCKED, actor="system", reason=blocked_reason)
+            check_results.append(
+                {
+                    "check_id": cid,
+                    "check_key": c.key,
+                    "capability_id": c.capability_id,
+                    "status": AttemptStatus.BLOCKED.value,
+                    "reason": blocked_reason,
+                    "attempts": [],
+                }
+            )
+        worker_id = f"preflight-{uuid.uuid4().hex[:8]}"
+        self.state_machine.start_worker(run_id, worker_id)
+        self.state_machine.start_checks(run_id, worker_id)
+        self.state_machine.complete_run(run_id, worker_id, False)
+        self.state_machine.snapshot(run_id)
+        self.audit.logger.log_event(
+            event_type=AuditEventType.RUN_FAILED,
+            severity=AuditSeverity.WARNING,
+            actor_type=AuditActorType.SYSTEM,
+            actor_id="preflight",
+            actor_source="worker_runner",
+            entity_type="run",
+            entity_id=run_id,
+            action="block_execution",
+            reason=blocked_reason,
+            outcome="failure",
+            metadata={"worker_started": False, "project_id": project.id},
+        )
+        completed_at = utc_now_iso()
+        summary = RunExecutionSummary(
+            run_id=run_id,
+            project_id=project.id,
+            project_name=project.name,
+            plan_revision=plan.plan_revision,
+            content_hash=plan.content_hash,
+            binding_id=binding.binding_id,
+            status="blocked",
+            verdict="No result",
+            quality_disposition="Needs review",
+            started_at=started_at,
+            completed_at=completed_at,
+            scope_types=selected_types,
+            checks_total=len(checks),
+            passed_count=0,
+            failed_count=0,
+            flaky_count=0,
+            skipped_count=0,
+            blocked_count=len(checks),
+            unsupported_count=0,
+            inconclusive_count=0,
+            error_count=0,
+            source_hash_before=source_hash,
+            source_hash_after=source_hash,
+            source_unchanged=True,
+            worker_started=False,
+            cleanup={"cleanup_ok": True, "worker_started": False},
+            unmeasured={"coverage": "not measured", "mutation_score": "not measured"},
+            checks=check_results,
+            exit_code=2,
+        )
+        write_run_json_summary(self.workspace_path, project, summary.to_dict())
+        return summary
+
+    def execute_run(
+        self,
+        *,
+        project: Project,
+        selected_types: list[str],
+        explicit_timeout_assertion: bool = False,
+        progress_cb: Callable[[str], None] | None = None,
+    ) -> RunExecutionSummary:
+        """Validate approvals & isolation gate, execute approved checks in Docker, evaluate, and persist."""
+        from asta.capability import CapabilityRegistry
+
+        plan = project.get_current_plan(self.workspace_path)
+        if plan is None:
+            raise PreflightError(
+                "No saved plan found. Run 'asta plan <path> --types unit,integration' before running."
+            )
+
+        workflow = RecommendationReviewWorkflow(CapabilityRegistry(), self.workspace_path)
+        binding = workflow.binding_manager.get_latest_binding(project.name)
+        included_checks = validate_approval_and_execution_bindings(
+            project=project,
+            plan=plan,
+            binding=binding,
+            selected_types=selected_types,
+            adapter_registry=self.adapter_registry,
+        )
+        assert binding is not None
+
+        run_id = f"run_{uuid.uuid4().hex[:12]}"
+        worker_id = f"worker_{uuid.uuid4().hex[:10]}"
+        source_path = Path(project.source_path).resolve()
+        source_hash_before = compute_source_tree_hash(source_path)
+
+        # Preflight prerequisites & worker isolation check BEFORE starting any worker.
+        prereq_blocker = self._check_target_prerequisites(project, included_checks)
+        if prereq_blocker:
+            summary = self._record_blocked_run(
+                run_id=run_id,
+                project=project,
+                plan=plan,
+                binding=binding,
+                selected_types=selected_types,
+                checks=included_checks,
+                blocked_reason=prereq_blocker,
+                source_hash=source_hash_before,
+            )
+            raise BlockedExecutionError(prereq_blocker, run_id=summary.run_id, exit_code=2)
+
+        worker_ok, worker_reason, image_prov = self._check_docker_worker_ready(run_id)
+        if not worker_ok:
+            summary = self._record_blocked_run(
+                run_id=run_id,
+                project=project,
+                plan=plan,
+                binding=binding,
+                selected_types=selected_types,
+                checks=included_checks,
+                blocked_reason=worker_reason,
+                source_hash=source_hash_before,
+            )
+            raise BlockedExecutionError(worker_reason, run_id=summary.run_id, exit_code=2)
+
+        started_at = utc_now_iso()
+        sm_checks = [
+            {
+                "check_id": f"chk_{hashlib.sha256(f'{run_id}:{c.capability_id}'.encode()).hexdigest()[:12]}",
+                "check_key": c.key,
+                "capability_id": c.capability_id,
+            }
+            for c in included_checks
+        ]
+        if not self.state_machine.start_run(
+            run_id=run_id,
+            project_id=project.id,
+            plan_revision=plan.plan_revision,
+            content_hash=plan.content_hash,
+            scope_types=selected_types,
+            risk_approval=project.scope.risk_approval,
+            checks=sm_checks,
+        ):
+            raise RuntimeError(f"Failed to create run {run_id}")
+
+        ok, msg = self.state_machine.start_worker(run_id, worker_id)
+        if not ok:
+            raise RuntimeError(f"Cannot start worker for {run_id}: {msg}")
+        if not self.state_machine.start_checks(run_id, worker_id):
+            raise RuntimeError(f"Failed to transition run {run_id} to RUNNING")
+
+        self.audit.run_started(run_id, project.id, worker_id, selected_types, project.scope.risk_approval)
+        self.state_machine.snapshot(run_id)
+
+        check_evaluations: list[CheckEvaluation] = []
+        check_details: list[dict[str, Any]] = []
+        cleanup_reports: list[dict[str, Any]] = []
+        cancelled = False
+
+        def _is_cancel_requested() -> bool:
+            state = self.state_machine.get_run_status(run_id)
+            return bool(state and state.get("state") == RunState.CANCELLED.value)
+
+        for idx, plan_check in enumerate(included_checks):
+            check_id = sm_checks[idx]["check_id"]
+            if _is_cancel_requested() or cancelled:
+                cancelled = True
+                self.state_machine.engine.transition_check(
+                    check_id,
+                    CheckState.SKIPPED,
+                    actor=worker_id,
+                    reason="Run cancelled before check started",
+                )
+                ev = self.evaluator.evaluate_attempt(
+                    adapter_output=None,
+                    expectation_source=plan_check.execution_spec.get("expectation_source"),
+                    cancelled_before_start=True,
+                )
+                chk_eval = self.evaluator.evaluate_check_attempts(
+                    check_id=check_id,
+                    check_key=plan_check.key,
+                    capability_id=plan_check.capability_id,
+                    attempts=[ev],
+                )
+                check_evaluations.append(chk_eval)
+                check_details.append(
+                    {
+                        "check_id": check_id,
+                        "check_key": plan_check.key,
+                        "capability_id": plan_check.capability_id,
+                        "test_type": plan_check.test_type,
+                        "domain": plan_check.domain,
+                        "target": (plan_check.execution_spec or {}).get("target") or plan_check.target,
+                        "tool_versions": (plan_check.execution_spec or {}).get("tool_versions") or plan_check.tool_versions,
+                        "expectation_source": (plan_check.execution_spec or {}).get("expectation_source", "not recorded"),
+                        "status": chk_eval.status.value,
+                        "reason": chk_eval.reason,
+                        "attempts": [],
+                    }
+                )
+                continue
+
+            self.state_machine.engine.transition_check(
+                check_id,
+                CheckState.RUNNING,
+                actor=worker_id,
+                reason=f"Starting isolated {plan_check.adapter_id} check",
+            )
+            self.audit.check_started(run_id, check_id, worker_id, plan_check.capability_id)
+
+            attempt_evals: list[AttemptEvaluation] = []
+            attempt_records: list[dict[str, Any]] = []
+            max_attempts = 1 + self.retry_policy.max_retries
+
+            for attempt_num in range(1, max_attempts + 1):
+                if progress_cb:
+                    progress_cb(
+                        f"Running {plan_check.capability_id} (attempt {attempt_num}/{max_attempts})..."
+                    )
+                credential = None
+                try:
+                    credential_reason = None
+                    if plan_check.adapter_id in {"httpx_adapter", "schemathesis_adapter"}:
+                        credential, credential_reason = self._resolve_api_credential(
+                            run_id=run_id,
+                            check_id=check_id,
+                            worker_id=worker_id,
+                            execution_spec=plan_check.execution_spec or {},
+                        )
+                    if credential_reason:
+                        attempt_eval, attempt_rec = self._record_blocked_credential_attempt(
+                            run_id=run_id,
+                            worker_id=worker_id,
+                            check_id=check_id,
+                            attempt_num=attempt_num,
+                            execution_spec=plan_check.execution_spec or {},
+                            reason=credential_reason,
+                        )
+                        c_report = {}
+                    else:
+                        attempt_eval, attempt_rec, c_report = self._execute_single_attempt(
+                            run_id=run_id,
+                            worker_id=worker_id,
+                            check_id=check_id,
+                            attempt_num=attempt_num,
+                            plan_check=plan_check,
+                            source_path=source_path,
+                            image_prov=image_prov,
+                            explicit_timeout_assertion=explicit_timeout_assertion,
+                            cancel_check=_is_cancel_requested,
+                            credential=credential,
+                        )
+                finally:
+                    self.credential_manager.cleanup_injections(run_id=run_id, check_id=check_id)
+                    credential = None
+                cleanup_reports.append(c_report)
+                attempt_evals.append(attempt_eval)
+                attempt_records.append(attempt_rec)
+
+                if attempt_rec.get("cancelled"):
+                    cancelled = True
+                    break
+                if attempt_eval.status != AttemptStatus.FAILED:
+                    break
+
+            chk_eval = self.evaluator.evaluate_check_attempts(
+                check_id=check_id,
+                check_key=plan_check.key,
+                capability_id=plan_check.capability_id,
+                attempts=attempt_evals,
+            )
+            check_evaluations.append(chk_eval)
+            check_details.append(
+                {
+                    "check_id": check_id,
+                    "check_key": plan_check.key,
+                    "capability_id": plan_check.capability_id,
+                    "test_type": plan_check.test_type,
+                    "domain": plan_check.domain,
+                    "target": (plan_check.execution_spec or {}).get("target") or plan_check.target,
+                    "tool_versions": (plan_check.execution_spec or {}).get("tool_versions") or plan_check.tool_versions,
+                    "expectation_source": (plan_check.execution_spec or {}).get("expectation_source", "not recorded"),
+                    "status": chk_eval.status.value,
+                    "reason": chk_eval.reason,
+                    "attempts": attempt_records,
+                }
+            )
+
+            if cancelled:
+                if self.state_machine.engine.get_check_state(check_id)["state"] == CheckState.RUNNING.value:
+                    self.state_machine.engine.transition_check(
+                        check_id, CheckState.CANCELLED, actor=worker_id, reason="Cancelled during execution"
+                    )
+            else:
+                target_check_state = (
+                    CheckState.FAILED
+                    if chk_eval.status in (AttemptStatus.FAILED, AttemptStatus.ERROR)
+                    else (
+                        CheckState.BLOCKED
+                        if chk_eval.status == AttemptStatus.BLOCKED
+                        else CheckState.COMPLETED
+                    )
+                )
+                self.state_machine.engine.transition_check(
+                    check_id, target_check_state, actor=worker_id, reason=chk_eval.reason
+                )
+                self.audit.check_completed(
+                    run_id,
+                    check_id,
+                    target_check_state.value,
+                    worker_id,
+                    int(sum(a.get("duration_seconds", 0) for a in attempt_records)),
+                )
+
+        source_hash_after = compute_source_tree_hash(source_path)
+        source_unchanged = source_hash_before == source_hash_after
+        if not source_unchanged:
+            raise SecurityIntegrityError(
+                f"Target source hash changed during execution! before={source_hash_before} after={source_hash_after}"
+            )
+
+        run_eval: RunEvaluation = self.evaluator.evaluate_run(
+            check_evaluations, tested_scope=selected_types
+        )
+        all_cleanup_ok = all(r.get("cleanup_ok", False) for r in cleanup_reports)
+        cleanup_summary = {
+            "cleanup_ok": all_cleanup_ok,
+            "attempts": cleanup_reports,
+        }
+
+        if cancelled or _is_cancel_requested():
+            self.state_machine.cancel_run(run_id, reason="Run cancelled during execution")
+            final_status = RunState.CANCELLED.value
+            exit_code = 3
+        else:
+            run_success = run_eval.overall_verdict.value in ("Passed in tested scope", "No result")
+            self.state_machine.complete_run(run_id, worker_id, run_success)
+            final_status = self.state_machine.get_run_status(run_id)["state"]
+            self.audit.run_completed(
+                run_id,
+                final_status,
+                len(check_evaluations),
+                run_eval.status_counts[AttemptStatus.PASSED.value],
+                run_eval.status_counts[AttemptStatus.FAILED.value],
+                worker_id,
+            )
+            exit_code = (
+                0
+                if run_eval.overall_verdict.value == "Passed in tested scope"
+                else (1 if run_eval.overall_verdict.value == "Failures found" else 2)
+            )
+
+        self.state_machine.snapshot(run_id)
+        completed_at = utc_now_iso()
+
+        summary = RunExecutionSummary(
+            run_id=run_id,
+            project_id=project.id,
+            project_name=project.name,
+            plan_revision=plan.plan_revision,
+            content_hash=plan.content_hash,
+            binding_id=binding.binding_id,
+            status=final_status,
+            verdict=run_eval.overall_verdict.value,
+            quality_disposition=run_eval.quality_disposition.value,
+            started_at=started_at,
+            completed_at=completed_at,
+            scope_types=selected_types,
+            checks_total=len(check_evaluations),
+            passed_count=run_eval.status_counts[AttemptStatus.PASSED.value],
+            failed_count=run_eval.status_counts[AttemptStatus.FAILED.value],
+            flaky_count=run_eval.status_counts[AttemptStatus.FLAKY.value],
+            skipped_count=run_eval.status_counts[AttemptStatus.SKIPPED.value],
+            blocked_count=run_eval.status_counts[AttemptStatus.BLOCKED.value],
+            unsupported_count=run_eval.status_counts[AttemptStatus.UNSUPPORTED.value],
+            inconclusive_count=run_eval.status_counts[AttemptStatus.INCONCLUSIVE.value],
+            error_count=run_eval.status_counts[AttemptStatus.ERROR.value],
+            source_hash_before=source_hash_before,
+            source_hash_after=source_hash_after,
+            source_unchanged=source_unchanged,
+            worker_started=True,
+            cleanup=cleanup_summary,
+            unmeasured=run_eval.unmeasured,
+            checks=check_details,
+            exit_code=exit_code,
+        )
+        write_run_json_summary(self.workspace_path, project, summary.to_dict())
+        return summary
+
+    def rerun_project(
+        self,
+        *,
+        project: Project,
+        selected_types: list[str],
+        prior_run_id: str | None = None,
+        progress_cb: Callable[[str], None] | None = None,
+    ) -> RunExecutionSummary:
+        """Revalidate approvals and rerun a paused or completed project without overwriting prior history."""
+        from asta.capability import CapabilityRegistry
+
+        plan = project.get_current_plan(self.workspace_path)
+        if plan is None:
+            raise PreflightError(
+                "No saved plan found. Run 'asta plan <path> --types unit,integration' before rerunning."
+            )
+
+        workflow = RecommendationReviewWorkflow(CapabilityRegistry(), self.workspace_path)
+        binding = workflow.binding_manager.get_latest_binding(project.name)
+        included_checks = validate_approval_and_execution_bindings(
+            project=project,
+            plan=plan,
+            binding=binding,
+            selected_types=selected_types,
+            adapter_registry=self.adapter_registry,
+        )
+        assert binding is not None
+
+        latest_db_run = self.state_machine.engine.get_latest_run(project.id)
+        if (
+            prior_run_id
+            and latest_db_run
+            and latest_db_run["run_id"] == prior_run_id
+            and latest_db_run["state"] == RunState.PAUSED.value
+        ):
+            return self._resume_paused_run(
+                project=project,
+                plan=plan,
+                binding=binding,
+                selected_types=selected_types,
+                included_checks=included_checks,
+                run_id=prior_run_id,
+                progress_cb=progress_cb,
+            )
+
+        self.audit.logger.log_event(
+            event_type=AuditEventType.RERUN_REQUESTED,
+            severity=AuditSeverity.INFO,
+            actor_type=AuditActorType.USER,
+            actor_id="cli-user",
+            actor_source="cli",
+            entity_type="project",
+            entity_id=project.id,
+            action="rerun",
+            reason="User requested rerun; prior run and attempt history preserved",
+            metadata={"prior_run_id": prior_run_id, "plan_revision": plan.plan_revision},
+        )
+        summary = self.execute_run(
+            project=project,
+            selected_types=selected_types,
+            progress_cb=progress_cb,
+        )
+        # Annotate link to prior run in persisted JSON without altering prior run files.
+        summary_dict = summary.to_dict()
+        summary_dict["prior_run_id"] = prior_run_id
+        write_run_json_summary(self.workspace_path, project, summary_dict)
+        return summary
+
+    def _resume_paused_run(
+        self,
+        *,
+        project: Project,
+        plan: Plan,
+        binding: ApprovalBinding,
+        selected_types: list[str],
+        included_checks: list[PlanCheck],
+        run_id: str,
+        progress_cb: Callable[[str], None] | None = None,
+    ) -> RunExecutionSummary:
+        source_path = Path(project.source_path).resolve()
+        source_hash_before = compute_source_tree_hash(source_path)
+
+        prereq_blocker = self._check_target_prerequisites(project, included_checks)
+        if prereq_blocker:
+            raise BlockedExecutionError(prereq_blocker, run_id=run_id, exit_code=2)
+        worker_ok, worker_reason, image_prov = self._check_docker_worker_ready(run_id)
+        if not worker_ok:
+            raise BlockedExecutionError(worker_reason, run_id=run_id, exit_code=2)
+
+        worker_id = f"worker_{uuid.uuid4().hex[:10]}"
+        ok, msg, _info = self.state_machine.resume(run_id, worker_id)
+        if not ok:
+            raise RuntimeError(f"Failed to resume paused run {run_id}: {msg}")
+        if not self.state_machine.start_checks(run_id, worker_id):
+            raise RuntimeError(f"Failed to transition resumed run {run_id} to RUNNING")
+
+        self.audit.logger.log_event(
+            event_type=AuditEventType.RUN_RESUMED,
+            severity=AuditSeverity.INFO,
+            actor_type=AuditActorType.USER,
+            actor_id="cli-user",
+            actor_source="cli",
+            entity_type="run",
+            entity_id=run_id,
+            action="resume",
+            reason="Resuming paused run from preserved checkpoint",
+        )
+
+        check_by_cap = {c.capability_id: c for c in included_checks}
+        db_checks = self.state_machine.engine.get_checks_for_run(run_id)
+        check_evaluations: list[CheckEvaluation] = []
+        check_details: list[dict[str, Any]] = []
+        cleanup_reports: list[dict[str, Any]] = []
+
+        def _is_cancel_requested() -> bool:
+            st = self.state_machine.get_run_status(run_id)
+            return bool(st and st.get("state") == RunState.CANCELLED.value)
+
+        for db_chk in db_checks:
+            cid = db_chk["check_id"]
+            cap_id = db_chk["capability_id"]
+            plan_check = check_by_cap.get(cap_id)
+            if plan_check is None:
+                continue
+
+            prior_attempts = self.state_machine.engine.get_attempts_for_check(cid)
+            pending_att = next(
+                (att for att in reversed(prior_attempts) if att["state"] == AttemptState.PENDING.value),
+                None,
+            )
+            completed_prior = [
+                att for att in prior_attempts if att["state"] != AttemptState.PENDING.value
+            ]
+            prior_evals = [
+                AttemptEvaluation(
+                    status=AttemptStatus(att["state"])
+                    if att["state"] in {s.value for s in AttemptStatus}
+                    else AttemptStatus.ERROR,
+                    expectation_source=self.evaluator.evaluate_attempt(
+                        adapter_output=None,
+                        expectation_source=plan_check.execution_spec.get("expectation_source"),
+                    ).expectation_source,
+                    reason=att.get("error_message") or f"Prior attempt {att['attempt_number']}: {att['state']}",
+                    evidence_verified=bool(att.get("evidence_hash")),
+                    authoritative_oracle=True,
+                )
+                for att in completed_prior
+            ]
+            attempt_records = [
+                {
+                    "attempt_id": att["attempt_id"],
+                    "attempt_number": att["attempt_number"],
+                    "status": att["state"],
+                    "exit_code": att.get("exit_code"),
+                    "duration_seconds": att.get("duration_seconds", 0),
+                }
+                for att in completed_prior
+            ]
+
+            if db_chk["state"] in (CheckState.QUEUED.value, CheckState.PENDING.value):
+                if db_chk["state"] == CheckState.PENDING.value:
+                    self.state_machine.engine.transition_check(cid, CheckState.QUEUED, actor=worker_id)
+                self.state_machine.engine.transition_check(
+                    cid, CheckState.RUNNING, actor=worker_id, reason="Resuming check"
+                )
+                next_num = (
+                    int(pending_att["attempt_number"])
+                    if pending_att is not None
+                    else len(completed_prior) + 1
+                )
+                if progress_cb:
+                    progress_cb(f"Rerunning {cap_id} (attempt {next_num})...")
+                ev, rec, c_rep = self._execute_single_attempt(
+                    run_id=run_id,
+                    worker_id=worker_id,
+                    check_id=cid,
+                    attempt_num=next_num,
+                    plan_check=plan_check,
+                    source_path=source_path,
+                    image_prov=image_prov,
+                    explicit_timeout_assertion=False,
+                    cancel_check=_is_cancel_requested,
+                    reuse_attempt_id=pending_att["attempt_id"] if pending_att else None,
+                )
+                cleanup_reports.append(c_rep)
+                prior_evals.append(ev)
+                attempt_records.append(rec)
+                chk_eval = self.evaluator.evaluate_check_attempts(
+                    check_id=cid, check_key=plan_check.key, capability_id=cap_id, attempts=prior_evals
+                )
+                target_state = (
+                    CheckState.FAILED
+                    if chk_eval.status in (AttemptStatus.FAILED, AttemptStatus.ERROR)
+                    else CheckState.COMPLETED
+                )
+                self.state_machine.engine.transition_check(cid, target_state, actor=worker_id, reason=chk_eval.reason)
+            else:
+                chk_eval = self.evaluator.evaluate_check_attempts(
+                    check_id=cid, check_key=plan_check.key, capability_id=cap_id, attempts=prior_evals
+                )
+
+            check_evaluations.append(chk_eval)
+            check_details.append(
+                {
+                    "check_id": cid,
+                    "check_key": plan_check.key,
+                    "capability_id": cap_id,
+                    "test_type": plan_check.test_type,
+                    "domain": plan_check.domain,
+                    "target": (plan_check.execution_spec or {}).get("target") or plan_check.target,
+                    "tool_versions": (plan_check.execution_spec or {}).get("tool_versions") or plan_check.tool_versions,
+                    "expectation_source": (plan_check.execution_spec or {}).get("expectation_source", "not recorded"),
+                    "status": chk_eval.status.value,
+                    "reason": chk_eval.reason,
+                    "attempts": attempt_records,
+                }
+            )
+
+        source_hash_after = compute_source_tree_hash(source_path)
+        if source_hash_before != source_hash_after:
+            raise SecurityIntegrityError("Target source hash changed during resumed execution")
+
+        run_eval = self.evaluator.evaluate_run(check_evaluations, tested_scope=selected_types)
+        run_success = run_eval.overall_verdict.value in ("Passed in tested scope", "No result")
+        self.state_machine.complete_run(run_id, worker_id, run_success)
+        final_status = self.state_machine.get_run_status(run_id)["state"]
+        self.state_machine.snapshot(run_id)
+        exit_code = (
+            0
+            if run_eval.overall_verdict.value == "Passed in tested scope"
+            else (1 if run_eval.overall_verdict.value == "Failures found" else 2)
+        )
+        run_row = self.state_machine.get_run_status(run_id)
+        summary = RunExecutionSummary(
+            run_id=run_id,
+            project_id=project.id,
+            project_name=project.name,
+            plan_revision=plan.plan_revision,
+            content_hash=plan.content_hash,
+            binding_id=binding.binding_id,
+            status=final_status,
+            verdict=run_eval.overall_verdict.value,
+            quality_disposition=run_eval.quality_disposition.value,
+            started_at=run_row.get("started_at") or utc_now_iso(),
+            completed_at=utc_now_iso(),
+            scope_types=selected_types,
+            checks_total=len(check_evaluations),
+            passed_count=run_eval.status_counts[AttemptStatus.PASSED.value],
+            failed_count=run_eval.status_counts[AttemptStatus.FAILED.value],
+            flaky_count=run_eval.status_counts[AttemptStatus.FLAKY.value],
+            skipped_count=run_eval.status_counts[AttemptStatus.SKIPPED.value],
+            blocked_count=run_eval.status_counts[AttemptStatus.BLOCKED.value],
+            unsupported_count=run_eval.status_counts[AttemptStatus.UNSUPPORTED.value],
+            inconclusive_count=run_eval.status_counts[AttemptStatus.INCONCLUSIVE.value],
+            error_count=run_eval.status_counts[AttemptStatus.ERROR.value],
+            source_hash_before=source_hash_before,
+            source_hash_after=source_hash_after,
+            source_unchanged=True,
+            worker_started=True,
+            cleanup={"cleanup_ok": all(r.get("cleanup_ok", False) for r in cleanup_reports), "attempts": cleanup_reports},
+            unmeasured=run_eval.unmeasured,
+            checks=check_details,
+            exit_code=exit_code,
+        )
+        write_run_json_summary(self.workspace_path, project, summary.to_dict())
+        return summary
+
+    def _execute_single_attempt(
+        self,
+        *,
+        run_id: str,
+        worker_id: str,
+        check_id: str,
+        attempt_num: int,
+        plan_check: PlanCheck,
+        source_path: Path,
+        image_prov: dict[str, Any],
+        explicit_timeout_assertion: bool,
+        cancel_check: Callable[[], bool],
+        credential: str | None = None,
+        reuse_attempt_id: str | None = None,
+    ) -> tuple[AttemptEvaluation, dict[str, Any], dict[str, Any]]:
+        if reuse_attempt_id:
+            attempt_id = reuse_attempt_id
+            with self.state_machine.engine._db_transaction() as conn:
+                conn.execute(
+                    "UPDATE attempt_state_machine SET state = ?, worker_id = ?, started_at = ? WHERE attempt_id = ?",
+                    (AttemptState.RUNNING.value, worker_id, utc_now_iso(), attempt_id),
+                )
+        else:
+            attempt_id = f"att_{uuid.uuid4().hex[:14]}"
+            self.state_machine.engine.create_attempt(attempt_id, check_id, attempt_num, worker_id)
+
+        spec = plan_check.execution_spec
+        limits_cfg = spec.get("limits", {})
+        limits = ResourceLimits(
+            cpu_cores=float(limits_cfg.get("cpu_cores", 2.0)),
+            memory_mb=int(limits_cfg.get("memory_mb", 2048)),
+            disk_mb=int(limits_cfg.get("disk_mb", 512)),
+            max_processes=int(limits_cfg.get("max_processes", 50)),
+            wall_clock_seconds=int(limits_cfg.get("timeout_seconds", 300)),
+            output_mb=int(limits_cfg.get("output_mb", 5)),
+        )
+        is_api_check = plan_check.adapter_id in {"httpx_adapter", "schemathesis_adapter"}
+        network_cfg = spec.get("network_policy", {})
+        req = ExecutionRequest(
+            command=list(spec["command_argv"]),
+            workdir="/workspace/source",
+            env={"ASTA_API_CREDENTIAL": credential} if credential else {},
+            resource_limits=limits,
+            network_policy=(
+                NetworkPolicy(
+                    enabled=True,
+                    allowed_hosts=list(network_cfg.get("allowed_hosts", [])),
+                    allow_dns=True,
+                    scoped_api_egress=True,
+                )
+                if is_api_check
+                else NetworkPolicy(enabled=False, allowed_hosts=[], allow_dns=False)
+            ),
+            mounts=[MountSpec(source=str(source_path), target="/workspace/source", read_only=True)],
+            timeout_seconds=int(limits_cfg.get("timeout_seconds", 300)),
+            output_format="json" if is_api_check else None,
+        )
+
+        sandbox = self._sandbox_factory(run_id=run_id, cancel_check=cancel_check)
+        junit_bytes: bytes | None = None
+        worker_meta_bytes: bytes | None = None
+        exec_result = None
+        cleanup_report: dict[str, Any] = {}
+        sandbox_error: str | None = None
+
+        try:
+            sandbox.prepare(req)
+            if is_api_check:
+                scratch_dir = sandbox.scratch_dir
+                if scratch_dir is None:
+                    raise RuntimeError("API worker has no isolated output workspace")
+                api_input = scratch_dir / "api_input.json"
+                api_input.write_text(
+                    json.dumps({"spec": spec}, sort_keys=True, separators=(",", ":")),
+                    encoding="utf-8",
+                )
+                try:
+                    os.chmod(api_input, 0o600)
+                except OSError:
+                    pass
+            exec_result = sandbox.execute(req)
+            if not is_api_check:
+                try:
+                    junit_bytes = sandbox.read_output_file("junit.xml", max_bytes=5 * 1024 * 1024)
+                except ValueError as exc:
+                    sandbox_error = str(exc)
+            try:
+                worker_meta_bytes = sandbox.read_output_file("worker_meta.json", max_bytes=64 * 1024)
+            except ValueError:
+                pass
+        except Exception as exc:
+            sandbox_error = str(exc)
+        finally:
+            sandbox.cleanup()
+            # Drop the duplicate environment reference as soon as the container is gone.
+            # The manager also wipes its per-check credential record in the outer finally.
+            req.env.clear()
+            cleanup_report = sandbox.last_cleanup_report
+            self.audit.logger.log_event(
+                event_type=(
+                    AuditEventType.RUN_CANCELLED
+                    if (exec_result and exec_result.cancelled)
+                    else AuditEventType.ATTEMPT_COMPLETED
+                ),
+                severity=AuditSeverity.INFO if cleanup_report.get("cleanup_ok") else AuditSeverity.ERROR,
+                actor_type=AuditActorType.SYSTEM,
+                actor_id=worker_id,
+                actor_source="docker_sandbox",
+                entity_type="attempt",
+                entity_id=attempt_id,
+                action="cleanup",
+                reason="Sandbox cleanup verification",
+                outcome="success" if cleanup_report.get("cleanup_ok") else "failure",
+                metadata=cleanup_report,
+            )
+
+        stdout_text = exec_result.stdout if exec_result else ""
+        stderr_text = exec_result.stderr if exec_result else (sandbox_error or "")
+        secret_canaries = (credential,) if credential else ()
+        if is_api_check:
+            redacted_stdout, stdout_redacted = _redact_api_worker_stdout(
+                stdout_text, extra_canaries=secret_canaries
+            )
+        else:
+            redacted_stdout, stdout_redacted = SecretRedactor.redact_text(
+                stdout_text, extra_canaries=secret_canaries
+            )
+        redacted_stderr, stderr_redacted = SecretRedactor.redact_text(
+            stderr_text, extra_canaries=secret_canaries
+        )
+        redacted_junit: bytes | None = None
+        junit_redacted: list[str] = []
+        if junit_bytes is not None:
+            redacted_junit, junit_redacted = SecretRedactor.redact_bytes(
+                junit_bytes, extra_canaries=secret_canaries
+            )
+
+        artifact_refs: dict[str, Any] = {}
+        evidence_persisted = True
+        evidence_integrity_ok = True
+        try:
+            stdout_art = self.persistence.artifact_manager.store_artifact(
+                attempt_id,
+                "stdout",
+                redacted_stdout.encode("utf-8"),
+                redaction_state="redacted" if stdout_redacted else "checked_clean",
+            )
+            stderr_art = self.persistence.artifact_manager.store_artifact(
+                attempt_id,
+                "stderr",
+                redacted_stderr.encode("utf-8"),
+                redaction_state="redacted" if stderr_redacted else "checked_clean",
+            )
+            artifact_refs["stdout"] = stdout_art
+            artifact_refs["stderr"] = stderr_art
+            self.audit.artifact_created(
+                stdout_art["artifact_id"], attempt_id, "stdout", stdout_art["content_hash"], stdout_art["size_bytes"]
+            )
+            self.audit.artifact_created(
+                stderr_art["artifact_id"], attempt_id, "stderr", stderr_art["content_hash"], stderr_art["size_bytes"]
+            )
+            if redacted_junit is not None:
+                junit_art = self.persistence.artifact_manager.store_artifact(
+                    attempt_id,
+                    "junit_xml",
+                    redacted_junit,
+                    redaction_state="redacted" if junit_redacted else "checked_clean",
+                )
+                artifact_refs["junit_xml"] = junit_art
+                self.audit.artifact_created(
+                    junit_art["artifact_id"], attempt_id, "junit_xml", junit_art["content_hash"], junit_art["size_bytes"]
+                )
+            if worker_meta_bytes is not None:
+                meta_art = self.persistence.artifact_manager.store_artifact(
+                    attempt_id, "worker_meta", worker_meta_bytes, redaction_state="checked_clean"
+                )
+                artifact_refs["worker_meta"] = meta_art
+
+            for ref in artifact_refs.values():
+                if not self.persistence.artifact_manager.verify_artifact_integrity(ref["artifact_id"]):
+                    evidence_integrity_ok = False
+        except Exception:
+            evidence_persisted = False
+            evidence_integrity_ok = False
+
+        if exec_result is None:
+            adapter_output: PytestExecutionOutput | None = None
+            attempt_eval = self.evaluator.evaluate_attempt(
+                adapter_output=None,
+                expectation_source=spec.get("expectation_source"),
+                evidence_persisted=evidence_persisted,
+                evidence_integrity_ok=evidence_integrity_ok,
+            )
+            if sandbox_error:
+                attempt_eval = AttemptEvaluation(
+                    status=AttemptStatus.ERROR,
+                    expectation_source=attempt_eval.expectation_source,
+                    reason=sandbox_error,
+                    evidence_verified=attempt_eval.evidence_verified,
+                    authoritative_oracle=attempt_eval.authoritative_oracle,
+                )
+            duration = 0.0
+            exit_code = -1
+        else:
+            if is_api_check:
+                adapter_output = self._parse_api_adapter_output(
+                    plan_check=plan_check,
+                    exit_code=exec_result.exit_code,
+                    stdout=redacted_stdout,
+                    duration_seconds=exec_result.duration_seconds,
+                    timed_out=exec_result.timed_out,
+                    killed=exec_result.killed,
+                    cancelled=exec_result.cancelled,
+                    artifact_refs=artifact_refs,
+                )
+            else:
+                adapter_output = self.pytest_adapter.parse_output(
+                    exit_code=exec_result.exit_code,
+                    duration_seconds=exec_result.duration_seconds,
+                    stdout=redacted_stdout,
+                    stderr=redacted_stderr,
+                    junit_xml_bytes=redacted_junit,
+                    timed_out=exec_result.timed_out,
+                    killed=exec_result.killed,
+                    cancelled=exec_result.cancelled,
+                    worker_meta_bytes=worker_meta_bytes,
+                    artifact_refs=artifact_refs,
+                )
+            attempt_eval = self.evaluator.evaluate_attempt(
+                adapter_output=adapter_output,
+                expectation_source=spec.get("expectation_source"),
+                evidence_persisted=evidence_persisted,
+                evidence_integrity_ok=evidence_integrity_ok,
+                explicit_timeout_assertion=explicit_timeout_assertion,
+            )
+            duration = exec_result.duration_seconds
+            exit_code = exec_result.exit_code
+
+        evidence_hash = (
+            artifact_refs.get("junit_xml", {}).get("content_hash")
+            or artifact_refs.get("stdout", {}).get("content_hash")
+            or ""
+        )
+        saved = self.state_machine.engine.complete_attempt(
+            attempt_id=attempt_id,
+            state=attempt_eval.status.value,
+            exit_code=exit_code,
+            stdout=redacted_stdout,
+            stderr=redacted_stderr,
+            duration_seconds=int(round(duration)),
+            evidence_hash=evidence_hash,
+            error_message=None if attempt_eval.status == AttemptStatus.PASSED else attempt_eval.reason,
+        )
+        if not saved:
+            persisted_attempt = self.state_machine.engine.get_attempt_state(attempt_id)
+            persisted_state = (persisted_attempt or {}).get("state")
+            persisted_status = (
+                AttemptStatus(persisted_state)
+                if persisted_state in {status.value for status in AttemptStatus}
+                else AttemptStatus.ERROR
+            )
+            attempt_eval = AttemptEvaluation(
+                status=persisted_status,
+                expectation_source=attempt_eval.expectation_source,
+                reason=(
+                    (persisted_attempt or {}).get("error_message")
+                    or "Attempt result was not persisted because its state had already changed"
+                ),
+                evidence_verified=attempt_eval.evidence_verified,
+                authoritative_oracle=attempt_eval.authoritative_oracle,
+            )
+
+        record = {
+            "attempt_id": attempt_id,
+            "attempt_number": attempt_num,
+            "status": attempt_eval.status.value,
+            "reason": attempt_eval.reason,
+            "exit_code": exit_code,
+            "duration_seconds": round(duration, 3),
+            "cancelled": bool(exec_result.cancelled) if exec_result else False,
+            "timed_out": bool(exec_result.timed_out) if exec_result else False,
+            "image": image_prov,
+            "adapter_output": _serialize_adapter_output(adapter_output),
+            "artifacts": artifact_refs,
+        }
+        return attempt_eval, record, cleanup_report
+
+    def _parse_api_adapter_output(
+        self,
+        *,
+        plan_check: PlanCheck,
+        exit_code: int,
+        stdout: str,
+        duration_seconds: float,
+        timed_out: bool,
+        killed: bool,
+        cancelled: bool,
+        artifact_refs: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Parse and validate the fixed API worker's JSON result contract."""
+        adapter_id = plan_check.adapter_id
+        if cancelled:
+            raw_outcome = "cancelled"
+            reason = "API worker cancelled"
+        elif timed_out:
+            raw_outcome = "timed_out"
+            reason = "API worker exceeded its configured execution timeout"
+        elif killed:
+            raw_outcome = "resource_killed"
+            reason = "API worker was killed by a resource limit"
+        else:
+            try:
+                payload = json.loads(stdout)
+                manifest = self.adapter_registry.get(adapter_id)
+                if manifest is None:
+                    raise ValueError(f"Adapter '{adapter_id}' is not registered")
+                if not isinstance(payload, dict) or payload.get("adapter_id") != adapter_id:
+                    raise ValueError("API worker output adapter identity does not match the approved plan")
+                if payload.get("exit_code") != exit_code:
+                    raise ValueError("API worker output exit code does not match the container exit code")
+                jsonschema.validate(payload, manifest.output_schema)
+                payload = dict(payload)
+                payload["artifact_refs"] = artifact_refs
+                return payload
+            except Exception as exc:
+                raw_outcome = "malformed_output"
+                reason = f"Invalid API adapter output: {type(exc).__name__}: {exc}"
+
+        manifest = self.adapter_registry.get(adapter_id)
+        tool_version = manifest.tool_version if manifest is not None else "unknown"
+        tool_name = manifest.tool_name if manifest is not None else adapter_id
+        return {
+            "adapter_id": adapter_id,
+            "adapter_version": "1.0.0",
+            "tool_name": tool_name,
+            "tool_version": tool_version,
+            "exit_code": exit_code,
+            "duration_seconds": max(float(duration_seconds), 0.0),
+            "raw_outcome": raw_outcome,
+            "tests_total": 0,
+            "tests_executed": 0,
+            "passed_count": 0,
+            "failed_count": 0,
+            "error_count": 1,
+            "skipped_count": 0,
+            "junit_valid": False,
+            "failure_reason": reason,
+            "cases": [],
+            "artifact_refs": artifact_refs,
+        }
+
+
+class SecurityIntegrityError(RuntimeError):
+    """Raised when source tree mutates unexpectedly during an isolated run."""

@@ -1,0 +1,30 @@
+[
+  {
+    "binding_id": "bind_ede9fd75c64a",
+    "plan_content_hash": "9b5d38089e5f1061b4272d5a2d2b1ab202c39c47e9f9122cb4dcd1f4226f310f",
+    "plan_revision": 5,
+    "project_name": "passing_python",
+    "scope_types": [
+      "unit",
+      "integration"
+    ],
+    "risk_approval": "high",
+    "policy_version": "1.0",
+    "approved_checks": [
+      "pytest_unit",
+      "pytest_integration"
+    ],
+    "excluded_checks": [
+      "schemathesis_api",
+      "httpx_api_assert"
+    ],
+    "approved_recommendations": [],
+    "declined_recommendations": [],
+    "deferred_recommendations": [],
+    "approved_at": "2026-11-25T11:12:56.559379Z",
+    "approved_by": "cli-user",
+    "valid": true,
+    "invalidation_reason": null,
+    "invalidated_at": null
+  }
+]

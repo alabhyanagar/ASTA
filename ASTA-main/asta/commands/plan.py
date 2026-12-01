@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""ASTA planning command."""
+
+import hashlib
+import json
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import click
+import yaml
+
+from asta.configuration import load_project_configuration
+from asta.inspection import inspect_project
+from asta.models import Project, resolve_workspace_path
+from asta.planner import create_plan
+from asta.scope import normalize_scope_types
+
+MAX_OPENAPI_BYTES = 2 * 1024 * 1024
+
+
+def _resolve_api_plan_inputs(
+    source_root: Path,
+    api_config: dict,
+    target_option: str | None,
+    spec_option: str | None,
+) -> tuple[dict, list[dict]]:
+    """Resolve and validate API target/spec inputs without changing the source tree."""
+    target_url = target_option or api_config.get("target_url")
+    openapi_value = spec_option or api_config.get("openapi_spec")
+    normalized_target = None
+    allowed_targets: list[str] = []
+    if target_url:
+        parsed = urlsplit(target_url)
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise click.ClickException("API target URL must be an absolute HTTP(S) base URL without credentials, query, or fragment.")
+        try:
+            port = parsed.port
+        except ValueError as exc:
+            raise click.ClickException(f"Invalid API target port: {exc}") from exc
+        hostname = parsed.hostname.encode("idna").decode("ascii").lower()
+        host_display = f"[{hostname}]" if ":" in hostname else hostname
+        default_port = 443 if parsed.scheme == "https" else 80
+        netloc = host_display if not port or port == default_port else f"{host_display}:{port}"
+        path = parsed.path or "/"
+        normalized_target = f"{parsed.scheme}://{netloc}{path}"
+        allowed_targets = [f"{parsed.scheme}://{netloc}"]
+
+    resolved_spec = None
+    spec_hash = None
+    fact_list: list[dict] = []
+    if openapi_value:
+        source = Path(source_root).resolve(strict=True)
+        requested = Path(openapi_value).expanduser()
+        candidate = requested if requested.is_absolute() else source / requested
+        try:
+            resolved = candidate.resolve(strict=True)
+            relative = resolved.relative_to(source).as_posix()
+        except (OSError, ValueError) as exc:
+            raise click.ClickException("OpenAPI specification must resolve to a readable file inside the project source directory.") from exc
+        if not resolved.is_file() or resolved.suffix.lower() not in {".json", ".yaml", ".yml"}:
+            raise click.ClickException("OpenAPI specification must be a .json, .yaml, or .yml file.")
+        raw = resolved.read_bytes()
+        if not raw or len(raw) > MAX_OPENAPI_BYTES:
+            raise click.ClickException("OpenAPI specification must be non-empty and no larger than 2 MiB.")
+        try:
+            document = yaml.safe_load(raw) if resolved.suffix.lower() in {".yaml", ".yml"} else json.loads(raw)
+        except (yaml.YAMLError, json.JSONDecodeError) as exc:
+            raise click.ClickException(f"OpenAPI specification is invalid: {exc}") from exc
+        if not isinstance(document, dict) or not str(document.get("openapi", "")).startswith(("3.0.", "3.1.")):
+            raise click.ClickException("Only valid OpenAPI 3.0.x and 3.1.x object documents are supported.")
+        resolved_spec = relative
+        spec_hash = hashlib.sha256(raw).hexdigest()
+        fact_list.append(
+            {
+                "category": "api_spec",
+                "name": "openapi_spec",
+                "value": f"OpenAPI {document.get('openapi', 'unknown')}",
+                "evidence": [relative],
+            }
+        )
+
+    api_execution = {
+        "target_url": normalized_target,
+        "allowed_targets": allowed_targets,
+        "allowed_hosts": allowed_targets,
+        "openapi_spec": resolved_spec,
+        "openapi_sha256": spec_hash,
+        "assertions": api_config.get("assertions", []),
+        "allow_private_targets": bool(api_config.get("allow_private_targets", False)),
+        "allow_loopback_targets": bool(api_config.get("allow_loopback_targets", False)),
+        "max_operations": api_config.get("max_operations", 20),
+        "credential_reference": api_config.get("credential_reference"),
+        "credential_header": api_config.get("credential_header", "Authorization"),
+        "credential_prefix": api_config.get("credential_prefix", "Bearer "),
+    }
+    return api_execution, fact_list
+
+
+@click.command("plan", help="Present versioned plan with expectation provenance and limits")
+@click.argument("path", type=click.Path(exists=True), required=False)
+@click.option("--risk-approval", type=click.Choice(["low", "medium", "high", "critical"]), help="Override configured risk approval level.")
+@click.option(
+    "--types",
+    "scope_types",
+    multiple=True,
+    help="Select or replace test scope (repeat the option or use a comma-separated list).",
+)
+@click.option("--target-url", default=None, help="Explicitly authorize an API target for this plan revision.")
+@click.option("--openapi-spec", default=None, help="OpenAPI JSON/YAML file inside the project source tree.")
+def sta_plan(path, scope_types, risk_approval, target_url, openapi_spec):
+    """Create and persist a versioned plan from the explicit project scope."""
+    if path is None:
+        path = click.prompt("Project path", type=click.Path(exists=True))
+
+    workspace_path = resolve_workspace_path()
+    resolved_path = str(Path(path).resolve())
+    project = Project.load(resolved_path, workspace_path)
+    if not project:
+        click.echo("Project not found. Run 'asta project add' first.")
+        return
+
+    old_scope_types = list(project.scope.types)
+    try:
+        config_data = load_project_configuration(Path(resolved_path)) or {}
+        configured_scope = config_data.get("scope", {})
+        if scope_types:
+            project.scope.types = normalize_scope_types(list(scope_types))
+        elif configured_scope.get("types"):
+            project.scope.types = normalize_scope_types(configured_scope["types"])
+        if risk_approval:
+            project.scope.risk_approval = risk_approval
+        elif configured_scope.get("risk_approval"):
+            project.scope.risk_approval = configured_scope["risk_approval"]
+        if config_data:
+            execution = config_data.get("execution", {})
+            project.config.timeout_seconds = execution.get("timeout_seconds", project.config.timeout_seconds)
+            project.config.max_workers = execution.get("max_workers", project.config.max_workers)
+            project.name = config_data["project"]["name"]
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if not project.scope.types:
+        raise click.ClickException(
+            "No test scope is selected. Use --types or configure [scope].types in asta.toml, "
+            f"for example: asta plan \"{resolved_path}\" --types unit,integration"
+        )
+
+    facts = inspect_project(resolved_path)
+    api_execution, api_facts = _resolve_api_plan_inputs(
+        Path(project.source_path), config_data.get("api", {}), target_url, openapi_spec
+    )
+    inspection_facts = list(facts.to_dict()["facts"]) + api_facts
+    previous_plan = project.get_current_plan(workspace_path)
+    plan_revision = previous_plan.plan_revision + 1 if previous_plan else 1
+    plan = create_plan(
+        project,
+        inspection_facts,
+        project.scope,
+        {
+            "allowed_targets": api_execution["allowed_targets"],
+            "authorized_risks": [],
+            "api_assertions": api_execution["assertions"],
+            "api_execution": api_execution,
+        },
+        plan_revision=plan_revision,
+        previous_plan_hash=previous_plan.content_hash if previous_plan else None,
+    )
+
+    # Persist selected scope and the exact plan that will be reviewed.
+    project.save(workspace_path)
+    plan.save(workspace_path, project.id)
+
+    # Invalidate any prior approval binding if the plan materially changed.
+    if previous_plan is not None:
+        from asta.capability import CapabilityRegistry
+        from asta.planner import PlanChangeDetector
+        from asta.recommendation import RecommendationReviewWorkflow
+
+        if (
+            previous_plan.content_hash != plan.content_hash
+            or PlanChangeDetector.is_material_change(previous_plan, plan)
+        ):
+            workflow = RecommendationReviewWorkflow(CapabilityRegistry(), workspace_path)
+            latest_binding = workflow.binding_manager.get_latest_binding(project.name)
+            if latest_binding and latest_binding.valid:
+                workflow.binding_manager.invalidate_binding(
+                    latest_binding.binding_id,
+                    f"Plan updated to revision {plan.plan_revision} ({plan.content_hash[:12]}...)",
+                )
+                workflow._save_to_workspace()
+
+    from asta.audit import AuditActorType, AuditEventType, AuditFacade, AuditSeverity
+    audit = AuditFacade(workspace_path / ".asta" / "asta.db")
+    if old_scope_types != list(project.scope.types):
+        audit.scope_modified(
+            actor_id="cli-user",
+            actor_source="cli",
+            plan_id=f"{project.id}:{plan.plan_revision}",
+            old_scope=old_scope_types,
+            new_scope=list(project.scope.types),
+            reason="Scope selected for this plan revision.",
+        )
+    audit.logger.log_event(
+        event_type=AuditEventType.PLAN_REVISION_CREATED,
+        severity=AuditSeverity.INFO,
+        actor_type=AuditActorType.USER,
+        actor_id="cli-user",
+        actor_source="cli",
+        entity_type="plan",
+        entity_id=f"{project.id}:{plan.plan_revision}",
+        action="create_revision",
+        reason="Deterministic plan generated and persisted for review.",
+        metadata={
+            "project_id": project.id,
+            "plan_revision": plan.plan_revision,
+            "content_hash": plan.content_hash,
+            "scope_types": list(plan.scope_types),
+            "ai_off": plan.ai_off,
+        },
+    )
+
+    click.echo("--- Testing Plan ---")
+    click.echo(f"Project: {plan.project_name}")
+    click.echo(f"Plan Revision: {plan.plan_revision}")
+    click.echo(f"Content Hash: {plan.content_hash[:12]}...")
+    click.echo(f"Generated: {plan.generated_at}")
+    click.echo(f"Scope Types: {', '.join(plan.scope_types)}")
+    click.echo(f"Risk Approval: {plan.risk_approval}")
+    click.echo(f"AI-Off: {plan.ai_off}")
+    click.echo("")
+
+    click.echo("--- Included Checks ---")
+    for check in plan.get_included_checks():
+        risk_marker = " [HIGH RISK]" if check.risk_level in ["high", "critical"] else ""
+        click.echo(f"  [INCLUDED] {check.key}: {check.title}{risk_marker}")
+        click.echo(f"    Type: {check.test_type}")
+        click.echo(f"    Risk: {check.risk_level}")
+        if check.prerequisites:
+            click.echo(f"    Prerequisites: {', '.join(check.prerequisites)}")
+        if check.target:
+            click.echo(f"    Target: {check.target}")
+        if getattr(check, "execution_spec", None):
+            spec = check.execution_spec
+            click.echo(f"    Adapter: {spec.get('adapter_id')}@{spec.get('adapter_version')}")
+            click.echo(f"    Selectors: {', '.join(spec.get('selectors', []))}")
+            click.echo(f"    Command: {' '.join(spec.get('command_argv', []))}")
+            click.echo(
+                f"    Network: {'enabled' if spec.get('network_policy', {}).get('enabled') else 'disabled (none)'}"
+            )
+            click.echo(f"    Expectation Source: {spec.get('expectation_source')}")
+        click.echo("")
+
+    click.echo("--- Excluded Checks ---")
+    for check in plan.get_excluded_checks():
+        click.echo(f"  [EXCLUDED] {check.key}: {check.title}")
+        click.echo(f"    Reason: {check.reason}")
+        click.echo("")
+
+    click.echo("--- Blocked Checks ---")
+    for check in plan.get_blocked_checks():
+        click.echo(f"  [BLOCKED] {check.key}: {check.title}")
+        click.echo(f"    Reason: {check.reason}")
+        click.echo("")
+
+    click.echo("--- Unsupported Checks ---")
+    for check in plan.get_unsupported_checks():
+        click.echo(f"  [UNSUPPORTED] {check.key}: {check.title}")
+        click.echo(f"    Reason: {check.reason}")
+        click.echo("")
+
+    click.echo("--- Plan Provenance ---")
+    click.echo(f"  Generated: {plan.provenance.generated_at}")
+    click.echo(f"  Scope: {plan.provenance.scope_types}")
+    click.echo(f"  Plan revision: {plan.provenance.plan_revision}")
+    click.echo(f"  Content hash: {plan.provenance.content_hash}")
+    click.echo(f"  AI-off: {plan.provenance.ai_off}")

@@ -1,0 +1,145 @@
+{
+  "project_name": "passing_python",
+  "plan_revision": 1,
+  "content_hash": "c762d85c1d4bc1f5d7e9ec3550e25c0857d23e04ee9751d135a5c4e51a26d6ff",
+  "generated_at": "2026-11-25T10:26:14.855924Z",
+  "scope_types": [
+    "unit",
+    "integration"
+  ],
+  "risk_approval": "high",
+  "checks": [
+    {
+      "key": "Check(test_level=unit)",
+      "title": "Python Unit Testing (pytest)",
+      "description": "Execute existing pytest unit tests in isolated worker",
+      "capability_id": "pytest_unit",
+      "test_type": "unit",
+      "domain": null,
+      "protocol": null,
+      "technique": null,
+      "validation_intent": null,
+      "state": "included",
+      "reason": "Applicable based on project evidence and scope",
+      "prerequisites": [],
+      "risk_level": "low",
+      "target": "local",
+      "limits": {
+        "timeout_seconds": 300,
+        "memory_mb": 2048,
+        "cpu_cores": 2.0,
+        "process_limit": 50,
+        "output_mb": 5
+      },
+      "evidence": [],
+      "adapter_id": "pytest_adapter",
+      "tool_versions": {
+        "pytest": "8.2.0"
+      }
+    },
+    {
+      "key": "Check(test_level=integration)",
+      "title": "Python Integration Testing (pytest)",
+      "description": "Execute existing pytest integration tests in isolated worker",
+      "capability_id": "pytest_integration",
+      "test_type": "integration",
+      "domain": null,
+      "protocol": null,
+      "technique": null,
+      "validation_intent": null,
+      "state": "not_applicable",
+      "reason": "Not applicable: Missing required signals: integration_test_files",
+      "prerequisites": [],
+      "risk_level": "medium",
+      "target": "local",
+      "limits": {
+        "timeout_seconds": 300,
+        "memory_mb": 2048,
+        "cpu_cores": 2.0,
+        "process_limit": 50,
+        "output_mb": 5
+      },
+      "evidence": [],
+      "adapter_id": "pytest_adapter",
+      "tool_versions": {
+        "pytest": "8.2.0"
+      }
+    },
+    {
+      "key": "Check(test_level=api)",
+      "title": "API Contract Testing (Schemathesis)",
+      "description": "Generate and execute API tests from OpenAPI specification",
+      "capability_id": "schemathesis_api",
+      "test_type": "api",
+      "domain": null,
+      "protocol": null,
+      "technique": null,
+      "validation_intent": null,
+      "state": "excluded",
+      "reason": "Outside user-approved scope (types: unit, integration)",
+      "prerequisites": [],
+      "risk_level": "medium",
+      "target": "authorized_api_target",
+      "limits": {
+        "timeout_seconds": 300,
+        "memory_mb": 2048,
+        "cpu_cores": 2.0,
+        "process_limit": 50,
+        "output_mb": 5,
+        "api_rate_limit": 60
+      },
+      "evidence": [],
+      "adapter_id": "schemathesis_adapter",
+      "tool_versions": {
+        "schemathesis": "5.6.0",
+        "httpx": "0.27.0"
+      }
+    },
+    {
+      "key": "Check(test_level=api)",
+      "title": "API Assertion Testing (HTTPX)",
+      "description": "Execute deterministic HTTP assertions against authorized API endpoints",
+      "capability_id": "httpx_api_assert",
+      "test_type": "api",
+      "domain": null,
+      "protocol": null,
+      "technique": null,
+      "validation_intent": null,
+      "state": "excluded",
+      "reason": "Outside user-approved scope (types: unit, integration)",
+      "prerequisites": [],
+      "risk_level": "low",
+      "target": "authorized_api_target",
+      "limits": {
+        "timeout_seconds": 300,
+        "memory_mb": 512,
+        "cpu_cores": 1.0,
+        "process_limit": 10,
+        "output_mb": 2,
+        "api_rate_limit": 60
+      },
+      "evidence": [],
+      "adapter_id": "httpx_adapter",
+      "tool_versions": {
+        "httpx": "0.27.0"
+      }
+    }
+  ],
+  "provenance": {
+    "generated_at": "2026-11-25T10:26:14.855924Z",
+    "generated_by": "asta-planner",
+    "scope_types": [
+      "unit",
+      "integration"
+    ],
+    "plan_revision": 1,
+    "content_hash": "c762d85c1d4bc1f5d7e9ec3550e25c0857d23e04ee9751d135a5c4e51a26d6ff",
+    "ai_off": true,
+    "evidence_sources": [
+      "inspection",
+      "capability_registry"
+    ],
+    "policy_version": "1.0"
+  },
+  "ai_off": true
+}
