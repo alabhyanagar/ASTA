@@ -1,18 +1,12 @@
-import pytest
-import sys
 import json
+import sys
 from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from asta.models import (
-    Project, ProjectProfile, ProjectScope, ProjectConfig,
-    ProjectCredentials, ProjectDependencies, Workspace,
-    ProjectType, detect_project_profile, validate_project_intake
-)
-from asta.inspection import (
-    inspect_project, InspectionResult, InspectionFact, FactConfidence
-)
+from asta.inspection import FactConfidence, InspectionFact, InspectionResult, inspect_project
 
 
 class TestProjectProfile:

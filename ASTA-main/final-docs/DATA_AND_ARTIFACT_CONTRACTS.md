@@ -1,7 +1,7 @@
 # ASTA Data and Artifact Contracts
 
-**Status:** Logical/report contract draft; M1a local physical persistence baseline selected  
-**Sources:** [`SRS.md`](SRS.md) §§7, 10–11; [`TAD.md`](TAD.md) §§4, 10–11  
+**Status:** Logical/report contract draft; M1a local physical persistence baseline selected
+**Sources:** [`SRS.md`](SRS.md) §§7, 10–11; [`TAD.md`](TAD.md) §§4, 10–11
 **Related:** [`ADR_REGISTER.md`](ADR_REGISTER.md), [`FAILURE_RECOVERY_AND_STATE_MODEL.md`](FAILURE_RECOVERY_AND_STATE_MODEL.md)
 
 ## 1. Contract status and invariants
@@ -150,4 +150,3 @@ Report JSON v1.0.0 is now defined in `asta/reporting.py`. It separates run verdi
 ## 8. Remaining schema and payload decisions
 
 M1a selected the local database path, stdlib SQLite migration approach, current migration versions, SHA-256 artifact layout, single-workspace state store, and disabled automatic deletion; these are recorded in ADR-012/013 and covered by persistence tests. Report schema v1.0.0 and run-level artifact registration are implemented. Still open: cross-entity ID convention, compatibility policy beyond v1.0.0, API request/response/error schemas, encryption/secret-store choice, retention/deletion periods, and validated backup/restore behavior. Record later decisions in ADRs and test them at the storage boundary.
-

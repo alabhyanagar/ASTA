@@ -3,21 +3,24 @@
 ASTA M1 Recommendation Tests
 """
 
-import pytest
-import json
+import sys
 import tempfile
 from pathlib import Path
-import sys
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from asta.recommendation import (
-    RecommendationManager, ApprovalBindingManager, RecommendationReviewWorkflow,
-    Recommendation, ApprovalBinding, RecommendationStatus, RecommendationType
-)
-from asta.planner import Plan, PlanCheck, CheckState, PlanProvenance
-from asta.capability import CapabilityRegistry, Capability
+from asta.capability import CapabilityRegistry
 from asta.models import ProjectScope
+from asta.planner import Plan, PlanCheck, PlanProvenance
+from asta.recommendation import (
+    ApprovalBinding,
+    ApprovalBindingManager,
+    Recommendation,
+    RecommendationManager,
+    RecommendationReviewWorkflow,
+)
 
 
 class TestRecommendation:
@@ -88,7 +91,7 @@ class TestApprovalBinding:
         )
 
         assert binding.binding_id == "bind_test123"
-        assert binding.valid == True
+        assert binding.valid is True
         assert binding.invalidation_reason is None
         assert binding.approved_by == "user1"
 
@@ -108,7 +111,7 @@ class TestApprovalBinding:
         data = binding.to_dict()
 
         assert data["binding_id"] == "bind_test"
-        assert data["valid"] == True
+        assert data["valid"] is True
         assert data["approved_by"] == "user1"
 
 
@@ -123,7 +126,6 @@ class TestRecommendationManager:
 
     def test_create_recommendations_from_not_applicable(self):
         """Create recommendations from NOT_APPLICABLE checks."""
-        from asta.planner import PlanCheck, CheckState
 
         # Create checks with NOT_APPLICABLE state
         checks = [
@@ -159,7 +161,6 @@ class TestRecommendationManager:
 
     def test_recommendation_has_required_fields(self):
         """Recommendations have all required fields."""
-        from asta.planner import PlanCheck, CheckState
 
         checks = [
             PlanCheck(
@@ -189,7 +190,6 @@ class TestRecommendationManager:
 
     def test_review_recommendation(self):
         """Review recommendation with decision."""
-        from asta.planner import PlanCheck, CheckState
 
         checks = [
             PlanCheck(key="check1", title="Test", description="", capability_id="pytest_unit",
@@ -207,7 +207,7 @@ class TestRecommendationManager:
 
         # Approve
         result = self.manager.review_recommendation(rec_id, "approved", "user1")
-        assert result == True
+        assert result is True
 
         rec = self.manager.recommendations[rec_id]
         assert rec.status == "approved"
@@ -230,7 +230,7 @@ class TestRecommendationManager:
 
         rec_id2 = [k for k in self.manager.recommendations.keys() if k != rec_id][0]
         result = self.manager.review_recommendation(rec_id2, "declined", "user1", "Not needed")
-        assert result == True
+        assert result is True
 
         rec2 = self.manager.recommendations[rec_id2]
         assert rec2.status == "declined"
@@ -238,7 +238,6 @@ class TestRecommendationManager:
 
     def test_get_approved_declined(self):
         """Get approved and declined recommendations."""
-        from asta.planner import PlanCheck, CheckState
 
         checks = [
             PlanCheck(key="c1", title="Cap1", description="", capability_id="pytest_unit",
@@ -279,7 +278,6 @@ class TestApprovalBindingManager:
 
     def test_create_binding(self):
         """Create approval binding."""
-        from asta.planner import Plan, PlanProvenance, PlanCheck, CheckState
 
         plan = Plan(
             project_name="test", plan_revision=1, content_hash="abc123",
@@ -308,11 +306,10 @@ class TestApprovalBindingManager:
         assert binding.plan_revision == 1
         assert binding.project_name == "test-project"
         assert binding.approved_by == "user1"
-        assert binding.valid == True
+        assert binding.valid is True
 
     def test_validate_binding_valid(self):
         """Validate binding against matching plan."""
-        from asta.planner import Plan, PlanProvenance, PlanCheck, CheckState
 
         plan = Plan(
             project_name="test", plan_revision=1, content_hash="hash123",
@@ -328,12 +325,11 @@ class TestApprovalBindingManager:
         )
 
         valid, reason = ApprovalBindingManager().validate_binding(binding, plan)
-        assert valid == True
+        assert valid is True
         assert reason == "Valid"
 
     def test_validate_binding_invalid_hash(self):
         """Binding invalid when plan content hash differs."""
-        from asta.planner import Plan, PlanProvenance
 
         plan = Plan(project_name="test", plan_revision=1, content_hash="different_hash",
                    generated_at="2026-11-23T00:00:00Z", scope_types=["unit"], risk_approval="high",
@@ -348,12 +344,11 @@ class TestApprovalBindingManager:
         )
 
         valid, reason = ApprovalBindingManager().validate_binding(binding, plan)
-        assert valid == False
+        assert valid is False
         assert "content hash changed" in reason.lower()
 
     def test_validate_binding_invalid_revision(self):
         """Binding invalid when plan revision differs."""
-        from asta.planner import Plan, PlanProvenance
 
         plan = Plan(project_name="test", plan_revision=2, content_hash="hash123",
                    generated_at="2026-11-23T00:00:00Z", scope_types=["unit"], risk_approval="high",
@@ -368,7 +363,7 @@ class TestApprovalBindingManager:
         )
 
         valid, reason = ApprovalBindingManager().validate_binding(binding, plan)
-        assert valid == False
+        assert valid is False
         assert "revision changed" in reason.lower()
 
     def test_invalidate_binding(self):
@@ -383,16 +378,15 @@ class TestApprovalBindingManager:
         manager.bindings["bind1"] = binding
 
         result = manager.invalidate_binding("bind1", "Material plan change")
-        assert result == True
+        assert result is True
 
         binding = manager.bindings["bind1"]
-        assert binding.valid == False
+        assert binding.valid is False
         assert binding.invalidation_reason == "Material plan change"
         assert binding.invalidated_at is not None
 
     def test_check_and_invalidate_on_change(self):
         """Check and invalidate on material plan change."""
-        from asta.planner import Plan, PlanProvenance, PlanCheck, CheckState, PlanChangeDetector
 
         old_plan = Plan(
             project_name="test", plan_revision=1, content_hash="hash1",
@@ -427,11 +421,11 @@ class TestApprovalBindingManager:
 
         invalidated, reason = manager.check_and_invalidate_on_change("bind1", old_plan, new_plan)
 
-        assert invalidated == True
+        assert invalidated is True
         assert "material change" in reason.lower()
 
         binding = manager.bindings["bind1"]
-        assert binding.valid == False
+        assert binding.valid is False
 
 
 class TestRecommendationReviewWorkflow:
@@ -444,7 +438,6 @@ class TestRecommendationReviewWorkflow:
 
     def test_generate_recommendations_for_plan(self):
         """Generate recommendations for a plan."""
-        from asta.planner import Plan, PlanProvenance, PlanCheck, CheckState
 
         plan = Plan(
             project_name="test", plan_revision=1, content_hash="hash",
@@ -470,7 +463,6 @@ class TestRecommendationReviewWorkflow:
 
     def test_create_approval_binding(self):
         """Create approval binding after review."""
-        from asta.planner import Plan, PlanProvenance, PlanCheck, CheckState
 
         plan = Plan(
             project_name="test", plan_revision=1, content_hash="hash",
@@ -506,10 +498,8 @@ class TestRecommendationReviewWorkflow:
 
     def test_validate_existing_binding(self):
         """Validate existing binding against current plan."""
-        from asta.planner import Plan, PlanProvenance, PlanCheck, CheckState
 
         workflow = RecommendationReviewWorkflow(self.registry, self.project_path)
-        scope = ProjectScope(types=["unit"], risk_approval="high")
 
         plan = Plan(
             project_name="test", plan_revision=1, content_hash="hash1",
@@ -521,7 +511,7 @@ class TestRecommendationReviewWorkflow:
         )
 
         # Create initial binding
-        binding = workflow.binding_manager.create_binding(
+        workflow.binding_manager.create_binding(
             plan=plan, project_name="test-project", scope_types=["unit"], risk_approval="high",
             approved_checks=["pytest_unit"], excluded_checks=[], approved_recommendations=[],
             declined_recommendations=[], deferred_recommendations=[], approved_by="user1"
@@ -529,7 +519,7 @@ class TestRecommendationReviewWorkflow:
 
         # Validate same plan
         valid, reason = workflow.validate_existing_binding(plan, "test-project")
-        assert valid == True
+        assert valid is True
         assert reason == "Valid"
 
         # Validate different plan
@@ -540,7 +530,7 @@ class TestRecommendationReviewWorkflow:
                                                        content_hash="hash2", policy_version="1.0"))
 
         valid, reason = workflow.validate_existing_binding(plan2, "test-project")
-        assert valid == False
+        assert valid is False
         assert "content hash changed" in reason.lower()
 
     def test_get_audit_trail(self):
@@ -551,7 +541,7 @@ class TestRecommendationReviewWorkflow:
             workflow = RecommendationReviewWorkflow(registry, project_path)
             scope = ProjectScope(types=["unit", "api"], risk_approval="high")
 
-            from asta.planner import Plan, PlanProvenance, PlanCheck, CheckState
+            from asta.planner import Plan, PlanCheck, PlanProvenance
 
             plan = Plan(
                 project_name="test", plan_revision=1, content_hash="hash",
@@ -586,7 +576,7 @@ class TestRecommendationReviewWorkflow:
 
             bind_entry = next(e for e in trail if e["type"] == "approval_binding")
             assert bind_entry["binding_id"] is not None
-            assert bind_entry["valid"] == True
+            assert bind_entry["valid"] is True
 
 
 if __name__ == "__main__":

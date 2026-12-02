@@ -655,23 +655,67 @@ def create_recommendation_workflow(
 # ==============================================================================
 
 
+def _resolve_plan_check_exclusions(
+    plan: Any,
+    exclude_checks: list[str] | tuple[str, ...] | None,
+) -> tuple[list[Any], str | None]:
+    """Validate and resolve requested --exclude tokens against persisted plan checks."""
+    tokens = [str(item).strip() for item in (exclude_checks or []) if str(item).strip()]
+    if not tokens:
+        return [], None
+
+    resolved: list[Any] = []
+    seen_caps: set[str] = set()
+    available = ", ".join(c.capability_id for c in plan.checks) or "none"
+
+    for token in tokens:
+        matches = [c for c in plan.checks if c.capability_id == token or c.key == token]
+        if not matches:
+            return (
+                [],
+                f"Unknown check ID '{token}' in --exclude. Available checks: {available}",
+            )
+        if len(matches) > 1:
+            return [], f"Ambiguous check ID '{token}' matched multiple checks in plan."
+        match = matches[0]
+        if match.capability_id not in seen_caps:
+            seen_caps.add(match.capability_id)
+            resolved.append(match)
+
+    return resolved, None
+
+
 def approve_command(
     path: str | None = None,
     confirm_all: bool = False,
     show_plan: bool = False,
     workspace_path: Path | None = None,
-) -> None:
+    exclude_checks: list[str] | tuple[str, ...] | None = None,
+    non_interactive: bool = False,
+    quiet: bool = False,
+) -> dict[str, Any]:
     """CLI command for reviewing and approving checks."""
     import click
 
     if path is None:
+        if non_interactive:
+            return {
+                "ok": False,
+                "status": "invalid_usage",
+                "exit_code": 2,
+                "error": "Project path is required when prompting is disabled.",
+                "data": {},
+            }
         path = click.prompt("Project path", type=click.Path(exists=True))
 
-    approve_command_impl(
+    return approve_command_impl(
         path=path,
         confirm_all=confirm_all,
         show_plan=show_plan,
         workspace_path=workspace_path,
+        exclude_checks=exclude_checks,
+        non_interactive=non_interactive,
+        quiet=quiet,
     )
 
 
@@ -680,29 +724,96 @@ def approve_command_impl(
     confirm_all: bool = False,
     show_plan: bool = False,
     workspace_path: Path | None = None,
-) -> None:
+    exclude_checks: list[str] | tuple[str, ...] | None = None,
+    non_interactive: bool = False,
+    quiet: bool = False,
+) -> dict[str, Any]:
     """Review and approve checks; high-risk checks await separate authorization."""
     import click
 
     from asta.models import Project, resolve_workspace_path
+    from asta.persistence import PersistenceManager
+
+    def _say(message: str) -> None:
+        if not quiet:
+            click.echo(message)
 
     ws_path = workspace_path if workspace_path is not None else resolve_workspace_path()
     resolved_path = str(Path(path).resolve())
 
     project = Project.load(resolved_path, ws_path)
     if not project:
-        click.echo("Project not found. Run 'asta project add' first.")
-        return
+        msg = "Project not found. Run 'asta project add' first."
+        _say(msg)
+        return {
+            "ok": False,
+            "status": "not_found",
+            "exit_code": 2,
+            "error": msg,
+            "data": {"project_path": resolved_path},
+        }
+
+    if getattr(project, "status", "active") == "archived":
+        msg = f"Project '{project.name}' is archived and read-only. Update status to active before approving."
+        _say(msg)
+        return {
+            "ok": False,
+            "status": "blocked",
+            "exit_code": 2,
+            "error": msg,
+            "data": {
+                "project_id": project.id,
+                "project_name": project.name,
+                "project_status": "archived",
+            },
+        }
 
     plan = project.get_current_plan(ws_path)
     if plan is None:
-        click.echo(
-            "No saved plan found. Run 'asta plan <path> --types unit,integration' before approval."
-        )
-        return
+        msg = "No saved plan found. Run 'asta plan <path> --types unit,integration' before approval."
+        _say(msg)
+        return {
+            "ok": False,
+            "status": "not_found",
+            "exit_code": 2,
+            "error": msg,
+            "data": {"project_id": project.id, "project_name": project.name},
+        }
     if list(plan.scope_types) != list(project.scope.types):
-        click.echo("The saved plan scope is stale. Regenerate it with 'asta plan' before approval.")
-        return
+        msg = "The saved plan scope is stale. Regenerate it with 'asta plan' before approval."
+        _say(msg)
+        return {
+            "ok": False,
+            "status": "stale_plan",
+            "exit_code": 2,
+            "error": msg,
+            "data": {
+                "project_id": project.id,
+                "project_name": project.name,
+                "plan_revision": plan.plan_revision,
+            },
+        }
+
+    old_hash = plan.content_hash
+    excluded_targets, exclusion_err = _resolve_plan_check_exclusions(plan, exclude_checks)
+    if exclusion_err:
+        _say(exclusion_err)
+        return {
+            "ok": False,
+            "status": "invalid_usage",
+            "exit_code": 2,
+            "error": exclusion_err,
+            "data": {"project_id": project.id, "project_name": project.name},
+        }
+
+    newly_excluded_ids: list[str] = []
+    for target_check in excluded_targets:
+        if target_check.state != "excluded":
+            newly_excluded_ids.append(target_check.capability_id)
+            target_check.state = "excluded"
+            target_check.reason = "Excluded by user during approval"
+            target_check.execution_spec = {}
+    new_hash = plan.recompute_content_hash() if newly_excluded_ids else plan.content_hash
 
     included = plan.get_included_checks()
     awaiting_auth = plan.get_awaiting_authorization_checks()
@@ -710,24 +821,24 @@ def approve_command_impl(
     blocked = plan.get_blocked_checks()
     unsupported = plan.get_unsupported_checks()
 
-    click.echo("--- Approval Review Plan ---")
-    click.echo(f"Project: {plan.project_name}")
-    click.echo(f"Plan Revision: {plan.plan_revision}")
-    click.echo(f"Content Hash: {plan.content_hash[:12]}...")
-    click.echo(f"Scope Types: {', '.join(plan.scope_types)}")
-    click.echo(f"Risk Approval: {plan.risk_approval}")
-    click.echo(f"AI-Off: {plan.ai_off}")
-    click.echo(f"Included checks: {len(included)}")
+    _say("--- Approval Review Plan ---")
+    _say(f"Project: {plan.project_name}")
+    _say(f"Plan Revision: {plan.plan_revision}")
+    _say(f"Content Hash: {plan.content_hash[:12]}...")
+    _say(f"Scope Types: {', '.join(plan.scope_types)}")
+    _say(f"Risk Approval: {plan.risk_approval}")
+    _say(f"AI-Off: {plan.ai_off}")
+    _say(f"Included checks: {len(included)}")
     for check in included:
-        click.echo(f"  [INCLUDED] {check.key}: {check.title} (risk={check.risk_level})")
+        _say(f"  [INCLUDED] {check.key}: {check.title} (risk={check.risk_level})")
         if getattr(check, "execution_spec", None):
             spec = check.execution_spec
-            click.echo(
+            _say(
                 f"    Adapter: {spec.get('adapter_id')}@{spec.get('adapter_version')} | "
                 f"Selectors: {', '.join(spec.get('selectors', []))}"
             )
-            click.echo(f"    Command: {' '.join(spec.get('command_argv', []))}")
-            click.echo(
+            _say(f"    Command: {' '.join(spec.get('command_argv', []))}")
+            _say(
                 f"    Network: disabled={not spec.get('network_policy', {}).get('enabled', False)} | "
                 f"Limits: timeout={spec.get('limits', {}).get('timeout_seconds')}s, "
                 f"memory={spec.get('limits', {}).get('memory_mb')}MB | "
@@ -735,37 +846,98 @@ def approve_command_impl(
             )
 
     if awaiting_auth:
-        click.echo(f"Awaiting separate authorization: {len(awaiting_auth)}")
+        _say(f"Awaiting separate authorization: {len(awaiting_auth)}")
         for check in awaiting_auth:
-            click.echo(f"  [AWAITING AUTHORIZATION] {check.key}: {check.title} ({check.reason})")
+            _say(f"  [AWAITING AUTHORIZATION] {check.key}: {check.title} ({check.reason})")
 
     if excluded:
-        click.echo(f"Excluded checks: {len(excluded)}")
+        _say(f"Excluded checks: {len(excluded)}")
+        for check in excluded:
+            _say(f"  [EXCLUDED] {check.capability_id} ({check.key}): {check.reason}")
     if blocked:
-        click.echo(f"Blocked checks: {len(blocked)}")
+        _say(f"Blocked checks: {len(blocked)}")
     if unsupported:
-        click.echo(f"Unsupported checks: {len(unsupported)}")
+        _say(f"Unsupported checks: {len(unsupported)}")
+
+    base_data = {
+        "project_id": project.id,
+        "project_name": project.name,
+        "plan_revision": plan.plan_revision,
+        "content_hash": new_hash,
+        "previous_plan_hash": old_hash,
+        "scope_types": list(plan.scope_types),
+        "included_checks": [c.capability_id for c in included],
+        "excluded_checks": [c.capability_id for c in excluded],
+        "newly_excluded_checks": list(newly_excluded_ids),
+        "awaiting_authorization_checks": [c.capability_id for c in awaiting_auth],
+        "blocked_checks": [c.capability_id for c in blocked],
+        "unsupported_checks": [c.capability_id for c in unsupported],
+    }
 
     if show_plan:
-        click.echo("Plan shown without prompting for approval (--show-plan).")
-        return
+        _say("Plan shown without prompting for approval (--show-plan).")
+        return {
+            "ok": True,
+            "status": "shown",
+            "exit_code": 0,
+            "data": {**base_data, "persisted": False},
+        }
 
     if not included:
-        click.echo(
-            "No included checks to approve. Select a supported scope and regenerate the plan."
-        )
-        return
+        msg = "No included checks to approve. Select a supported scope and regenerate the plan."
+        _say(msg)
+        return {
+            "ok": False,
+            "status": "no_included_checks",
+            "exit_code": 2,
+            "error": msg,
+            "data": base_data,
+        }
 
-    approved = confirm_all or click.confirm(
-        f"Approve {len(included)} included check(s)?",
-        default=False,
-    )
+    if confirm_all:
+        approved = True
+    elif non_interactive:
+        msg = "Approval confirmation required: pass --confirm-all when running non-interactively."
+        _say(msg)
+        return {
+            "ok": False,
+            "status": "confirmation_required",
+            "exit_code": 2,
+            "error": msg,
+            "data": base_data,
+        }
+    else:
+        approved = click.confirm(
+            f"Approve {len(included)} included check(s)?",
+            default=False,
+        )
+
     if not approved:
-        click.echo("Approval declined; no approval binding recorded.")
-        return
+        msg = "Approval declined; no approval binding recorded."
+        _say(msg)
+        return {
+            "ok": False,
+            "status": "declined",
+            "exit_code": 2,
+            "error": msg,
+            "data": base_data,
+        }
 
     registry = CapabilityRegistry()
     workflow = RecommendationReviewWorkflow(registry, ws_path)
+    if newly_excluded_ids:
+        for existing_binding in workflow.binding_manager.bindings.values():
+            if (
+                existing_binding.project_name == project.name
+                and existing_binding.valid
+                and existing_binding.plan_content_hash != new_hash
+            ):
+                workflow.binding_manager.invalidate_binding(
+                    existing_binding.binding_id,
+                    f"Plan content hash changed due to approval exclusions ({old_hash[:12]}... -> {new_hash[:12]}...)",
+                )
+        plan.save(ws_path, project.id)
+
     execution_bindings = {
         c.capability_id: dict(c.execution_spec)
         for c in included
@@ -789,22 +961,55 @@ def approve_command_impl(
     project.checks_unsupported = [c.capability_id for c in unsupported]
     project.checks_awaiting_authorization = [c.capability_id for c in awaiting_auth]
     project.save(ws_path)
+    PersistenceManager(ws_path).sync_project_record(project)
 
-    from asta.audit import AuditFacade
+    from asta.audit import AuditActorType, AuditEventType, AuditFacade, AuditSeverity
 
-    AuditFacade(ws_path / ".asta" / "asta.db").plan_approved(
+    audit = AuditFacade(ws_path / ".asta" / "asta.db")
+    if newly_excluded_ids:
+        audit.logger.log_event(
+            event_type=AuditEventType.SCOPE_MODIFIED,
+            severity=AuditSeverity.INFO,
+            actor_type=AuditActorType.USER,
+            actor_id="cli-user",
+            actor_source="cli",
+            entity_type="plan",
+            entity_id=f"{project.id}:{plan.plan_revision}",
+            action="exclude_checks",
+            reason="User excluded check(s) during approval.",
+            metadata={
+                "excluded_checks": newly_excluded_ids,
+                "all_excluded_checks": [c.capability_id for c in excluded],
+                "previous_plan_hash": old_hash,
+                "new_plan_hash": new_hash,
+            },
+        )
+    audit.plan_approved(
         actor_id="cli-user",
         actor_source="cli",
         plan_id=f"{project.id}:{plan.plan_revision}",
         plan_hash=plan.content_hash,
         approved_checks=[check.capability_id for check in included],
         approved_recommendations=[],
+        excluded_checks=[c.capability_id for c in excluded],
         reason="User approved the exact persisted plan revision.",
     )
 
-    click.echo(f"Approved {len(binding.approved_checks)} check(s) (binding: {binding.binding_id})")
+    _say(f"Approved {len(binding.approved_checks)} check(s) (binding: {binding.binding_id})")
     if awaiting_auth:
-        click.echo(f"  {len(awaiting_auth)} high-risk check(s) still await separate authorization.")
+        _say(f"  {len(awaiting_auth)} high-risk check(s) still await separate authorization.")
+
+    return {
+        "ok": True,
+        "status": "approved",
+        "exit_code": 0,
+        "data": {
+            **base_data,
+            "binding_id": binding.binding_id,
+            "approved_checks": list(binding.approved_checks),
+            "persisted": True,
+        },
+    }
 
 
 # ==============================================================================

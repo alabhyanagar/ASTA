@@ -3,88 +3,127 @@
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path
-
 import click
 
-from asta.configuration import ProjectConfigurationError, load_project_configuration
+from asta.commands.common import (
+    EXIT_BLOCKED_OR_INVALID,
+    AstaCliError,
+    ensure_project_mutable,
+    finish_command,
+    prepare_run_scope,
+    resolve_project_for_cli,
+    run_summary_outcome,
+)
 from asta.models import Project, resolve_workspace_path
-from asta.scope import normalize_scope_types
+from asta.state_machine import RunStateMachine
 from asta.worker.runner import BlockedExecutionError, PreflightError, WorkerRunner
 
 
 @click.command("rerun", help="Rerun checks while preserving prior attempts and evidence")
-@click.argument("path", type=click.Path(exists=True), required=False)
+@click.argument("path", type=str, required=False)
 @click.option("--types", multiple=True, help="Select types from the saved project scope.")
-def sta_rerun(path, types):
+@click.option("--json", "json_mode", is_flag=True, help="Output structured JSON.")
+def sta_rerun(path: str | None, types: tuple[str, ...], json_mode: bool) -> None:
     """Revalidate target/plan/approval/policy and execute rerun preserving prior results."""
-    if path is None:
-        path = click.prompt("Project path", type=click.Path(exists=True))
-
     workspace_path = resolve_workspace_path()
-    resolved_path = str(Path(path).resolve())
-
-    project = Project.load(resolved_path, workspace_path)
-    if not project:
-        click.echo("Project not found. Run 'asta project add' first.")
-        return
+    project, resolved_path = resolve_project_for_cli(
+        path, workspace_path, json_mode=json_mode, command="rerun"
+    )
+    ensure_project_mutable(project, command="rerun", action="rerun checks")
 
     runs = Project.get_runs(workspace_path)
     project_runs = [r for r in runs if r.get("project_id") in (None, project.id)]
-    if not project_runs:
-        click.echo("  No prior runs found.")
-        click.echo("  Use 'asta plan' to create a plan first.")
-        click.echo("")
-        click.echo("  Rerun planning (AI-off):")
-        click.echo(f"  - Scope: {', '.join(project.scope.types)}")
+    prior_run = project_runs[-1] if project_runs else None
+    if prior_run is None:
+        db_path = workspace_path / ".asta" / "asta.db"
+        if db_path.is_file():
+            latest_db = RunStateMachine(db_path).engine.get_latest_run(project.id)
+            if latest_db is not None:
+                prior_run = {
+                    "run_id": latest_db["run_id"],
+                    "status": latest_db["state"],
+                }
+
+    if prior_run is None:
+        if not json_mode:
+            click.echo("  No prior runs found.")
+            click.echo("  Use 'asta plan' to create a plan first.")
+            click.echo("")
+            click.echo("  Rerun planning (AI-off):")
+            click.echo(f"  - Scope: {', '.join(project.scope.types)}")
+        finish_command(
+            json_mode=json_mode,
+            command="rerun",
+            status="not_found",
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            data={"project_id": project.id, "project_name": project.name},
+            error_message="No prior runs found for this project." if json_mode else None,
+            error_code="no_prior_runs",
+        )
         return
 
-    try:
-        config_data = load_project_configuration(Path(resolved_path))
-    except ProjectConfigurationError as exc:
-        raise click.ClickException(str(exc)) from exc
-    if config_data:
-        configured_timeout = config_data.get("execution", {}).get("timeout_seconds")
-        if configured_timeout and configured_timeout != project.config.timeout_seconds:
-            raise click.ClickException(
-                "Project configuration changed since the plan was created. Regenerate with 'asta plan' and re-approve."
-            )
-
-    try:
-        selected_types = normalize_scope_types(list(types)) if types else list(project.scope.types)
-    except ValueError as exc:
-        raise click.BadParameter(str(exc), param_hint="--types") from exc
-
-    prior_run = project_runs[-1]
+    selected_types = prepare_run_scope(project, resolved_path, types, command="rerun")
     prior_run_id = prior_run.get("run_id", prior_run.get("id"))
 
-    click.echo("--- Rerun Summary ---")
-    click.echo(f"  Project: {project.name}")
-    click.echo(f"  Prior run ID: {prior_run_id}")
-    click.echo(f"  Prior run status: {prior_run.get('status', 'unknown')}")
-    click.echo("  Preserving prior runs, attempt history, and evidence.")
+    if not json_mode:
+        click.echo("--- Rerun Summary ---")
+        click.echo(f"  Project: {project.name}")
+        click.echo(f"  Prior run ID: {prior_run_id}")
+        click.echo(f"  Prior run status: {prior_run.get('status', 'unknown')}")
+        click.echo("  Preserving prior runs, attempt history, and evidence.")
 
     runner = WorkerRunner(workspace_path)
+    progress = None if json_mode else (lambda msg: click.echo(f"  {msg}"))
     try:
         summary = runner.rerun_project(
             project=project,
             selected_types=selected_types,
             prior_run_id=prior_run_id,
-            progress_cb=lambda msg: click.echo(f"  {msg}"),
+            progress_cb=progress,
         )
     except PreflightError as exc:
-        raise click.ClickException(str(exc)) from exc
+        raise AstaCliError(
+            str(exc),
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="preflight_failed",
+            error_code="preflight_failed",
+            command="rerun",
+        ) from exc
     except BlockedExecutionError as exc:
-        raise click.ClickException(f"Rerun blocked (no worker started): {exc}") from exc
+        raise AstaCliError(
+            f"Rerun blocked (no worker started): {exc}",
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="blocked",
+            error_code="execution_blocked",
+            data={"run_id": getattr(exc, "run_id", None)},
+            command="rerun",
+        ) from exc
 
-    click.echo(f"  New/Resumed Run ID: {summary.run_id}")
-    click.echo(f"  Status: {summary.status}")
-    click.echo(f"  Overall Verdict: {summary.verdict}")
-    click.echo(f"  Quality Disposition: {summary.quality_disposition}")
-    click.echo(
-        f"  Counts: passed={summary.passed_count}, failed={summary.failed_count}, "
-        f"flaky={summary.flaky_count}, error={summary.error_count}"
+    if not json_mode:
+        click.echo(f"  New/Resumed Run ID: {summary.run_id}")
+        click.echo(f"  Status: {summary.status}")
+        click.echo(f"  Overall Verdict: {summary.verdict}")
+        click.echo(f"  Quality Disposition: {summary.quality_disposition}")
+        if summary.quality_reason:
+            click.echo(f"  Quality Reason: {summary.quality_reason}")
+        if summary.partial_reason:
+            click.echo(f"  Partial Reason: {summary.partial_reason}")
+        if summary.excluded_checks:
+            click.echo(f"  Excluded Checks: {', '.join(summary.excluded_checks)}")
+        click.echo(
+            f"  Counts: passed={summary.passed_count}, failed={summary.failed_count}, "
+            f"flaky={summary.flaky_count}, error={summary.error_count}"
+        )
+
+    data = summary.to_dict()
+    data["prior_run_id"] = prior_run_id
+    status, exit_code, error_message, error_code = run_summary_outcome(summary)
+    finish_command(
+        json_mode=json_mode,
+        command="rerun",
+        status=status,
+        exit_code=exit_code,
+        data=data,
+        error_message=error_message if json_mode else None,
+        error_code=error_code,
     )
-    if summary.exit_code != 0:
-        sys.exit(summary.exit_code)

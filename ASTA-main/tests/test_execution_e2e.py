@@ -315,7 +315,7 @@ class TestM1bEndToEndCLI:
         assert checks["pytest_integration"]["state"] == CheckState.SKIPPED.value
 
         cancel2_code, cancel2_output = _run_cli("cancel_again", ["cancel"])
-        assert cancel2_code == 0
+        assert cancel2_code == 2
         assert "No active run to cancel" in cancel2_output
 
         # Immediately prove cancellation leaves the CLI able to plan and execute a new run.

@@ -91,3 +91,82 @@ def test_env_reference_rejects_malformed_variable_names(monkeypatch) -> None:
     monkeypatch.setenv("BAD-NAME", "should-not-be-read")
     reference = _reference("env:BAD-NAME", reference_type=CredentialReferenceType.ENV_VAR)
     assert CredentialResolver().resolve(reference) is None
+
+
+def test_real_keyring_package_integration_uses_isolated_backend(tmp_path: Path) -> None:
+    """Exercise the real `keyring` package with a temporary in-memory backend (never host keyring)."""
+    import keyring
+    from keyring.backend import KeyringBackend
+
+    class _IsolatedMemoryKeyring(KeyringBackend):
+        priority = 10
+
+        def __init__(self) -> None:
+            self._store: dict[tuple[str, str], str] = {}
+
+        def get_password(self, service: str, username: str) -> str | None:
+            return self._store.get((service, username))
+
+        def set_password(self, service: str, username: str, password: str) -> None:
+            self._store[(service, username)] = password
+
+        def delete_password(self, service: str, username: str) -> None:
+            self._store.pop((service, username), None)
+
+    dummy_secret = "ASTA_DUMMY_KEYRING_INTEGRATION_SECRET"
+    isolated_keyring = _IsolatedMemoryKeyring()
+    isolated_keyring.set_password("asta-test-service", "dummy-account", dummy_secret)
+
+    original_keyring = keyring.get_keyring()
+    keyring.set_keyring(isolated_keyring)
+    try:
+        assert keyring.get_keyring() is isolated_keyring
+
+        resolver = CredentialResolver()  # keyring_backend=None -> invokes `import keyring`
+        resolved = resolver.resolve(
+            _reference(
+                "os-keyring:asta-test-service:dummy-account",
+                reference_type=CredentialReferenceType.OS_KEYRING,
+            )
+        )
+        assert resolved == dummy_secret
+
+        pm = PersistenceManager(tmp_path)
+        audit = AuditFacade(pm.db_path)
+        manager = CredentialInjectionManager(pm.db_path, audit)
+        ref = _reference(
+            "os-keyring:asta-test-service:dummy-account",
+            reference_type=CredentialReferenceType.OS_KEYRING,
+        )
+        injected = manager.inject_credentials_for_check(
+            "check_keyring_pkg",
+            "run_keyring_pkg",
+            [ref],
+            "worker_keyring_pkg",
+            target="https://api.example.test/health",
+        )
+        assert len(injected) == 1
+        assert manager.get_injected_environment("check_keyring_pkg")[injected[0].environment_variable] == dummy_secret
+        assert dummy_secret not in Path(pm.db_path).read_bytes().decode("utf-8", errors="ignore")
+
+        manager.cleanup_injections(run_id="run_keyring_pkg", check_id="check_keyring_pkg")
+        assert manager.get_injected_environment("check_keyring_pkg") == {}
+        assert injected[0].secret_value == ""
+
+        # Missing entry returns no secret and records an audited denial
+        missing_ref = _reference(
+            "os-keyring:asta-test-service:nonexistent",
+            reference_type=CredentialReferenceType.OS_KEYRING,
+        )
+        assert (
+            manager.inject_credentials_for_check(
+                "check_missing",
+                "run_keyring_pkg",
+                [missing_ref],
+                "worker_keyring_pkg",
+                target="https://api.example.test/health",
+            )
+            == []
+        )
+    finally:
+        keyring.set_keyring(original_keyring)

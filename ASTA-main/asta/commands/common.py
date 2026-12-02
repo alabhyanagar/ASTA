@@ -1,0 +1,374 @@
+"""Shared CLI exit codes, JSON response helpers, and Click group error handling."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import click
+
+CLI_JSON_SCHEMA_VERSION = "1.0.0"
+
+EXIT_SUCCESS = 0
+EXIT_FAILED = 1
+EXIT_BLOCKED_OR_INVALID = 2
+EXIT_CANCELLED = 3
+EXIT_INTERNAL_ERROR = 4
+
+KNOWN_TOP_LEVEL_COMMANDS = frozenset(
+    {"project", "inspect", "plan", "approve", "run", "status", "cancel", "rerun", "report"}
+)
+KNOWN_PROJECT_SUBCOMMANDS = frozenset({"add", "update", "archive", "delete"})
+
+
+class AstaCliError(click.ClickException):
+    """Domain or usage CLI error with explicit exit code and structured JSON payload."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        exit_code: int = EXIT_BLOCKED_OR_INVALID,
+        status: str = "error",
+        error_code: str | None = None,
+        data: dict[str, Any] | None = None,
+        command: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.exit_code = int(exit_code)
+        self.status = status
+        self.error_code = error_code or status
+        self.data = dict(data) if data is not None else {}
+        self.command = command
+
+
+def build_json_response(
+    *,
+    command: str,
+    status: str,
+    exit_code: int,
+    data: dict[str, Any] | None = None,
+    error_message: str | None = None,
+    error_code: str | None = None,
+) -> dict[str, Any]:
+    """Build the canonical CLI JSON envelope."""
+    error_obj: dict[str, Any] | None = None
+    if error_message is not None:
+        error_obj = {
+            "code": error_code or status,
+            "message": error_message,
+        }
+    return {
+        "schema_version": CLI_JSON_SCHEMA_VERSION,
+        "command": command,
+        "status": status,
+        "exit_code": int(exit_code),
+        "data": data if data is not None else {},
+        "error": error_obj,
+    }
+
+
+def emit_json_response(
+    *,
+    command: str,
+    status: str,
+    exit_code: int,
+    data: dict[str, Any] | None = None,
+    error_message: str | None = None,
+    error_code: str | None = None,
+) -> None:
+    """Emit exactly one valid JSON object to stdout."""
+    payload = build_json_response(
+        command=command,
+        status=status,
+        exit_code=exit_code,
+        data=data,
+        error_message=error_message,
+        error_code=error_code,
+    )
+    click.echo(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+
+
+def finish_command(
+    *,
+    json_mode: bool,
+    command: str,
+    status: str,
+    exit_code: int,
+    data: dict[str, Any] | None = None,
+    error_message: str | None = None,
+    error_code: str | None = None,
+) -> None:
+    """Emit JSON output if requested and exit Click with the exact status code."""
+    if json_mode:
+        emit_json_response(
+            command=command,
+            status=status,
+            exit_code=exit_code,
+            data=data,
+            error_message=error_message,
+            error_code=error_code,
+        )
+    elif error_message and exit_code != EXIT_SUCCESS:
+        click.echo(error_message)
+
+    raise SystemExit(int(exit_code))
+
+
+def resolve_project_for_cli(
+    path: str | None,
+    workspace_path: Path,
+    *,
+    json_mode: bool,
+    command: str,
+) -> tuple[Any, str]:
+    """Resolve source path (never prompting in --json mode) and load a registered project."""
+    from asta.models import Project
+
+    if path is None:
+        if json_mode:
+            raise AstaCliError(
+                "Project path is required when --json is enabled.",
+                exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="invalid_usage",
+                error_code="missing_argument",
+                command=command,
+            )
+        path = click.prompt("Project path", type=str)
+
+    try:
+        resolved_path = str(Path(path).resolve())
+    except (OSError, ValueError):
+        resolved_path = str(path)
+
+    project = Project.load(resolved_path, workspace_path)
+    if project is None:
+        project = Project.load(str(path), workspace_path)
+    if project is None:
+        raise AstaCliError(
+            "Project not found. Run 'asta project add' first.",
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="not_found",
+            error_code="project_not_found",
+            data={"project_path": resolved_path},
+            command=command,
+        )
+    return project, str(Path(project.source_path).resolve())
+
+
+def ensure_project_mutable(project: Any, *, command: str, action: str) -> None:
+    """Fail closed with exit code 2 when attempting write/execution actions on an archived project."""
+    if getattr(project, "status", "active") == "archived":
+        raise AstaCliError(
+            f"Project '{project.name}' is archived and read-only; cannot {action}. "
+            "Run 'asta project update --status active' to reactivate it.",
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="blocked",
+            error_code="project_archived",
+            data={
+                "project_id": project.id,
+                "project_name": project.name,
+                "project_status": "archived",
+            },
+            command=command,
+        )
+
+
+def prepare_run_scope(
+    project: Any,
+    resolved_path: str,
+    types: tuple[str, ...] | list[str],
+    *,
+    command: str,
+) -> list[str]:
+    """Validate project configuration consistency and requested run scope types."""
+    from asta.configuration import ProjectConfigurationError, load_project_configuration
+    from asta.scope import normalize_scope_types
+
+    try:
+        config_data = load_project_configuration(Path(resolved_path))
+    except ProjectConfigurationError as exc:
+        raise AstaCliError(
+            str(exc),
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="invalid_config",
+            error_code="invalid_config",
+            command=command,
+        ) from exc
+
+    if config_data:
+        configured_timeout = config_data.get("execution", {}).get("timeout_seconds")
+        if configured_timeout and configured_timeout != project.config.timeout_seconds:
+            raise AstaCliError(
+                "Project configuration changed since the plan was created. "
+                "Regenerate with 'asta plan' and re-approve.",
+                exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="stale_plan",
+                error_code="config_changed",
+                command=command,
+            )
+
+    try:
+        selected_types = (
+            normalize_scope_types(list(types)) if types else list(project.scope.types)
+        )
+    except ValueError as exc:
+        raise AstaCliError(
+            str(exc),
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="invalid_usage",
+            error_code="invalid_types",
+            command=command,
+        ) from exc
+
+    if not selected_types:
+        raise AstaCliError(
+            "No test scope is selected. Run 'asta plan <path> --types unit,integration' first.",
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="invalid_usage",
+            error_code="missing_scope",
+            command=command,
+        )
+    return selected_types
+
+
+def run_summary_outcome(summary: Any) -> tuple[str, int, str | None, str | None]:
+    """Map RunExecutionSummary to canonical CLI (status, exit_code, error_message, error_code)."""
+    status = str(summary.status)
+    exit_code = int(summary.exit_code)
+    if exit_code == 2:
+        reason = (
+            summary.partial_reason
+            or f"Run ended with status '{status}' and verdict '{summary.verdict}'."
+        )
+        return status, exit_code, reason, status
+    return status, exit_code, None, None
+
+
+def _infer_command_name(raw_args: list[str]) -> str:
+    """Infer canonical command name from raw argv for Click-level usage/internal errors."""
+    tokens = [arg for arg in raw_args if not arg.startswith("-")]
+    if not tokens:
+        return "cli"
+    first = tokens[0]
+    if first == "project" and len(tokens) >= 2 and tokens[1] in KNOWN_PROJECT_SUBCOMMANDS:
+        return f"project.{tokens[1]}"
+    if first in KNOWN_TOP_LEVEL_COMMANDS:
+        return first
+    return "cli"
+
+
+class AstaGroup(click.Group):
+    """Click group enforcing ASTA's exit-code contract (0/1/2/3/4) and --json error envelopes."""
+
+    def main(
+        self,
+        args: Any = None,
+        prog_name: str | None = None,
+        complete_var: str | None = None,
+        standalone_mode: bool = True,
+        **extra: Any,
+    ) -> Any:
+        raw_args = list(sys.argv[1:] if args is None else args)
+        wants_json = "--json" in raw_args and "--help" not in raw_args and "-h" not in raw_args
+        cmd_name = _infer_command_name(raw_args)
+
+        try:
+            rv = super().main(
+                args=raw_args,
+                prog_name=prog_name,
+                complete_var=complete_var,
+                standalone_mode=False,
+                **extra,
+            )
+            if standalone_mode:
+                exit_val = rv if isinstance(rv, int) else EXIT_SUCCESS
+                sys.exit(exit_val)
+            return rv
+        except click.exceptions.Exit as exc:
+            if standalone_mode:
+                sys.exit(int(exc.exit_code))
+            raise
+        except click.UsageError as exc:
+            if wants_json:
+                emit_json_response(
+                    command=cmd_name,
+                    status="invalid_usage",
+                    exit_code=EXIT_BLOCKED_OR_INVALID,
+                    data={},
+                    error_message=exc.format_message(),
+                    error_code="invalid_usage",
+                )
+            else:
+                exc.show()
+            if standalone_mode:
+                sys.exit(EXIT_BLOCKED_OR_INVALID)
+            raise
+        except AstaCliError as exc:
+            if wants_json:
+                emit_json_response(
+                    command=exc.command or cmd_name,
+                    status=exc.status,
+                    exit_code=exc.exit_code,
+                    data=exc.data,
+                    error_message=exc.format_message(),
+                    error_code=exc.error_code,
+                )
+            else:
+                click.echo(f"Error: {exc.format_message()}", err=True)
+            if standalone_mode:
+                sys.exit(exc.exit_code)
+            raise
+        except click.ClickException as exc:
+            if wants_json:
+                emit_json_response(
+                    command=cmd_name,
+                    status="invalid_usage",
+                    exit_code=EXIT_BLOCKED_OR_INVALID,
+                    data={},
+                    error_message=exc.format_message(),
+                    error_code="cli_error",
+                )
+            else:
+                exc.show()
+            if standalone_mode:
+                sys.exit(EXIT_BLOCKED_OR_INVALID)
+            raise
+        except click.Abort:
+            if wants_json:
+                emit_json_response(
+                    command=cmd_name,
+                    status="aborted",
+                    exit_code=EXIT_BLOCKED_OR_INVALID,
+                    data={},
+                    error_message="Operation aborted.",
+                    error_code="aborted",
+                )
+            else:
+                click.echo("Aborted!", err=True)
+            if standalone_mode:
+                sys.exit(EXIT_BLOCKED_OR_INVALID)
+            raise
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else EXIT_BLOCKED_OR_INVALID
+            if standalone_mode:
+                sys.exit(code)
+            raise
+        except Exception as exc:
+            msg = f"{type(exc).__name__}: {exc}"
+            if wants_json:
+                emit_json_response(
+                    command=cmd_name,
+                    status="internal_error",
+                    exit_code=EXIT_INTERNAL_ERROR,
+                    data={},
+                    error_message=msg,
+                    error_code="internal_error",
+                )
+            else:
+                click.echo(f"Internal error: {msg}", err=True)
+            if standalone_mode:
+                sys.exit(EXIT_INTERNAL_ERROR)
+            raise

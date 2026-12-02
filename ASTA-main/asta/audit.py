@@ -36,6 +36,9 @@ class AuditEventType(StrEnum):
     TARGET_REVOKED = "target_revoked"
     TARGET_ACCESS_ATTEMPT = "target_access_attempt"
     TARGET_ACCESS_DENIED = "target_access_denied"
+    PROJECT_UPDATED = "project_updated"
+    PROJECT_ARCHIVED = "project_archived"
+    PROJECT_DELETED = "project_deleted"
 
     # Approvals
     PLAN_APPROVED = "plan_approved"
@@ -71,6 +74,7 @@ class AuditEventType(StrEnum):
     RUN_STARTED = "run_started"
     RUN_COMPLETED = "run_completed"
     RUN_FAILED = "run_failed"
+    RUN_PARTIAL = "run_partial"
     RUN_CANCELLED = "run_cancelled"
     RUN_PAUSED = "run_paused"
     RUN_RESUMED = "run_resumed"
@@ -730,6 +734,7 @@ class AuditFacade:
         approved_checks: list[str],
         approved_recommendations: list[str],
         reason: str,
+        excluded_checks: list[str] | None = None,
     ):
         return self.logger.log_event(
             event_type=AuditEventType.PLAN_APPROVED,
@@ -744,6 +749,7 @@ class AuditFacade:
             metadata={
                 "plan_hash": plan_hash,
                 "approved_checks": approved_checks,
+                "excluded_checks": excluded_checks or [],
                 "approved_recommendations": approved_recommendations,
             },
         )

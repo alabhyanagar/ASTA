@@ -171,4 +171,3 @@ def test_mixed_unit_api_bug_garden_cli_report_and_replay(
     assert "no worker was started" in replay.output.lower()
     after = {path.name: path.read_bytes() for path in report_dir.iterdir() if path.is_file()}
     assert after == before
-

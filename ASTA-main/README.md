@@ -1,188 +1,132 @@
-# ASTA — Autonomous Software Testing Platform
+# ASTA - Autonomous Software Testing Platform
 
-A locally installed, user-directed software testing platform with an agent-assisted workflow. ASTA inspects a codebase or explicitly authorized running target, identifies supported checks across multiple testing domains, generates a reviewable test plan, executes approved checks in an isolated worker, evaluates results deterministically, and produces per-domain reports plus one consolidated report.
+ASTA is a local-first, user-directed software testing platform. It inspects a project, identifies supported checks, builds a reviewable plan, runs approved checks in an isolated worker, evaluates results deterministically, and produces evidence-backed reports.
 
----
+## What M1 verifies
 
-## Key Principles & Features
+- **Verified environment:** Windows 11, Python 3.12.6, Docker Desktop 29.8.1 with its WSL2 Linux engine, and worker image `asta-worker:1.0`. This is a tested environment tuple, not a claim of broad platform support or guaranteed hostile-code containment.
+- **Local intake and check slices:** M1 accepts local project folders only; archives and remote Git URLs are unsupported. Scope is selected with CLI flags or `asta.toml`. Supported checks are Python unit/integration tests through `pytest` and checked OpenAPI API tests through Schemathesis and HTTPX, subject to applicability and approval.
+- **Controlled execution:** The supported worker uses a read-only source mount, separate output workspace, resource limits, and deny-by-default network policy. Plans and approvals are tied to their exact revision and content hash.
+- **Deterministic results:** The evaluator uses test output and authoritative expectations; AI/LLM does not select approvals or decide pass/fail in M1. Reports include per-domain Markdown, consolidated Markdown, versioned JSON, and evidence verification through replay.
+- **Latest recorded suite (2026-12-02):** `283 passed, 5 skipped, 0 failed` (288 collected; 2,700 warnings). The five skips are documented below. The test result does not prove the whole project bug-free, secure, compliant, or release-ready.
 
-- **Local-first Architecture** — Runs on Windows via WSL2 + Docker, Linux, and macOS.
-- **AI-Off by Default for Verdicts** — Pure deterministic status evaluation (`Passed`, `Failed`, `Error`, `Blocked`); AI models are bounded to recommendations and failure explanations only.
-- **Explicit Scope Selection** — M1a accepts test types through CLI flags or validated `asta.toml`; conversational natural-language selection is planned for a later milestone.
-- **Deterministic Planning** — Identical inputs and codebase states produce identical test plans.
-- **Isolated Execution** — Deny-by-default network, CPU/memory ceilings, and read-only source code mounting.
-- **Evidence-based Findings** — Every verdict links directly to execution evidence (logs, exit codes, assertion diffs).
-- **Phased Interfaces** — Shared core engine powers CLI (M1), MCP Agent Server (M2), and Standalone Web/Desktop UI (M3).
+M1 is a local Python/pytest and checked OpenAPI API testing slice. Browser, mobile, database, performance, broad security scanning, autonomous fixes, and general AI testing are not M1 features.
 
----
+## Developer setup (Windows)
 
-## Quick Start
+This is a developer setup, not a signed installer or clean-machine release qualification.
 
 ### Prerequisites
-- **Windows 11** with WSL2 or native Linux / macOS
-- **Docker Desktop** (for containerized execution)
-- **Python 3.12+**
+
+- Windows 11 with WSL2
+- Python 3.12.6
+- Docker Desktop using the WSL2 Linux engine
 
 ### Installation
 
-```bash
-# Clone the repository
-git clone https://github.com/asta/asta.git
-cd asta
+```powershell
+py -3.12 -m venv venv
+.\venv\Scripts\python.exe -m pip install --upgrade pip
+.\venv\Scripts\python.exe -m pip install -e ".[dev]"
 
-# Activate local environment (Windows PowerShell)
-.\.venv\Scripts\Activate.ps1
-
-# Or install in development mode
-pip install -e .[dev]
-
-# Verify installation
-asta --help
+docker info
+docker build -t asta-worker:1.0 -f asta/worker/Dockerfile .
+docker image inspect asta-worker:1.0 --format 'ImageID={{.Id}}'
+.\venv\Scripts\asta.exe --help
 ```
 
-### Typical Workflow
+The locked runtime install/uninstall path was also verified in a disposable environment with `uv sync --locked --no-dev`. See the [deployment operations guide](final-docs/DEPLOYMENT_OPERATIONS_GUIDE.md) for its limits.
 
-```bash
-# 1. Register a project
-asta project add /path/to/your/project
+## Typical CLI workflow
 
-# 2. Inspect codebase profile & supported capabilities
-asta inspect
+Use the same current working directory for all commands because ASTA stores workspace state relative to it. Only test projects you own or are authorized to assess. Review the target and plan before approving checks.
 
-# 3. Generate a deterministic test plan based on selected scope
-asta plan
+```powershell
+.\venv\Scripts\Activate.ps1
+$project = 'D:\path\to\authorized-project'
 
-# 4. Review and approve checks
-asta approve
-
-# 5. Execute approved checks in the isolated worker
-asta run
-
-# 6. Check status & generate consolidated reports
-asta status
-asta report
+asta project add $project --types unit,integration --confirm-ownership
+asta inspect $project
+asta plan $project --types unit,integration
+asta approve $project
+asta run $project
+asta status $project
+asta report $project --run-id '<run-id>' --format all
+asta report $project --run-id '<run-id>' --replay --json
 ```
 
----
+Project scope can also be configured in `asta.toml`. `asta plan` supports `--target-url` and `--openapi-spec` for an explicitly scoped API check. Other implemented commands include `asta project update`, `archive`, and `delete`; deletion removes ASTA-managed state and leaves the target source directory untouched. Use each command's `--help` for options, including `--json` and approval exclusions.
 
-## Project Structure
+## Project layout
 
-```
-ASTA/
-├── CLAUDE.md                   # Environment & CLI instructions
-├── requirements.txt            # Python dependencies
-├── pyproject.toml              # Build & packaging configuration
-├── TECH_STACK.md               # Definitive technology stack & architecture
-├── AGENT_HANDOFF.md            # Active roadmap & handoff guide for contributors
-│
-├── asta/                       # SHARED APPLICATION CORE
-│   ├── commands/               # CLI command handlers
-│   │   ├── project_add.py
-│   │   ├── inspect.py
-│   │   ├── plan.py
-│   │   ├── approve.py
-│   │   ├── run.py
-│   │   ├── status.py
-│   │   ├── cancel.py
-│   │   ├── rerun.py
-│   │   └── report.py
-│   ├── worker/                 # Execution worker & container sandbox
-│   ├── models.py               # Pydantic domain models
-│   ├── inspection.py           # Static project inspection
-│   ├── capability.py           # Capability registry & applicability
-│   ├── planner.py              # Deterministic planner
-│   ├── recommendation.py       # Recommendation review & approval bindings
-│   ├── language_boundary.py    # White-box vs black-box boundary checks
-│   ├── persistence.py          # SQLite database storage
-│   ├── state_machine.py        # Run lifecycle state machine
-│   ├── audit.py                # Audit trail events
-│   ├── credentials.py          # Credential injection
-│   └── taxonomy.py             # Canonical check IDs & alias normalization
-│
-├── apps/                       # PHASED USER INTERFACES
-│   ├── cli/                    # Phase 1: Local CLI runner
-│   ├── mcp/                    # Phase 2: FastMCP server
-│   ├── api/                    # Phase 3: FastAPI backend
-│   └── web/                    # Phase 3: React / Vite frontend
-│
-├── tests/                      # Core test suite
-└── final-docs/                 # Comprehensive documentation (PRD, TAD, SRS)
+```text
+README.md, pyproject.toml, requirements.txt, uv.lock
+TECH_STACK.md, AGENT_HANDOFF.md, CHANGES.md
+asta/                   Shared CLI, planning, adapters, evaluation, reporting, persistence
+asta/commands/          CLI command handlers and project lifecycle
+asta/adapters/          pytest and checked API adapters
+asta/worker/            Docker worker, sandbox, egress controls, worker runners
+apps/cli/               Entry-point wrapper for the shared CLI
+apps/mcp/               M2 placeholder; not a completed interface
+apps/api/               M3 REST API placeholder
+apps/web/               M3 web UI placeholder
+tests/                  Unit, integration, CLI, Docker isolation, and E2E tests
+final-docs/              PRD, SRS, TAD, traceability, operations, and release evidence
 ```
 
----
+## Configuration and data
 
-## Configuration
-
-Optional: create a version 1 `asta.toml` in the project root. CLI flags override scope values from this file; invalid or unknown fields stop registration before ASTA workspace state is created:
+An optional `asta.toml` in the project root uses schema version 1. Its required sections are `[project]`, `[scope]`, and `[execution]`; M1 supports one worker per workspace. For example:
 
 ```toml
 schema_version = 1
 
 [project]
 name = "my-project"
-source = "/path/to/project"
+source = "."
 
 [scope]
-types = ["unit", "integration", "api"]
-risk_approval = "high"
+types = ["unit"]
+risk_approval = "low"
 
 [execution]
-timeout_seconds = 300
+timeout_seconds = 60
 max_workers = 1
-
-[dependencies]
-pytest = ">=8.2.0,<9.0.0"
-schemathesis = ">=4.0.0"
-
-[api]
-target_url = "https://api.example.test"
-openapi_spec = "openapi.yaml"
-assertions = [{ id = "health", path = "/health", expected_status = 200 }]
-# Optional named reference; never place a secret value in asta.toml.
-# credential_reference = "os-keyring:asta-api:my-project"
 ```
 
-API targets are authorized per plan. Review and approve the resulting plan before running API checks.
+ASTA stores run state in SQLite and evidence in a content-addressed artifact store. Credential settings use references (environment variable, OS keyring, or file where supported); do not put secret values in `asta.toml`.
 
----
+## Verification
 
-## CLI Command Reference
-
-| Command | Description |
-|---|---|
-| `asta project add <path>` | Register a local project directory |
-| `asta inspect` | Static inspection of languages, frameworks, routes, and test signals |
-| `asta plan` | Generate a deterministic test plan with provenance |
-| `asta approve` | Review and approve included and recommended checks |
-| `asta run` | Execute approved checks in the isolated sandbox |
-| `asta status` | Check status of the latest test run |
-| `asta cancel` | Cancel an active run safely |
-| `asta rerun` | Re-execute failed or requested checks |
-| `asta report [<path>]` | Generate per-domain and consolidated Markdown plus versioned JSON from a saved run |
-
-Report options: `--run-id <id>`, `--format <markdown\|json\|all>`, `--output-dir <dir>`, and `--replay`. Replay requires `--run-id`, uses saved results, and never starts a worker.
-
----
-
-## Development & Verification
+Run from the repository root with Docker available for live worker checks:
 
 ```powershell
-# Run the test suite (100% passing)
-.\.venv\Scripts\python.exe -m pytest
-
-# Run specific module tests
-.\.venv\Scripts\python.exe -m pytest tests/test_planner.py -v
-
-# Lint & Format
-ruff check asta/
-black asta/
+$testBase = Join-Path $env:TEMP ("asta-tests-" + [guid]::NewGuid().ToString("N"))
+.\venv\Scripts\python.exe -m pytest -q -o addopts= -p no:cacheprovider --tb=short --basetemp $testBase
+.\venv\Scripts\ruff.exe check asta/ tests/
+.\venv\Scripts\uv.exe lock --check
 ```
 
----
+The latest recorded full-suite result is **283 passed, 5 skipped, 0 failed** (288 collected; 2,700 warnings). The five skips were:
 
-## Current Status & Next Steps
+1. `tests/test_models.py::TestProjectIntakeValidation::test_permission_error` - POSIX permission behavior is not applicable on Windows.
+2. `tests/test_sandbox_adversarial.py::TestSandboxAdversarial::test_host_file_access_denied` - full host-file isolation requires DockerSandbox on WSL2.
+3. `tests/test_sandbox_adversarial.py::TestSandboxAdversarial::test_resource_limit_memory` - the `RLIMIT_AS` memory-limit check is unavailable in the Windows subprocess sandbox.
+4. `tests/test_sandbox_adversarial.py::TestSandboxAdversarial::test_no_disk_write_outside_workdir` - full disk-write isolation requires DockerSandbox on WSL2.
+5. `tests/test_sandbox_adversarial.py::TestSandboxAdversarial::test_no_symlink_escape` - the host did not support creating the required symlink.
 
-* **M1a — complete.** Intake, static inspection, explicit scope, deterministic planning, approval binding, SQLite persistence, and audit records are implemented.
-* **M1b — complete and live-verified.** Docker-backed Gate C and execution journeys passed in the 2026-12-01 full-suite recheck.
-* **M1c — complete and live-verified.** The mixed Python + API Bug Garden passed in Docker, including report generation and deterministic replay. M1a/M1b/M1c together: 270 passed, 5 platform-specific skips, 0 failures.
-* **Dependency-lock follow-up:** `uv.lock` does not yet include the `keyring` dependency; regenerate it with `uv lock` before using `uv sync --locked`. See [M1A_M1B_READINESS_CHECKLIST.md](M1A_M1B_READINESS_CHECKLIST.md) for exact verification details.
+The Docker Gate C tests separately exercise the worker isolation boundary on the Linux container runtime. Test counts and advisory scans are point-in-time evidence.
+
+## Milestone status
+
+- **M1a-M1d - COMPLETE FOR LOCAL DEVELOPMENT:** Planning and approval, isolated `pytest` and checked OpenAPI API execution, deterministic evaluation and reporting/replay, CLI lifecycle and JSON contracts, credential handling, and SQLite/artifact backup verification are implemented against the owner-approved local baseline.
+- **Owner-approved baseline:** `asta` CLI, `asta.toml`, local-folder intake, Python 3.12.6, Windows with Docker Desktop/WSL2 and `asta-worker:1.0`, with Safe-class checks as the default. See the [owner decisions](final-docs/RISKS_ASSUMPTIONS_OPEN_DECISIONS.md).
+- **Deferred until external publication/release:** ASTA's own license selection and formal legal/redistribution review. Do not redistribute ASTA before those steps.
+- **Operations policy for local development:** Keep backups for 7 days; expiry is operator-managed and the period may be made editable later. Keep ASTA-managed project data until `asta project delete`. Backup/restore verifies database and artifact SHA-256 hashes. The full-workspace recovery drill is deferred.
+- **Upgrade/rollback:** Qualification is deferred until a second release version exists.
+- **External release sign-off:** Deferred, not granted. Remaining release and later-milestone policy items remain open where they apply.
+- **M2/M3:** Deferred. MCP is an M2 placeholder; API and web folders are M3 placeholders, not functional product interfaces.
+
+See the [M1 backlog](final-docs/ASTA_M1_CLI_IMPLEMENTATION_BACKLOG.md), [traceability matrix](final-docs/TRACEABILITY_MATRIX.md), [benchmark report](final-docs/BUG_GARDEN_BENCHMARK_REPORT.md), and [open decisions](final-docs/RISKS_ASSUMPTIONS_OPEN_DECISIONS.md).
+
+No automated test suite can prove an application is entirely defect-free.

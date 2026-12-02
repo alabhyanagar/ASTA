@@ -1,7 +1,7 @@
 # ASTA Security and Privacy Threat Model
 
-**Status:** Design baseline; proof pending  
-**Scope:** Local-first ASTA application, its interfaces, adapters, AI gateway, worker, and report/artifact path  
+**Status:** Design baseline; proof pending
+**Scope:** Local-first ASTA application, its interfaces, adapters, AI gateway, worker, and report/artifact path
 **Related:** [`SRS.md`](SRS.md) §§4–9, 11–13; [`TAD.md`](TAD.md) §§3–9, 14, 16; [`VERIFICATION_AND_QUALITY_PLAN.md`](VERIFICATION_AND_QUALITY_PLAN.md)
 
 ## 1. Security objective
@@ -108,4 +108,3 @@ Before allowing untrusted projects to execute, demonstrate on every claimed OS/r
 ## 9. Unresolved security decisions
 
 Operating system and sandbox runtime; Windows+WSL2/Docker versus Linux; trusted-only period; private-target policy; archive caps; exact egress implementation; secret store/encryption; data retention and backups; provider endpoint allowlist; authorization evidence format; target environment policy; and whether/when active security or performance checks may be enabled in production. Track these in [`RISKS_ASSUMPTIONS_OPEN_DECISIONS.md`](RISKS_ASSUMPTIONS_OPEN_DECISIONS.md) and ADRs.
-

@@ -1,7 +1,7 @@
 # ASTA Compatibility and Dependency Policy
 
-**Status:** Policy baseline; exact stack/tool versions are unselected  
-**Sources:** [`SRS.md`](SRS.md) §§4, 6, 8, 13, 15; [`TAD.md`](TAD.md) §§7, 13, 16  
+**Status:** Gate D evidence updated on 2026-12-02; formal release approval and stakeholder decisions remain open
+**Sources:** [`SRS.md`](SRS.md) §§4, 6, 8, 13, 15; [`TAD.md`](TAD.md) §§7, 13, 16
 **Related:** [`TAXONOMY_AND_ADAPTER_MATRIX.md`](TAXONOMY_AND_ADAPTER_MATRIX.md), [`ADR_REGISTER.md`](ADR_REGISTER.md)
 
 ## 1. Support claim rules
@@ -66,7 +66,32 @@ Maintain a release inventory with at least:
 - Do not pass host-wide credentials or environment variables into adapters. Use scoped, short-lived references.
 - Exact registry allowlist, cache behavior, package signing verification, SBOM format, and vulnerability response SLA remain open decisions.
 
-## 6. Versioning and compatibility policy to approve
+## 6. M1 observed environment and dependency evidence (2026-12-02)
+
+The following tuple was used for the M1 full-suite and live Docker acceptance. It records what was tested; it is not a broad product support claim or hostile-code containment certification.
+
+| Dimension | Observed/tested value | Status / limitation |
+|---|---|---|
+| Host | Windows 11 build `10.0.26300` (`Windows-11-10.0.26300-SP0`) | Verified for this run only |
+| Host Python / ASTA | CPython `3.12.6` 64-bit; ASTA `1.0.0`, editable install in `venv/` | Existing development env; disposable locked source-checkout install/uninstall also passed; no signed installer |
+| Container runtime | Docker Desktop/Engine `29.8.1`, `desktop-linux`; WSL2 kernel `6.6.87.2-microsoft-standard-WSL2` | Live Gate C tests ran |
+| Worker image | `asta-worker:1.0`, image ID `sha256:e70e57d96efbad1ee949ad12a7b8753d2d4c72fe4e0c6a9e3fb0cc56ee6e962b` | Built 2026-12-02; Python `3.12.16`, Debian 13.8, non-root `asta` UID 1000 |
+| Verified checks | Python `pytest` unit/integration; checked OpenAPI API via Schemathesis/HTTPX | M1 vertical slices; adapter applicability and approved scope apply |
+| Other OSes/languages/adapters | Linux host, macOS, Java, browser/UI, mobile, database, SAST/DAST, performance | Not verified or deferred; do not infer support |
+
+### Dependency and license evidence
+
+Exact locked package versions, runtime/dev/transitive roles, publisher-reported license metadata, and the advisory result are recorded in [Dependency License Inventory](DEPENDENCY_LICENSE_INVENTORY.md). On 2026-12-02, `uv audit` reported no known vulnerabilities or adverse project statuses in 65 locked dependency packages. This point-in-time scan does not audit ASTA source code or predict future advisories.
+
+A live Windows keyring test selected `keyring.backends.Windows.WinVaultKeyring`; ASTA `CredentialResolver` wrote and read a unique temporary credential, and cleanup removed it. This validates the host round-trip on this machine. It does not settle the open keyring-scope policy or establish database encryption.
+
+The inventory contains metadata, not legal advice or approved redistribution notices. ASTA has no root `LICENSE` file or `[project].license` declaration, so the owner must select and add an ASTA license and complete legal/redistribution review before distribution. `uv` is a standalone tool, not a locked runtime dependency; its publisher identifies MIT OR Apache-2.0 terms.
+
+### Current repository verification
+
+The full suite collected 288 tests: **283 passed, 5 skipped, 0 failed** on 2026-12-02 in 125.36 seconds, with 2,700 warnings. The five skips are platform-specific. Docker Gate C and E2E tests ran. Ruff passed with zero errors; `uv lock --check` resolved 66 records. The persistence suite passed 7 tests covering backup/restore, hash integrity, tamper rejection, and Windows cleanup. See [Bug Garden Benchmark Report](BUG_GARDEN_BENCHMARK_REPORT.md) and [Dependency License Inventory](DEPENDENCY_LICENSE_INVENTORY.md).
+
+## 7. Versioning and compatibility policy to approve
 
 Before the first stable release, select:
 
@@ -79,7 +104,6 @@ Before the first stable release, select:
 7. SBOM generation, package-source provenance/signature verification, vulnerability triage, and license approval process.
 8. Whether optional adapters are bundled, downloaded on demand, or invoked from user-installed tools; each changes license, update, and sandbox obligations.
 
-## 7. Release compatibility evidence
+## 8. Release compatibility evidence
 
 For each declared combination, retain a passing representative project fixture, negative/unsupported fixture, resource and security evidence, adapter output parser result, license review, and known limitation. If any evidence is missing, mark the combination `Not verified` or `Partial`; do not infer support from a successful compile or tool installation.
-

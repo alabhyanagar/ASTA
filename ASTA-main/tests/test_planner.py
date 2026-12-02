@@ -3,23 +3,30 @@
 ASTA M1 Deterministic Planner Tests
 """
 
-import pytest
-import json
-import tempfile
-from pathlib import Path
 import sys
-from typing import List, Dict, Optional, Any
+from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from asta.planner import (
-    DeterministicPlanner, Plan, PlanCheck, PlanProvenance,
-    CheckState, PlanChangeDetector, RecommendationEngine,
-    create_plan
+from asta.capability import ApplicabilityState, CapabilityRegistry
+from asta.models import (
+    Project,
+    ProjectConfig,
+    ProjectCredentials,
+    ProjectDependencies,
+    ProjectProfile,
+    ProjectScope,
 )
-from asta.capability import CapabilityRegistry, ApplicabilityState
-from asta.taxonomy import TestLevel, TAXONOMY_REGISTRY
-from asta.models import Project, ProjectScope, ProjectProfile, ProjectConfig, ProjectCredentials, ProjectDependencies
+from asta.planner import (
+    DeterministicPlanner,
+    Plan,
+    PlanChangeDetector,
+    PlanCheck,
+    PlanProvenance,
+    RecommendationEngine,
+)
 
 
 class TestDeterministicPlanner:
@@ -53,7 +60,7 @@ class TestDeterministicPlanner:
         )
         return project
 
-    def create_inspection_facts(self) -> List[Dict]:
+    def create_inspection_facts(self) -> list[dict]:
         """Create sample inspection facts."""
         return [
             {"category": "language", "name": "python", "confidence": "high", "evidence": ["pyproject.toml"]},
@@ -66,7 +73,7 @@ class TestDeterministicPlanner:
             {"category": "test_command", "name": "pytest", "confidence": "medium", "evidence": ["Inferred from pyproject.toml"]},
         ]
 
-    def create_authorization_manifest(self) -> Dict:
+    def create_authorization_manifest(self) -> dict:
         return {
             "allowed_targets": ["https://api.example.com"],
             "authorized_risks": ["low", "medium", "high"]
@@ -94,9 +101,9 @@ class TestDeterministicPlanner:
         assert plan.project_name == "test-project"
         assert plan.plan_revision == 1
         assert len(plan.content_hash) == 64  # SHA256 hex
-        assert plan.ai_off == True
+        assert plan.ai_off is True
         assert len(plan.checks) > 0
-        assert plan.provenance.ai_off == True
+        assert plan.provenance.ai_off is True
 
     def test_plan_has_all_capabilities_evaluated(self):
         """Plan includes all registered capabilities."""
@@ -164,8 +171,11 @@ class TestDeterministicPlanner:
         assert plan1.content_hash == plan2.content_hash
 
         # All check states identical
-        for c1, c2 in zip(sorted(plan1.checks, key=lambda c: c.key),
-                          sorted(plan2.checks, key=lambda c: c.key)):
+        for c1, c2 in zip(
+            sorted(plan1.checks, key=lambda c: c.key),
+            sorted(plan2.checks, key=lambda c: c.key),
+            strict=True,
+        ):
             assert c1.state == c2.state
             assert c1.reason == c2.reason
 
@@ -183,7 +193,7 @@ class TestDeterministicPlanner:
 
         assert plan.provenance.generated_by == "asta-planner"
         assert plan.provenance.plan_revision == 3
-        assert plan.provenance.ai_off == True
+        assert plan.provenance.ai_off is True
         assert plan.provenance.policy_version == "1.0"
         assert "inspection" in plan.provenance.evidence_sources
         assert "capability_registry" in plan.provenance.evidence_sources
@@ -239,7 +249,7 @@ class TestPlanCheck:
 class TestPlanChangeDetector:
     """Test plan change detection."""
 
-    def create_plan_with_checks(self, checks: List[Dict], revision: int = 1) -> Dict:
+    def create_plan_with_checks(self, checks: list[dict], revision: int = 1) -> dict:
         """Helper to create a plan with given checks."""
         provenance = PlanProvenance(
             generated_at="2026-11-23T00:00:00Z",
@@ -328,10 +338,10 @@ class TestPlanChangeDetector:
         old_plan = self.create_plan_with_checks(old_checks, 1)
         new_plan = self.create_plan_with_checks(new_checks, 2)
 
-        assert PlanChangeDetector.is_material_change(old_plan, new_plan) == True
+        assert PlanChangeDetector.is_material_change(old_plan, new_plan) is True
 
         # No change should not be material
-        assert PlanChangeDetector.is_material_change(old_plan, old_plan) == False
+        assert PlanChangeDetector.is_material_change(old_plan, old_plan) is False
 
 
 class TestRecommendationEngine:
@@ -339,7 +349,7 @@ class TestRecommendationEngine:
 
     def test_generate_recommendations(self):
         """Generate recommendations for not applicable capabilities."""
-        from asta.capability import CapabilityRegistry, ApplicabilityResult, ApplicabilityState
+        from asta.capability import ApplicabilityResult, CapabilityRegistry
 
         registry = CapabilityRegistry()
         engine = RecommendationEngine(registry)
@@ -373,7 +383,7 @@ class TestRecommendationEngine:
 
     def test_recommendations_sorted_by_risk(self):
         """Recommendations sorted by risk level (low first)."""
-        from asta.capability import CapabilityRegistry, ApplicabilityResult, ApplicabilityState
+        from asta.capability import ApplicabilityResult, CapabilityRegistry
 
         registry = CapabilityRegistry()
         engine = RecommendationEngine(registry)
@@ -434,7 +444,7 @@ class TestPlanSerialization:
         assert data["content_hash"] == "hash"
         assert len(data["checks"]) == 1
         assert data["checks"][0]["key"] == "check1"
-        assert data["provenance"]["ai_off"] == True
+        assert data["provenance"]["ai_off"] is True
 
 
 if __name__ == "__main__":

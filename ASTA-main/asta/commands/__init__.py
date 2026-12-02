@@ -1,18 +1,21 @@
-# ASTA Commands Package
-"""CLI command implementations for ASTA."""
+"""CLI command handlers for ASTA."""
 
-from .approve import sta_approve
-from .cancel import sta_cancel
-from .inspect import sta_inspect
-from .plan import sta_plan
-from .project_add import project_add
-from .report import sta_report
-from .rerun import sta_rerun
-from .run import sta_run
-from .status import sta_status
+from asta.commands.approve import sta_approve
+from asta.commands.cancel import sta_cancel
+from asta.commands.inspect import sta_inspect
+from asta.commands.plan import sta_plan
+from asta.commands.project_add import project_add
+from asta.commands.project_lifecycle import project_archive, project_delete, project_update
+from asta.commands.report import sta_report
+from asta.commands.rerun import sta_rerun
+from asta.commands.run import sta_run
+from asta.commands.status import sta_status
 
 __all__ = [
     "project_add",
+    "project_update",
+    "project_archive",
+    "project_delete",
     "sta_inspect",
     "sta_plan",
     "sta_approve",

@@ -8,19 +8,19 @@ by DockerSandbox on WSL2. SubprocessSandbox provides best-effort isolation on Wi
 Run with: pytest tests/test_sandbox_adversarial.py -v
 """
 
-import pytest
 import sys
 import tempfile
 from pathlib import Path
 
+import pytest
+
 from asta.worker.sandbox import (
     ExecutionRequest,
-    ExecutionResult,
-    ResourceLimits,
-    NetworkPolicy,
     MountSpec,
-    SandboxFactory,
+    NetworkPolicy,
+    ResourceLimits,
     SandboxBackend,
+    SandboxFactory,
 )
 
 

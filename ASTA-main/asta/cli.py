@@ -1,19 +1,27 @@
+"""Unified CLI entry point for ASTA."""
+
 import click
 
-from asta.commands.approve import sta_approve
-from asta.commands.cancel import sta_cancel
-from asta.commands.inspect import sta_inspect
-from asta.commands.plan import sta_plan
-from asta.commands.project_add import project_add
-from asta.commands.report import sta_report
-from asta.commands.rerun import sta_rerun
-from asta.commands.run import sta_run
-from asta.commands.status import sta_status
+from asta.commands import (
+    project_add,
+    project_archive,
+    project_delete,
+    project_update,
+    sta_approve,
+    sta_cancel,
+    sta_inspect,
+    sta_plan,
+    sta_report,
+    sta_rerun,
+    sta_run,
+    sta_status,
+)
+from asta.commands.common import AstaGroup
 
 CONTEXT_SETTINGS = {"help_option_names": ["--help", "-h"]}
 
 
-@click.group(invoke_without_command=True, context_settings=CONTEXT_SETTINGS)
+@click.group(cls=AstaGroup, invoke_without_command=True, context_settings=CONTEXT_SETTINGS)
 @click.pass_context
 def cli(ctx: click.Context) -> None:
     """ASTA - Autonomous Software Testing Platform."""
@@ -21,12 +29,15 @@ def cli(ctx: click.Context) -> None:
         click.echo(ctx.get_help())
 
 
-@cli.group(name="project", help="Manage ASTA projects")
+@cli.group(cls=AstaGroup, name="project", help="Manage ASTA projects")
 def project_group() -> None:
     """Project management commands."""
 
 
 project_group.add_command(project_add)
+project_group.add_command(project_update)
+project_group.add_command(project_archive)
+project_group.add_command(project_delete)
 
 cli.add_command(sta_inspect)
 cli.add_command(sta_plan)

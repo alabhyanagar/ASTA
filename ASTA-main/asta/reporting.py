@@ -7,6 +7,7 @@ import html
 import json
 import os
 import re
+import sqlite3
 import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -379,6 +380,9 @@ class ReportComposer:
         records: list[tuple[dict[str, Any], dict[str, Any], Path]] = []
         if not projects_dir.is_dir():
             return records
+
+        projects_by_id: dict[str, dict[str, Any]] = {}
+        seen_run_ids: set[str] = set()
         for project_dir in sorted(projects_dir.iterdir()):
             project_file = project_dir / "project.json"
             if not project_file.is_file():
@@ -387,6 +391,8 @@ class ReportComposer:
                 project = json.loads(project_file.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 continue
+            pid = str(project.get("id") or project_dir.name)
+            projects_by_id[pid] = project
             runs_dir = project_dir / "runs"
             if not runs_dir.is_dir():
                 continue
@@ -397,8 +403,192 @@ class ReportComposer:
                     continue
                 summary.setdefault("project_id", project.get("id"))
                 summary.setdefault("project_name", project.get("name", "unknown"))
+                if summary.get("run_id"):
+                    seen_run_ids.add(str(summary["run_id"]))
                 records.append((summary, project, run_file))
+
+        db_path = self.workspace_path / ".asta" / "asta.db"
+        if db_path.is_file() and projects_by_id:
+            records.extend(self._discover_sqlite_runs(db_path, projects_by_id, seen_run_ids))
         return records
+
+    def _discover_sqlite_runs(
+        self,
+        db_path: Path,
+        projects_by_id: dict[str, dict[str, Any]],
+        seen_run_ids: set[str],
+    ) -> list[tuple[dict[str, Any], dict[str, Any], Path]]:
+        """Reconstruct persisted run records from SQLite when run_<id>.json is unavailable."""
+        recovered: list[tuple[dict[str, Any], dict[str, Any], Path]] = []
+        with sqlite3.connect(db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            if "run_state_machine" not in tables:
+                return recovered
+            for run_row in conn.execute(
+                "SELECT * FROM run_state_machine ORDER BY created_at"
+            ).fetchall():
+                run_id = str(run_row["run_id"])
+                project_id = str(run_row["project_id"])
+                if run_id in seen_run_ids or project_id not in projects_by_id:
+                    continue
+                project = projects_by_id[project_id]
+                plan_meta: dict[str, dict[str, Any]] = {}
+                excluded_caps: list[str] = []
+                plan_rev = run_row["plan_revision"]
+                plan_file = (
+                    self.workspace_path / ".asta" / "projects" / project_id / "runs" / f"plan_{plan_rev}.json"
+                )
+                if plan_file.is_file():
+                    try:
+                        plan_data = json.loads(plan_file.read_text(encoding="utf-8"))
+                        for pc in plan_data.get("checks") or []:
+                            cap = str(pc.get("capability_id") or "")
+                            if cap:
+                                plan_meta[cap] = pc
+                                if pc.get("state") == "excluded":
+                                    excluded_caps.append(cap)
+                    except (OSError, json.JSONDecodeError):
+                        pass
+
+                checks: list[dict[str, Any]] = []
+                if "check_state_machine" in tables:
+                    for chk in conn.execute(
+                        "SELECT * FROM check_state_machine WHERE run_id = ? ORDER BY rowid",
+                        (run_id,),
+                    ).fetchall():
+                        check_id = str(chk["check_id"])
+                        cap_id = str(chk["capability_id"] or "")
+                        att_rows = (
+                            conn.execute(
+                                "SELECT * FROM attempt_state_machine WHERE check_id = ? ORDER BY attempt_number",
+                                (check_id,),
+                            ).fetchall()
+                            if "attempt_state_machine" in tables
+                            else []
+                        )
+                        attempts: list[dict[str, Any]] = []
+                        att_states: list[str] = []
+                        for att in att_rows:
+                            attempt_id = str(att["attempt_id"])
+                            att_state = str(att["state"] or "error")
+                            att_states.append(att_state)
+                            artifacts_dict: dict[str, Any] = {}
+                            if "artifacts" in tables:
+                                for art in conn.execute(
+                                    "SELECT id, artifact_type, content_hash, size_bytes FROM artifacts WHERE attempt_id = ?",
+                                    (attempt_id,),
+                                ).fetchall():
+                                    artifacts_dict[str(art["artifact_type"])] = {
+                                        "artifact_id": str(art["id"]),
+                                        "artifact_type": str(art["artifact_type"]),
+                                        "content_hash": str(art["content_hash"]),
+                                        "size_bytes": int(art["size_bytes"] or 0),
+                                    }
+                            attempts.append(
+                                {
+                                    "attempt_id": attempt_id,
+                                    "attempt_number": att["attempt_number"],
+                                    "status": _canonical_status(att_state),
+                                    "exit_code": att["exit_code"],
+                                    "duration_seconds": att["duration_seconds"] or 0,
+                                    "artifacts": artifacts_dict,
+                                }
+                            )
+                        raw_chk_state = str(chk["state"] or "").lower()
+                        if len(att_states) >= 2 and "failed" in att_states[:-1] and att_states[-1] == "passed":
+                            chk_status = "Flaky"
+                        elif raw_chk_state == "completed":
+                            chk_status = _canonical_status(att_states[-1]) if att_states else "Passed"
+                        elif raw_chk_state == "skipped":
+                            chk_status = "Skipped"
+                        elif raw_chk_state == "blocked":
+                            chk_status = "Blocked"
+                        elif raw_chk_state == "unsupported":
+                            chk_status = "Unsupported"
+                        elif raw_chk_state in ("pending", "queued", "running"):
+                            chk_status = "Inconclusive"
+                        elif raw_chk_state == "cancelled":
+                            chk_status = "Skipped"
+                        else:
+                            chk_status = _canonical_status(att_states[-1]) if att_states else "Failed"
+
+                        pm = plan_meta.get(cap_id, {})
+                        spec = pm.get("execution_spec") or {}
+                        checks.append(
+                            {
+                                "check_id": check_id,
+                                "check_key": str(chk["check_key"] or cap_id or check_id),
+                                "capability_id": cap_id or str(chk["check_key"] or check_id),
+                                "test_type": pm.get("test_type"),
+                                "domain": pm.get("domain"),
+                                "target": spec.get("target") or pm.get("target"),
+                                "tool_versions": spec.get("tool_versions") or pm.get("tool_versions") or {},
+                                "expectation_source": spec.get("expectation_source", "not recorded"),
+                                "status": chk_status,
+                                "reason": chk["error_message"] or f"Recovered from SQLite check state '{raw_chk_state}'",
+                                "attempts": attempts,
+                            }
+                        )
+
+                failed_cnt = sum(1 for c in checks if c["status"] == "Failed")
+                flaky_cnt = sum(1 for c in checks if c["status"] == "Flaky")
+                error_cnt = sum(1 for c in checks if c["status"] == "Error")
+                passed_cnt = sum(1 for c in checks if c["status"] == "Passed")
+                if failed_cnt > 0:
+                    verdict = "Failures found"
+                elif flaky_cnt > 0 or error_cnt > 0:
+                    verdict = "Unreliable results"
+                elif passed_cnt > 0:
+                    verdict = "Passed in tested scope"
+                else:
+                    verdict = "No result"
+
+                partial_reason = (
+                    run_row["partial_reason"]
+                    if "partial_reason" in run_row.keys()
+                    else None
+                )
+                run_status = str(run_row["state"])
+                disposition = (
+                    "Rejected"
+                    if failed_cnt > 0
+                    else ("Needs review" if run_status == "partial" or not passed_cnt else "Accepted")
+                )
+                try:
+                    scope_types = json.loads(run_row["scope_types_json"] or "[]")
+                except json.JSONDecodeError:
+                    scope_types = []
+                recovered.append(
+                    (
+                        {
+                            "run_id": run_id,
+                            "project_id": project_id,
+                            "project_name": project.get("name", "unknown"),
+                            "plan_revision": plan_rev,
+                            "content_hash": run_row["content_hash"],
+                            "binding_id": None,
+                            "status": run_status,
+                            "verdict": verdict,
+                            "quality_disposition": disposition,
+                            "started_at": run_row["started_at"] or run_row["created_at"],
+                            "completed_at": run_row["completed_at"],
+                            "scope_types": scope_types,
+                            "excluded_checks": excluded_caps,
+                            "partial_reason": partial_reason,
+                            "unmeasured": {"coverage": "not measured", "mutation_score": "not measured"},
+                            "checks": checks,
+                        },
+                        project,
+                        db_path,
+                    )
+                )
+        return recovered
 
     def select_run(
         self, run_id: str | None = None, project_path: str | Path | None = None
@@ -553,6 +743,11 @@ class ReportComposer:
             )
             for status in ATTEMPT_STATUSES
         }
+        summary_excluded = [
+            str(item).strip()
+            for item in (summary.get("excluded_checks") or [])
+            if str(item).strip()
+        ]
         dispositions = []
         for disposition in (
             "Pending",
@@ -567,14 +762,21 @@ class ReportComposer:
                 for check in checks
                 if check["status"] == disposition and check["check_id"]
             ]
+            if disposition == "Declined" and summary_excluded:
+                for cap_id in summary_excluded:
+                    if cap_id not in ids:
+                        ids.append(cap_id)
             mapped_status = disposition if disposition in ATTEMPT_STATUSES else None
             observed_count = counts.get(mapped_status, 0) if mapped_status else 0
             known = bool(ids) or observed_count > 0
-            note = (
-                "Disposition recorded in run checks."
-                if known
-                else "Not represented in this run snapshot."
-            )
+            if disposition == "Declined" and summary_excluded:
+                note = "Excluded by user during approval (not executed)."
+            else:
+                note = (
+                    "Disposition recorded in run checks."
+                    if known
+                    else "Not represented in this run snapshot."
+                )
             dispositions.append(
                 {"status": disposition, "known": known, "check_ids": ids, "note": note}
             )
@@ -621,6 +823,18 @@ class ReportComposer:
                 )
 
         limitations = []
+        if summary_excluded:
+            limitations.append(
+                "Excluded checks (not executed): " + ", ".join(summary_excluded) + "."
+            )
+        if summary.get("quality_reason"):
+            limitations.append(str(summary["quality_reason"]))
+        if str(summary.get("status") or "").strip().lower() == "partial":
+            partial_msg = (
+                summary.get("partial_reason")
+                or "Post-run reporting or persistence failed after check execution completed."
+            )
+            limitations.append(f"Run ended in Partial state: {partial_msg}")
         if not checks:
             limitations.append("No check-level results were recorded in the run snapshot.")
         if not targets:

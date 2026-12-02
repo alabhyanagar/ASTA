@@ -11,6 +11,12 @@ from pathlib import Path
 import click
 
 from asta.audit import AuditActorType, AuditEventType, AuditFacade, AuditSeverity
+from asta.commands.common import (
+    EXIT_BLOCKED_OR_INVALID,
+    EXIT_SUCCESS,
+    finish_command,
+    resolve_project_for_cli,
+)
 from asta.models import Project, resolve_workspace_path
 from asta.state_machine import RunState, RunStateMachine
 from asta.worker.docker_sandbox import DockerSandbox
@@ -18,6 +24,7 @@ from asta.worker.docker_sandbox import DockerSandbox
 TERMINAL_RUN_STATES = {
     RunState.COMPLETED.value,
     RunState.FAILED.value,
+    RunState.PARTIAL.value,
     RunState.BLOCKED.value,
     RunState.CANCELLED.value,
     RunState.NO_RESULT.value,
@@ -83,10 +90,20 @@ def _update_run_json_for_cancel(workspace_path: Path, run_id: str, cleanup_info:
 
 
 @click.command("cancel", help="Cancel active run")
-def sta_cancel():
+@click.argument("path", type=str, required=False)
+@click.option("--json", "json_mode", is_flag=True, help="Output structured JSON.")
+def sta_cancel(path: str | None = None, json_mode: bool = False) -> None:
     """Stop active worker promptly, preserve partial evidence, and record cleanup."""
     workspace_path = resolve_workspace_path()
+    target_project = None
+    if path is not None:
+        target_project, _ = resolve_project_for_cli(
+            path, workspace_path, json_mode=json_mode, command="cancel"
+        )
+
     runs = Project.get_runs(workspace_path)
+    if target_project is not None:
+        runs = [r for r in runs if r.get("project_id") == target_project.id]
     db_path = workspace_path / ".asta" / "asta.db"
 
     active_run_id = None
@@ -97,7 +114,9 @@ def sta_cancel():
 
     sm = RunStateMachine(db_path) if db_path.exists() else None
     if sm is not None:
-        latest_db = sm.engine.get_latest_run()
+        latest_db = sm.engine.get_latest_run(
+            target_project.id if target_project is not None else None
+        )
         if latest_db:
             latest_run_id = latest_db["run_id"]
             latest_status = latest_db["state"]
@@ -119,16 +138,32 @@ def sta_cancel():
 
     if active_run_id is None:
         if latest_run_id is not None:
-            click.echo(
-                f"No active run to cancel. Latest run '{latest_run_id}' is already '{latest_status}'."
-            )
-            click.echo("Use 'asta status' to inspect run details.")
+            msg = f"No active run to cancel. Latest run '{latest_run_id}' is already '{latest_status}'."
+            err_status = "no_active_run"
+            if not json_mode:
+                click.echo(msg)
+                click.echo("Use 'asta status' to inspect run details.")
         else:
-            click.echo("  No active run to cancel.")
-            click.echo("  Use 'asta status' to check for runs.")
+            msg = "No active run to cancel."
+            err_status = "not_found"
+            if not json_mode:
+                click.echo("  No active run to cancel.")
+                click.echo("  Use 'asta status' to check for runs.")
+        finish_command(
+            json_mode=json_mode,
+            command="cancel",
+            status=err_status,
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            data={"latest_run_id": latest_run_id, "latest_status": latest_status},
+            error_message=msg if json_mode else None,
+            error_code=err_status,
+        )
         return
 
-    click.echo(f"--- Cancelling run: {active_run_id} (current state: {active_status}) ---")
+    if not json_mode:
+        click.echo(f"--- Cancelling run: {active_run_id} (current state: {active_status}) ---")
+
+    cancel_msg = "Cancelled"
     if sm is not None:
         with sqlite3.connect(db_path) as conn:
             worker_row = conn.execute(
@@ -137,17 +172,15 @@ def sta_cancel():
             ).fetchone()
             if worker_row:
                 worker_pid = worker_row[0]
-        ok, msg = sm.cancel_run(active_run_id, reason="User requested cancellation via asta cancel")
+        ok, cancel_msg = sm.cancel_run(
+            active_run_id, reason="User requested cancellation via asta cancel"
+        )
         if ok:
             sm.snapshot(active_run_id)
 
         if worker_pid is not None:
-            # The active worker polls the persisted cancellation state and owns its
-            # container teardown. Avoid racing it with a second Docker client.
             cleanup_info = _wait_for_worker_cleanup(workspace_path, active_run_id)
         else:
-            # No worker record means this is an orphaned run; remove only artifacts
-            # carrying this run's Docker labels.
             cleanup_info = DockerSandbox.cleanup_by_run_id(active_run_id)
         audit = AuditFacade(db_path)
         audit.run_cancelled(
@@ -174,17 +207,35 @@ def sta_cancel():
             ),
             metadata=cleanup_info,
         )
-        click.echo(f"  State: {msg}")
+        if not json_mode:
+            click.echo(f"  State: {cancel_msg}")
     else:
         cleanup_info = DockerSandbox.cleanup_by_run_id(active_run_id)
-        click.echo("  Run cancelled")
+        if not json_mode:
+            click.echo("  Run cancelled")
 
     if worker_pid is None:
         _update_run_json_for_cancel(workspace_path, active_run_id, cleanup_info)
-    click.echo(
-        "  Completed attempts and partial evidence preserved; unstarted checks marked Skipped."
+
+    if not json_mode:
+        click.echo(
+            "  Completed attempts and partial evidence preserved; unstarted checks marked Skipped."
+        )
+        if cleanup_info.get("cleanup_pending"):
+            click.echo("  Cleanup delegated to the active in-process worker.")
+        else:
+            click.echo(f"  Cleanup verified: {cleanup_info.get('cleanup_ok', False)}")
+
+    finish_command(
+        json_mode=json_mode,
+        command="cancel",
+        status="cancelled",
+        exit_code=EXIT_SUCCESS,
+        data={
+            "run_id": active_run_id,
+            "previous_status": active_status,
+            "status": RunState.CANCELLED.value,
+            "message": cancel_msg,
+            "cleanup": cleanup_info,
+        },
     )
-    if cleanup_info.get("cleanup_pending"):
-        click.echo("  Cleanup delegated to the active in-process worker.")
-    else:
-        click.echo(f"  Cleanup verified: {cleanup_info.get('cleanup_ok', False)}")

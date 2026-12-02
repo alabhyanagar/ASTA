@@ -8,9 +8,10 @@ import json
 from pathlib import Path
 
 import pytest
+from jsonschema import Draft202012Validator
+
 from asta.persistence import PersistenceManager
 from asta.reporting import ATTEMPT_STATUSES, REPORT_JSON_SCHEMA, ReportComposer, ReportError
-from jsonschema import Draft202012Validator
 
 
 def _project() -> dict:

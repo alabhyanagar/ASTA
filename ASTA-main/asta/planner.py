@@ -119,6 +119,45 @@ class PlanProvenance:
         return cls(**data)
 
 
+def compute_plan_content_hash(checks: list[PlanCheck], provenance: Any) -> str:
+    """Compute deterministic content hash of plan including bound execution details."""
+    rev = (
+        provenance.plan_revision
+        if hasattr(provenance, "plan_revision")
+        else provenance.get("plan_revision", 1)
+    )
+    scopes = (
+        provenance.scope_types
+        if hasattr(provenance, "scope_types")
+        else provenance.get("scope_types", [])
+    )
+    policy_ver = (
+        provenance.policy_version
+        if hasattr(provenance, "policy_version")
+        else provenance.get("policy_version", "1.0")
+    )
+    payload = {
+        "plan_revision": rev,
+        "scope_types": list(scopes),
+        "policy_version": policy_ver,
+        "checks": [
+            {
+                "key": c.key,
+                "title": c.title,
+                "state": c.state,
+                "risk_level": c.risk_level,
+                "target": c.target,
+                "adapter_id": c.adapter_id,
+                "limits": c.limits,
+                "tool_versions": c.tool_versions,
+                "execution_spec": c.execution_spec,
+            }
+            for c in sorted(checks, key=lambda c: c.key)
+        ],
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+
 @dataclass
 class Plan:
     """Versioned testing plan with provenance."""
@@ -132,6 +171,16 @@ class Plan:
     checks: list[PlanCheck]
     provenance: dict
     ai_off: bool = True
+
+    def recompute_content_hash(self) -> str:
+        """Recompute and synchronize content_hash on the plan and provenance."""
+        new_hash = compute_plan_content_hash(self.checks, self.provenance)
+        self.content_hash = new_hash
+        if hasattr(self.provenance, "content_hash"):
+            self.provenance.content_hash = new_hash
+        elif isinstance(self.provenance, dict):
+            self.provenance["content_hash"] = new_hash
+        return new_hash
 
     def to_dict(self) -> dict:
         prov = self.provenance.to_dict() if hasattr(self.provenance, "to_dict") else self.provenance
@@ -738,41 +787,7 @@ class DeterministicPlanner:
 
     def _compute_content_hash(self, checks: list[PlanCheck], provenance: Any) -> str:
         """Compute deterministic content hash of plan including bound execution details."""
-        rev = (
-            provenance.plan_revision
-            if hasattr(provenance, "plan_revision")
-            else provenance.get("plan_revision", 1)
-        )
-        scopes = (
-            provenance.scope_types
-            if hasattr(provenance, "scope_types")
-            else provenance.get("scope_types", [])
-        )
-        policy_ver = (
-            provenance.policy_version
-            if hasattr(provenance, "policy_version")
-            else provenance.get("policy_version", "1.0")
-        )
-        payload = {
-            "plan_revision": rev,
-            "scope_types": list(scopes),
-            "policy_version": policy_ver,
-            "checks": [
-                {
-                    "key": c.key,
-                    "title": c.title,
-                    "state": c.state,
-                    "risk_level": c.risk_level,
-                    "target": c.target,
-                    "adapter_id": c.adapter_id,
-                    "limits": c.limits,
-                    "tool_versions": c.tool_versions,
-                    "execution_spec": c.execution_spec,
-                }
-                for c in sorted(checks, key=lambda c: c.key)
-            ],
-        }
-        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+        return compute_plan_content_hash(checks, provenance)
 
 
 # ==============================================================================

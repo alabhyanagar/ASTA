@@ -9,9 +9,18 @@ from urllib.parse import urlsplit
 import click
 import yaml
 
+from asta.commands.common import (
+    EXIT_BLOCKED_OR_INVALID,
+    EXIT_SUCCESS,
+    AstaCliError,
+    ensure_project_mutable,
+    finish_command,
+    resolve_project_for_cli,
+)
 from asta.configuration import load_project_configuration
 from asta.inspection import inspect_project
-from asta.models import Project, resolve_workspace_path
+from asta.models import resolve_workspace_path
+from asta.persistence import PersistenceManager
 from asta.planner import create_plan
 from asta.scope import normalize_scope_types
 
@@ -120,7 +129,7 @@ def _resolve_api_plan_inputs(
 
 
 @click.command("plan", help="Present versioned plan with expectation provenance and limits")
-@click.argument("path", type=click.Path(exists=True), required=False)
+@click.argument("path", type=str, required=False)
 @click.option(
     "--risk-approval",
     type=click.Choice(["low", "medium", "high", "critical"]),
@@ -138,17 +147,21 @@ def _resolve_api_plan_inputs(
 @click.option(
     "--openapi-spec", default=None, help="OpenAPI JSON/YAML file inside the project source tree."
 )
-def sta_plan(path, scope_types, risk_approval, target_url, openapi_spec):
+@click.option("--json", "json_mode", is_flag=True, help="Output structured JSON.")
+def sta_plan(
+    path: str | None,
+    scope_types: tuple[str, ...],
+    risk_approval: str | None,
+    target_url: str | None,
+    openapi_spec: str | None,
+    json_mode: bool,
+) -> None:
     """Create and persist a versioned plan from the explicit project scope."""
-    if path is None:
-        path = click.prompt("Project path", type=click.Path(exists=True))
-
     workspace_path = resolve_workspace_path()
-    resolved_path = str(Path(path).resolve())
-    project = Project.load(resolved_path, workspace_path)
-    if not project:
-        click.echo("Project not found. Run 'asta project add' first.")
-        return
+    project, resolved_path = resolve_project_for_cli(
+        path, workspace_path, json_mode=json_mode, command="plan"
+    )
+    ensure_project_mutable(project, command="plan", action="create a new plan revision")
 
     old_scope_types = list(project.scope.types)
     try:
@@ -170,12 +183,22 @@ def sta_plan(path, scope_types, risk_approval, target_url, openapi_spec):
             project.config.max_workers = execution.get("max_workers", project.config.max_workers)
             project.name = config_data["project"]["name"]
     except ValueError as exc:
-        raise click.ClickException(str(exc)) from exc
+        raise AstaCliError(
+            str(exc),
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="invalid_usage",
+            error_code="invalid_config",
+            command="plan",
+        ) from exc
 
     if not project.scope.types:
-        raise click.ClickException(
+        raise AstaCliError(
             "No test scope is selected. Use --types or configure [scope].types in asta.toml, "
-            f'for example: asta plan "{resolved_path}" --types unit,integration'
+            f'for example: asta plan "{resolved_path}" --types unit,integration',
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="invalid_usage",
+            error_code="missing_scope",
+            command="plan",
         )
 
     facts = inspect_project(resolved_path)
@@ -201,6 +224,7 @@ def sta_plan(path, scope_types, risk_approval, target_url, openapi_spec):
 
     # Persist selected scope and the exact plan that will be reviewed.
     project.save(workspace_path)
+    PersistenceManager(workspace_path).sync_project_record(project)
     plan.save(workspace_path, project.id)
 
     # Invalidate any prior approval binding if the plan materially changed.
@@ -253,58 +277,84 @@ def sta_plan(path, scope_types, risk_approval, target_url, openapi_spec):
         },
     )
 
-    click.echo("--- Testing Plan ---")
-    click.echo(f"Project: {plan.project_name}")
-    click.echo(f"Plan Revision: {plan.plan_revision}")
-    click.echo(f"Content Hash: {plan.content_hash[:12]}...")
-    click.echo(f"Generated: {plan.generated_at}")
-    click.echo(f"Scope Types: {', '.join(plan.scope_types)}")
-    click.echo(f"Risk Approval: {plan.risk_approval}")
-    click.echo(f"AI-Off: {plan.ai_off}")
-    click.echo("")
-
-    click.echo("--- Included Checks ---")
-    for check in plan.get_included_checks():
-        risk_marker = " [HIGH RISK]" if check.risk_level in ["high", "critical"] else ""
-        click.echo(f"  [INCLUDED] {check.key}: {check.title}{risk_marker}")
-        click.echo(f"    Type: {check.test_type}")
-        click.echo(f"    Risk: {check.risk_level}")
-        if check.prerequisites:
-            click.echo(f"    Prerequisites: {', '.join(check.prerequisites)}")
-        if check.target:
-            click.echo(f"    Target: {check.target}")
-        if getattr(check, "execution_spec", None):
-            spec = check.execution_spec
-            click.echo(f"    Adapter: {spec.get('adapter_id')}@{spec.get('adapter_version')}")
-            click.echo(f"    Selectors: {', '.join(spec.get('selectors', []))}")
-            click.echo(f"    Command: {' '.join(spec.get('command_argv', []))}")
-            click.echo(
-                f"    Network: {'enabled' if spec.get('network_policy', {}).get('enabled') else 'disabled (none)'}"
-            )
-            click.echo(f"    Expectation Source: {spec.get('expectation_source')}")
+    if not json_mode:
+        click.echo("--- Testing Plan ---")
+        click.echo(f"Project: {plan.project_name}")
+        click.echo(f"Plan Revision: {plan.plan_revision}")
+        click.echo(f"Content Hash: {plan.content_hash[:12]}...")
+        click.echo(f"Generated: {plan.generated_at}")
+        click.echo(f"Scope Types: {', '.join(plan.scope_types)}")
+        click.echo(f"Risk Approval: {plan.risk_approval}")
+        click.echo(f"AI-Off: {plan.ai_off}")
         click.echo("")
 
-    click.echo("--- Excluded Checks ---")
-    for check in plan.get_excluded_checks():
-        click.echo(f"  [EXCLUDED] {check.key}: {check.title}")
-        click.echo(f"    Reason: {check.reason}")
-        click.echo("")
+        click.echo("--- Included Checks ---")
+        for check in plan.get_included_checks():
+            risk_marker = " [HIGH RISK]" if check.risk_level in ["high", "critical"] else ""
+            click.echo(f"  [INCLUDED] {check.key}: {check.title}{risk_marker}")
+            click.echo(f"    Type: {check.test_type}")
+            click.echo(f"    Risk: {check.risk_level}")
+            if check.prerequisites:
+                click.echo(f"    Prerequisites: {', '.join(check.prerequisites)}")
+            if check.target:
+                click.echo(f"    Target: {check.target}")
+            if getattr(check, "execution_spec", None):
+                spec = check.execution_spec
+                click.echo(f"    Adapter: {spec.get('adapter_id')}@{spec.get('adapter_version')}")
+                click.echo(f"    Selectors: {', '.join(spec.get('selectors', []))}")
+                click.echo(f"    Command: {' '.join(spec.get('command_argv', []))}")
+                click.echo(
+                    f"    Network: {'enabled' if spec.get('network_policy', {}).get('enabled') else 'disabled (none)'}"
+                )
+                click.echo(f"    Expectation Source: {spec.get('expectation_source')}")
+            click.echo("")
 
-    click.echo("--- Blocked Checks ---")
-    for check in plan.get_blocked_checks():
-        click.echo(f"  [BLOCKED] {check.key}: {check.title}")
-        click.echo(f"    Reason: {check.reason}")
-        click.echo("")
+        click.echo("--- Excluded Checks ---")
+        for check in plan.get_excluded_checks():
+            click.echo(f"  [EXCLUDED] {check.key}: {check.title}")
+            click.echo(f"    Reason: {check.reason}")
+            click.echo("")
 
-    click.echo("--- Unsupported Checks ---")
-    for check in plan.get_unsupported_checks():
-        click.echo(f"  [UNSUPPORTED] {check.key}: {check.title}")
-        click.echo(f"    Reason: {check.reason}")
-        click.echo("")
+        click.echo("--- Blocked Checks ---")
+        for check in plan.get_blocked_checks():
+            click.echo(f"  [BLOCKED] {check.key}: {check.title}")
+            click.echo(f"    Reason: {check.reason}")
+            click.echo("")
 
-    click.echo("--- Plan Provenance ---")
-    click.echo(f"  Generated: {plan.provenance.generated_at}")
-    click.echo(f"  Scope: {plan.provenance.scope_types}")
-    click.echo(f"  Plan revision: {plan.provenance.plan_revision}")
-    click.echo(f"  Content hash: {plan.provenance.content_hash}")
-    click.echo(f"  AI-off: {plan.provenance.ai_off}")
+        click.echo("--- Unsupported Checks ---")
+        for check in plan.get_unsupported_checks():
+            click.echo(f"  [UNSUPPORTED] {check.key}: {check.title}")
+            click.echo(f"    Reason: {check.reason}")
+            click.echo("")
+
+        click.echo("--- Plan Provenance ---")
+        click.echo(f"  Generated: {plan.provenance.generated_at}")
+        click.echo(f"  Scope: {plan.provenance.scope_types}")
+        click.echo(f"  Plan revision: {plan.provenance.plan_revision}")
+        click.echo(f"  Content hash: {plan.provenance.content_hash}")
+        click.echo(f"  AI-off: {plan.provenance.ai_off}")
+
+    data = {
+        "project_id": project.id,
+        "project_name": plan.project_name,
+        "plan_revision": plan.plan_revision,
+        "content_hash": plan.content_hash,
+        "generated_at": plan.generated_at,
+        "scope_types": list(plan.scope_types),
+        "risk_approval": plan.risk_approval,
+        "ai_off": plan.ai_off,
+        "included_checks": [c.capability_id for c in plan.get_included_checks()],
+        "excluded_checks": [c.capability_id for c in plan.get_excluded_checks()],
+        "blocked_checks": [c.capability_id for c in plan.get_blocked_checks()],
+        "unsupported_checks": [c.capability_id for c in plan.get_unsupported_checks()],
+        "awaiting_authorization_checks": [
+            c.capability_id for c in plan.get_awaiting_authorization_checks()
+        ],
+    }
+    finish_command(
+        json_mode=json_mode,
+        command="plan",
+        status="created",
+        exit_code=EXIT_SUCCESS,
+        data=data,
+    )

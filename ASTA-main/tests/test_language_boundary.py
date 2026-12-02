@@ -3,23 +3,29 @@
 ASTA M1 Language Boundary Tests
 """
 
-import pytest
-import json
-from pathlib import Path
 import sys
+from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from asta.language_boundary import (
-    LanguageBoundaryEngine, LanguageBoundary, TestLanguage, TargetType,
-    LanguageBinding, LanguageCompatibility, BoundaryDeclaration,
-    BoundaryDeclarationManager, M1_SUPPORTED_TEST_LANGUAGES,
-    M1_SUPPORTED_TARGET_LANGUAGES, LANGUAGE_COMPATIBILITY_MATRIX,
-    LanguageBoundaryEngine, integrate_language_boundaries
-)
 from asta.capability import CapabilityRegistry
-from asta.planner import CheckState
+from asta.language_boundary import (
+    LANGUAGE_COMPATIBILITY_MATRIX,
+    M1_SUPPORTED_TARGET_LANGUAGES,
+    M1_SUPPORTED_TEST_LANGUAGES,
+    BoundaryDeclaration,
+    BoundaryDeclarationManager,
+    LanguageBinding,
+    LanguageBoundary,
+    LanguageBoundaryEngine,
+    TargetType,
+    TestLanguage,
+    integrate_language_boundaries,
+)
 from asta.models import ProjectScope
+from asta.planner import CheckState
 
 
 class TestLanguageBoundaryEnums:
@@ -64,7 +70,7 @@ class TestLanguageBinding:
         assert binding.test_language == TestLanguage.PYTHON
         assert binding.target_language == TestLanguage.PYTHON
         assert binding.boundary == LanguageBoundary.WHITE_BOX
-        assert binding.requires_same_runtime == True
+        assert binding.requires_same_runtime is True
         assert binding.runtime_ecosystem == "pytest"
 
     def test_binding_to_dict(self):
@@ -107,9 +113,9 @@ class TestLanguageBoundaryEngine:
         assert binding.test_language == TestLanguage.PYTHON
         assert binding.target_language == TestLanguage.PYTHON
         assert binding.target_type == TargetType.SOURCE_CODE
-        assert binding.requires_same_runtime == True
+        assert binding.requires_same_runtime is True
         assert binding.runtime_ecosystem == "pytest"
-        assert binding.binding_declared == False  # Not required for unit
+        assert binding.binding_declared is False  # Not required for unit
         assert binding.declaration_source == "capability"
 
     def test_determine_binding_schemathesis_api(self):
@@ -126,9 +132,9 @@ class TestLanguageBoundaryEngine:
         assert binding.test_language == TestLanguage.PYTHON
         assert binding.target_language == TestLanguage.PYTHON
         assert binding.target_type == TargetType.API_ENDPOINT
-        assert binding.requires_same_runtime == False
+        assert binding.requires_same_runtime is False
         assert binding.runtime_ecosystem == "schemathesis"
-        assert binding.binding_declared == False  # Black-box doesn't require declaration
+        assert binding.binding_declared is False  # Black-box doesn't require declaration
 
     def test_determine_binding_httpx_api_assert(self):
         """Determine binding for httpx_api_assert (black-box)."""
@@ -154,7 +160,7 @@ class TestLanguageBoundaryEngine:
 
         assert binding.boundary == LanguageBoundary.WHITE_BOX
         assert binding.target_type == TargetType.SOURCE_CODE
-        assert binding.binding_declared == True  # Integration requires declaration
+        assert binding.binding_declared is True  # Integration requires declaration
         assert binding.declaration_source == "plan"
         assert binding.runtime_ecosystem == "pytest"
 
@@ -174,7 +180,7 @@ class TestLanguageBoundaryEngine:
 
         valid, reason = engine.validate_binding(binding, {"language": "python"})
 
-        assert valid == True
+        assert valid is True
         assert reason == "Valid"
 
     def test_validate_binding_black_box_valid(self):
@@ -193,7 +199,7 @@ class TestLanguageBoundaryEngine:
 
         valid, reason = engine.validate_binding(binding, {"language": "python"})
 
-        assert valid == True
+        assert valid is True
         assert reason == "Valid"
 
     def test_validate_binding_white_box_mismatch(self):
@@ -210,7 +216,7 @@ class TestLanguageBoundaryEngine:
         engine = LanguageBoundaryEngine()
         valid, reason = engine.validate_binding(binding, {})
 
-        assert valid == False
+        assert valid is False
         assert "match" in reason.lower()
 
     def test_validate_binding_unsupported_test_language(self):
@@ -226,7 +232,7 @@ class TestLanguageBoundaryEngine:
         engine = LanguageBoundaryEngine()
         valid, reason = engine.validate_binding(binding, {})
 
-        assert valid == False
+        assert valid is False
         assert "not supported" in reason.lower()
 
     def test_validate_binding_component_requires_declaration(self):
@@ -245,7 +251,7 @@ class TestLanguageBoundaryEngine:
         engine = LanguageBoundaryEngine()
         valid, reason = engine.validate_binding(binding, {})
 
-        assert valid == False
+        assert valid is False
         assert "declaration" in reason.lower()
 
     def test_get_all_bindings(self):
@@ -346,10 +352,10 @@ class TestBoundaryDeclarationManager:
             declared_by="user"
         )
 
-        assert self.manager.has_declaration("test") == False
+        assert self.manager.has_declaration("test") is False
 
         self.manager.declare(decl)
-        assert self.manager.has_declaration("test") == True
+        assert self.manager.has_declaration("test") is True
 
     def test_validate_declaration_valid(self):
         """Validate valid declaration."""
@@ -365,7 +371,7 @@ class TestBoundaryDeclarationManager:
 
         valid, reason = self.manager.validate_declaration(decl, {"language": "python"})
 
-        assert valid == True
+        assert valid is True
         assert reason == "Valid"
 
     def test_validate_declaration_invalid_language(self):
@@ -381,7 +387,7 @@ class TestBoundaryDeclarationManager:
 
         valid, reason = self.manager.validate_declaration(decl, {})
 
-        assert valid == False
+        assert valid is False
         assert "not supported" in reason.lower()
 
     def test_validate_declaration_mismatch(self):
@@ -397,7 +403,7 @@ class TestBoundaryDeclarationManager:
 
         valid, reason = self.manager.validate_declaration(decl, {})
 
-        assert valid == False
+        assert valid is False
         assert "match" in reason.lower()
 
 
@@ -411,8 +417,8 @@ class TestLanguageCompatibilityMatrix:
         assert compat.test_language == TestLanguage.PYTHON
         assert TestLanguage.PYTHON in compat.compatible_target_languages
         assert "pytest" in compat.compatible_runtimes
-        assert compat.white_box_supported == True
-        assert compat.black_box_supported == True
+        assert compat.white_box_supported is True
+        assert compat.black_box_supported is True
 
     def test_javascript_compatibility(self):
         """JavaScript compatibility settings."""
@@ -435,9 +441,8 @@ class TestPlanIntegration:
 
     def test_integrate_language_boundaries(self):
         """Integrate language boundaries into plan."""
-        from asta.planner import Plan, PlanProvenance, PlanCheck, CheckState
         from asta.capability import CapabilityRegistry
-        from asta.models import ProjectScope
+        from asta.planner import Plan, PlanCheck, PlanProvenance
 
         plan = Plan(
             project_name="test", plan_revision=1, content_hash="hash",
@@ -457,7 +462,6 @@ class TestPlanIntegration:
         scope = ProjectScope(types=["unit", "api"], risk_approval="high")
 
         # This would need a full project profile
-        project_profile = {"language": "python"}
 
         # Test that integration adds language binding to checks
         result_plan = integrate_language_boundaries(

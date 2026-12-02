@@ -5,9 +5,11 @@ This module must never import or invoke any AI/LLM provider or gateway.
 
 from __future__ import annotations
 
+import ast
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
+from pathlib import Path
 from typing import Any
 
 from asta.adapters.pytest_adapter import PytestExecutionOutput
@@ -166,13 +168,14 @@ class RunEvaluation:
             "mutation_score": "not measured",
         }
     )
+    quality_reason: str | None = None
     scope_limitation_note: str = (
         "Result applies strictly to the tested scope and executed checks; "
         "it does not certify overall system correctness or security."
     )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "overall_verdict": self.overall_verdict.value,
             "quality_disposition": self.quality_disposition.value,
             "status_counts": dict(self.status_counts),
@@ -181,6 +184,372 @@ class RunEvaluation:
             "unmeasured": dict(self.unmeasured),
             "scope_limitation_note": self.scope_limitation_note,
         }
+        if self.quality_reason:
+            data["quality_reason"] = self.quality_reason
+        return data
+
+
+@dataclass(frozen=True)
+class AssertionAnalysisResult:
+    """Conservative AST analysis of executed pytest tests for meaningful assertions."""
+
+    status: str  # verified | assertion_free | uncertain | not_applicable
+    needs_review: bool
+    reason: str
+    executed_cases: int = 0
+    verified_cases: int = 0
+    assertion_free_cases: tuple[str, ...] = ()
+    uncertain_cases: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "needs_review": self.needs_review,
+            "reason": self.reason,
+            "executed_cases": self.executed_cases,
+            "verified_cases": self.verified_cases,
+            "assertion_free_cases": list(self.assertion_free_cases),
+            "uncertain_cases": list(self.uncertain_cases),
+        }
+
+
+_TRIVIAL_BUILTINS = frozenset(
+    {
+        "abs",
+        "all",
+        "any",
+        "bool",
+        "dict",
+        "enumerate",
+        "float",
+        "int",
+        "isinstance",
+        "issubclass",
+        "len",
+        "list",
+        "max",
+        "min",
+        "print",
+        "range",
+        "repr",
+        "set",
+        "sorted",
+        "str",
+        "sum",
+        "tuple",
+        "type",
+        "zip",
+    }
+)
+
+
+def _collect_pytest_imports(tree: ast.Module) -> tuple[set[str], set[str], set[str]]:
+    pytest_modules: set[str] = {"pytest"}
+    raise_warn_names: set[str] = set()
+    approx_names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "pytest":
+                    pytest_modules.add(alias.asname or "pytest")
+        elif isinstance(node, ast.ImportFrom) and node.module == "pytest":
+            for alias in node.names:
+                local_name = alias.asname or alias.name
+                if alias.name in ("raises", "warns"):
+                    raise_warn_names.add(local_name)
+                elif alias.name == "approx":
+                    approx_names.add(local_name)
+    return pytest_modules, raise_warn_names, approx_names
+
+
+def _is_approx_call(
+    node: ast.AST, pytest_modules: set[str], approx_names: set[str]
+) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+        return func.value.id in pytest_modules and func.attr == "approx"
+    if isinstance(func, ast.Name):
+        return func.id in approx_names
+    return False
+
+
+def _is_supported_assertion_call(
+    node: ast.Call, pytest_modules: set[str], raise_warn_names: set[str]
+) -> bool:
+    func = node.func
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+        if func.value.id in pytest_modules and func.attr in ("raises", "warns"):
+            return True
+        if func.value.id in ("self", "cls") and func.attr.startswith("assert"):
+            return True
+    elif isinstance(func, ast.Name) and func.id in raise_warn_names:
+        return True
+    return False
+
+
+def _iter_shallow_statements(
+    func_node: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> list[ast.AST]:
+    """Collect AST nodes inside a function body without descending into uncalled inner defs."""
+    nodes: list[ast.AST] = []
+    stack: list[ast.AST] = list(func_node.body)
+    while stack:
+        current = stack.pop()
+        nodes.append(current)
+        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        stack.extend(ast.iter_child_nodes(current))
+    return nodes
+
+
+def _classify_function_assertions(
+    func_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    *,
+    pytest_modules: set[str],
+    raise_warn_names: set[str],
+    approx_names: set[str],
+    module_funcs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
+    class_methods: dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
+    visited: set[tuple[str, str]] | None = None,
+    depth: int = 0,
+) -> str:
+    """Return 'verified', 'assertion_free', or 'uncertain' for one parsed function."""
+    nodes = _collect_nodes = _iter_shallow_statements(func_node)
+    local_helpers: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    for stmt in func_node.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            local_helpers[stmt.name] = stmt
+
+    for node in nodes:
+        if isinstance(node, ast.Assert):
+            if _is_approx_call(node.test, pytest_modules, approx_names):
+                continue
+            return "verified"
+        if isinstance(node, ast.Call) and _is_supported_assertion_call(
+            node, pytest_modules, raise_warn_names
+        ):
+            return "verified"
+
+    if depth >= 4:
+        return "uncertain"
+
+    seen = set(visited or ())
+    has_unresolved_call = False
+    for node in _collect_nodes:
+        if not isinstance(node, ast.Call):
+            continue
+        if _is_approx_call(node, pytest_modules, approx_names):
+            continue
+        func = node.func
+        target_fn: ast.FunctionDef | ast.AsyncFunctionDef | None = None
+        target_key: tuple[str, str] | None = None
+        if isinstance(func, ast.Name):
+            if func.id in _TRIVIAL_BUILTINS:
+                continue
+            if func.id in local_helpers:
+                target_fn = local_helpers[func.id]
+                target_key = ("local", func.id)
+            elif func.id in module_funcs:
+                target_fn = module_funcs[func.id]
+                target_key = ("module", func.id)
+        elif (
+            isinstance(func, ast.Attribute)
+            and isinstance(func.value, ast.Name)
+            and func.value.id in ("self", "cls")
+            and func.attr in class_methods
+        ):
+            target_fn = class_methods[func.attr]
+            target_key = ("class", func.attr)
+
+        if target_fn is None:
+            has_unresolved_call = True
+            continue
+        if target_key in seen:
+            has_unresolved_call = True
+            continue
+        sub_result = _classify_function_assertions(
+            target_fn,
+            pytest_modules=pytest_modules,
+            raise_warn_names=raise_warn_names,
+            approx_names=approx_names,
+            module_funcs=module_funcs,
+            class_methods=class_methods,
+            visited=seen | {target_key},
+            depth=depth + 1,
+        )
+        if sub_result == "verified":
+            return "verified"
+        if sub_result == "uncertain":
+            has_unresolved_call = True
+
+    return "uncertain" if has_unresolved_call else "assertion_free"
+
+
+def _resolve_case_module(
+    source_root: Path, classname: str
+) -> tuple[Path | None, list[str]]:
+    parts = [part for part in (classname or "").split(".") if part]
+    for split_idx in range(len(parts), 0, -1):
+        mod_parts = parts[:split_idx]
+        class_parts = parts[split_idx:]
+        for candidate in (
+            source_root / Path(*mod_parts).with_suffix(".py"),
+            source_root / Path(*mod_parts) / "__init__.py",
+        ):
+            try:
+                resolved = candidate.resolve(strict=True)
+            except OSError:
+                continue
+            if resolved.is_relative_to(source_root) and resolved.is_file():
+                return resolved, class_parts
+    return None, []
+
+
+def _find_case_function(
+    tree: ast.Module, class_parts: list[str], func_name: str
+) -> tuple[
+    ast.FunctionDef | ast.AsyncFunctionDef | None,
+    dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
+    dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
+]:
+    module_funcs = {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    container_body: list[ast.stmt] = tree.body
+    class_methods: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    for cls_name in class_parts:
+        cls_node = next(
+            (
+                node
+                for node in container_body
+                if isinstance(node, ast.ClassDef) and node.name == cls_name
+            ),
+            None,
+        )
+        if cls_node is None:
+            return None, module_funcs, {}
+        container_body = cls_node.body
+        class_methods = {
+            node.name: node
+            for node in cls_node.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+    target = next(
+        (
+            node
+            for node in container_body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == func_name
+        ),
+        None,
+    )
+    return target, module_funcs, class_methods
+
+
+def analyze_executed_pytest_assertions(
+    source_path: str | Path,
+    cases: Sequence[Mapping[str, Any]],
+) -> AssertionAnalysisResult:
+    """Analyze only executed pytest cases in target source files for meaningful assertions."""
+    executed = [case for case in cases if str(case.get("outcome", "")).lower() != "skipped"]
+    if not executed:
+        return AssertionAnalysisResult(
+            status="not_applicable",
+            needs_review=False,
+            reason="",
+            executed_cases=0,
+        )
+
+    root = Path(source_path).resolve()
+    parsed_cache: dict[Path, tuple[ast.Module, set[str], set[str], set[str]]] = {}
+    verified_count = 0
+    assertion_free: list[str] = []
+    uncertain: list[str] = []
+
+    for case in executed:
+        classname = str(case.get("classname") or "")
+        raw_name = str(case.get("name") or "")
+        func_name = raw_name.split("[", 1)[0].split("::", 1)[-1]
+        case_label = f"{classname}::{raw_name}" if classname else raw_name
+
+        module_path, class_parts = _resolve_case_module(root, classname)
+        if module_path is None or not func_name:
+            uncertain.append(case_label or "<unknown>")
+            continue
+
+        cached = parsed_cache.get(module_path)
+        if cached is None:
+            try:
+                tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+            except (OSError, UnicodeDecodeError, SyntaxError):
+                uncertain.append(case_label)
+                continue
+            cached = (tree, *_collect_pytest_imports(tree))
+            parsed_cache[module_path] = cached
+
+        tree, pytest_modules, raise_warn_names, approx_names = cached
+        func_node, module_funcs, class_methods = _find_case_function(tree, class_parts, func_name)
+        if func_node is None:
+            uncertain.append(case_label)
+            continue
+
+        outcome = _classify_function_assertions(
+            func_node,
+            pytest_modules=pytest_modules,
+            raise_warn_names=raise_warn_names,
+            approx_names=approx_names,
+            module_funcs=module_funcs,
+            class_methods=class_methods,
+        )
+        if outcome == "verified":
+            verified_count += 1
+        elif outcome == "assertion_free":
+            assertion_free.append(case_label)
+        else:
+            uncertain.append(case_label)
+
+    if assertion_free and verified_count == 0 and not uncertain:
+        return AssertionAnalysisResult(
+            status="assertion_free",
+            needs_review=True,
+            reason=(
+                "Executed pytest tests contain no meaningful assertions: "
+                + ", ".join(assertion_free)
+            ),
+            executed_cases=len(executed),
+            verified_cases=0,
+            assertion_free_cases=tuple(assertion_free),
+            uncertain_cases=(),
+        )
+    if assertion_free or uncertain:
+        reasons = []
+        if assertion_free:
+            reasons.append(
+                "executed tests without meaningful assertions: " + ", ".join(assertion_free)
+            )
+        if uncertain:
+            reasons.append(
+                "executed tests with unresolvable assertion helpers: " + ", ".join(uncertain)
+            )
+        return AssertionAnalysisResult(
+            status="uncertain" if uncertain else "assertion_free",
+            needs_review=True,
+            reason="Quality disposition set to Needs review (" + "; ".join(reasons) + ")",
+            executed_cases=len(executed),
+            verified_cases=verified_count,
+            assertion_free_cases=tuple(assertion_free),
+            uncertain_cases=tuple(uncertain),
+        )
+    return AssertionAnalysisResult(
+        status="verified",
+        needs_review=False,
+        reason="All executed pytest tests contain recognized assertions.",
+        executed_cases=len(executed),
+        verified_cases=verified_count,
+    )
 
 
 class DeterministicEvaluator:
@@ -422,6 +791,7 @@ class DeterministicEvaluator:
         checks: Sequence[CheckEvaluation],
         tested_scope: Sequence[str],
         unmeasured: Mapping[str, str] | None = None,
+        assertion_analysis: AssertionAnalysisResult | None = None,
     ) -> RunEvaluation:
         """Compute canonical overall verdict and separate quality disposition."""
         counts: dict[str, int] = {status.value: 0 for status in AttemptStatus}
@@ -437,6 +807,7 @@ class DeterministicEvaluator:
         else:
             verdict = OverallVerdict.NO_RESULT
 
+        quality_reason: str | None = None
         # Quality disposition is separate from attempt status and verdict.
         if counts[AttemptStatus.FAILED.value] > 0:
             disposition = QualityDisposition.REJECTED
@@ -447,9 +818,15 @@ class DeterministicEvaluator:
             and counts[AttemptStatus.UNSUPPORTED.value] == 0
             and counts[AttemptStatus.SKIPPED.value] == 0
         ):
-            disposition = QualityDisposition.ACCEPTED
+            if assertion_analysis is not None and assertion_analysis.needs_review:
+                disposition = QualityDisposition.NEEDS_REVIEW
+                quality_reason = assertion_analysis.reason
+            else:
+                disposition = QualityDisposition.ACCEPTED
         else:
             disposition = QualityDisposition.NEEDS_REVIEW
+            if assertion_analysis is not None and assertion_analysis.needs_review:
+                quality_reason = assertion_analysis.reason
 
         safe_unmeasured = dict(
             unmeasured
@@ -469,4 +846,5 @@ class DeterministicEvaluator:
             checks=list(checks),
             tested_scope=list(tested_scope),
             unmeasured=safe_unmeasured,
+            quality_reason=quality_reason,
         )

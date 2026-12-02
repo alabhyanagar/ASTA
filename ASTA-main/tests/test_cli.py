@@ -181,23 +181,23 @@ class TestCLIWorkspacePathPropagation:
         load_calls.clear()
         runs_calls.clear()
         rerun_res = runner.invoke(cli, ["rerun", str(sample)])
-        assert rerun_res.exit_code == 0, rerun_res.output
+        assert rerun_res.exit_code == 2, rerun_res.output
         assert load_calls == [(str(sample.resolve()), workspace)]
         assert runs_calls == [workspace]
 
         runs_calls.clear()
         status_res = runner.invoke(cli, ["status"])
-        assert status_res.exit_code == 0, status_res.output
+        assert status_res.exit_code == 2, status_res.output
         assert runs_calls == [workspace]
 
         runs_calls.clear()
         cancel_res = runner.invoke(cli, ["cancel"])
-        assert cancel_res.exit_code == 0, cancel_res.output
+        assert cancel_res.exit_code == 2, cancel_res.output
         assert runs_calls == [workspace]
 
         runs_calls.clear()
         report_res = runner.invoke(cli, ["report"])
-        assert report_res.exit_code == 0, report_res.output
+        assert report_res.exit_code == 2, report_res.output
         assert runs_calls == [workspace]
 
     def test_end_to_end_cli_with_relative_paths_and_recorded_run(self, tmp_path, monkeypatch):
@@ -254,7 +254,7 @@ class TestCLIWorkspacePathPropagation:
         assert "run_test_001" in status_res.output
 
         cancel_res = runner.invoke(cli, ["cancel"])
-        assert cancel_res.exit_code == 0, cancel_res.output
+        assert cancel_res.exit_code == 2, cancel_res.output
         assert "No active run to cancel" in cancel_res.output
         assert "already 'completed'" in cancel_res.output
 
@@ -363,7 +363,7 @@ class TestCLIWorkspacePathPropagation:
             ["rerun", str(sample)],
         ):
             res = runner.invoke(cli, args)
-            assert res.exit_code == 0, f"{args}: {res.output}"
+            assert res.exit_code == 2, f"{args}: {res.output}"
             assert "Project not found. Run 'asta project add' first." in res.output
 
     def test_cli_help_and_guidance_use_asta_prefix_without_stale_sta_hints(self, tmp_path, monkeypatch):
@@ -374,6 +374,9 @@ class TestCLIWorkspacePathPropagation:
             ["--help"],
             ["project", "--help"],
             ["project", "add", "--help"],
+            ["project", "update", "--help"],
+            ["project", "archive", "--help"],
+            ["project", "delete", "--help"],
             ["inspect", "--help"],
             ["plan", "--help"],
             ["approve", "--help"],
@@ -393,20 +396,20 @@ class TestCLIWorkspacePathPropagation:
         monkeypatch.chdir(workspace)
 
         status_empty = runner.invoke(cli, ["status"])
-        assert status_empty.exit_code == 0
+        assert status_empty.exit_code == 2
         assert "asta project add" in status_empty.output
         assert "asta plan" in status_empty.output
         assert not stale_sta_re.search(status_empty.output)
 
         report_empty = runner.invoke(cli, ["report"])
-        assert report_empty.exit_code == 0
+        assert report_empty.exit_code == 2
         assert "asta project add" in report_empty.output
         assert "asta run" in report_empty.output
         assert "asta status" in report_empty.output
         assert not stale_sta_re.search(report_empty.output)
 
         cancel_empty = runner.invoke(cli, ["cancel"])
-        assert cancel_empty.exit_code == 0
+        assert cancel_empty.exit_code == 2
         assert "asta status" in cancel_empty.output
         assert not stale_sta_re.search(cancel_empty.output)
 
@@ -419,7 +422,7 @@ class TestCLIWorkspacePathPropagation:
         assert not stale_sta_re.search(run_res.output)
 
         rerun_empty = runner.invoke(cli, ["rerun", str(sample)])
-        assert rerun_empty.exit_code == 0
+        assert rerun_empty.exit_code == 2
         assert "asta plan" in rerun_empty.output
         assert not stale_sta_re.search(rerun_empty.output)
 
@@ -494,7 +497,7 @@ class TestProjectScopeSelection:
         assert add_res.exit_code == 0, add_res.output
 
         plan_res = runner.invoke(cli, ["plan", str(sample)])
-        assert plan_res.exit_code == 1
+        assert plan_res.exit_code == 2
         assert "No test scope is selected" in plan_res.output
         project = Project.load(str(sample.resolve()), workspace)
         assert project.get_current_plan(workspace) is None

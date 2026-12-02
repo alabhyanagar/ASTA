@@ -79,6 +79,7 @@ class RunState(StrEnum):
     PAUSED = "paused"  # Paused by user
     COMPLETED = "completed"  # All checks finished
     FAILED = "failed"  # Critical failure
+    PARTIAL = "partial"  # Execution finished, post-run reporting/persistence failed
     BLOCKED = "blocked"  # Preflight/isolation blocked before execution
     CANCELLED = "cancelled"  # Cancelled by user
     NO_RESULT = "no_result"  # No checks executed
@@ -130,6 +131,7 @@ VALID_RUN_TRANSITIONS = {
     RunState.RUNNING: {
         RunState.COMPLETED,
         RunState.FAILED,
+        RunState.PARTIAL,
         RunState.BLOCKED,
         RunState.PAUSED,
         RunState.CANCELLED,
@@ -137,6 +139,7 @@ VALID_RUN_TRANSITIONS = {
     RunState.PAUSED: {RunState.INITIALIZING, RunState.CANCELLED},
     RunState.COMPLETED: set(),  # Terminal
     RunState.FAILED: {RunState.CANCELLED},  # Can cancel cleanup
+    RunState.PARTIAL: {RunState.CANCELLED},  # Post-run reporting/persistence incomplete
     RunState.BLOCKED: set(),  # Terminal
     RunState.CANCELLED: set(),  # Terminal
     RunState.NO_RESULT: set(),  # Terminal
@@ -255,9 +258,16 @@ class StateMachineEngine:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     worker_id TEXT,  -- Which worker owns this run
-                    metadata_json TEXT
+                    metadata_json TEXT,
+                    partial_reason TEXT
                 )
             """)
+            cols = {
+                row[1]
+                for row in conn.execute("PRAGMA table_info(run_state_machine)").fetchall()
+            }
+            if "partial_reason" not in cols:
+                conn.execute("ALTER TABLE run_state_machine ADD COLUMN partial_reason TEXT")
 
             # Check state tracking
             conn.execute("""
@@ -520,6 +530,7 @@ class StateMachineEngine:
             elif to_state in (
                 RunState.COMPLETED,
                 RunState.FAILED,
+                RunState.PARTIAL,
                 RunState.BLOCKED,
                 RunState.CANCELLED,
             ):
@@ -547,6 +558,7 @@ class StateMachineEngine:
                 RunState.PAUSED,
                 RunState.COMPLETED,
                 RunState.FAILED,
+                RunState.PARTIAL,
                 RunState.BLOCKED,
                 RunState.CANCELLED,
             ):
@@ -1109,6 +1121,7 @@ class StateMachineEngine:
             ).fetchone()
             if run and RunState(run[0]) in (
                 RunState.COMPLETED,
+                RunState.PARTIAL,
                 RunState.CANCELLED,
                 RunState.NO_RESULT,
             ):
@@ -1269,6 +1282,7 @@ class StateMachineEngine:
             ("run", "paused"): "run_paused",
             ("run", "completed"): "run_completed",
             ("run", "failed"): "run_failed",
+            ("run", "partial"): "run_partial",
             ("run", "cancelled"): "run_cancelled",
             ("check", "running"): "check_started",
             ("check", "completed"): "check_completed",
@@ -1461,6 +1475,63 @@ class RunStateMachine:
                 "Run completed" if success else "Run failed",
             )
             return True, "Run completed" if success else "Run failed"
+
+    def mark_partial(
+        self,
+        run_id: str,
+        worker_id: str,
+        reason: str,
+        metadata: dict | None = None,
+    ) -> tuple[bool, str]:
+        """Mark run as Partial when post-run persistence or reporting fails after execution."""
+        with self.engine._lock, self.engine._db_transaction() as conn:
+            run = conn.execute(
+                "SELECT state, worker_id FROM run_state_machine WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if not run:
+                return False, "Run not found"
+            from_state = RunState(run["state"])
+            if run["worker_id"] and run["worker_id"] != worker_id:
+                return False, "Run is owned by a different worker"
+            if from_state not in (
+                RunState.RUNNING,
+                RunState.COMPLETED,
+                RunState.FAILED,
+                RunState.PARTIAL,
+            ):
+                return False, f"Cannot mark run Partial from state {from_state.value}"
+            now = datetime.utcnow().isoformat() + "Z"
+            updates = [
+                "state = ?",
+                "partial_reason = ?",
+                "completed_at = COALESCE(completed_at, ?)",
+                "updated_at = ?",
+                "worker_id = NULL",
+            ]
+            params: list[object] = [RunState.PARTIAL.value, reason, now, now]
+            if metadata is not None:
+                updates.append("metadata_json = ?")
+                params.append(json.dumps(metadata, sort_keys=True))
+            params.append(run_id)
+            conn.execute(
+                f"UPDATE run_state_machine SET {', '.join(updates)} WHERE run_id = ?",
+                params,
+            )
+            conn.execute(
+                "DELETE FROM active_worker WHERE run_id = ? OR worker_id = ?",
+                (run_id, worker_id),
+            )
+            self.engine._log_transition(
+                conn,
+                "run",
+                run_id,
+                from_state.value,
+                RunState.PARTIAL.value,
+                "worker",
+                reason,
+                metadata,
+            )
+            return True, f"Run marked Partial: {reason}"
 
     def cancel_run(self, run_id: str, reason: str = "") -> tuple[bool, str]:
         return self.engine.cancel_run(run_id, "user", reason)

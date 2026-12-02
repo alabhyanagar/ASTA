@@ -8,6 +8,7 @@ All models are deterministic, serializable, and AI-off compatible.
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
@@ -34,6 +35,7 @@ class RunStatus(StrEnum):
     RUNNING = "running"
     COMPLETED = "completed"
     FAILED = "failed"
+    PARTIAL = "partial"
     CANCELLED = "cancelled"
     NO_RESULT = "no_result"
 
@@ -193,6 +195,8 @@ class Project:
     checks_awaiting_authorization: list[str] = field(default_factory=list)
     authorization_confirmed: bool = False
     ownership_confirmed: bool = False
+    status: str = "active"
+    archived_at: str | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -213,6 +217,8 @@ class Project:
             "checks_awaiting_authorization": self.checks_awaiting_authorization,
             "authorization_confirmed": self.authorization_confirmed,
             "ownership_confirmed": self.ownership_confirmed,
+            "status": self.status,
+            "archived_at": self.archived_at,
         }
 
     @classmethod
@@ -235,6 +241,8 @@ class Project:
             checks_awaiting_authorization=data.get("checks_awaiting_authorization", []),
             authorization_confirmed=data.get("authorization_confirmed", False),
             ownership_confirmed=data.get("ownership_confirmed", False),
+            status=data.get("status", "active"),
+            archived_at=data.get("archived_at"),
         )
 
     def save(self, workspace_path: Path) -> None:
@@ -288,6 +296,9 @@ class Project:
         name: str | None = None,
     ) -> "Project":
         """Create a new project from source path."""
+        unsupported = classify_intake_source(path)
+        if unsupported:
+            raise UnsupportedIntakeError(unsupported)
         path_obj = Path(path).resolve()
 
         if not path_obj.exists():
@@ -565,12 +576,75 @@ class Workspace:
 # Project Intake Validation
 # ==============================================================================
 
+ARCHIVE_EXTENSIONS = (
+    ".tar.gz",
+    ".tar.bz2",
+    ".tar.xz",
+    ".zip",
+    ".tar",
+    ".tgz",
+    ".tbz2",
+    ".txz",
+    ".7z",
+    ".rar",
+)
+WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+REMOTE_URL_OR_GIT_RE = re.compile(
+    r"^(?:https?|ssh|git|file|ftp)://|^[A-Za-z][A-Za-z0-9+.-]+:|^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:",
+    re.IGNORECASE,
+)
+
+
+class UnsupportedIntakeError(ValueError):
+    """Raised when project intake targets an unsupported remote URL or archive."""
+
+
+class ConfirmationRequiredError(ValueError):
+    """Raised when required explicit confirmation was declined or omitted non-interactively."""
+
+
+def classify_intake_source(path: str) -> str | None:
+    """Classify unsupported remote URLs, Git addresses, and archives without misclassifying Windows drives."""
+    raw = str(path or "").strip()
+    if not raw:
+        return None
+
+    # Windows drive paths (e.g. D:\project, D:/project) and UNC paths are local filesystem paths.
+    if not WINDOWS_DRIVE_RE.match(raw) and not raw.startswith(("\\\\", "//")):
+        if REMOTE_URL_OR_GIT_RE.match(raw):
+            return (
+                f"Unsupported intake source '{raw}': remote Git repositories and URLs "
+                "('http://', 'https://', 'git@', 'ssh://', 'file://') are not supported in M1. "
+                "Provide a local directory path."
+            )
+
+    candidate = Path(raw)
+    if not candidate.is_dir():
+        lowered = raw.rstrip("\\/").lower()
+        if any(lowered.endswith(ext) for ext in ARCHIVE_EXTENSIONS):
+            return (
+                f"Unsupported intake source '{raw}': archive inputs "
+                "(.zip, .tar, .tar.gz, .tgz, .tar.bz2, .7z, .rar) are not supported in M1. "
+                "Extract the archive locally and provide the directory path."
+            )
+    return None
+
 
 def validate_project_intake(path: str, workspace_path: Path | None = None) -> list[str]:
     """Validate project intake path. Returns list of errors (empty = valid)."""
     errors = []
 
-    path_obj = Path(path)
+    raw = str(path or "").strip()
+    if not raw:
+        errors.append("Project path cannot be empty.")
+        return errors
+
+    unsupported_reason = classify_intake_source(raw)
+    if unsupported_reason:
+        errors.append(unsupported_reason)
+        return errors
+
+    path_obj = Path(raw)
 
     if not path_obj.exists():
         errors.append(f"Path does not exist: {path}")
@@ -620,6 +694,7 @@ def project_add_command(
     scope_types: list[str] = None,
     risk_approval: str = None,
     workspace_path: Path = None,
+    confirm_ownership: bool | None = None,
 ) -> Project:
     """Validate, authorize, and register a local project without touching its source."""
     from asta.configuration import load_project_configuration
@@ -629,6 +704,10 @@ def project_add_command(
         workspace_path = resolve_workspace_path()
 
     # All read-only validation happens before workspace creation or authorization prompts.
+    unsupported_reason = classify_intake_source(path)
+    if unsupported_reason:
+        raise UnsupportedIntakeError(unsupported_reason)
+
     errors = validate_project_intake(path, workspace_path=workspace_path)
     if errors:
         raise ValueError(
@@ -658,14 +737,19 @@ def project_add_command(
     if existing:
         raise ValueError(f"Project already exists: {existing.id} ({existing.name})")
 
-    if not confirm_project_ownership(str(project_path)):
-        raise ValueError("Project ownership not confirmed. Aborting.")
+    if confirm_ownership is False:
+        raise ConfirmationRequiredError(
+            "Project ownership/authorization confirmation is required; "
+            "pass --confirm-ownership when running non-interactively."
+        )
+    if confirm_ownership is None and not confirm_project_ownership(str(project_path)):
+        raise ConfirmationRequiredError("Project ownership not confirmed. Aborting.")
 
     # Do not create ASTA state until after explicit authorization.
     Workspace(workspace_path).initialize()
     from asta.persistence import PersistenceManager
 
-    PersistenceManager(workspace_path)
+    pm = PersistenceManager(workspace_path)
     project = Project.create(
         path=str(project_path),
         workspace_path=workspace_path,
@@ -679,6 +763,7 @@ def project_add_command(
     project.ownership_confirmed = True
     project.authorization_confirmed = True
     project.save(workspace_path)
+    pm.sync_project_record(project)
 
     from asta.audit import AuditFacade
 

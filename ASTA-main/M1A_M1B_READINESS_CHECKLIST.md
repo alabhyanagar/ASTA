@@ -1,8 +1,8 @@
 # ASTA M1a Completion and M1b Readiness Checklist
 
-**Updated:** 2026-12-01  
-**Project:** ASTA  
-**Reference fixture:** ASTA_Smoke_Fixtures/projects/passing_python  
+**Updated:** 2026-12-02
+**Project:** ASTA
+**Reference fixture:** ASTA_Smoke_Fixtures/projects/passing_python
 **Source plan:** final-docs/ASTA_M1_CLI_IMPLEMENTATION_BACKLOG.md
 
 > M1b live Docker acceptance was completed on 2026-11-30. The five remaining skips are platform-specific tests listed in the verification record below; the Gate C and E2E suites ran and passed.
@@ -49,12 +49,12 @@ Environment: Python 3.12.6, Windows, Docker Desktop 29.8.1, Docker context `desk
 | Remaining platform-specific skips | 5: Windows permission semantics, host-file isolation, Linux `RLIMIT_AS` memory limits, Docker-only disk isolation, and symlink support |
 | Warnings | 1,161, primarily existing `datetime.utcnow()` deprecations and collection warnings |
 
-## 4. Commands to close M1b
+## 4. Historical M1b closure commands (current baseline follows below)
 
 From D:\agent_software_testing\ASTA-main:
 
     docker info
-    docker build -t asta-worker:1.0 asta/worker
+    docker build -t asta-worker:1.0 -f asta/worker/Dockerfile .
     .\venv\Scripts\python.exe -m pytest -q -rs tests/test_gate_c_docker.py tests/test_execution_e2e.py
     .\venv\Scripts\python.exe -m pytest -q
 
@@ -95,4 +95,23 @@ The five skips are platform limitations: Windows permission semantics; host-file
 - [x] Verified mixed unit/API execution detects the planted unit and API defects, writes versioned reports, replays deterministically, preserves the source hash, and cleans up the worker.
 - [x] Full suite, including M1b Docker E2E and Gate C, completed with 0 failures.
 
-**M1a/M1b/M1c execution and acceptance tests are complete.** `uv.lock` still lacks the previously added `keyring` dependency; `uv` is unavailable in this environment, so regenerate the lock on an environment with `uv` before using `uv sync --locked`.
+**Historical note (2026-12-01):** At that checkpoint, `uv.lock` lacked `keyring` and `uv` was unavailable. Pass 1 resolved this on 2026-12-02: Docker and keyring are in `uv.lock`, and `uv lock --check` passes.
+
+## 8. Current M1d-3 / Gate D closure recheck - 2026-12-02
+
+This evidence supersedes earlier dated counts as the current repository baseline. Older checkpoint results above remain historical.
+
+| Check | Result |
+|---|---|
+| Full repository test suite | **283 passed, 5 skipped, 0 failed** (288 collected), 125.36 seconds; 2,700 warnings |
+| Live Docker Gate C, E2E, and Bug Garden | Passed in the full suite with Docker Engine 29.8.1 / WSL2 and `asta-worker:1.0` (`sha256:e70e57d96efbad1ee949ad12a7b8753d2d4c72fe4e0c6a9e3fb0cc56ee6e962b`) |
+| Ruff | `ruff check asta/ tests/` passed: **All checks passed!** (0 errors) |
+| Dependency lock | `uv lock --check` passed; 66 records resolved, Docker and keyring included |
+| Windows keyring | Live `Windows.WinVaultKeyring` write/read through ASTA `CredentialResolver` passed; temporary credential was removed |
+| Dependency security | `uv audit` reported no known vulnerabilities/adverse statuses in 65 locked packages on 2026-12-02; point-in-time result |
+| Clean install/uninstall | Disposable `uv sync --locked --no-dev` passed `asta --help` and `uv pip check` (50 packages); ASTA uninstall/import/entry-point absence verified; temp environment removed |
+| Upgrade/rollback | **Not qualified:** no prior tagged release or built distribution is available for a real transition test |
+| Backup/restore | Persistence suite **7 passed**; DB/artifact hash restoration, tampered-backup rejection, and immediate Windows cleanup passed |
+| Formal release status | **Pending:** legal/redistribution review and ASTA license selection; production recovery/retention policy; upgrade/rollback qualification; owner decisions `C-01`-`C-10` and `D-01`-`D-19` |
+
+The five skips are Windows permission semantics, host file isolation, Linux-only `RLIMIT_AS`, Docker-only disk isolation from the Windows host sandbox, and symlink support. Docker Gate C tests ran in Docker and passed. See `final-docs/BUG_GARDEN_BENCHMARK_REPORT.md`, `final-docs/TRACEABILITY_MATRIX.md`, and `final-docs/DEPENDENCY_LICENSE_INVENTORY.md` for evidence.

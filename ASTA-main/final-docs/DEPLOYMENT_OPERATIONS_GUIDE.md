@@ -1,104 +1,89 @@
 # ASTA Deployment and Operations Guide
 
-**Status:** Deployment intent; packaging and operating-system decisions are open  
-**Sources:** [`PRD.md`](PRD.md) §§1, 7; [`SRS.md`](SRS.md) §§3–4, 8, 11–13; [`TAD.md`](TAD.md) §§2–3, 8–9, 11–15
+**Status:** Owner-approved M1 local-development baseline closed on 2026-12-02; formal external release sign-off deferred.
+**Sources:** [PRD](PRD.md), [SRS](SRS.md), [TAD](TAD.md), [Compatibility and Dependency Policy](COMPATIBILITY_AND_DEPENDENCY_POLICY.md), [Traceability Matrix](TRACEABILITY_MATRIX.md)
 
-## 1. Deployment target and release shape
+## 1. Verified support boundary
 
-The confirmed product direction is a locally installed, local-first application with a CLI-first workflow and an optional MCP integration. M3 candidates add a REST API and React web UI using the same core services. This is not a decision that a Windows `.exe` is required. Supported operating systems, installer/packaging format, service/background-process model, and installation paths remain TBD.
+The environment verified for M1 is a Windows 11 host + Python 3.12.6 + Docker Desktop 29.8.1 using the WSL2 Linux engine + the recorded `asta-worker:1.0` image. The implemented check slices are Python `pytest` and checked OpenAPI API tests using Schemathesis/HTTPX. See the compatibility policy for versions and image ID.
 
-Initial architecture assumes one worker per machine and bounded concurrency. Hosted, multi-worker, and multi-user deployment are later scope and must wait for isolation, persistence, authorization, and scale requirements.
+The owner-approved M1 local-development baseline is the `asta` CLI, `asta.toml`, local-folder intake, Python 3.12.6, Windows with Docker Desktop/WSL2 and worker image `asta-worker:1.0`, and Safe-class checks as the default. This is a local-development decision, not a broad public support statement or a formal external release approval.
 
-## 2. Environment support declaration
+This records an observed verification tuple, not broad OS support or a hostile-code containment guarantee. Native Linux/macOS, clean-machine installer, and other project languages/frameworks are not verified. Gate C Docker tests passed, but users must still authorize targets and follow the approved threat model.
 
-Every release must publish verified combinations of:
+## 2. Developer installation and worker build
 
-- operating system and version;
-- hardware/resource profile (including model/GPU needs if AI is enabled);
-- container runtime and configuration, if applicable;
-- supported project languages/frameworks and runtimes;
-- adapter and external-tool versions;
-- local model/provider configuration, if enabled;
-- report formats and any feature marked partial/unsupported.
+A disposable fresh virtual environment was qualified on this Windows host on 2026-12-02 from the local source checkout using the committed lockfile. `uv sync --locked --no-dev` installed ASTA and runtime dependencies; `asta --help` succeeded; `uv pip check` reported all 50 installed packages compatible. ASTA was then uninstalled, its import and console entry point were confirmed absent, and the temporary environment was removed.
 
-Do not advertise an OS or project type based solely on theoretical compatibility. TAD/SRS open item: prove Windows+WSL2/Docker or select Linux; initial proposal of Python web/API and plain websites is not approved support scope.
+This qualifies the locked source-checkout install/uninstall path on this machine. It does not qualify a signed installer, another clean host, or a published wheel/sdist. Developer setup from the repository root:
 
-## 3. Installation and first-run operational requirements
+```powershell
+py -3.12 -m venv venv
+.\venv\Scripts\python.exe -m pip install --upgrade pip
+.\venv\Scripts\python.exe -m pip install -e ".[dev]"
 
-Final installation steps depend on package format and OS decision. Any supported distribution must:
+docker info
+docker build -t asta-worker:1.0 -f asta/worker/Dockerfile .
+docker image inspect asta-worker:1.0 --format 'ImageID={{.Id}}'
+asta --help
+```
 
-1. Verify runtime prerequisites before allowing code execution.
-2. Explain whether isolation is available and the resulting mode. If the boundary is absent/unproven, disable untrusted execution and explain; optionally permit configured read-only analysis or trusted projects only.
-3. Create data/artifact directories with user-only permissions where supported; exact paths and ACLs remain TBD.
-4. Keep credentials in the selected OS keyring/encrypted secret store, outside ordinary config/DB records.
-5. Make network behavior explicit: no execution egress by default; approved target and package registry access are separate policies.
-6. Provide an AI-off path; local Ollama is proposed, not mandatory or selected. Remote providers are off unless explicitly opted in.
-7. Display version, verified adapters/tools, config validation, and current security readiness before a run.
+The development environment also passed `ruff check asta/ tests/` and `uv lock --check` (66 lock records, including Docker and keyring). Advisory and publisher license metadata are in [Dependency License Inventory](DEPENDENCY_LICENSE_INVENTORY.md).
 
-## 4. Runtime operating modes
+## 3. Run a project through the CLI
 
-| Mode | Allowed behavior | Conditions |
-|---|---|---|
-| Inspection/read-only | Deterministic static inspection/reporting of safe metadata; no module import or project code execution | Available even when execution sandbox is unavailable, subject to privacy/path policy. |
-| Trusted-project execution | Execute selected checks only for projects trusted under a documented policy | Temporary fallback until sandbox/effectiveness proof passes; user must see trust mode. |
-| Isolated execution | Approved checks through worker with source read-only, separate workspace, resource controls, network deny-by-default and teardown | Only on verified OS/runtime and after security proof gate. |
-| AI-off | Rule-based inspection/planning, deterministic generators, execution/evaluation/reporting for supported paths | Must remain a complete supported path. |
-| AI-enabled local | Model requests through gateway to configured local model | Model/version/license/resource profile verified; bounded schema and limits. |
-| AI-enabled remote | Only explicitly enabled provider and data-sharing scope | Disclose/preview selected content; audit provider/model/task/choice/outcome. |
+Run all commands from a consistent current working directory: ASTA stores `.asta` state relative to that directory. Test only a project you own or are authorized to assess. Review the plan and target before approval.
 
-## 5. Configuration and policy operations
+```powershell
+$project = 'D:\path\to\authorized-project'
+asta project add $project --types unit,integration --confirm-ownership
+asta inspect $project
+asta plan $project --types unit,integration
+asta approve $project --confirm-all
+asta run $project
+asta status $project
+asta report $project --run-id '<run-id>' --format all
+asta report $project --run-id '<run-id>' --replay --json
+```
 
-`.testagent.yaml` is the proposed project configuration contract. It may contain scope, enabled capabilities, options, language/framework hints, resource limits, retention, AI/data-sharing, and approvals where implemented. It cannot broaden runtime safety policy. Invalid config must fail before side effects with field-level explanation. Store a run snapshot so later edits do not rewrite past runs.
+API planning may use `asta plan <path> --target-url <url> --openapi-spec <path>`. The exact target and any credential reference must be approved by policy. Never place raw credential values in `asta.toml` or command history.
 
-Do not place raw secrets in configuration or environment files. Refer to a credential store by scoped reference. Runtime changes to allowed targets, egress, adapter/tool version, or policy must be audited and invalidate affected approvals when material.
+Project lifecycle commands include `asta project update`, `asta project archive`, and `asta project delete <path> --confirm-delete`. Delete applies to ASTA-managed records/artifacts, not the source project; verify which `.asta` workspace is active first.
 
-## 6. Local operations and observability
+## 4. Run state, reports, and evidence
 
-Required operating signals (from TAD):
+`asta status <path>` reads persisted run state. `asta report <path> --run-id <id> --format markdown|json|all` composes reports from saved results; `--replay` reuses saved results and must not start a worker. Retain the run ID and report/artifact location with the approval record.
 
-- **Structured logs:** run ID, component ID, event/decision, duration, outcome; redact secrets and sensitive request content.
-- **Audit events:** approvals, target decisions, AI data-sharing calls, egress decisions, cancellations, and artifact access.
-- **Run diagnostics:** state, selected/blocked/unsupported checks, worker PID/health, adapter/tool version, limits, last safe checkpoint, report/artifact availability.
-- **Health/readiness:** distinguish CLI/core, worker, adapters, model gateway, and persistence readiness. Missing optional AI should not make an AI-off core path unhealthy.
-- **Timing:** measure planning, queue, execution, evaluation, report, and artifact phases separately.
+Interpret results only within recorded scope. Coverage and mutation are `not measured` unless a supported measurement is present. A pass in tested scope is not proof that an entire project is defect-free, secure, compliant, or release-ready.
 
-Health endpoints, metrics export, log retention, log-file location, and telemetry consent are not selected. Avoid collecting project contents by default. No remote telemetry requirement is currently approved.
+## 5. Upgrade, rollback, and uninstall
 
-## 7. Backup, restore, upgrade, and deletion
+Owner decision: defer upgrade/rollback qualification until a second release version exists. No previous tagged release or built distribution is available to test as the prior version, so this capability remains **not qualified** and is not required to close M1 for local development. Do not treat these development precautions as a tested rollback mechanism:
 
-The TAD proposes SQLite plus local content-addressed artifact files; backup/restore, transaction boundaries, data directory, schema migrations, and encryption are not selected. Before distributing a release:
+1. Stop active ASTA runs and preserve the current checkout and `.asta` data.
+2. Record source revision, Python environment, Docker image ID, and workspace path.
+3. Update code/dependencies in a disposable or backed-up environment first.
+4. Rebuild the worker, run the full suite, and complete a smoke CLI journey.
+5. Restore the matching prior checkout, dependency environment, and worker image only after schema compatibility is checked.
 
-- define an atomic/consistent backup procedure for DB plus referenced artifacts;
-- test restore and verify artifact hashes and report/evidence references;
-- define upgrade/migration rollback behavior and compatibility policy;
-- define export/import format if project portability is required;
-- enforce configured retention/deletion for project rows, artifacts, prompts/replies, scripts, reports, and backups;
-- state what is deleted, retained for audit, or irrecoverable after deletion.
+The locked source-checkout install and uninstall path passed in a disposable environment on 2026-12-02. No standalone user-facing uninstall command or signed release package is provided. A stable release still needs versioning, migration compatibility, and rollback guarantees.
 
-SQLAlchemy/Alembic is a candidate only; PostgreSQL/object storage are later possibilities if multi-user/hosted scale requires them. No database migration or storage choice is binding yet.
+## 6. Backup and restore
 
-## 8. Incident and operational response
+ASTA state is associated with the current working directory under `.asta/`, including `asta.db`, project records, artifacts, reports, and backups. Keep the DB and its referenced artifacts together; copying only the database may omit required evidence.
 
-| Event | Immediate response | Preserve/record |
-|---|---|---|
-| Unauthorized network attempt | Block request, terminate affected check if necessary, keep deny-by-default, record target decision | Run/check IDs, canonical target, policy decision, request evidence with secrets redacted. |
-| Sandbox escape/isolation failure suspected | Stop execution capability; terminate workers; mark affected run `Error`/`Blocked`; disable untrusted execution pending review | Worker/runtime version, host/platform, resource state, redacted logs, cleanup outcome. |
-| Secret exposure suspected | Revoke/rotate scoped credential, stop affected run, restrict artifacts, follow approved deletion/incident process | Secret reference only, exposure locations, run IDs, provider disclosure where relevant. Never duplicate raw secret into incident notes. |
-| Worker stuck/cancel fails | Terminate process group using supported host mechanism; remove network/mount/credential access; report cleanup failure | Process/resource IDs, timing, partial evidence, cleanup audit. |
-| DB/artifact corruption | Stop positive result claims, mark evidence incomplete, preserve forensic copy if policy permits, restore from validated backup | Hash mismatch, affected runs/artifacts, recovery action. |
-| Model/provider outage | Bounded retries then deterministic fallback/degraded state; continue AI-off path or stop affected optional step | Provider/model/task, data-sharing choice, error class and fallback. |
+Windows persistence regression verification passed on 2026-12-02: **7 persistence tests passed**, including database-record and content-addressed artifact restoration with matching SHA-256 hashes, tampered database/artifact rejection without overwriting valid live state, deterministic handle closure, and immediate deletion of temporary directories. The full repository suite also passed after these changes. See `tests/test_persistence.py` for executable evidence.
 
-Detailed incident contacts/escalation and severity policy are not specified; define before a hosted or multi-user release.
+Owner-approved local-development policy for `D-11`: retain backups for 7 days, with the period editable later. Retention is operator-managed for now: `RetentionManager.cleanup_expired()` does not automatically expire backups. Keep ASTA-managed project records, runs, reports, and artifacts until `asta project delete` is explicitly run. That command removes ASTA-owned project state and leaves the target source untouched; workspace backups may still contain deleted project data until their 7-day retention period expires. `BackupManager` verifies SQLite and artifact SHA-256 hashes during backup and restore. The full-workspace recovery drill is deferred until external-release qualification. These choices document the local-development policy; they do not claim a production disaster-recovery drill or an operator-facing backup CLI.
 
-## 9. Release operations checklist
+## 7. Operational safety
 
-- Publish package type and supported OS/runtime matrix; installation/uninstall/upgrade path verified.
-- Verify worker isolation and egress on each supported environment.
-- Run safe-only defaults; prove approval gates for all non-safe classes.
-- Confirm AI-off full path and remote opt-in disclosure/audit if remote provider feature is shipped.
-- Validate report schemas/formats, evidence redaction, and retention/deletion behavior.
-- Attach adapter/tool/model license and version inventory.
-- Provide backup/recovery and cancellation/cleanup diagnostics.
-- Document known limitations, unsupported adapter cases, and no-certification wording.
-- Approve numeric performance/concurrency thresholds and benchmark gates before production claims.
+- If Docker or the verified worker image is unavailable, target execution must fail closed. Never use host subprocess execution as a substitute.
+- Workers require read-only source, separate output, bounded resources, no Docker socket/host home/host environment, and deny-by-default network behavior.
+- Stop execution and mark results incomplete if isolation, cleanup, or evidence persistence fails.
+- Treat source, secrets, test output, and artifacts as sensitive; redact credentials and restrict `.asta` access.
+- For suspected egress, secret exposure, sandbox failure, or DB/artifact corruption, stop affected runs and preserve redacted diagnostics. Do not claim a passing result until reviewed.
 
+## 8. M1 closure and external release status
+
+Owner disposition dated 2026-12-02: **M1 is closed for local development** against the baseline recorded in Section 1. Formal external release sign-off is deliberately deferred and has not been granted. The live Windows Credential Manager round-trip, point-in-time dependency advisory scan, disposable locked install/uninstall, and Windows backup/restore regression tests are recorded above. ASTA's own license and legal/redistribution review are deferred until publication; do not redistribute before that review. Upgrade/rollback qualification waits for a second release version, and the full-workspace recovery drill is deferred until external-release qualification. Remaining external policy items stay deferred. The advisory result is time-bound and is not a source-code security audit. See [Open Decisions](RISKS_ASSUMPTIONS_OPEN_DECISIONS.md), [Compatibility and Dependency Policy](COMPATIBILITY_AND_DEPENDENCY_POLICY.md), and [Dependency License Inventory](DEPENDENCY_LICENSE_INVENTORY.md).

@@ -27,18 +27,22 @@ from asta.credentials import (
     CredentialReferenceType,
 )
 from asta.evaluator import (
+    AssertionAnalysisResult,
     AttemptEvaluation,
     AttemptStatus,
     CheckEvaluation,
     DeterministicEvaluator,
+    QualityDisposition,
     RetryPolicy,
     RunEvaluation,
+    analyze_executed_pytest_assertions,
 )
 from asta.language_boundary import LanguageBoundaryEngine
 from asta.models import Plan, Project
 from asta.persistence import PersistenceManager
 from asta.planner import PlanCheck
 from asta.recommendation import ApprovalBinding, RecommendationReviewWorkflow
+from asta.reporting import ReportComposer
 from asta.state_machine import AttemptState, CheckState, RunState, RunStateMachine
 from asta.worker.docker_sandbox import DockerSandbox
 from asta.worker.sandbox import ExecutionRequest, MountSpec, NetworkPolicy, ResourceLimits
@@ -137,6 +141,9 @@ class RunExecutionSummary:
     cleanup: dict[str, Any]
     unmeasured: dict[str, str]
     checks: list[dict[str, Any]] = field(default_factory=list)
+    excluded_checks: list[str] = field(default_factory=list)
+    quality_reason: str | None = None
+    partial_reason: str | None = None
     exit_code: int = 0
 
     def to_dict(self) -> dict[str, Any]:
@@ -168,6 +175,11 @@ def validate_approval_and_execution_bindings(
     adapter_registry: AdapterRegistry,
 ) -> list[PlanCheck]:
     """Verify exact plan, approval binding, execution specs, and scope before any worker starts."""
+    if getattr(project, "status", "active") == "archived":
+        raise PreflightError(
+            f"Project '{project.name}' is archived and read-only. Update status to active before running checks."
+        )
+
     if not project.ownership_confirmed or not project.authorization_confirmed:
         raise PreflightError(
             "Project ownership/authorization is not confirmed. Run 'asta project add' first."
@@ -244,6 +256,10 @@ def validate_approval_and_execution_bindings(
     cap_registry = CapabilityRegistry()
 
     for check in included_checks:
+        if check.capability_id in getattr(binding, "excluded_checks", []):
+            raise PreflightError(
+                f"Check '{check.capability_id}' is marked excluded in approval binding '{binding.binding_id}'."
+            )
         if check.capability_id not in binding.approved_checks:
             raise PreflightError(
                 f"Check '{check.capability_id}' is not covered by approval binding '{binding.binding_id}'. "
@@ -774,6 +790,7 @@ class WorkerRunner:
         check_evaluations: list[CheckEvaluation] = []
         check_details: list[dict[str, Any]] = []
         cleanup_reports: list[dict[str, Any]] = []
+        run_canaries: list[str] = []
         cancelled = False
 
         def _is_cancel_requested() -> bool:
@@ -850,6 +867,8 @@ class WorkerRunner:
                             worker_id=worker_id,
                             execution_spec=plan_check.execution_spec or {},
                         )
+                        if credential:
+                            run_canaries.append(credential)
                     if credential_reason:
                         attempt_eval, attempt_rec = self._record_blocked_credential_attempt(
                             run_id=run_id,
@@ -951,40 +970,143 @@ class WorkerRunner:
                 f"Target source hash changed during execution! before={source_hash_before} after={source_hash_after}"
             )
 
-        run_eval: RunEvaluation = self.evaluator.evaluate_run(
-            check_evaluations, tested_scope=selected_types
+        return self._finalize_execution_summary(
+            run_id=run_id,
+            worker_id=worker_id,
+            project=project,
+            plan=plan,
+            binding=binding,
+            selected_types=selected_types,
+            source_path=source_path,
+            source_hash_before=source_hash_before,
+            source_hash_after=source_hash_after,
+            started_at=started_at,
+            check_evaluations=check_evaluations,
+            check_details=check_details,
+            cleanup_reports=cleanup_reports,
+            cancelled=bool(cancelled or _is_cancel_requested()),
+            run_canaries=run_canaries,
         )
-        all_cleanup_ok = all(r.get("cleanup_ok", False) for r in cleanup_reports)
+
+    def _analyze_pytest_assertions(
+        self,
+        *,
+        source_path: Path,
+        check_details: list[dict[str, Any]],
+    ) -> AssertionAnalysisResult | None:
+        """Analyze executed pytest cases statically to detect assertion-free tests."""
+        pytest_cases: list[dict[str, Any]] = []
+        for detail in check_details:
+            for attempt in reversed(detail.get("attempts") or []):
+                output = attempt.get("adapter_output")
+                if isinstance(output, dict) and output.get("adapter_id") == "pytest_adapter":
+                    cases = output.get("cases") or []
+                    if cases:
+                        pytest_cases.extend(cases)
+                    break
+        if not pytest_cases:
+            return None
+        return analyze_executed_pytest_assertions(source_path, pytest_cases)
+
+    def _finalize_execution_summary(
+        self,
+        *,
+        run_id: str,
+        worker_id: str,
+        project: Project,
+        plan: Plan,
+        binding: ApprovalBinding,
+        selected_types: list[str],
+        source_path: Path,
+        source_hash_before: str,
+        source_hash_after: str,
+        started_at: str,
+        check_evaluations: list[CheckEvaluation],
+        check_details: list[dict[str, Any]],
+        cleanup_reports: list[dict[str, Any]],
+        cancelled: bool,
+        run_canaries: list[str] | None = None,
+    ) -> RunExecutionSummary:
+        """Evaluate check outputs, generate reports atomically, and handle Partial recovery."""
+        assertion_analysis = self._analyze_pytest_assertions(
+            source_path=source_path, check_details=check_details
+        )
+        run_eval: RunEvaluation = self.evaluator.evaluate_run(
+            check_evaluations,
+            tested_scope=selected_types,
+            assertion_analysis=assertion_analysis,
+        )
         cleanup_summary = {
-            "cleanup_ok": all_cleanup_ok,
+            "cleanup_ok": all(r.get("cleanup_ok", False) for r in cleanup_reports),
             "attempts": cleanup_reports,
         }
+        excluded_checks = sorted(
+            {
+                *[c.capability_id for c in plan.get_excluded_checks()],
+                *(getattr(binding, "excluded_checks", None) or []),
+            }
+        )
+        source_unchanged = source_hash_before == source_hash_after
 
-        if cancelled or _is_cancel_requested():
+        if cancelled:
             self.state_machine.cancel_run(run_id, reason="Run cancelled during execution")
-            final_status = RunState.CANCELLED.value
-            exit_code = 3
+            summary = RunExecutionSummary(
+                run_id=run_id,
+                project_id=project.id,
+                project_name=project.name,
+                plan_revision=plan.plan_revision,
+                content_hash=plan.content_hash,
+                binding_id=binding.binding_id,
+                status=RunState.CANCELLED.value,
+                verdict=run_eval.overall_verdict.value,
+                quality_disposition=run_eval.quality_disposition.value,
+                started_at=started_at,
+                completed_at=utc_now_iso(),
+                scope_types=selected_types,
+                checks_total=len(check_evaluations),
+                passed_count=run_eval.status_counts[AttemptStatus.PASSED.value],
+                failed_count=run_eval.status_counts[AttemptStatus.FAILED.value],
+                flaky_count=run_eval.status_counts[AttemptStatus.FLAKY.value],
+                skipped_count=run_eval.status_counts[AttemptStatus.SKIPPED.value],
+                blocked_count=run_eval.status_counts[AttemptStatus.BLOCKED.value],
+                unsupported_count=run_eval.status_counts[AttemptStatus.UNSUPPORTED.value],
+                inconclusive_count=run_eval.status_counts[AttemptStatus.INCONCLUSIVE.value],
+                error_count=run_eval.status_counts[AttemptStatus.ERROR.value],
+                source_hash_before=source_hash_before,
+                source_hash_after=source_hash_after,
+                source_unchanged=source_unchanged,
+                worker_started=True,
+                cleanup=cleanup_summary,
+                unmeasured=run_eval.unmeasured,
+                checks=check_details,
+                excluded_checks=excluded_checks,
+                quality_reason=run_eval.quality_reason,
+                partial_reason=None,
+                exit_code=3,
+            )
+            self.state_machine.snapshot(run_id)
+            write_run_json_summary(self.workspace_path, project, summary.to_dict())
+            if run_canaries is not None:
+                run_canaries.clear()
+            return summary
+
+        run_success = run_eval.overall_verdict.value in ("Passed in tested scope", "No result")
+        blocked_count = run_eval.status_counts[AttemptStatus.BLOCKED.value]
+        total_checks = len(check_evaluations)
+        if total_checks == 0:
+            provisional_status = RunState.NO_RESULT.value
+        elif blocked_count == total_checks and not run_success:
+            provisional_status = RunState.BLOCKED.value
+        elif run_success:
+            provisional_status = RunState.COMPLETED.value
         else:
-            run_success = run_eval.overall_verdict.value in ("Passed in tested scope", "No result")
-            self.state_machine.complete_run(run_id, worker_id, run_success)
-            final_status = self.state_machine.get_run_status(run_id)["state"]
-            self.audit.run_completed(
-                run_id,
-                final_status,
-                len(check_evaluations),
-                run_eval.status_counts[AttemptStatus.PASSED.value],
-                run_eval.status_counts[AttemptStatus.FAILED.value],
-                worker_id,
-            )
-            exit_code = (
-                0
-                if run_eval.overall_verdict.value == "Passed in tested scope"
-                else (1 if run_eval.overall_verdict.value == "Failures found" else 2)
-            )
+            provisional_status = RunState.FAILED.value
 
-        self.state_machine.snapshot(run_id)
-        completed_at = utc_now_iso()
-
+        exit_code = (
+            0
+            if run_eval.overall_verdict.value == "Passed in tested scope"
+            else (1 if run_eval.overall_verdict.value == "Failures found" else 2)
+        )
         summary = RunExecutionSummary(
             run_id=run_id,
             project_id=project.id,
@@ -992,18 +1114,18 @@ class WorkerRunner:
             plan_revision=plan.plan_revision,
             content_hash=plan.content_hash,
             binding_id=binding.binding_id,
-            status=final_status,
+            status=provisional_status,
             verdict=run_eval.overall_verdict.value,
             quality_disposition=run_eval.quality_disposition.value,
             started_at=started_at,
-            completed_at=completed_at,
+            completed_at=utc_now_iso(),
             scope_types=selected_types,
-            checks_total=len(check_evaluations),
+            checks_total=total_checks,
             passed_count=run_eval.status_counts[AttemptStatus.PASSED.value],
             failed_count=run_eval.status_counts[AttemptStatus.FAILED.value],
             flaky_count=run_eval.status_counts[AttemptStatus.FLAKY.value],
             skipped_count=run_eval.status_counts[AttemptStatus.SKIPPED.value],
-            blocked_count=run_eval.status_counts[AttemptStatus.BLOCKED.value],
+            blocked_count=blocked_count,
             unsupported_count=run_eval.status_counts[AttemptStatus.UNSUPPORTED.value],
             inconclusive_count=run_eval.status_counts[AttemptStatus.INCONCLUSIVE.value],
             error_count=run_eval.status_counts[AttemptStatus.ERROR.value],
@@ -1014,9 +1136,80 @@ class WorkerRunner:
             cleanup=cleanup_summary,
             unmeasured=run_eval.unmeasured,
             checks=check_details,
+            excluded_checks=excluded_checks,
+            quality_reason=run_eval.quality_reason,
+            partial_reason=None,
             exit_code=exit_code,
         )
-        write_run_json_summary(self.workspace_path, project, summary.to_dict())
+
+        canary_tuple = tuple(c for c in (run_canaries or []) if c)
+        try:
+            write_run_json_summary(self.workspace_path, project, summary.to_dict())
+            ReportComposer(self.workspace_path).generate(
+                summary.to_dict(),
+                project.to_dict(),
+                extra_canaries=canary_tuple,
+            )
+            ok_complete, complete_msg = self.state_machine.complete_run(
+                run_id, worker_id, run_success
+            )
+            if not ok_complete:
+                raise RuntimeError(f"State transition to final state failed: {complete_msg}")
+            db_row = self.state_machine.get_run_status(run_id)
+            actual_status = db_row["state"] if db_row else provisional_status
+            if actual_status != summary.status:
+                summary.status = actual_status
+                write_run_json_summary(self.workspace_path, project, summary.to_dict())
+            snap_id = self.state_machine.snapshot(run_id)
+            if not snap_id:
+                raise RuntimeError(f"Failed to record post-run snapshot for {run_id}")
+            self.audit.run_completed(
+                run_id,
+                summary.status,
+                total_checks,
+                run_eval.status_counts[AttemptStatus.PASSED.value],
+                run_eval.status_counts[AttemptStatus.FAILED.value],
+                worker_id,
+            )
+        except Exception as exc:
+            partial_reason = f"Post-run reporting/persistence failed: {type(exc).__name__}: {exc}"
+            ok_partial, partial_msg = self.state_machine.mark_partial(
+                run_id, worker_id, partial_reason
+            )
+            if not ok_partial:
+                partial_reason = f"{partial_reason} (mark_partial fallback: {partial_msg})"
+            summary.status = RunState.PARTIAL.value
+            summary.quality_disposition = QualityDisposition.NEEDS_REVIEW.value
+            summary.partial_reason = partial_reason
+            summary.exit_code = 2
+            self.audit.logger.log_event(
+                event_type=AuditEventType.RUN_PARTIAL,
+                severity=AuditSeverity.WARNING,
+                actor_type=AuditActorType.SYSTEM,
+                actor_id=worker_id,
+                actor_source="worker_runner",
+                entity_type="run",
+                entity_id=run_id,
+                action="mark_partial",
+                reason=partial_reason,
+                outcome="failure",
+                metadata={
+                    "project_id": project.id,
+                    "verdict": summary.verdict,
+                    "quality_disposition": summary.quality_disposition,
+                },
+            )
+            try:
+                self.state_machine.snapshot(run_id)
+            except Exception:
+                pass
+            try:
+                write_run_json_summary(self.workspace_path, project, summary.to_dict())
+            except Exception:
+                pass
+        finally:
+            if run_canaries is not None:
+                run_canaries.clear()
         return summary
 
     def rerun_project(
@@ -1084,7 +1277,10 @@ class WorkerRunner:
         # Annotate link to prior run in persisted JSON without altering prior run files.
         summary_dict = summary.to_dict()
         summary_dict["prior_run_id"] = prior_run_id
-        write_run_json_summary(self.workspace_path, project, summary_dict)
+        try:
+            write_run_json_summary(self.workspace_path, project, summary_dict)
+        except Exception:
+            pass
         return summary
 
     def _resume_paused_run(
@@ -1261,53 +1457,23 @@ class WorkerRunner:
         if source_hash_before != source_hash_after:
             raise SecurityIntegrityError("Target source hash changed during resumed execution")
 
-        run_eval = self.evaluator.evaluate_run(check_evaluations, tested_scope=selected_types)
-        run_success = run_eval.overall_verdict.value in ("Passed in tested scope", "No result")
-        self.state_machine.complete_run(run_id, worker_id, run_success)
-        final_status = self.state_machine.get_run_status(run_id)["state"]
-        self.state_machine.snapshot(run_id)
-        exit_code = (
-            0
-            if run_eval.overall_verdict.value == "Passed in tested scope"
-            else (1 if run_eval.overall_verdict.value == "Failures found" else 2)
-        )
         run_row = self.state_machine.get_run_status(run_id)
-        summary = RunExecutionSummary(
+        return self._finalize_execution_summary(
             run_id=run_id,
-            project_id=project.id,
-            project_name=project.name,
-            plan_revision=plan.plan_revision,
-            content_hash=plan.content_hash,
-            binding_id=binding.binding_id,
-            status=final_status,
-            verdict=run_eval.overall_verdict.value,
-            quality_disposition=run_eval.quality_disposition.value,
-            started_at=run_row.get("started_at") or utc_now_iso(),
-            completed_at=utc_now_iso(),
-            scope_types=selected_types,
-            checks_total=len(check_evaluations),
-            passed_count=run_eval.status_counts[AttemptStatus.PASSED.value],
-            failed_count=run_eval.status_counts[AttemptStatus.FAILED.value],
-            flaky_count=run_eval.status_counts[AttemptStatus.FLAKY.value],
-            skipped_count=run_eval.status_counts[AttemptStatus.SKIPPED.value],
-            blocked_count=run_eval.status_counts[AttemptStatus.BLOCKED.value],
-            unsupported_count=run_eval.status_counts[AttemptStatus.UNSUPPORTED.value],
-            inconclusive_count=run_eval.status_counts[AttemptStatus.INCONCLUSIVE.value],
-            error_count=run_eval.status_counts[AttemptStatus.ERROR.value],
+            worker_id=worker_id,
+            project=project,
+            plan=plan,
+            binding=binding,
+            selected_types=selected_types,
+            source_path=source_path,
             source_hash_before=source_hash_before,
             source_hash_after=source_hash_after,
-            source_unchanged=True,
-            worker_started=True,
-            cleanup={
-                "cleanup_ok": all(r.get("cleanup_ok", False) for r in cleanup_reports),
-                "attempts": cleanup_reports,
-            },
-            unmeasured=run_eval.unmeasured,
-            checks=check_details,
-            exit_code=exit_code,
+            started_at=(run_row or {}).get("started_at") or utc_now_iso(),
+            check_evaluations=check_evaluations,
+            check_details=check_details,
+            cleanup_reports=cleanup_reports,
+            cancelled=False,
         )
-        write_run_json_summary(self.workspace_path, project, summary.to_dict())
-        return summary
 
     def _execute_single_attempt(
         self,

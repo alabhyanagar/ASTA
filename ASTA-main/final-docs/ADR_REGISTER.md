@@ -1,6 +1,6 @@
 # ASTA Architecture Decision Record Register
 
-**Status:** Initial decision register  
+**Status:** Updated with owner-approved M1 local-development decisions on 2026-12-02; external release sign-off deferred
 **Authority:** Product decisions in [`PRD.md`](PRD.md), normative requirements in [`SRS.md`](SRS.md), architecture proposals in [`TAD.md`](TAD.md)
 
 ## 1. Decision status vocabulary
@@ -68,40 +68,35 @@ This register distinguishes product commitments from technical suggestions. A ca
 - **Status:** Confirmed release direction.
 - **Decision:** CLI is M1; MCP is a shared-service integration in M1/M2; REST API and React web UI are M3 candidates. All interfaces use the same core use cases and policy gates.
 
-## 3. Proposed decisions requiring evidence or approval
+## 3. Decisions, implementation choices, and deferred items
 
-### ADR-010 — Python modular monolith for initial core
+### ADR-010 - Python modular monolith for initial core
 
-- **Status:** Proposed in TAD; not binding.
-- **Proposal:** Python modular monolith with explicit boundaries for CLI, workflow, adapters, evaluator, and persistence.
-- **Rationale to validate:** Fits candidate Python project adapters and local workflow; fewer operational parts for a one-machine product.
-- **Evidence needed:** Supported target language matrix, packaging/OS proof, dependency/security review, adapter API prototype.
+- **Status:** Accepted for M1 local development; broader release support remains deferred.
+- **Decision:** Use Python 3.12.6 and a Python modular monolith with explicit boundaries for CLI, workflow, adapters, evaluator, and persistence.
+- **Rationale:** This is the implemented and verified local-development baseline.
+- **Limits:** This does not define a broad target-language matrix or qualify a published package.
+### ADR-011 - CLI framework and configuration parser
 
-### ADR-011 — CLI framework and configuration parser
+- **Status:** Confirmed for M1 local development.
+- **Decision:** Use the `asta` command and validated `asta.toml` project configuration.
+- **Limits:** A standalone installer/package format and broader distribution contract remain deferred.
+### ADR-012 - Durable workflow implementation
 
-- **Status:** Proposed/open.
-- **Candidates:** Typer CLI; `.testagent.yaml` declarative project config with a strict schema.
-- **Decision needed:** Exact package command name, CLI parser/framework, schema/validation library, and config precedence details.
-
-### ADR-012 — Durable workflow implementation
-
-- **Status:** Accepted for the M1a local baseline.
+- **Status:** Accepted for the M1 local-development baseline.
 - **Decision:** Use the persisted Python state machine; do not add LangGraph for the current single-machine workflow. Run/check/attempt transitions and immutable run snapshots are stored in the workspace SQLite database. A transactional write permits one active worker per workspace. Cancellation and rerun requests are idempotent. Startup detects dead worker processes, records the interrupted attempt as an error, requeues unfinished checks, releases the worker slot, and pauses the run for explicit resume.
-- **Limits:** The state engine is tested as a persistence component but is not exposed as an execution service by the M1a CLI. `asta run` remains gated and creates no run record. Worker execution, automatic resume, and retry policy remain later work.
+- **Limits:** The M1 CLI execution path is implemented for the supported adapter slices. External upgrade/rollback qualification and broader OS/adapter support remain deferred; this record does not claim production-release qualification.
+### ADR-013 - Local persistence and artifacts
 
-### ADR-013 — Local persistence and artifacts
+- **Status:** Accepted for the M1 local-development baseline; external recovery qualification remains deferred.
+- **Decision:** Use Python stdlib SQLite at `.asta/asta.db` for local project metadata, versioned migrations, state-machine records, and audit events. Keep project profile/config/plan/approval JSON files under `.asta/projects/`. Apply schema migrations transactionally. Store artifact bytes under `.asta/artifacts/by_hash/<first-two>/<next-two>/<sha256>` using a temporary file and atomic replace; verify the digest on read.
+- **Retention and deletion:** Owner policy is to retain backup snapshots for 7 days (editable later) and retain ASTA-managed project data until explicit `asta project delete`. The delete command removes ASTA-owned state without modifying target source. Seven-day expiry is operator-managed for now; automatic retention cleanup is not implemented.
+- **Backup and limits:** `BackupManager` verifies SQLite and content-addressed artifact SHA-256 hashes during backup and restore. The full-workspace recovery drill is deferred until external-release qualification. Encryption, hosted storage, and production recovery objectives remain open; no production recovery guarantee is implied.
+### ADR-014 - Sandbox and operating-system baseline
 
-- **Status:** Accepted for the M1a local baseline; release and hosted-storage decisions remain open.
-- **Decision:** Use Python stdlib SQLite at `.asta/asta.db` for local project metadata, versioned migrations, state-machine records, and audit events. Keep project profile/config/plan/approval JSON files under `.asta/projects/`. Apply schema migrations transactionally; M1a currently applies `1.0.0`, `1.1.0`, and `1.2.0`. Existing `.asta/audit.db` events are imported idempotently into the canonical database and the source file is retained. Store artifact bytes under `.asta/artifacts/by_hash/<first-two>/<next-two>/<sha256>` using a temporary file and atomic replace; verify the digest on read.
-- **Retention:** Automatic deletion is disabled (`-1`) until a retention period and deletion policy are approved. Unknown retention categories also default to disabled.
-- **Limits:** SQLite and the artifact layout are local M1a choices, not hosted-backend decisions. Cross-file backup/restore validation, encryption, deletion UX, full report JSON schema, and retention durations remain open. No hostile-project execution or release-grade storage guarantee is implied.
-
-### ADR-014 — Sandbox and operating-system baseline
-
-- **Status:** Proposed/open and security-critical.
-- **Candidates:** Docker, rootless where supported, strict egress controls. Windows+WSL2/Docker versus Linux is not settled.
-- **Decision needed:** Supported OS/runtime and threat model evidence demonstrating isolation, egress, cleanup, filesystem, and resource-control guarantees. Until evidence passes, restrict execution per ADR-007.
-
+- **Status:** Confirmed for M1 local development; broader platform support remains deferred.
+- **Decision:** Use the verified Windows host with Docker Desktop WSL2 and worker image `asta-worker:1.0`; Safe-class checks are the default for the M1 local-development workflow.
+- **Limits:** Execution still follows the per-check authorization and fail-closed controls in ADR-007. This baseline is not a general public OS support claim or a blanket hostile-code containment guarantee.
 ### ADR-015 — AI provider and model policy
 
 - **Status:** Proposed/open.
@@ -124,6 +119,15 @@ This register distinguishes product commitments from technical suggestions. A ca
 
 - **Status:** Open.
 - **Decision needed:** Initial source languages/frameworks and OS support, archive caps, severity scale, coverage/mutation thresholds, defect benchmark threshold, retry/flaky policy, performance limits, latency/concurrency targets, retention, privacy, and distribution claims.
+
+### ADR-019 - Owner-approved M1 local-development baseline and release deferrals
+
+- **Status:** Confirmed by the project owner on 2026-12-02 for local development only.
+- **Decision:** Lock the M1 working baseline to the `asta` CLI, `asta.toml`, local-folder intake, Python 3.12.6, Windows with Docker Desktop/WSL2 and worker image `asta-worker:1.0`, and Safe-class as the default check risk class.
+- **License:** Defer selection of ASTA's own license and formal legal/redistribution review until publication. This does not block private local development; redistribution remains deferred until the license and review are complete. Third-party dependency and tool terms remain applicable to any future distribution.
+- **Backup and retention:** Retain backups for 7 days, editable later; manage expiry manually until automatic cleanup is implemented. Retain ASTA-managed project state until explicit `asta project delete`; that command does not modify target source. `BackupManager` provides SQLite and artifact SHA-256 verification. Defer the full-workspace recovery drill until external-release qualification.
+- **Upgrade/rollback:** Defer qualification until a second release version exists.
+- **Consequences:** M1 is accepted as closed for local development under this baseline. Formal external Gate D/release sign-off is deferred, not granted; unresolved external policy items remain open for their applicable release or later milestone.
 
 ## 4. Explicitly rejected or prohibited alternatives
 
@@ -154,4 +158,3 @@ Consequences / security impact:
 Affected PRD/SRS/TAD sections and requirement IDs:
 Review trigger:
 ```
-

@@ -1,56 +1,47 @@
 # ASTA Agent Handoff
 
-**Updated 2026-12-01.** M1a, M1b, and M1c are implemented and verified. The Docker-backed Gate C, M1b execution journeys, and M1c mixed Python/API Bug Garden report-and-replay acceptance passed on Docker Desktop/WSL2. The full suite completed with 270 passed, 5 platform-specific skips, and 0 failures.
+**Updated 2026-12-02.** M1d-3 Pass 1 and Pass 2 verification completed. Latest full suite: **283 passed, 5 skipped, 0 failed** (288 collected; 2,700 warnings) in 125.36 seconds on Windows 11 / Python 3.12.6 with Docker Engine 29.8.1 (WSL2). Ruff and lock checks pass. **Formal M1/Gate D release sign-off remains open.**
 
-## Project mission
+## Mission
 
-ASTA is a user-directed software testing agent. A user registers a project, ASTA inspects it without executing project code, proposes a deterministic test plan, and binds user approval to the exact project, plan revision, content hash, and execution specification. Approved checks run in an isolated worker and produce evidence-backed results.
+ASTA registers an authorized project, statically inspects it, proposes a deterministic plan, binds approval to the exact project/plan revision/content hash/execution specification, runs supported checks in an isolated worker, evaluates deterministically, and records evidence/reports.
 
 ## Non-negotiable execution rules
 
-1. Project code may run only in the verified Docker worker. Never fall back to `SubprocessSandbox` for target-code execution.
-2. Mount project source read-only and use a separate disposable output workspace. Unit and integration checks have no network. API checks use the fixed API worker and checked target-origin transport.
-3. Do not expose the Docker socket, host home, or the host environment to the worker. Enforce resource and output limits and clean up worker resources on every exit.
-4. Validate the exact project, plan revision, content hash, scope, and execution specification before worker startup. A changed plan requires fresh approval.
-5. Keep evaluator, reporting, adapters, and worker code AI-free. Deterministic test output and authoritative expectations determine statuses; AI-generated hypotheses cannot establish a verdict.
-6. Preserve evidence and source integrity. Report unmeasured coverage or mutation as `not measured`.
-7. If Docker isolation is unavailable or unproven, block execution. A skipped live Gate C test is not a passing Gate C result.
+1. Target code executes only in the verified Docker worker. Never fall back to `SubprocessSandbox`.
+2. Source stays read-only; output is separate. Unit/integration checks default to no network; API checks use the checked target-origin path.
+3. Do not expose Docker socket, host home, or host environment. Enforce limits and cleanup.
+4. Revalidate project, plan revision, content hash, scope, approval, and execution specification before worker startup. Material changes require fresh approval.
+5. Evaluator, reporting, adapters, and worker remain AI-free. AI-only expectations cannot establish verdicts.
+6. Report unmeasured coverage/mutation as `not measured`.
+7. If Docker isolation is unavailable or unproven, block target execution.
 
 ## Milestone status
 
-### M1a — Safe planning foundation: complete
+- **M1a:** Planning foundation implemented and covered: intake, static inspection, explicit scope, deterministic plans, approval binding, SQLite persistence, lifecycle state, and audit.
+- **M1b:** Pytest vertical slice and Gate C Docker execution passed live acceptance.
+- **M1c:** Versioned report/replay and checked OpenAPI API adapters are covered by the mixed Python/API Bug Garden and suite.
+- **M1d-1 / M1d-3 Pass 1:** CLI/package/state work is covered; lockfile, Ruff, Python newline, and full test checks pass.
+- **M1d-2 / M1d-3 Pass 2:** Gate D evidence/documentation is synced and Markdown whitespace cleanup is complete; documentation does not grant stakeholder approval.
+- **M2/M3:** Deferred; MCP/API/web folders are placeholders unless separately implemented and verified.
 
-CLI intake, static inspection, explicit scope, deterministic versioned plans, plan review and approval binding, project configuration, SQLite state, lifecycle state machine, and audit records are implemented. M1a did not execute target code.
+## Latest verification - 2026-12-02
 
-### M1b — Pytest vertical slice and Gate C: complete and live-verified
+- Command: `.\venv\Scripts\python.exe -m pytest -q -o addopts= -p no:cacheprovider --tb=short --basetemp $env:TEMP\asta-gated-full-tests-20261202`.
+- Result: **283 passed, 5 skipped, 0 failed** (288 collected), 125.36 seconds, 2,700 warnings; the full suite used an isolated temporary pytest base directory.
+- Environment: Windows 11, CPython 3.12.6; Docker Engine 29.8.1 (`desktop-linux` / WSL2).
+- Worker image: `asta-worker:1.0`, `sha256:e70e57d96efbad1ee949ad12a7b8753d2d4c72fe4e0c6a9e3fb0cc56ee6e962b`.
+- Ruff: `.\venv\Scripts\ruff.exe check asta/ tests/` -> `All checks passed!`.
+- Lock: `.\venv\Scripts\uv.exe lock --check` -> passed; 66 records resolved; Docker and keyring are included.
+- `git diff --check -- asta/ tests/ pyproject.toml uv.lock` exited 0 with no output. The full test run included live Docker Gate C, E2E, and Bug Garden checks.
+- Five skips are platform-specific. The 2,700 warnings are non-failing; warning categories are not individually summarized here.
 
-The 2026-12-01 full-suite recheck passed the Docker-backed M1b execution journeys and Gate C isolation tests. Execution remains Docker-only and fail-closed; the trust boundary is authorized, trusted project code.
+## Remaining Gate D blockers
 
-### M1c — Reporting and REST API checks: complete and live-verified
+- Formal legal/redistribution review remains open; the dependency inventory and point-in-time `uv audit` found no known vulnerabilities in 65 locked packages. ASTA still has no declared project license.
+- Upgrade/rollback qualification remains open: no prior tagged release or built distribution is available for a real version transition.
+- Production recovery/retention policy and owner approval remain open. Backup/restore regression tests now pass on Windows, including SHA-256 verification, tamper rejection, and immediate directory cleanup.
+- Locked disposable install, CLI help, package check, uninstall, and ASTA removal verification passed; this does not qualify a signed release installer or upgrade/rollback.
+- Obtain stakeholder disposition of applicable conflict decisions `C-01`-`C-10` and decisions `D-01`-`D-19`, including naming, policy, retention, and numeric thresholds.
 
-The versioned report composer and replay path, Schemathesis and HTTPX adapters, fixed API-worker dispatch, API plan inputs, plan/approval binding for target and specification hash, checked egress, per-check credential resolution, redaction, and cleanup passed component and live Docker acceptance. The mixed Python + API Bug Garden passed with its planted unit and API defects, report generation, deterministic replay, source-integrity check, and worker cleanup.
-
-## Latest verification — 2026-12-01
-
-- Environment: Python 3.12.6 on Windows; Docker Desktop 29.8.1, `desktop-linux`, WSL2 kernel `6.6.87.2-microsoft-standard-WSL2`.
-- Rebuilt `asta-worker:1.0`; image ID/digest: `sha256:b5196f65add946032b33d72bedd11d909a462d07d32c8edfbf0c9b90bf0eb022`.
-- Full suite: **270 passed, 5 skipped, 0 failed** in 109.75 seconds (1,351 warnings). The live Gate C, M1b Docker CLI journeys, and M1c Bug Garden tests ran and passed.
-- M1c Bug Garden: **1 passed**. It verified the planted unit and API failures, report/replay, unchanged source, and worker cleanup.
-- Focused API/CLI regression suite after final code cleanup: **24 passed**. Focused Ruff `--select E4,E7,E9,F` on the changed Python files: **all checks passed**. Full configured Ruff on the seven changed Python files: **passed with 0 diagnostics**.
-- The five skips are platform-specific: Windows permission semantics; host-file isolation and disk isolation requiring Linux DockerSandbox rather than Windows SubprocessSandbox; Linux `RLIMIT_AS`; and unsupported symlink creation.
-- Dependency-management follow-up: `uv.lock` does not include the previously added `keyring` dependency. The `uv` executable is unavailable here; regenerate the lock with `uv lock` before using `uv sync --locked`.
-
-### Defects closed in this verification
-
-- Attempt persistence now handles both the pytest result model and validated API result dictionaries.
-- Package initialization is lazy so importing the fixed API worker does not import the CLI or require the host Docker SDK inside the worker.
-- The worker image pins pytest 8.4.2, compatible with Schemathesis 4.34.2, and includes the locked `jsonschema` 4.26.0 and `pydantic` 2.14.4 adapter dependencies.
-- API JSON output is redacted structurally and serialized again, preserving valid JSON while removing credential values. The prior raw-text redaction broke escaping and caused adapter output parsing failures.
-
-M1a, M1b, and M1c execution/acceptance gates are complete. Regenerate `uv.lock` before using `uv sync --locked`, then continue with the next approved milestone. Do not expand M1 scope with AI verdicts, self-healing, browser/mobile/database agents, active security scans, or automatic source changes.
-
-## Repository guidance
-
-- The M1 CLI backlog, SRS, TAD, and data/artifact contracts define scope and acceptance criteria.
-- Keep M1 AI-off workflow operational. Do not add AI pass/fail decisions, browser/mobile/database agents, active security scanning, performance testing, self-healing, or automatic code changes to this milestone.
-- Test only projects the user owns or is authorized to assess; Docker isolation does not itself establish authorization or hostile-code containment.
+See [traceability](final-docs/TRACEABILITY_MATRIX.md), [operations](final-docs/DEPLOYMENT_OPERATIONS_GUIDE.md), [compatibility](final-docs/COMPATIBILITY_AND_DEPENDENCY_POLICY.md), [benchmark](final-docs/BUG_GARDEN_BENCHMARK_REPORT.md), and [open decisions](final-docs/RISKS_ASSUMPTIONS_OPEN_DECISIONS.md).
