@@ -1,0 +1,285 @@
+{
+  "attempt_status_counts": {
+    "Blocked": 0,
+    "Error": 0,
+    "Failed": 0,
+    "Flaky": 0,
+    "Inconclusive": 0,
+    "Passed": 2,
+    "Skipped": 0,
+    "Unsupported": 0
+  },
+  "checks": [
+    {
+      "attempts": [
+        {
+          "attempt_id": "att_b50bb14fc8b84f",
+          "attempt_number": 1,
+          "duration_seconds": 3.171,
+          "evidence": [
+            {
+              "artifact_id": "art_4fedd146c79f765b",
+              "artifact_type": "junit_xml",
+              "integrity": "verified",
+              "sha256": "56e8a56d7ef95db4548fbb02bafd3bb95a48dd5a7f183f70cf9c3a5f940444ec"
+            },
+            {
+              "artifact_id": "art_6a9b38c64d3f8b3c",
+              "artifact_type": "stderr",
+              "integrity": "verified",
+              "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            },
+            {
+              "artifact_id": "art_ff221f4ee9b83085",
+              "artifact_type": "stdout",
+              "integrity": "verified",
+              "sha256": "e0878e4b4feb96968f87513008980afe34f1792b8e53034057ef69633485b93d"
+            },
+            {
+              "artifact_id": "art_7336a95a3cce52e2",
+              "artifact_type": "worker_meta",
+              "integrity": "verified",
+              "sha256": "1bf2922fd5c493e924a2c05ac803725957755ecf3669558b597b763f10716ac9"
+            }
+          ],
+          "exit_code": 0,
+          "status": "Passed"
+        }
+      ],
+      "capability_id": "pytest_unit",
+      "check_id": "chk_3f620d186b33",
+      "check_key": "Check(test_level=unit)",
+      "expectation_source": "existing_test",
+      "reason": "All 5 executed test(s) passed",
+      "status": "Passed",
+      "target": "local",
+      "test_type": "unit",
+      "tool_versions": {
+        "pytest": ">=8.2.0",
+        "python": "python>=3.12"
+      }
+    },
+    {
+      "attempts": [
+        {
+          "attempt_id": "att_d445ea9a6b354b",
+          "attempt_number": 1,
+          "duration_seconds": 2.625,
+          "evidence": [
+            {
+              "artifact_id": "art_d3534b2faa1ee78a",
+              "artifact_type": "junit_xml",
+              "integrity": "verified",
+              "sha256": "d9911d648187a2f2b977ceea9b0cd35794c329e6dfcf4121ddeee83b4a7a45fb"
+            },
+            {
+              "artifact_id": "art_630da651b25023ba",
+              "artifact_type": "stderr",
+              "integrity": "verified",
+              "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            },
+            {
+              "artifact_id": "art_67110243a7c945ae",
+              "artifact_type": "stdout",
+              "integrity": "verified",
+              "sha256": "8d7d51f6c0e12feaa4aa647e9bd37f5b86a5e04572324f97bb8101b359569470"
+            },
+            {
+              "artifact_id": "art_4f629c34a37d568d",
+              "artifact_type": "worker_meta",
+              "integrity": "verified",
+              "sha256": "1bf2922fd5c493e924a2c05ac803725957755ecf3669558b597b763f10716ac9"
+            }
+          ],
+          "exit_code": 0,
+          "status": "Passed"
+        }
+      ],
+      "capability_id": "pytest_integration",
+      "check_id": "chk_c3d4434ebb43",
+      "check_key": "Check(test_level=integration)",
+      "expectation_source": "existing_test",
+      "reason": "All 2 executed test(s) passed",
+      "status": "Passed",
+      "target": "local",
+      "test_type": "integration",
+      "tool_versions": {
+        "pytest": ">=8.2.0",
+        "python": "python>=3.12"
+      }
+    }
+  ],
+  "dispositions": [
+    {
+      "check_ids": [],
+      "known": false,
+      "note": "Not represented in this run snapshot.",
+      "status": "Pending"
+    },
+    {
+      "check_ids": [],
+      "known": false,
+      "note": "Not represented in this run snapshot.",
+      "status": "Declined"
+    },
+    {
+      "check_ids": [],
+      "known": false,
+      "note": "Not represented in this run snapshot.",
+      "status": "Unsupported"
+    },
+    {
+      "check_ids": [],
+      "known": false,
+      "note": "Not represented in this run snapshot.",
+      "status": "Not applicable"
+    },
+    {
+      "check_ids": [],
+      "known": false,
+      "note": "Not represented in this run snapshot.",
+      "status": "Blocked"
+    },
+    {
+      "check_ids": [],
+      "known": false,
+      "note": "Not represented in this run snapshot.",
+      "status": "Awaiting authorization"
+    }
+  ],
+  "environment": {
+    "detected_profile": {
+      "build_commands": [],
+      "confidence": 0.9,
+      "dependencies": [],
+      "detected_type": "python",
+      "frameworks": [
+        "pytest"
+      ],
+      "language": "python",
+      "manifests": [
+        "pyproject.toml"
+      ],
+      "test_commands": [
+        "pytest"
+      ],
+      "unknown": [],
+      "version": null
+    },
+    "tool_versions": {
+      "pytest": ">=8.2.0",
+      "python": "python>=3.12"
+    }
+  },
+  "evidence": [
+    {
+      "artifact_id": "art_4f629c34a37d568d",
+      "artifact_type": "worker_meta",
+      "integrity": "verified",
+      "sha256": "1bf2922fd5c493e924a2c05ac803725957755ecf3669558b597b763f10716ac9"
+    },
+    {
+      "artifact_id": "art_4fedd146c79f765b",
+      "artifact_type": "junit_xml",
+      "integrity": "verified",
+      "sha256": "56e8a56d7ef95db4548fbb02bafd3bb95a48dd5a7f183f70cf9c3a5f940444ec"
+    },
+    {
+      "artifact_id": "art_630da651b25023ba",
+      "artifact_type": "stderr",
+      "integrity": "verified",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "artifact_id": "art_67110243a7c945ae",
+      "artifact_type": "stdout",
+      "integrity": "verified",
+      "sha256": "8d7d51f6c0e12feaa4aa647e9bd37f5b86a5e04572324f97bb8101b359569470"
+    },
+    {
+      "artifact_id": "art_6a9b38c64d3f8b3c",
+      "artifact_type": "stderr",
+      "integrity": "verified",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "artifact_id": "art_7336a95a3cce52e2",
+      "artifact_type": "worker_meta",
+      "integrity": "verified",
+      "sha256": "1bf2922fd5c493e924a2c05ac803725957755ecf3669558b597b763f10716ac9"
+    },
+    {
+      "artifact_id": "art_d3534b2faa1ee78a",
+      "artifact_type": "junit_xml",
+      "integrity": "verified",
+      "sha256": "d9911d648187a2f2b977ceea9b0cd35794c329e6dfcf4121ddeee83b4a7a45fb"
+    },
+    {
+      "artifact_id": "art_ff221f4ee9b83085",
+      "artifact_type": "stdout",
+      "integrity": "verified",
+      "sha256": "e0878e4b4feb96968f87513008980afe34f1792b8e53034057ef69633485b93d"
+    }
+  ],
+  "findings": [],
+  "integrity_issues": [],
+  "limitations": [],
+  "plan": {
+    "approval_binding_id": "bind_e6cd3e726a6e",
+    "content_hash": "45e401032baf8c040407d01a415cc5b03714c8b501d669d638fda9019ac4ad0f",
+    "revision": 2
+  },
+  "project": {
+    "detected_type": "python",
+    "id": "proj_fdae1d1ba1b1",
+    "language": "python",
+    "name": "passing_python",
+    "source_hash_after": "0df550342d8570198cef8928012514bab5c949719cc0537460cc07c9aaa03ea9",
+    "source_hash_before": "0df550342d8570198cef8928012514bab5c949719cc0537460cc07c9aaa03ea9",
+    "source_path": "D:\\agent_software_testing\\ASTA_Smoke_Fixtures\\projects\\passing_python",
+    "source_unchanged": true
+  },
+  "quality_disposition": "Accepted",
+  "recommendations": [
+    "Review the tested scope and limitations before using this report for a release decision."
+  ],
+  "run_id": "run_c3b5ca2aa6d2",
+  "run_status": "completed",
+  "schema_version": "1.0.0",
+  "scope": {
+    "authorized_targets": [
+      "local"
+    ],
+    "types": [
+      "unit",
+      "integration"
+    ]
+  },
+  "scope_notice": "Results apply only to the checks and scope recorded in this report. They do not certify the software as bug-free, secure, or release-ready.",
+  "status_counts": {
+    "Blocked": 0,
+    "Error": 0,
+    "Failed": 0,
+    "Flaky": 0,
+    "Inconclusive": 0,
+    "Passed": 2,
+    "Skipped": 0,
+    "Unsupported": 0
+  },
+  "timestamps": {
+    "completed_at": "2026-12-01T10:45:23.598863Z",
+    "started_at": "2026-12-01T10:45:15.184484Z"
+  },
+  "timings": {
+    "evaluation_seconds": "not measured",
+    "execution_seconds": 5.796,
+    "planning_seconds": "not measured",
+    "queue_seconds": "not measured",
+    "reporting_seconds": "not measured"
+  },
+  "unmeasured_metrics": {
+    "coverage": "not measured",
+    "mutation_score": "not measured"
+  },
+  "verdict": "Passed in tested scope"
+}
