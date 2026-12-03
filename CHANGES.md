@@ -1,5 +1,35 @@
 # ASTA Project - Recent Changes Log
 
+## Last Updated: 2026-12-03
+
+---
+
+## v1.0.0 - 2026-12-03 - M1 Gate D Release Candidate
+
+**Release Highlights:**
+- **Full M1d-3 implementation complete** - All core components implemented and tested
+- **270 tests passing, 18 skipped** - Full test suite passing
+- **MIT License** - Project license declared
+- **v1.0.0 tagged** - First release candidate for M1 Gate D
+
+**Major Components Complete:**
+- **Core Engine**: Capability registry, planner, inspection, models, persistence, state machine, taxonomy, language boundary, credentials, scope, schema, audit
+- **Adapters**: pytest, schemathesis, httpx adapters with manifests
+- **Worker**: Docker sandbox, subprocess sandbox, API worker, egress enforcement, runner
+- **CLI**: Full command suite (project, inspect, plan, approve, run, status, cancel, rerun, report)
+- **Evaluator**: DeterministicEvaluator with 8 attempt statuses
+- **Reporting**: Multi-format (Markdown, JSON, HTML) with replay
+- **State Machine**: Full lifecycle management
+- **Egress Control**: SSRF/DNS rebinding protection
+
+**Security:**
+- MIT License declared
+- Dependency audit clean (65 packages, no known vulnerabilities)
+- Docker worker isolation with egress control
+- Secret redaction and credential isolation
+
+---
+
 ## Last Updated: 2026-11-24
 
 ---
