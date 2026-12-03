@@ -1,18 +1,12 @@
-import pytest
-import sys
 import json
+import sys
 from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from asta.models import (
-    Project, ProjectProfile, ProjectScope, ProjectConfig,
-    ProjectCredentials, ProjectDependencies, Workspace,
-    ProjectType, detect_project_profile, validate_project_intake
-)
-from asta.inspection import (
-    inspect_project, InspectionResult, InspectionFact, FactConfidence
-)
+from asta.inspection import FactConfidence, InspectionFact, InspectionResult, inspect_project
 
 
 class TestProjectProfile:
@@ -85,6 +79,28 @@ def read_item(item_id: int):
         # Test files
         test_file_facts = result.get_facts_by_category("test_file")
         assert any("python test files" in f.name for f in test_file_facts)
+
+    def test_detects_nested_python_integration_tests(self, tmp_path):
+        project = tmp_path / "python_project"
+        integration_tests = project / "tests" / "integration"
+        integration_tests.mkdir(parents=True)
+        (project / "pyproject.toml").write_text(
+            '[project]\nname = "python-project"\nversion = "0.1.0"\n'
+            '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n',
+            encoding="utf-8",
+        )
+        integration_file = integration_tests / "test_checkout.py"
+        integration_file.write_text("def test_checkout_flow():\n    assert True\n", encoding="utf-8")
+
+        result = inspect_project(project)
+        integration_facts = [
+            fact for fact in result.get_facts_by_category("test_file")
+            if fact.name == "python integration test files"
+        ]
+
+        assert len(integration_facts) == 1
+        assert integration_facts[0].value == "1"
+        assert "tests/integration/test_checkout.py" in integration_facts[0].evidence[0]
 
     def test_javascript_detection(self, tmp_path):
         """Detect JavaScript/Node.js project."""

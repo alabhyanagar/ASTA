@@ -10,25 +10,30 @@ Enforces language-boundary decisions per check:
 """
 
 from __future__ import annotations
-from typing import Dict, List, Optional, Any, Set, Tuple, Union
-from dataclasses import dataclass, field, asdict
-from enum import Enum
-from pathlib import Path
-import json
-from datetime import datetime, timezone
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import StrEnum
+from typing import Any
+
+from asta.models import ProjectScope
 
 # ==============================================================================
 # Language Boundary Enums
 # ==============================================================================
 
-class LanguageBoundary(str, Enum):
-    """Language boundary classification for a check."""
-    WHITE_BOX = "white_box"      # Test runs in same language as target
-    BLACK_BOX = "black_box"      # Test runs in different language, targets isolated endpoint
-    HYBRID = "hybrid"            # Mix of both (not allowed in M1 without explicit declaration)
 
-class TestLanguage(str, Enum):
+class LanguageBoundary(StrEnum):
+    """Language boundary classification for a check."""
+
+    WHITE_BOX = "white_box"  # Test runs in same language as target
+    BLACK_BOX = "black_box"  # Test runs in different language, targets isolated endpoint
+    HYBRID = "hybrid"  # Mix of both (not allowed in M1 without explicit declaration)
+
+
+class TestLanguage(StrEnum):
     """Supported test execution languages."""
+
     PYTHON = "python"
     JAVASCRIPT = "javascript"
     TYPESCRIPT = "typescript"
@@ -39,22 +44,27 @@ class TestLanguage(str, Enum):
     RUBY = "ruby"
     PHP = "php"
 
-class TargetType(str, Enum):
+
+class TargetType(StrEnum):
     """Type of target being tested."""
-    SOURCE_CODE = "source_code"        # White-box: test has access to source
+
+    SOURCE_CODE = "source_code"  # White-box: test has access to source
     COMPILED_ARTIFACT = "compiled_artifact"  # White-box: test has access to compiled output
     RUNNING_SERVICE = "running_service"  # Black-box: test against running endpoint
-    API_ENDPOINT = "api_endpoint"      # Black-box: test against API
-    DATABASE = "database"              # Black-box: test against database
-    MESSAGE_QUEUE = "message_queue"    # Black-box: test against queue
+    API_ENDPOINT = "api_endpoint"  # Black-box: test against API
+    DATABASE = "database"  # Black-box: test against database
+    MESSAGE_QUEUE = "message_queue"  # Black-box: test against queue
+
 
 # ==============================================================================
 # Language Binding Configuration
 # ==============================================================================
 
+
 @dataclass(frozen=True)
 class LanguageBinding:
     """Language binding configuration for a check."""
+
     check_key: str
     capability_id: str
     test_language: TestLanguage
@@ -62,32 +72,49 @@ class LanguageBinding:
     target_type: TargetType
     boundary: LanguageBoundary
     requires_same_runtime: bool = True  # For white-box: must have compatible runtime
-    runtime_ecosystem: Optional[str] = None  # e.g., "pytest", "jest", "go test"
+    runtime_ecosystem: str | None = None  # e.g., "pytest", "jest", "go test"
     binding_declared: bool = False  # Must be explicitly declared for component/integration
     declaration_source: str = ""  # "capability", "plan", "user"
 
-    def to_dict(self) -> Dict:
+    def to_dict(self) -> dict:
         return {
             "check_key": self.check_key,
             "capability_id": self.capability_id,
-            "test_language": self.test_language.value if hasattr(self.test_language, "value") else str(self.test_language),
-            "target_language": self.target_language.value if hasattr(self.target_language, "value") else str(self.target_language),
-            "target_type": self.target_type.value if hasattr(self.target_type, "value") else str(self.target_type),
-            "boundary": self.boundary.value if hasattr(self.boundary, "value") else str(self.boundary),
+            "test_language": (
+                self.test_language.value
+                if hasattr(self.test_language, "value")
+                else str(self.test_language)
+            ),
+            "target_language": (
+                self.target_language.value
+                if hasattr(self.target_language, "value")
+                else str(self.target_language)
+            ),
+            "target_type": (
+                self.target_type.value
+                if hasattr(self.target_type, "value")
+                else str(self.target_type)
+            ),
+            "boundary": (
+                self.boundary.value if hasattr(self.boundary, "value") else str(self.boundary)
+            ),
             "requires_same_runtime": self.requires_same_runtime,
             "runtime_ecosystem": self.runtime_ecosystem,
             "binding_declared": self.binding_declared,
-            "declaration_source": self.declaration_source
+            "declaration_source": self.declaration_source,
         }
+
 
 @dataclass
 class LanguageCompatibility:
     """Language compatibility matrix."""
+
     test_language: TestLanguage
-    compatible_target_languages: List[TestLanguage] = field(default_factory=list)
-    compatible_runtimes: List[str] = field(default_factory=list)
+    compatible_target_languages: list[TestLanguage] = field(default_factory=list)
+    compatible_runtimes: list[str] = field(default_factory=list)
     white_box_supported: bool = True
     black_box_supported: bool = True
+
 
 # ==============================================================================
 # Language Compatibility Matrix
@@ -96,102 +123,89 @@ class LanguageCompatibility:
 # M1 Language Compatibility Matrix
 # Defines which test languages can test which target languages
 # and what runtime ecosystems are required
-LANGUAGE_COMPATIBILITY_MATRIX: Dict[TestLanguage, LanguageCompatibility] = {
+LANGUAGE_COMPATIBILITY_MATRIX: dict[TestLanguage, LanguageCompatibility] = {
     TestLanguage.PYTHON: LanguageCompatibility(
         test_language=TestLanguage.PYTHON,
-        compatible_target_languages=[
-            TestLanguage.PYTHON
-        ],
+        compatible_target_languages=[TestLanguage.PYTHON],
         compatible_runtimes=["pytest", "unittest", "tox"],
         white_box_supported=True,
-        black_box_supported=True  # Can test APIs via HTTPX/Schemathesis
+        black_box_supported=True,  # Can test APIs via HTTPX/Schemathesis
     ),
     TestLanguage.JAVASCRIPT: LanguageCompatibility(
         test_language=TestLanguage.JAVASCRIPT,
-        compatible_target_languages=[
-            TestLanguage.JAVASCRIPT,
-            TestLanguage.TYPESCRIPT
-        ],
+        compatible_target_languages=[TestLanguage.JAVASCRIPT, TestLanguage.TYPESCRIPT],
         compatible_runtimes=["jest", "mocha", "vitest", "playwright"],
         white_box_supported=True,
-        black_box_supported=True
+        black_box_supported=True,
     ),
     TestLanguage.TYPESCRIPT: LanguageCompatibility(
         test_language=TestLanguage.TYPESCRIPT,
-        compatible_target_languages=[
-            TestLanguage.TYPESCRIPT,
-            TestLanguage.JAVASCRIPT
-        ],
+        compatible_target_languages=[TestLanguage.TYPESCRIPT, TestLanguage.JAVASCRIPT],
         compatible_runtimes=["jest", "vitest", "playwright"],
         white_box_supported=True,
-        black_box_supported=True
+        black_box_supported=True,
     ),
     TestLanguage.GO: LanguageCompatibility(
         test_language=TestLanguage.GO,
-        compatible_target_languages=[
-            TestLanguage.GO
-        ],
+        compatible_target_languages=[TestLanguage.GO],
         compatible_runtimes=["go test"],
         white_box_supported=True,
-        black_box_supported=True
+        black_box_supported=True,
     ),
     TestLanguage.JAVA: LanguageCompatibility(
         test_language=TestLanguage.JAVA,
         compatible_target_languages=[
             TestLanguage.JAVA,
-            TestLanguage.KOTLIN if hasattr(TestLanguage, 'KOTLIN') else TestLanguage.JAVA
+            TestLanguage.KOTLIN if hasattr(TestLanguage, "KOTLIN") else TestLanguage.JAVA,
         ],
         compatible_runtimes=["junit", "testng", "maven", "gradle"],
         white_box_supported=True,
-        black_box_supported=True
+        black_box_supported=True,
     ),
     TestLanguage.RUST: LanguageCompatibility(
         test_language=TestLanguage.RUST,
-        compatible_target_languages=[
-            TestLanguage.RUST
-        ],
+        compatible_target_languages=[TestLanguage.RUST],
         compatible_runtimes=["cargo test"],
         white_box_supported=True,
-        black_box_supported=True
+        black_box_supported=True,
     ),
     TestLanguage.CSHARP: LanguageCompatibility(
         test_language=TestLanguage.CSHARP,
         compatible_target_languages=[
             TestLanguage.CSHARP,
-            TestLanguage.FSHARP if hasattr(TestLanguage, 'FSHARP') else TestLanguage.CSHARP
+            TestLanguage.FSHARP if hasattr(TestLanguage, "FSHARP") else TestLanguage.CSHARP,
         ],
         compatible_runtimes=["dotnet test", "nunit", "xunit"],
         white_box_supported=True,
-        black_box_supported=True
+        black_box_supported=True,
     ),
 }
 
 # M1 Supported Test Languages
-M1_SUPPORTED_TEST_LANGUAGES = [
-    TestLanguage.PYTHON
-]
+M1_SUPPORTED_TEST_LANGUAGES = [TestLanguage.PYTHON]
 
 # M1 Supported Target Languages
-M1_SUPPORTED_TARGET_LANGUAGES = [
-    TestLanguage.PYTHON
-]
+M1_SUPPORTED_TARGET_LANGUAGES = [TestLanguage.PYTHON]
 
 # ==============================================================================
 # Language Binding Engine
 # ==============================================================================
 
+
 class LanguageBoundaryEngine:
     """Engine for determining and enforcing language boundaries per check."""
 
     def __init__(self):
-        self.bindings: Dict[str, LanguageBinding] = {}
-        self.declarations: Dict[str, Dict] = {}  # check_key -> declaration
+        self.bindings: dict[str, LanguageBinding] = {}
+        self.declarations: dict[str, dict] = {}  # check_key -> declaration
 
-    def determine_binding(self,
-                          capability_id: str,
-                          project_profile: Dict,
-                          capability_registry: 'CapabilityRegistry',
-                          project_scope: Dict) -> LanguageBinding:
+    def determine_binding(
+        self,
+        capability_id: str,
+        project_profile: dict,
+        capability_registry: CapabilityRegistry,
+        project_scope: dict,
+    ) -> LanguageBinding:
         """
         Determine the language binding for a capability.
 
@@ -202,7 +216,6 @@ class LanguageBoundaryEngine:
         4. Black-box: test language can differ, but must be supported
         5. No silent substitution - all decisions explicit
         """
-        from asta.capability import CapabilityRegistry
 
         capability = capability_registry.get(capability_id)
         if not capability:
@@ -235,13 +248,13 @@ class LanguageBoundaryEngine:
             requires_same_runtime=(boundary == LanguageBoundary.WHITE_BOX),
             runtime_ecosystem=self._get_runtime_ecosystem(capability),
             binding_declared=binding_declared,
-            declaration_source=declaration_source
+            declaration_source=declaration_source,
         )
 
         self.bindings[capability_id] = binding
         return binding
 
-    def _get_target_language(self, project_profile: Dict) -> TestLanguage:
+    def _get_target_language(self, project_profile: dict) -> TestLanguage:
         """Get target language from project profile."""
         detected = project_profile.get("language", "unknown")
         try:
@@ -251,6 +264,7 @@ class LanguageBoundaryEngine:
 
     def _determine_boundary(self, capability: Any) -> LanguageBoundary:
         """Determine language boundary from capability."""
+
         # Helper to get attribute or dict item
         def _get(obj, key, default=None):
             if isinstance(obj, dict):
@@ -273,6 +287,7 @@ class LanguageBoundaryEngine:
 
     def _determine_target_type(self, capability: Any, boundary: LanguageBoundary) -> str:
         """Determine target type from capability and boundary."""
+
         def _get(obj, key, default=None):
             if isinstance(obj, dict):
                 return obj.get(key, default)
@@ -290,6 +305,7 @@ class LanguageBoundaryEngine:
 
     def _requires_declaration(self, capability: Any, boundary: LanguageBoundary) -> bool:
         """Check if explicit declaration is required."""
+
         def _get(obj, key, default=None):
             if isinstance(obj, dict):
                 return obj.get(key, default)
@@ -308,8 +324,9 @@ class LanguageBoundaryEngine:
             return "plan"
         return "capability"
 
-    def _get_runtime_ecosystem(self, capability: Any) -> Optional[str]:
+    def _get_runtime_ecosystem(self, capability: Any) -> str | None:
         """Get required runtime ecosystem."""
+
         def _get(obj, key, default=None):
             if isinstance(obj, dict):
                 return obj.get(key, default)
@@ -324,7 +341,7 @@ class LanguageBoundaryEngine:
             return "httpx"
         return None
 
-    def validate_binding(self, binding: LanguageBinding, project_profile: Dict) -> Tuple[bool, str]:
+    def validate_binding(self, binding: LanguageBinding, project_profile: dict) -> tuple[bool, str]:
         """Validate a language binding against project profile."""
 
         # Check test language is supported
@@ -333,20 +350,32 @@ class LanguageBoundaryEngine:
 
         # Check target language is supported
         if binding.target_language not in M1_SUPPORTED_TARGET_LANGUAGES:
-            if binding.boundary == LanguageBoundary.WHITE_BOX and binding.test_language != binding.target_language:
-                return False, f"White-box requires test language ({binding.test_language.value}) to match target language ({binding.target_language.value})"
+            if (
+                binding.boundary == LanguageBoundary.WHITE_BOX
+                and binding.test_language != binding.target_language
+            ):
+                return (
+                    False,
+                    f"White-box requires test language ({binding.test_language.value}) to match target language ({binding.target_language.value})",
+                )
             return False, f"Target language {binding.target_language.value} not supported in M1"
 
         # White-box: test language must match target language
         if binding.boundary == LanguageBoundary.WHITE_BOX:
             if binding.test_language != binding.target_language:
-                return False, f"White-box requires test language ({binding.test_language.value}) to match target language ({binding.target_language.value})"
+                return (
+                    False,
+                    f"White-box requires test language ({binding.test_language.value}) to match target language ({binding.target_language.value})",
+                )
 
             # Check runtime ecosystem compatibility
             if binding.runtime_ecosystem:
                 compat = LANGUAGE_COMPATIBILITY_MATRIX.get(binding.test_language)
                 if compat and binding.runtime_ecosystem not in compat.compatible_runtimes:
-                    return False, f"Runtime {binding.runtime_ecosystem} not compatible with {binding.test_language.value}"
+                    return (
+                        False,
+                        f"Runtime {binding.runtime_ecosystem} not compatible with {binding.test_language.value}",
+                    )
 
         # Black-box: test language can differ but both must be supported
         if binding.boundary == LanguageBoundary.BLACK_BOX:
@@ -361,7 +390,7 @@ class LanguageBoundaryEngine:
 
         return True, "Valid"
 
-    def get_all_bindings(self) -> Dict[str, LanguageBinding]:
+    def get_all_bindings(self) -> dict[str, LanguageBinding]:
         return self.bindings.copy()
 
 
@@ -369,9 +398,11 @@ class LanguageBoundaryEngine:
 # Language Boundary Declaration
 # ==============================================================================
 
+
 @dataclass
 class BoundaryDeclaration:
     """Explicit boundary declaration for a check."""
+
     check_key: str
     capability_id: str
     boundary: LanguageBoundary
@@ -380,10 +411,10 @@ class BoundaryDeclaration:
     target_type: TargetType
     declared_by: str  # "user", "plan", "capability"
     declared_at: str = field(default_factory=lambda: datetime.utcnow().isoformat() + "Z")
-    runtime_ecosystem: Optional[str] = None
+    runtime_ecosystem: str | None = None
     notes: str = ""
 
-    def to_dict(self) -> Dict:
+    def to_dict(self) -> dict:
         return {
             "check_key": self.check_key,
             "capability_id": self.capability_id,
@@ -394,26 +425,29 @@ class BoundaryDeclaration:
             "declared_by": self.declared_by,
             "declared_at": self.declared_at,
             "runtime_ecosystem": self.runtime_ecosystem,
-            "notes": self.notes
+            "notes": self.notes,
         }
+
 
 class BoundaryDeclarationManager:
     """Manages explicit boundary declarations."""
 
     def __init__(self):
-        self.declarations: Dict[str, BoundaryDeclaration] = {}
+        self.declarations: dict[str, BoundaryDeclaration] = {}
 
     def declare(self, declaration: BoundaryDeclaration) -> None:
         """Record a boundary declaration."""
         self.declarations[declaration.check_key] = declaration
 
-    def get(self, check_key: str) -> Optional[BoundaryDeclaration]:
+    def get(self, check_key: str) -> BoundaryDeclaration | None:
         return self.declarations.get(check_key)
 
     def has_declaration(self, check_key: str) -> bool:
         return check_key in self.declarations
 
-    def validate_declaration(self, declaration: BoundaryDeclaration, project_profile: Dict) -> Tuple[bool, str]:
+    def validate_declaration(
+        self, declaration: BoundaryDeclaration, project_profile: dict
+    ) -> tuple[bool, str]:
         """Validate a boundary declaration."""
         # Check test language is supported
         if declaration.test_language not in M1_SUPPORTED_TEST_LANGUAGES:
@@ -421,7 +455,10 @@ class BoundaryDeclarationManager:
 
         # Check target language is supported
         if declaration.target_language not in M1_SUPPORTED_TARGET_LANGUAGES:
-            if declaration.boundary == LanguageBoundary.WHITE_BOX and declaration.test_language != declaration.target_language:
+            if (
+                declaration.boundary == LanguageBoundary.WHITE_BOX
+                and declaration.test_language != declaration.target_language
+            ):
                 return False, "White-box requires matching test and target languages"
             return False, f"Target language {declaration.target_language.value} not supported"
 
@@ -434,7 +471,10 @@ class BoundaryDeclarationManager:
         if declaration.runtime_ecosystem:
             compat = LANGUAGE_COMPATIBILITY_MATRIX.get(declaration.test_language)
             if compat and declaration.runtime_ecosystem not in compat.compatible_runtimes:
-                return False, f"Runtime {declaration.runtime_ecosystem} not compatible with {declaration.test_language.value}"
+                return (
+                    False,
+                    f"Runtime {declaration.runtime_ecosystem} not compatible with {declaration.test_language.value}",
+                )
 
         return True, "Valid"
 
@@ -443,25 +483,30 @@ class BoundaryDeclarationManager:
 # Language Boundary Plan Integration
 # ==============================================================================
 
-def integrate_language_boundaries(plan: Any,
-                                   engine: LanguageBoundaryEngine,
-                                   project_profile: Dict,
-                                   capability_registry: 'CapabilityRegistry',
-                                   project_scope: 'ProjectScope') -> Any:
-    """Add language boundary bindings to a plan."""
 
-    from asta.capability import CapabilityRegistry
+def integrate_language_boundaries(
+    plan: Any,
+    engine: LanguageBoundaryEngine,
+    project_profile: dict,
+    capability_registry: CapabilityRegistry,
+    project_scope: ProjectScope,
+) -> Any:
+    """Add language boundary bindings to a plan."""
 
     checks = plan.checks if hasattr(plan, "checks") else plan["checks"]
 
     for check in checks:
-        cap_id = check.capability_id if hasattr(check, "capability_id") else check.get("capability_id")
+        cap_id = (
+            check.capability_id if hasattr(check, "capability_id") else check.get("capability_id")
+        )
         if cap_id:
             binding = engine.determine_binding(
                 capability_id=cap_id,
                 project_profile=project_profile,
                 capability_registry=capability_registry,
-                project_scope=project_scope.to_dict() if hasattr(project_scope, "to_dict") else project_scope
+                project_scope=(
+                    project_scope.to_dict() if hasattr(project_scope, "to_dict") else project_scope
+                ),
             )
 
             # Add binding info to check
@@ -492,6 +537,7 @@ if __name__ == "__main__":
 
     if len(sys.argv) > 1 and sys.argv[1] == "test":
         from asta.capability import CapabilityRegistry
+
         registry = CapabilityRegistry()
         engine = LanguageBoundaryEngine()
 
@@ -501,9 +547,11 @@ if __name__ == "__main__":
                 capability_id=cap_id,
                 project_profile={"language": "python"},
                 capability_registry=registry,
-                project_scope={"types": ["unit", "integration", "api"]}
+                project_scope={"types": ["unit", "integration", "api"]},
             )
             valid, reason = engine.validate_binding(binding, {})
-            print(f"{cap_id}: {binding.boundary.value} - {binding.target_type.value} - {valid}: {reason}")
+            print(
+                f"{cap_id}: {binding.boundary.value} - {binding.target_type.value} - {valid}: {reason}"
+            )
 
     print("Language Boundary Engine ready")

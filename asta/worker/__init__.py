@@ -2,21 +2,30 @@
 ASTA Worker Package
 """
 
+from .egress import (
+    EgressDecision,
+    EgressPolicyValidator,
+    NetworkPhase,
+    TargetPolicy,
+    check_ip_allowed,
+    parse_and_normalize_url,
+)
 from .sandbox import (
-    SandboxBackend,
-    ResourceLimits,
-    NetworkPolicy,
-    MountSpec,
+    BaseSandbox,
     ExecutionRequest,
     ExecutionResult,
-    BaseSandbox,
+    MountSpec,
+    NetworkPolicy,
+    ResourceLimits,
+    SandboxBackend,
     SandboxFactory,
 )
 
 try:
-    from .docker_sandbox import DockerSandbox
+    from .docker_sandbox import DockerSandbox, resolve_docker_base_url
 except ImportError:
     DockerSandbox = None
+    resolve_docker_base_url = None
 
 try:
     from .subprocess_sandbox import SubprocessSandbox
@@ -32,9 +41,15 @@ __all__ = [
     "ExecutionResult",
     "BaseSandbox",
     "SandboxFactory",
+    "NetworkPhase",
+    "TargetPolicy",
+    "EgressDecision",
+    "EgressPolicyValidator",
+    "parse_and_normalize_url",
+    "check_ip_allowed",
 ]
 
 if DockerSandbox:
-    __all__.append("DockerSandbox")
+    __all__.extend(["DockerSandbox", "resolve_docker_base_url"])
 if SubprocessSandbox:
     __all__.append("SubprocessSandbox")

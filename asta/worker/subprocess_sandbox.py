@@ -12,25 +12,25 @@ from __future__ import annotations
 import atexit
 import logging
 import os
-import shlex
 import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 try:
     import resource
+
     RESOURCE_AVAILABLE = True
 except ImportError:
     RESOURCE_AVAILABLE = False
 
 try:
     import psutil
+
     PSUTIL_AVAILABLE = True
 except ImportError:
     PSUTIL_AVAILABLE = False
@@ -40,7 +40,6 @@ from asta.worker.sandbox import (
     ExecutionRequest,
     ExecutionResult,
     MountSpec,
-    NetworkPolicy,
     ProgressCallback,
     ResourceLimits,
     SandboxBackend,
@@ -61,8 +60,8 @@ class SubprocessSandbox(BaseSandbox):
 
     def __init__(
         self,
-        default_limits: Optional[ResourceLimits] = None,
-        artifact_dir: Optional[Path] = None,
+        default_limits: ResourceLimits | None = None,
+        artifact_dir: Path | None = None,
     ):
         super().__init__()
         self._default_limits = default_limits or ResourceLimits()
@@ -70,19 +69,19 @@ class SubprocessSandbox(BaseSandbox):
         self._artifact_dir.mkdir(parents=True, exist_ok=True)
 
         # Runtime state
-        self._process: Optional[subprocess.Popen] = None
-        self._process_group_id: Optional[int] = None
-        self._temp_dirs: List[Path] = []
-        self._prepared_request: Optional[ExecutionRequest] = None
-        self._jailed_workdir: Optional[Path] = None
-        self._stdout_thread: Optional[threading.Thread] = None
-        self._stderr_thread: Optional[threading.Thread] = None
-        self._stdout_chunks: List[str] = []
-        self._stderr_chunks: List[str] = []
+        self._process: subprocess.Popen | None = None
+        self._process_group_id: int | None = None
+        self._temp_dirs: list[Path] = []
+        self._prepared_request: ExecutionRequest | None = None
+        self._jailed_workdir: Path | None = None
+        self._stdout_thread: threading.Thread | None = None
+        self._stderr_thread: threading.Thread | None = None
+        self._stdout_chunks: list[str] = []
+        self._stderr_chunks: list[str] = []
         self._stdout_size = 0
         self._stderr_size = 0
         self._output_lock = threading.Lock()
-        self._deadline: Optional[float] = None
+        self._deadline: float | None = None
         self._timed_out = False
         self._killed = False
 
@@ -98,7 +97,7 @@ class SubprocessSandbox(BaseSandbox):
         """Subprocess sandbox is always available."""
         return True
 
-    def get_sandbox_info(self) -> Dict[str, Any]:
+    def get_sandbox_info(self) -> dict[str, Any]:
         info = {
             "backend": self.backend.value,
             "sandbox_id": self.sandbox_id,
@@ -125,28 +124,25 @@ class SubprocessSandbox(BaseSandbox):
                 raise ValueError(f"Mount source does not exist: {source}")
 
         # Create working directory jail
-        self._jailed_workdir = self._create_workdir_jail(
-            request.workdir,
-            request.mounts
-        )
+        self._jailed_workdir = self._create_workdir_jail(request.workdir, request.mounts)
 
         # Store prepared request for execute()
         self._prepared_request = request
         self._prepared = True
 
-        logger.info(f"Subprocess sandbox {self.sandbox_id} prepared: jailed_workdir={self._jailed_workdir}")
+        logger.info(
+            f"Subprocess sandbox {self.sandbox_id} prepared: jailed_workdir={self._jailed_workdir}"
+        )
 
     def execute(
-        self,
-        request: ExecutionRequest,
-        progress: Optional[ProgressCallback] = None
+        self, request: ExecutionRequest, progress: ProgressCallback | None = None
     ) -> ExecutionResult:
         """Execute the prepared command in a jailed subprocess."""
         if not self._prepared or self._prepared_request != request:
             raise RuntimeError("Sandbox not prepared for this request. Call prepare() first.")
 
         if progress:
-            progress("starting", f"Preparing jailed environment", 0.05)
+            progress("starting", "Preparing jailed environment", 0.05)
 
         # Scrub environment
         scrubbed_env = self._scrub_environment(request.env)
@@ -169,27 +165,23 @@ class SubprocessSandbox(BaseSandbox):
         start_time = time.monotonic()
 
         if progress:
-            progress("starting", f"Starting process group", 0.1)
+            progress("starting", "Starting process group", 0.1)
 
         try:
             self._process = self._start_process(request, scrubbed_env)
             self._process_group_id = self._get_process_group_id(self._process.pid)
         except Exception as e:
-            raise RuntimeError(f"Failed to start process: {e}")
+            raise RuntimeError(f"Failed to start process: {e}") from e
 
         if progress:
             progress("running", f"Process {self._process.pid} running", 0.15)
 
         # Start reader threads for stdout/stderr
         self._stdout_thread = threading.Thread(
-            target=self._read_stream,
-            args=(self._process.stdout, True, output_limit),
-            daemon=True
+            target=self._read_stream, args=(self._process.stdout, True, output_limit), daemon=True
         )
         self._stderr_thread = threading.Thread(
-            target=self._read_stream,
-            args=(self._process.stderr, False, output_limit),
-            daemon=True
+            target=self._read_stream, args=(self._process.stderr, False, output_limit), daemon=True
         )
         self._stdout_thread.start()
         self._stderr_thread.start()
@@ -217,6 +209,7 @@ class SubprocessSandbox(BaseSandbox):
             try:
                 self._cleanup_mounts(temp_dir)
                 import shutil
+
                 shutil.rmtree(temp_dir, ignore_errors=True)
             except Exception:
                 pass
@@ -233,7 +226,7 @@ class SubprocessSandbox(BaseSandbox):
     # Private Implementation Methods
     # =========================================================================
 
-    def _create_workdir_jail(self, workdir: str, mounts: List[MountSpec]) -> Path:
+    def _create_workdir_jail(self, workdir: str, mounts: list[MountSpec]) -> Path:
         """Create isolated working directory with bind-mounted sources."""
         # Create jail root in temp
         jail_root = Path(tempfile.mkdtemp(prefix=f"asta-jail-{self.sandbox_id}-"))
@@ -253,7 +246,7 @@ class SubprocessSandbox(BaseSandbox):
             # So "/workspace/rw_mount" with workdir="/workspace" -> "rw_mount"
             target_rel = mount.target.lstrip("/")
             if target_rel.startswith(rel_workdir + "/"):
-                target_rel = target_rel[len(rel_workdir) + 1:]
+                target_rel = target_rel[len(rel_workdir) + 1 :]
             elif target_rel == rel_workdir:
                 target_rel = "."
             target = jailed_workdir / target_rel
@@ -277,6 +270,7 @@ class SubprocessSandbox(BaseSandbox):
     def _copy_tree(self, src: Path, dst: Path) -> None:
         """Copy directory tree, handling existing destinations."""
         import shutil
+
         if dst.exists():
             if dst.is_dir():
                 shutil.rmtree(dst)
@@ -294,9 +288,11 @@ class SubprocessSandbox(BaseSandbox):
             try:
                 # Find and unmount any bind mounts under jail_root
                 import subprocess
+
                 result = subprocess.run(
                     ["findmnt", "-n", "-o", "TARGET", str(jail_root)],
-                    capture_output=True, text=True
+                    capture_output=True,
+                    text=True,
                 )
                 for line in result.stdout.strip().split("\n"):
                     if line.startswith(str(jail_root)):
@@ -315,11 +311,16 @@ class SubprocessSandbox(BaseSandbox):
 
                 # Process limit
                 if limits.max_processes > 0:
-                    resource.setrlimit(resource.RLIMIT_NPROC, (limits.max_processes, limits.max_processes))
+                    resource.setrlimit(
+                        resource.RLIMIT_NPROC, (limits.max_processes, limits.max_processes)
+                    )
 
                 # CPU time (soft limit)
                 if limits.wall_clock_seconds > 0:
-                    resource.setrlimit(resource.RLIMIT_CPU, (limits.wall_clock_seconds, limits.wall_clock_seconds + 1))
+                    resource.setrlimit(
+                        resource.RLIMIT_CPU,
+                        (limits.wall_clock_seconds, limits.wall_clock_seconds + 1),
+                    )
 
             except (ValueError, OSError) as e:
                 logger.debug(f"Could not set rlimit: {e}")
@@ -327,10 +328,8 @@ class SubprocessSandbox(BaseSandbox):
             # Windows or no resource module: limits enforced via polling in _monitor_resources
             logger.debug("Resource limits enforced via polling (Windows or no resource module)")
 
-    def _start_process(self, request: ExecutionRequest, env: Dict[str, str]) -> subprocess.Popen:
+    def _start_process(self, request: ExecutionRequest, env: dict[str, str]) -> subprocess.Popen:
         """Start process in new process group."""
-        # Convert workdir to jailed path
-        rel_workdir = request.workdir.lstrip("/")
         jailed_workdir = str(self._jailed_workdir)
 
         if sys.platform == "win32":
@@ -414,10 +413,7 @@ class SubprocessSandbox(BaseSandbox):
             pass
 
     def _wait_and_collect(
-        self,
-        request: ExecutionRequest,
-        start_time: float,
-        progress: Optional[ProgressCallback]
+        self, request: ExecutionRequest, start_time: float, progress: ProgressCallback | None
     ) -> ExecutionResult:
         """Wait for process with timeout and resource monitoring."""
         timeout = request.timeout_seconds
@@ -478,7 +474,7 @@ class SubprocessSandbox(BaseSandbox):
             artifacts=[],  # Subprocess sandbox doesn't have separate artifact dir
         )
 
-    def _kill_process_group(self, pgid: Optional[int]) -> bool:
+    def _kill_process_group(self, pgid: int | None) -> bool:
         """Kill entire process group cross-platform."""
         if pgid is None:
             return False
@@ -487,8 +483,7 @@ class SubprocessSandbox(BaseSandbox):
             if sys.platform == "win32":
                 # Windows: taskkill /T /F /PID <pgid>
                 subprocess.run(
-                    ["taskkill", "/T", "/F", "/PID", str(pgid)],
-                    capture_output=True, timeout=5
+                    ["taskkill", "/T", "/F", "/PID", str(pgid)], capture_output=True, timeout=5
                 )
             else:
                 # Unix: killpg with SIGKILL
@@ -518,7 +513,9 @@ class SubprocessSandbox(BaseSandbox):
             # CPU time
             cpu_time = proc.cpu_times().user + proc.cpu_times().system
             if cpu_time > limits.wall_clock_seconds:
-                logger.warning(f"CPU time limit exceeded: {cpu_time:.1f}s > {limits.wall_clock_seconds}s")
+                logger.warning(
+                    f"CPU time limit exceeded: {cpu_time:.1f}s > {limits.wall_clock_seconds}s"
+                )
                 self._kill_process_group(self._process_group_id)
                 self._killed = True
                 return
@@ -526,7 +523,9 @@ class SubprocessSandbox(BaseSandbox):
             # Process count
             children = proc.children(recursive=True)
             if len(children) + 1 > limits.max_processes:
-                logger.warning(f"Process limit exceeded: {len(children) + 1} > {limits.max_processes}")
+                logger.warning(
+                    f"Process limit exceeded: {len(children) + 1} > {limits.max_processes}"
+                )
                 self._kill_process_group(self._process_group_id)
                 self._killed = True
                 return
@@ -536,7 +535,7 @@ class SubprocessSandbox(BaseSandbox):
         except Exception as e:
             logger.debug(f"Resource monitoring error: {e}")
 
-    def _collect_resource_usage(self) -> Dict[str, Any]:
+    def _collect_resource_usage(self) -> dict[str, Any]:
         """Collect resource usage stats."""
         usage = {}
 

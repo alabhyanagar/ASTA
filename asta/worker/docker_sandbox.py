@@ -2,25 +2,36 @@
 """
 ASTA Docker Sandbox — Production Execution Backend
 
-Full isolation via Linux containers on WSL2/Docker Desktop.
-Implements: read-only root FS, project mount :ro, ephemeral scratch volume,
---network none with explicit allowlist, cgroups resource limits,
-non-root user, no caps, no-new-privileges.
+Full isolation via Linux containers on WSL2/Docker Desktop:
+- Read-only root filesystem (read_only=True)
+- Read-only target source mount (/workspace/source:ro)
+- Separate disposable writable output workspace (/workspace/outputs:rw)
+- Bounded /tmp tmpfs (size-capped, nosuid, nodev)
+- Network disabled by default (--network none)
+- Explicit minimal environment allowlist (never forwards host environment)
+- Non-root user (1000:1000), cap_drop=["ALL"], security_opt=["no-new-privileges:true"]
+- CPU, memory, swap, PID, disk-output, output-stream, and wall-clock limits
+- Cancellation and idempotent cleanup with verification evidence on all exit paths
 """
 
 from __future__ import annotations
 
 import atexit
 import logging
-import shlex
+import os
+import shutil
+import stat
+import sys
+import threading
 import time
-import uuid
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 import docker
 from docker.errors import APIError, DockerException, ImageNotFound, NotFound
 
+from asta.audit import SecretRedactor
 from asta.worker.sandbox import (
     BaseSandbox,
     ExecutionRequest,
@@ -34,42 +45,95 @@ from asta.worker.sandbox import (
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_ALLOWLIST_ENV_KEYS = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LANG",
+        "LC_ALL",
+        "TMPDIR",
+        "PYTHONDONTWRITEBYTECODE",
+        "PYTHONUNBUFFERED",
+    }
+)
+
+DISALLOWED_MOUNT_TOKENS = (
+    "docker.sock",
+    "docker_engine",
+    "dockerdesktoplinuxengine",
+    "/var/run/docker",
+    ".ssh",
+    ".aws",
+    ".docker",
+    ".gnupg",
+    ".kube",
+)
+
+
+def resolve_docker_base_url(explicit_socket: str | None = None) -> str:
+    """Resolve Docker daemon endpoint appropriate for Windows Docker Desktop or Linux/WSL2."""
+    if explicit_socket:
+        return explicit_socket
+    env_host = os.environ.get("DOCKER_HOST")
+    if env_host:
+        return env_host
+    if sys.platform == "win32":
+        for candidate, pipe_name in (
+            ("npipe:////./pipe/dockerDesktopLinuxEngine", r"\\.\pipe\dockerDesktopLinuxEngine"),
+            ("npipe:////./pipe/docker_engine", r"\\.\pipe\docker_engine"),
+        ):
+            if os.path.exists(pipe_name):
+                return candidate
+        return "npipe:////./pipe/dockerDesktopLinuxEngine"
+    return "unix:///var/run/docker.sock"
+
 
 class DockerSandbox(BaseSandbox):
-    """Docker-based execution sandbox with full isolation."""
+    """Docker-based execution sandbox with strict isolation and cleanup verification."""
 
-    DEFAULT_IMAGE = "asta-worker:latest"
+    DEFAULT_IMAGE = "asta-worker:1.0"
     DEFAULT_NETWORK_NAME_PREFIX = "asta-net"
 
     def __init__(
         self,
         image: str = DEFAULT_IMAGE,
-        docker_client: Optional[docker.DockerClient] = None,
-        default_limits: Optional[ResourceLimits] = None,
-        default_network: Optional[NetworkPolicy] = None,
-        artifact_dir: Optional[Path] = None,
-        docker_socket: str = "unix:///var/run/docker.sock",
-        pull_policy: str = "if_not_present",
+        docker_client: docker.DockerClient | None = None,
+        default_limits: ResourceLimits | None = None,
+        default_network: NetworkPolicy | None = None,
+        artifact_dir: Path | None = None,
+        docker_socket: str | None = None,
+        pull_policy: str = "never",
+        labels: dict[str, str] | None = None,
+        extra_allowed_env_keys: set[str] | frozenset[str] | None = None,
+        secret_canaries: tuple[str, ...] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ):
         super().__init__()
         self._image = image
-        self._docker_client = docker_client  # Can be None, created lazily
-        self._docker_socket = docker_socket
+        self._docker_client = docker_client
+        self._docker_socket = resolve_docker_base_url(docker_socket)
         self._default_limits = default_limits or ResourceLimits()
         self._default_network = default_network or NetworkPolicy()
         self._artifact_dir = artifact_dir or Path.home() / ".asta" / "artifacts"
         self._artifact_dir.mkdir(parents=True, exist_ok=True)
         self._pull_policy = pull_policy
+        self._labels = dict(labels or {})
+        self._allowed_env_keys = set(DEFAULT_ALLOWLIST_ENV_KEYS) | set(extra_allowed_env_keys or ())
+        self._secret_canaries = tuple(secret_canaries or ())
+        self._cancel_check = cancel_check
 
         # Runtime state
-        self._container: Optional[docker.models.containers.Container] = None
-        self._network: Optional[docker.models.networks.Network] = None
-        self._network_name: Optional[str] = None
-        self._temp_dirs: List[Path] = []
-        self._iptables_rules: List[str] = []
-        self._prepared_request: Optional[ExecutionRequest] = None
+        self._container: docker.models.containers.Container | None = None
+        self._network: docker.models.networks.Network | None = None
+        self._network_name: str | None = None
+        self._docker_mounts: dict[str, dict[str, str]] = {}
+        self._scratch_dir: Path | None = None
+        self._temp_dirs: list[Path] = []
+        self._prepared_request: ExecutionRequest | None = None
+        self._cancel_event = threading.Event()
+        self._last_cleanup_report: dict[str, Any] = {}
 
-        # Register cleanup on interpreter exit
         atexit.register(self.cleanup)
 
     @property
@@ -84,35 +148,71 @@ class DockerSandbox(BaseSandbox):
         return SandboxBackend.DOCKER
 
     @property
+    def scratch_dir(self) -> Path | None:
+        """Expose host path for the disposable /workspace/outputs mount while prepared."""
+        return self._scratch_dir
+
+    @property
+    def last_cleanup_report(self) -> dict[str, Any]:
+        return dict(self._last_cleanup_report)
+
+    @property
     def is_available(self) -> bool:
-        """Check if Docker daemon is accessible and image exists."""
+        """Check if Docker Linux daemon is accessible and worker image exists."""
         try:
             self._client.ping()
-            # Check if image exists locally
+            info = self._client.info()
+            if str(info.get("OSType", "")).lower() != "linux":
+                logger.warning(
+                    "Docker daemon OSType=%s; Linux containers required", info.get("OSType")
+                )
+                return False
             try:
                 self._client.images.get(self._image)
                 return True
             except ImageNotFound:
                 if self._pull_policy == "never":
-                    logger.warning(f"Image {self._image} not found and pull_policy=never")
+                    logger.warning("Image %s not found and pull_policy=never", self._image)
                     return False
-                # Try to pull
-                logger.info(f"Pulling image {self._image}...")
+                logger.info("Pulling image %s...", self._image)
                 self._client.images.pull(self._image)
                 return True
-        except (DockerException, APIError) as e:
-            logger.debug(f"Docker not available: {e}")
+        except (DockerException, APIError, OSError) as exc:
+            logger.debug("Docker not available: %s", exc)
             return False
 
-    def get_sandbox_info(self) -> Dict[str, Any]:
-        info = {
+    def get_image_provenance(self) -> dict[str, Any]:
+        """Return image ID and tags for run provenance."""
+        try:
+            img = self._client.images.get(self._image)
+            return {
+                "image": self._image,
+                "image_id": img.id,
+                "repo_tags": list(img.tags),
+            }
+        except Exception as exc:
+            return {"image": self._image, "error": str(exc)}
+
+    def get_sandbox_info(self) -> dict[str, Any]:
+        info: dict[str, Any] = {
             "backend": self.backend.value,
             "sandbox_id": self.sandbox_id,
             "image": self._image,
+            "docker_socket": self._docker_socket,
             "prepared": self._prepared,
             "container_id": self._container.short_id if self._container else None,
             "network": self._network_name,
             "temp_dirs": [str(p) for p in self._temp_dirs],
+            "cleanup_report": dict(self._last_cleanup_report),
+            "enforced_controls": {
+                "read_only_root": True,
+                "cap_drop": ["ALL"],
+                "no_new_privileges": True,
+                "non_root_uid_gid": "1000:1000",
+                "env_allowlist": sorted(self._allowed_env_keys),
+                "tmpfs_tmp_cap": True,
+                "outputs_disk_limit_mode": "host_polling_watchdog",
+            },
         }
         if self._container:
             try:
@@ -121,137 +221,332 @@ class DockerSandbox(BaseSandbox):
                 pass
         return info
 
+    def cancel(self) -> None:
+        """Request immediate termination of an active container."""
+        self._cancel_event.set()
+        if self._container is not None:
+            self._kill_container(self._container, "cancelled")
+
+    def read_output_file(
+        self, relative_path: str, max_bytes: int = 5 * 1024 * 1024
+    ) -> bytes | None:
+        """Safely read an output file from the scratch directory before cleanup."""
+        if self._scratch_dir is None or not self._scratch_dir.exists():
+            return None
+        clean_rel = relative_path.replace("\\", "/").lstrip("/")
+        if not clean_rel or ".." in Path(clean_rel).parts:
+            raise ValueError(f"Unsafe output artifact path rejected: {relative_path!r}")
+        base = self._scratch_dir.resolve()
+        cur = base
+        for part in Path(clean_rel).parts:
+            cur = cur / part
+            try:
+                st = cur.lstat()
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                raise ValueError(
+                    f"Symlink/unreadable output artifact rejected: {relative_path!r}"
+                ) from exc
+            if stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400):
+                raise ValueError(f"Symlink output artifact rejected: {relative_path!r}")
+        try:
+            if not cur.exists():
+                return None
+            resolved = cur.resolve()
+        except OSError as exc:
+            raise ValueError(
+                f"Symlink/unreadable output artifact rejected: {relative_path!r}"
+            ) from exc
+        if resolved != base and base not in resolved.parents:
+            raise ValueError(f"Path traversal output artifact rejected: {relative_path!r}")
+        if not resolved.is_file():
+            return None
+        data = resolved.read_bytes()
+        if len(data) > max_bytes:
+            raise ValueError(
+                f"Output artifact '{relative_path}' exceeds size limit ({len(data)} > {max_bytes} bytes)"
+            )
+        return data
+
     def prepare(self, request: ExecutionRequest) -> None:
-        """Validate request and create Docker resources."""
-        # Run common validation
-        self._validate_request(request)
+        """Validate request and create isolated Docker preparation resources."""
+        self._cancel_event.clear()
+        self._last_cleanup_report = {}
+        try:
+            self._validate_request(request)
+            self._validate_mounts(request.mounts)
 
-        # Validate mounts exist
-        for mount in request.mounts:
-            source = Path(mount.source).resolve()
-            if not source.exists():
-                raise ValueError(f"Mount source does not exist: {source}")
+            if not self.is_available:
+                raise RuntimeError(
+                    f"Docker backend unavailable: Linux engine or worker image '{self._image}' missing"
+                )
 
-        # Ensure image is available
-        if not self.is_available:
-            raise RuntimeError(f"Docker backend unavailable: image {self._image} not found and cannot pull")
-
-        # Create network if needed
-        self._network_name = self._setup_network(request.network_policy)
-
-        # Prepare mounts
-        self._docker_mounts = self._prepare_mounts(request.mounts)
-
-        # Store prepared request for execute()
-        self._prepared_request = request
-        self._prepared = True
-
-        logger.info(f"Sandbox {self.sandbox_id} prepared: network={self._network_name}, mounts={len(self._docker_mounts)}")
+            self._network_name = self._setup_network(request.network_policy, request.command)
+            self._docker_mounts = self._prepare_mounts(request.mounts)
+            self._prepared_request = request
+            self._prepared = True
+            logger.info(
+                "Sandbox %s prepared: network=%s mounts=%d",
+                self.sandbox_id,
+                self._network_name,
+                len(self._docker_mounts),
+            )
+        except Exception:
+            self.cleanup()
+            raise
 
     def execute(
         self,
         request: ExecutionRequest,
-        progress: Optional[ProgressCallback] = None
+        progress: ProgressCallback | None = None,
     ) -> ExecutionResult:
-        """Execute the prepared command in a Docker container."""
+        """Execute the prepared command inside a locked-down Docker container."""
         if not self._prepared or self._prepared_request != request:
             raise RuntimeError("Sandbox not prepared for this request. Call prepare() first.")
 
         if progress:
             progress("starting", f"Creating container from {self._image}", 0.05)
 
-        # Build host config with resource limits
         host_config = self._build_host_config(request)
+        api_worker_argv = [
+            "python",
+            "-m",
+            "asta.worker.api_worker",
+            "--input",
+            "/workspace/outputs/api_input.json",
+        ]
+        allow_api_credential = (
+            request.command == api_worker_argv and request.network_policy.scoped_api_egress
+        )
+        container_env = self._build_allowlisted_env(
+            request.env, allow_api_credential=allow_api_credential
+        )
+        labels = {
+            "asta.managed": "true",
+            "asta.sandbox_id": self.sandbox_id,
+            **self._labels,
+        }
 
-        # Create container
         try:
-            container = self._client.containers.create(
+            created = self._client.api.create_container(
                 image=self._image,
                 command=request.command,
                 working_dir=request.workdir,
-                environment=request.env,
+                environment=container_env,
                 host_config=host_config,
-                detach=True,
+                user="1000:1000",
                 stdin_open=bool(request.stdin_input),
-                user="1000:1000",  # Non-root user
+                labels=labels,
             )
-        except APIError as e:
-            raise RuntimeError(f"Failed to create container: {e}")
+            container = self._client.containers.get(created["Id"])
+        except (APIError, DockerException) as exc:
+            self.cleanup()
+            raise RuntimeError(f"Failed to create container: {exc}") from exc
 
         self._container = container
 
         if progress:
             progress("starting", f"Container {container.short_id} created", 0.1)
 
-        # Start container
         try:
             container.start()
-        except APIError as e:
-            self._cleanup_container()
-            raise RuntimeError(f"Failed to start container: {e}")
+        except (APIError, DockerException) as exc:
+            self.cleanup()
+            raise RuntimeError(f"Failed to start container: {exc}") from exc
 
         if progress:
             progress("running", f"Container {container.short_id} started", 0.15)
 
-        # Stream logs and wait with timeout
         return self._wait_and_collect(container, request, progress)
 
     def cleanup(self) -> None:
-        """Release all Docker resources. Idempotent and exception-safe."""
-        # 1. Cleanup container
-        self._cleanup_container()
+        """Release all Docker resources and temp scratch dirs. Idempotent and exception-safe."""
+        errors: list[str] = []
+        container_removed = self._cleanup_container(errors)
+        network_removed = self._cleanup_network(errors)
+        temp_dirs_removed = True
 
-        # 2. Cleanup network
-        self._cleanup_network()
-
-        # 3. Remove iptables egress rules
-        self._remove_iptables_rules()
-
-        # 4. Cleanup temp directories
-        for temp_dir in self._temp_dirs:
+        for temp_dir in list(self._temp_dirs):
             try:
-                import shutil
+                if temp_dir.exists():
+                    shutil.rmtree(temp_dir, ignore_errors=False)
+            except Exception as exc:
+                temp_dirs_removed = False
+                errors.append(f"temp_dir({temp_dir}): {exc}")
                 shutil.rmtree(temp_dir, ignore_errors=True)
-            except Exception:
-                pass
         self._temp_dirs.clear()
-
+        self._scratch_dir = None
+        self._docker_mounts = {}
         self._prepared = False
         self._prepared_request = None
-        logger.debug(f"Sandbox {self.sandbox_id} cleaned up")
+        if self._docker_client is not None:
+            try:
+                self._docker_client.close()
+            except Exception:
+                pass
+            self._docker_client = None
+
+        self._last_cleanup_report = {
+            "sandbox_id": self.sandbox_id,
+            "container_removed": container_removed,
+            "network_removed": network_removed,
+            "temp_dirs_removed": temp_dirs_removed,
+            "cleanup_ok": container_removed
+            and network_removed
+            and temp_dirs_removed
+            and not errors,
+            "errors": errors,
+        }
+
+    @classmethod
+    def cleanup_by_run_id(
+        cls,
+        run_id: str,
+        docker_client: docker.DockerClient | None = None,
+        docker_socket: str | None = None,
+    ) -> dict[str, Any]:
+        """Kill and remove any Docker containers/networks labeled with asta.run_id."""
+        owns_client = docker_client is None
+        client = docker_client or docker.DockerClient(
+            base_url=resolve_docker_base_url(docker_socket)
+        )
+        removed_containers: list[str] = []
+        removed_networks: list[str] = []
+        errors: list[str] = []
+
+        try:
+            containers = client.containers.list(
+                all=True, filters={"label": f"asta.run_id={run_id}"}
+            )
+            for ct in containers:
+                try:
+                    ct.kill(signal="SIGKILL")
+                except Exception:
+                    pass
+                try:
+                    ct.remove(v=True, force=True)
+                    removed_containers.append(ct.short_id)
+                except Exception as exc:
+                    errors.append(f"container {ct.short_id}: {exc}")
+
+            networks = client.networks.list(filters={"label": f"asta.run_id={run_id}"})
+            for net in networks:
+                try:
+                    net.remove()
+                    removed_networks.append(net.name)
+                except Exception as exc:
+                    errors.append(f"network {net.name}: {exc}")
+        except Exception as exc:
+            errors.append(f"docker query error: {exc}")
+        finally:
+            if owns_client:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
+        return {
+            "run_id": run_id,
+            "removed_containers": removed_containers,
+            "removed_networks": removed_networks,
+            "cleanup_ok": not errors,
+            "errors": errors,
+        }
 
     # =========================================================================
     # Private Implementation Methods
     # =========================================================================
 
-    def _setup_network(self, policy: NetworkPolicy) -> Optional[str]:
-        """Create isolated Docker network or return 'none'."""
+    @staticmethod
+    def _validate_mounts(mounts: list[MountSpec]) -> None:
+        """Validate mounts exist and reject Docker sockets, host home/secrets, and traversal."""
+        home_dir = Path.home().resolve()
+        for mount in mounts:
+            source_path = Path(mount.source).resolve()
+            source_lower = str(source_path).lower().replace("\\", "/")
+            target_lower = mount.target.lower().replace("\\", "/")
+            raw_lower = mount.source.lower().replace("\\", "/")
+
+            for token in DISALLOWED_MOUNT_TOKENS:
+                if token in source_lower or token in target_lower or token in raw_lower:
+                    raise ValueError(
+                        f"Disallowed sensitive mount rejected: {mount.source} -> {mount.target}"
+                    )
+
+            if source_path == home_dir:
+                raise ValueError("Mounting host home directory is disallowed")
+
+            if ".." in Path(mount.target).parts:
+                raise ValueError(f"Mount target path traversal disallowed: {mount.target}")
+
+            if not source_path.exists():
+                raise ValueError(f"Mount source does not exist: {source_path}")
+
+    def _build_allowlisted_env(
+        self, requested_env: dict[str, str], *, allow_api_credential: bool = False
+    ) -> dict[str, str]:
+        """Construct minimal allowlisted environment; never passes host os.environ."""
+        env: dict[str, str] = {
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
+            "HOME": "/workspace/outputs",
+            "USER": "asta",
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "TMPDIR": "/tmp",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONUNBUFFERED": "1",
+        }
+        for key, value in requested_env.items():
+            if key == "ASTA_API_CREDENTIAL" and allow_api_credential:
+                if value:
+                    env[key] = str(value)
+                continue
+            if key in self._allowed_env_keys:
+                redacted_val, found = SecretRedactor.redact_text(
+                    str(value), extra_canaries=self._secret_canaries
+                )
+                if not found:
+                    env[key] = redacted_val
+        return env
+
+    def _setup_network(self, policy: NetworkPolicy, command: list[str]) -> str:
+        """Default to Docker 'none' network; create internal-only network if requested."""
         if not policy.enabled:
             return "none"
+
+        api_worker_argv = [
+            "python",
+            "-m",
+            "asta.worker.api_worker",
+            "--input",
+            "/workspace/outputs/api_input.json",
+        ]
+        if policy.scoped_api_egress and (
+            command != api_worker_argv or not policy.allowed_hosts or not policy.allow_dns
+        ):
+            raise ValueError(
+                "Scoped API egress is permitted only for the fixed API worker and a non-empty target allowlist"
+            )
 
         network_name = f"{self.DEFAULT_NETWORK_NAME_PREFIX}-{self.sandbox_id}"
         try:
             network = self._client.networks.create(
                 name=network_name,
                 driver="bridge",
-                internal=True,  # No external gateway by default
+                internal=not policy.scoped_api_egress,
                 enable_ipv6=False,
                 attachable=False,
+                labels={"asta.managed": "true", "asta.sandbox_id": self.sandbox_id, **self._labels},
             )
             self._network = network
-
-            # Install host-level egress filtering if allowed_hosts specified
-            if policy.allowed_hosts:
-                self._install_iptables_rules(network, policy.allowed_hosts)
-
-            logger.debug(f"Created network {network_name} (internal=True)")
             return network_name
-        except APIError as e:
-            raise RuntimeError(f"Failed to create Docker network: {e}")
+        except APIError as exc:
+            raise RuntimeError(f"Failed to create Docker network: {exc}") from exc
 
-    def _prepare_mounts(self, mounts: List[MountSpec]) -> Dict[str, Dict]:
-        """Convert MountSpec list to Docker mount dict."""
-        docker_mounts = {}
+    def _prepare_mounts(self, mounts: list[MountSpec]) -> dict[str, dict[str, str]]:
+        """Convert MountSpec list to Docker binds plus a disposable /workspace/outputs dir."""
+        docker_mounts: dict[str, dict[str, str]] = {}
 
         for mount in mounts:
             source = Path(mount.source).resolve()
@@ -260,9 +555,15 @@ class DockerSandbox(BaseSandbox):
                 "mode": "ro" if mount.read_only else "rw",
             }
 
-        # Always add ephemeral scratch volume for outputs
-        scratch_dir = self._artifact_dir / f"scratch-{self.sandbox_id}"
+        scratch_dir = (self._artifact_dir / f"scratch-{self.sandbox_id}").resolve()
         scratch_dir.mkdir(parents=True, exist_ok=True)
+        (scratch_dir / "tmp").mkdir(exist_ok=True)
+        try:
+            os.chmod(scratch_dir, 0o777)
+            os.chmod(scratch_dir / "tmp", 0o777)
+        except OSError:
+            pass
+        self._scratch_dir = scratch_dir
         self._temp_dirs.append(scratch_dir)
         docker_mounts[str(scratch_dir)] = {
             "bind": "/workspace/outputs",
@@ -271,268 +572,335 @@ class DockerSandbox(BaseSandbox):
 
         return docker_mounts
 
-    def _build_host_config(self, request: ExecutionRequest) -> Dict[str, Any]:
-        """Build Docker host config with resource limits and security."""
+    def _build_host_config(self, request: ExecutionRequest) -> dict[str, Any]:
+        """Build hardened Docker host config with resource ceilings."""
         limits = request.resource_limits
-
-        # CPU: quota/period (100000 = 1 core)
-        cpu_quota = int(limits.cpu_cores * 100000)
+        cpu_quota = max(10000, int(limits.cpu_cores * 100000))
         cpu_period = 100000
+        tmp_cap_mb = min(64, max(16, limits.memory_mb // 2))
 
         return self._client.api.create_host_config(
-            # Resource limits
             cpu_quota=cpu_quota,
             cpu_period=cpu_period,
             mem_limit=f"{limits.memory_mb}m",
-            memswap_limit=f"{limits.memory_mb}m",  # No swap
+            memswap_limit=f"{limits.memory_mb}m",
             pids_limit=limits.max_processes,
-
-            # Disk limit via tmpfs for /workspace/outputs (best effort)
-            # Note: Full disk quota requires overlay2 storage-opt on daemon
-            tmpfs={
-                "/workspace/outputs": f"size={min(limits.disk_mb, limits.memory_mb)}m,mode=1777"
-            },
-
-            # Network
+            tmpfs={"/tmp": f"size={tmp_cap_mb}m,mode=1777,nosuid,nodev"},
             network_mode=self._network_name or "none",
-
-            # Mounts
             binds=self._docker_mounts,
-
-            # Security hardening
-            read_only=True,                    # Root FS read-only
-            cap_drop=["ALL"],                  # Drop all capabilities
-            cap_add=[],                        # No additional caps
-            security_opt=[
-                "no-new-privileges:true",      # Prevent privilege escalation
-            ],
-
-            # Working directory (set in container config, not host_config)
-            # workdir=request.workdir,
-
-            # Resource monitoring
-            # Note: Docker doesn't enforce disk limit directly here
-            # We monitor via stats polling
+            read_only=True,
+            cap_drop=["ALL"],
+            cap_add=[],
+            security_opt=["no-new-privileges:true"],
+            privileged=False,
         )
+
+    def _scratch_disk_bytes(self) -> int:
+        """Compute current bytes written to disposable /workspace/outputs bind mount."""
+        if self._scratch_dir is None or not self._scratch_dir.exists():
+            return 0
+        total = 0
+        for item in self._scratch_dir.rglob("*"):
+            try:
+                if item.is_file() and not item.is_symlink():
+                    total += item.stat().st_size
+            except OSError:
+                pass
+        return total
+
+    def _stream_container_logs(
+        self,
+        container: docker.models.containers.Container,
+        *,
+        is_stdout: bool,
+        output_limit: int,
+        sink: list[str],
+    ) -> None:
+        """Read stdout or stderr stream with hard byte cap."""
+        collected = 0
+        truncated = False
+        try:
+            stream = container.logs(
+                stdout=is_stdout,
+                stderr=not is_stdout,
+                stream=True,
+                follow=True,
+                timestamps=False,
+            )
+            for chunk in stream:
+                text = (
+                    chunk.decode("utf-8", errors="replace")
+                    if isinstance(chunk, (bytes, bytearray))
+                    else str(chunk)
+                )
+                if collected >= output_limit:
+                    truncated = True
+                    break
+                remaining = output_limit - collected
+                encoded_len = len(text.encode("utf-8", errors="replace"))
+                if encoded_len <= remaining:
+                    sink.append(text)
+                    collected += encoded_len
+                else:
+                    sink.append(text[:remaining] + "\n[TRUNCATED]")
+                    collected = output_limit
+                    truncated = True
+                    break
+        except Exception as exc:
+            logger.debug("Stream reader ended (%s): %s", "stdout" if is_stdout else "stderr", exc)
+        if truncated and not (sink and sink[-1].endswith("[TRUNCATED]")):
+            sink.append("\n[TRUNCATED]")
 
     def _wait_and_collect(
         self,
         container: docker.models.containers.Container,
         request: ExecutionRequest,
-        progress: Optional[ProgressCallback]
+        progress: ProgressCallback | None,
     ) -> ExecutionResult:
-        """Wait for container completion with timeout and log streaming."""
+        """Monitor container execution, enforcing wall-clock timeout, cancel, and disk caps."""
         start_time = time.monotonic()
         deadline = start_time + request.timeout_seconds
         output_limit = request.resource_limits.output_mb * 1024 * 1024
+        disk_limit_bytes = request.resource_limits.disk_mb * 1024 * 1024
 
-        stdout_chunks: List[str] = []
-        stderr_chunks: List[str] = []
-        stdout_size = 0
-        stderr_size = 0
+        stdout_chunks: list[str] = []
+        stderr_chunks: list[str] = []
+
+        stdout_thread = threading.Thread(
+            target=self._stream_container_logs,
+            kwargs={
+                "container": container,
+                "is_stdout": True,
+                "output_limit": output_limit,
+                "sink": stdout_chunks,
+            },
+            daemon=True,
+        )
+        stderr_thread = threading.Thread(
+            target=self._stream_container_logs,
+            kwargs={
+                "container": container,
+                "is_stdout": False,
+                "output_limit": output_limit,
+                "sink": stderr_chunks,
+            },
+            daemon=True,
+        )
+        stdout_thread.start()
+        stderr_thread.start()
+
+        wait_result: dict[str, Any] = {}
+        wait_error: list[Exception] = []
+
+        def _waiter() -> None:
+            try:
+                wait_result.update(container.wait(timeout=request.timeout_seconds + 10))
+            except Exception as exc:
+                wait_error.append(exc)
+
+        wait_thread = threading.Thread(target=_waiter, daemon=True)
+        wait_thread.start()
+
         timed_out = False
         killed = False
+        cancelled = False
+        kill_reason = ""
 
-        try:
-            # Stream logs with timeout enforcement
-            for log_frame in container.logs(
-                stdout=True, stderr=True, stream=True, follow=True, timestamps=False
-            ):
-                # Check timeout
-                if time.monotonic() > deadline:
-                    timed_out = True
-                    self._kill_container(container, "timeout")
-                    break
-
-                # Parse Docker multiplexed log frame
-                # Frame format: [stream_type][size][data]
-                if len(log_frame) < 8:
-                    continue
-
-                stream_type = log_frame[0]
-                # Size is 3 bytes big-endian (skip 4 bytes header)
-                size = int.from_bytes(log_frame[4:8], "big")
-                data = log_frame[8:8+size].decode("utf-8", errors="replace")
-
-                if stream_type == 1:  # stdout
-                    if stdout_size + len(data) <= output_limit:
-                        stdout_chunks.append(data)
-                        stdout_size += len(data)
-                    elif stdout_size < output_limit:
-                        remaining = output_limit - stdout_size
-                        stdout_chunks.append(data[:remaining] + "\n[TRUNCATED]")
-                        stdout_size = output_limit
-                elif stream_type == 2:  # stderr
-                    if stderr_size + len(data) <= output_limit:
-                        stderr_chunks.append(data)
-                        stderr_size += len(data)
-                    elif stderr_size < output_limit:
-                        remaining = output_limit - stderr_size
-                        stderr_chunks.append(data[:remaining] + "\n[TRUNCATED]")
-                        stderr_size = output_limit
-
-                if progress:
-                    elapsed = time.monotonic() - start_time
-                    progress("running", f"Running... {elapsed:.1f}s", min(elapsed / request.timeout_seconds, 0.9))
-
-            # If not timed out, wait for exit
-            if not timed_out:
-                exit_info = container.wait(timeout=5)
-                exit_code = exit_info.get("StatusCode", -1)
-            else:
-                exit_code = -1
+        while wait_thread.is_alive():
+            if self._cancel_event.is_set() or (self._cancel_check and self._cancel_check()):
+                cancelled = True
                 killed = True
+                kill_reason = "cancelled"
+                self._kill_container(container, kill_reason)
+                break
 
-        except Exception as e:
-            logger.error(f"Error during container wait: {e}")
-            self._kill_container(container, f"error: {e}")
-            exit_code = -1
-            killed = True
+            if time.monotonic() >= deadline:
+                timed_out = True
+                killed = True
+                kill_reason = "timeout"
+                self._kill_container(container, kill_reason)
+                break
+
+            if self._scratch_disk_bytes() > disk_limit_bytes:
+                killed = True
+                kill_reason = "disk_limit_exceeded"
+                self._kill_container(container, kill_reason)
+                break
+
+            if progress:
+                elapsed = time.monotonic() - start_time
+                progress(
+                    "running",
+                    f"Running... {elapsed:.1f}s",
+                    min(elapsed / max(1, request.timeout_seconds), 0.9),
+                )
+            wait_thread.join(timeout=0.05)
+
+        wait_thread.join(timeout=2.0)
+        stdout_thread.join(timeout=2.0)
+        stderr_thread.join(timeout=2.0)
 
         duration = time.monotonic() - start_time
 
+        try:
+            container.reload()
+        except Exception:
+            pass
+        state_info = container.attrs.get("State", {}) if hasattr(container, "attrs") else {}
+        oom_killed = bool(state_info.get("OOMKilled", False))
+
+        if timed_out or cancelled or killed:
+            exit_code = -1
+            if oom_killed:
+                kill_reason = kill_reason or "oom_killed"
+        elif wait_error:
+            exit_code = -1
+            killed = True
+            kill_reason = f"wait_error: {wait_error[0]}"
+        else:
+            exit_code = int(wait_result.get("StatusCode", -1))
+            if oom_killed or exit_code == 137:
+                killed = True
+                if oom_killed:
+                    kill_reason = "oom_killed"
+
         if progress:
-            status = "timed out" if timed_out else f"exit code {exit_code}"
-            progress("completed", f"Container {status}", 1.0)
+            status_msg = (
+                "cancelled"
+                if cancelled
+                else ("timed out" if timed_out else f"exit code {exit_code}")
+            )
+            progress("completed", f"Container {status_msg}", 1.0)
 
-        # Collect resource usage
         resource_usage = self._get_resource_usage(container)
+        resource_usage["oom_killed"] = oom_killed
+        if kill_reason:
+            resource_usage["termination_reason"] = kill_reason
+        resource_usage["outputs_bytes"] = self._scratch_disk_bytes()
 
-        # Collect artifacts from scratch volume
+        raw_stdout = "".join(stdout_chunks)
+        raw_stderr = "".join(stderr_chunks)
+        if request.output_format == "json":
+            redacted_stdout, _ = SecretRedactor.redact_json_text(
+                raw_stdout, extra_canaries=self._secret_canaries
+            )
+        else:
+            redacted_stdout, _ = SecretRedactor.redact_text(
+                raw_stdout, extra_canaries=self._secret_canaries
+            )
+        redacted_stderr, _ = SecretRedactor.redact_text(
+            raw_stderr, extra_canaries=self._secret_canaries
+        )
+
         artifacts = self._collect_artifacts()
 
         return ExecutionResult(
             exit_code=exit_code,
-            stdout="".join(stdout_chunks),
-            stderr="".join(stderr_chunks),
+            stdout=redacted_stdout,
+            stderr=redacted_stderr,
             timed_out=timed_out,
             killed=killed,
             duration_seconds=duration,
             resource_usage=resource_usage,
             artifacts=artifacts,
+            cancelled=cancelled,
         )
 
     def _kill_container(self, container: docker.models.containers.Container, reason: str) -> None:
-        """Force kill container and mark as killed."""
+        """Force kill container and mark reason."""
         try:
             container.kill(signal="SIGKILL")
-            logger.warning(f"Container {container.short_id} killed: {reason}")
-        except Exception as e:
-            logger.error(f"Failed to kill container: {e}")
+            logger.warning("Container %s killed: %s", container.short_id, reason)
+        except Exception as exc:
+            logger.debug("Container kill skipped (%s): %s", reason, exc)
 
-    def _cleanup_container(self) -> None:
-        """Remove container and its volumes."""
-        if self._container:
+    def _cleanup_container(self, errors: list[str]) -> bool:
+        """Remove container and its anonymous volumes."""
+        if not self._container:
+            return True
+        removed = True
+        try:
             try:
-                self._container.remove(v=True, force=True)
-            except (NotFound, APIError):
+                self._container.kill(signal="SIGKILL")
+            except Exception:
                 pass
-            except Exception as e:
-                logger.debug(f"Container cleanup error: {e}")
+            self._container.remove(v=True, force=True)
+        except NotFound:
+            pass
+        except Exception as exc:
+            removed = False
+            errors.append(f"container({self._container.short_id}): {exc}")
+        finally:
             self._container = None
+        return removed
 
-    def _cleanup_network(self) -> None:
-        """Remove Docker network."""
-        if self._network:
-            try:
-                self._network.remove()
-            except (NotFound, APIError):
-                pass
-            except Exception as e:
-                logger.debug(f"Network cleanup error: {e}")
+    def _cleanup_network(self, errors: list[str]) -> bool:
+        """Remove isolated Docker network if created."""
+        if not self._network:
+            self._network_name = None
+            return True
+        removed = True
+        try:
+            self._network.remove()
+        except NotFound:
+            pass
+        except Exception as exc:
+            removed = False
+            errors.append(f"network({self._network_name}): {exc}")
+        finally:
             self._network = None
             self._network_name = None
+        return removed
 
-    def _install_iptables_rules(self, network: docker.models.networks.Network, allowed_hosts: List[str]) -> None:
-        """Install host iptables rules for egress filtering.
-
-        Note: This requires running with NET_ADMIN capability or as root.
-        For M1, we document this requirement and skip if not privileged.
-        """
-        # Get network gateway and subnet
-        try:
-            network.reload()
-            ipam_config = network.attrs.get("IPAM", {}).get("Config", [])
-            if not ipam_config:
-                return
-            subnet = ipam_config[0].get("Subnet", "")
-        except Exception:
-            return
-
-        # This is a placeholder for the actual iptables implementation
-        # In production, we would add rules like:
-        # iptables -A DOCKER-USER -s <subnet> -d <allowed_host> -j ACCEPT
-        # iptables -A DOCKER-USER -s <subnet> -j DROP
-
-        logger.info(f"Egress filtering requested for {len(allowed_hosts)} hosts on subnet {subnet}")
-        logger.warning("Host iptables rules require NET_ADMIN; skipping in unprivileged mode")
-
-        # Store for cleanup tracking
-        self._iptables_rules.append(f"subnet:{subnet}")
-
-    def _remove_iptables_rules(self) -> None:
-        """Remove iptables rules installed by _install_iptables_rules."""
-        for rule in self._iptables_rules:
-            logger.debug(f"Would remove iptables rule: {rule}")
-        self._iptables_rules.clear()
-
-    def _get_resource_usage(self, container: docker.models.containers.Container) -> Dict[str, Any]:
-        """Collect resource usage stats from container."""
-        usage = {}
+    def _get_resource_usage(self, container: docker.models.containers.Container) -> dict[str, Any]:
+        """Collect resource usage stats safely."""
+        usage: dict[str, Any] = {}
         try:
             stats = container.stats(stream=False)
+            cpu_stats = stats.get("cpu_stats", {})
+            precpu_stats = stats.get("precpu_stats", {})
+            cpu_delta = cpu_stats.get("cpu_usage", {}).get("total_usage", 0) - precpu_stats.get(
+                "cpu_usage", {}
+            ).get("total_usage", 0)
+            system_delta = cpu_stats.get("system_cpu_usage", 0) - precpu_stats.get(
+                "system_cpu_usage", 0
+            )
+            if system_delta > 0 and cpu_delta >= 0:
+                usage["cpu_percent"] = round((cpu_delta / system_delta) * 100.0, 2)
 
-            # CPU usage
-            cpu_delta = stats["cpu_stats"]["cpu_usage"]["total_usage"] - \
-                       stats["precpu_stats"]["cpu_usage"]["total_usage"]
-            system_delta = stats["cpu_stats"]["system_cpu_usage"] - \
-                          stats["precpu_stats"]["system_cpu_usage"]
-            if system_delta > 0:
-                cpu_percent = (cpu_delta / system_delta) * 100.0
-                usage["cpu_percent"] = round(cpu_percent, 2)
+            mem_stats = stats.get("memory_stats", {})
+            usage["memory_mb"] = round(mem_stats.get("usage", 0) / 1024 / 1024, 2)
+            usage["memory_limit_mb"] = round(mem_stats.get("limit", 0) / 1024 / 1024, 2)
+            usage["pids"] = stats.get("pids_stats", {}).get("current", 0)
 
-            # Memory usage
-            mem_usage = stats["memory_stats"].get("usage", 0)
-            mem_limit = stats["memory_stats"].get("limit", 0)
-            usage["memory_mb"] = round(mem_usage / 1024 / 1024, 2)
-            usage["memory_limit_mb"] = round(mem_limit / 1024 / 1024, 2)
-
-            # Network I/O
-            networks = stats.get("networks", {})
+            networks = stats.get("networks") or {}
             rx_bytes = sum(n.get("rx_bytes", 0) for n in networks.values())
             tx_bytes = sum(n.get("tx_bytes", 0) for n in networks.values())
             usage["network_rx_mb"] = round(rx_bytes / 1024 / 1024, 2)
             usage["network_tx_mb"] = round(tx_bytes / 1024 / 1024, 2)
-
-            # Block I/O (disk)
-            blkio = stats.get("blkio_stats", {}).get("io_service_bytes_recursive", [])
-            read_bytes = sum(b.get("value", 0) for b in blkio if b.get("op") == "Read")
-            write_bytes = sum(b.get("value", 0) for b in blkio if b.get("op") == "Write")
-            usage["disk_read_mb"] = round(read_bytes / 1024 / 1024, 2)
-            usage["disk_write_mb"] = round(write_bytes / 1024 / 1024, 2)
-
-            # PIDs
-            usage["pids"] = stats.get("pids_stats", {}).get("current", 0)
-
-        except Exception as e:
-            logger.debug(f"Failed to collect resource usage: {e}")
-            usage["error"] = str(e)
-
+        except Exception as exc:
+            logger.debug("Failed to collect resource usage: %s", exc)
+            usage["stats_error"] = str(exc)
         return usage
 
-    def _collect_artifacts(self) -> List[str]:
-        """Collect artifact paths from scratch volume."""
-        artifacts = []
-        scratch_dir = self._artifact_dir / f"scratch-{self.sandbox_id}" / "outputs"
-        if scratch_dir.exists():
-            for artifact in scratch_dir.rglob("*"):
-                if artifact.is_file():
-                    try:
-                        rel = artifact.relative_to(scratch_dir)
-                        artifacts.append(str(rel))
-                    except Exception:
-                        pass
+    def _collect_artifacts(self) -> list[str]:
+        """Collect safe relative artifact paths from the scratch directory."""
+        artifacts: list[str] = []
+        if self._scratch_dir is None or not self._scratch_dir.exists():
+            return artifacts
+        base = self._scratch_dir.resolve()
+        for artifact in sorted(base.rglob("*")):
+            try:
+                if artifact.is_symlink() or not artifact.is_file():
+                    continue
+                resolved = artifact.resolve()
+                if base not in resolved.parents:
+                    continue
+                rel = resolved.relative_to(base).as_posix()
+                artifacts.append(rel)
+            except Exception:
+                pass
         return artifacts
 
 
-__all__ = ["DockerSandbox"]
+__all__ = ["DockerSandbox", "resolve_docker_base_url"]

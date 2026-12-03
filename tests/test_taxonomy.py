@@ -3,17 +3,25 @@
 ASTA M1 Taxonomy Tests
 """
 
-import pytest
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from asta.taxonomy import (
-    TestLevel, Domain, Protocol, Technique, ValidationIntent,
-    CanonicalCheckID, AliasRegistry, TaxonomyRegistry,
-    M1_TAXONOMY_VERSION, TAXONOMY_REGISTRY
+    M1_TAXONOMY_VERSION,
+    TAXONOMY_REGISTRY,
+    AliasRegistry,
+    CanonicalCheckID,
+    Domain,
+    Protocol,
+    TaxonomyRegistry,
+    Technique,
+    TestLevel,
+    ValidationIntent,
 )
 
 
@@ -123,8 +131,8 @@ class TestCanonicalCheckID:
     def test_matches_scope(self):
         """Check scope matching."""
         canonical = CanonicalCheckID(test_level=TestLevel.UNIT)
-        assert canonical.matches_scope(["unit", "integration"]) == True
-        assert canonical.matches_scope(["integration", "api"]) == False
+        assert canonical.matches_scope(["unit", "integration"]) is True
+        assert canonical.matches_scope(["integration", "api"]) is False
 
     def test_to_dict(self):
         """Convert to dict."""

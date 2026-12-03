@@ -3,19 +3,22 @@
 ASTA M1 Pytest Tests for Capability Module
 """
 
-import pytest
-import json
-import tempfile
-from pathlib import Path
 import sys
-from typing import List, Dict
+from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from asta.capability import (
-    CapabilityRegistry, ApplicabilityEvaluator, ApplicabilityResult,
-    ApplicabilityState, Capability, CapabilitySignal,
-    evaluate_all_capabilities, get_applicable_capabilities, get_capability_states
+    ApplicabilityEvaluator,
+    ApplicabilityResult,
+    ApplicabilityState,
+    Capability,
+    CapabilityRegistry,
+    CapabilitySignal,
+    evaluate_all_capabilities,
+    get_applicable_capabilities,
 )
 
 
@@ -108,7 +111,7 @@ class TestApplicabilityEvaluator:
         self.scope = {"types": ["unit", "integration", "api"], "risk_approval": "high"}
         self.auth_manifest = {"allowed_targets": [], "authorized_risks": []}
 
-    def create_python_project_facts(self) -> List[Dict]:
+    def create_python_project_facts(self) -> list[dict]:
         """Create inspection facts for a typical Python project with pytest."""
         return [
             {"category": "language", "name": "python", "confidence": "high", "evidence": ["pyproject.toml"]},
@@ -120,7 +123,7 @@ class TestApplicabilityEvaluator:
             {"category": "test_command", "name": "pytest", "confidence": "medium", "evidence": ["Inferred from pyproject.toml"]},
         ]
 
-    def create_api_project_facts(self) -> List[Dict]:
+    def create_api_project_facts(self) -> list[dict]:
         """Create inspection facts for an API project with OpenAPI spec."""
         return [
             {"category": "language", "name": "python", "confidence": "high", "evidence": ["pyproject.toml"]},
@@ -130,7 +133,7 @@ class TestApplicabilityEvaluator:
             {"category": "deployment", "name": "docker", "confidence": "high", "evidence": ["Found Dockerfile"]},
         ]
 
-    def create_empty_facts(self) -> List[Dict]:
+    def create_empty_facts(self) -> list[dict]:
         """Create empty facts for unknown project."""
         return []
 
@@ -194,7 +197,10 @@ class TestApplicabilityEvaluator:
         """Medium risk capabilities don't require explicit authorization."""
         facts = self.create_api_project_facts()
         project_scope = {"types": ["api"], "risk_approval": "medium"}
-        auth_manifest = {"allowed_targets": ["https://api.example.com"], "authorized_risks": []}
+        auth_manifest = {
+            "allowed_targets": ["https://api.example.com"],
+            "authorized_risks": [],
+        }
 
         results = evaluate_all_capabilities(facts, project_scope, auth_manifest)
 
@@ -205,7 +211,12 @@ class TestApplicabilityEvaluator:
     def test_high_risk_awaiting_authorization(self):
         """High risk capabilities require explicit authorization."""
         # Temporarily add a high-risk capability for testing
-        from asta.capability import CapabilityRegistry, Capability, CapabilitySignal, evaluate_all_capabilities
+        from asta.capability import (
+            Capability,
+            CapabilityRegistry,
+            CapabilitySignal,
+            evaluate_all_capabilities,
+        )
 
         registry = CapabilityRegistry()
         registry.register(Capability(
@@ -244,7 +255,12 @@ class TestApplicabilityEvaluator:
 
     def test_high_risk_authorized(self):
         """High risk capabilities work when authorized."""
-        from asta.capability import CapabilityRegistry, Capability, CapabilitySignal, evaluate_all_capabilities
+        from asta.capability import (
+            Capability,
+            CapabilityRegistry,
+            CapabilitySignal,
+            evaluate_all_capabilities,
+        )
 
         registry = CapabilityRegistry()
         registry.register(Capability(
@@ -285,7 +301,13 @@ class TestApplicabilityEvaluator:
         """httpx_api_assert applicable with authorized target."""
         facts = self.create_api_project_facts()
         project_scope = {"types": ["api"], "risk_approval": "low"}
-        auth_manifest = {"allowed_targets": ["https://api.example.com"], "authorized_risks": []}
+        auth_manifest = {
+            "allowed_targets": ["https://api.example.com"],
+            "authorized_risks": [],
+            "api_assertions": [
+                {"method": "GET", "path": "/health", "expected_status": 200}
+            ],
+        }
 
         results = evaluate_all_capabilities(facts, project_scope, auth_manifest)
 
@@ -363,7 +385,7 @@ class TestCapabilitySerialization:
 
         assert data["name"] == "test_signal"
         assert data["category"] == "test"
-        assert data["required"] == True
+        assert data["required"] is True
         assert data["description"] == "A test signal"
 
     def test_applicability_result_to_dict(self):

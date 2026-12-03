@@ -9,58 +9,65 @@ Material change invalidates approval and is audited.
 """
 
 from __future__ import annotations
-from typing import Dict, List, Optional, Any, Set
-from dataclasses import dataclass, field, asdict
-from datetime import datetime
-from enum import Enum
-from pathlib import Path
+
 import hashlib
 import json
-import secrets
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import StrEnum
+from pathlib import Path
+from typing import Any
+
+from asta.capability import Capability, CapabilityRegistry
+from asta.models import ProjectScope
 
 # Import from other modules
-from asta.planner import Plan, PlanCheck
-from asta.capability import CapabilityRegistry, Capability
 
 # ==============================================================================
 # Recommendation Data Structures
 # ==============================================================================
 
-class RecommendationStatus(str, Enum):
-    """Status of a recommendation."""
-    PENDING = "pending"           # Awaiting user review
-    APPROVED = "approved"         # User approved for inclusion
-    DECLINED = "declined"         # User explicitly declined
-    DEFERRED = "deferred"         # Deferred to future run
 
-class RecommendationType(str, Enum):
+class RecommendationStatus(StrEnum):
+    """Status of a recommendation."""
+
+    PENDING = "pending"  # Awaiting user review
+    APPROVED = "approved"  # User approved for inclusion
+    DECLINED = "declined"  # User explicitly declined
+    DEFERRED = "deferred"  # Deferred to future run
+
+
+class RecommendationType(StrEnum):
     """Type of recommendation."""
-    ADDITIONAL_CHECK = "additional_check"        # Add a new capability/check
-    SCOPE_EXPANSION = "scope_expansion"          # Expand scope to include new types
-    CONFIGURATION_CHANGE = "configuration_change" # Change configuration
-    PREREQUISITE_INSTALL = "prerequisite_install" # Install prerequisite
+
+    ADDITIONAL_CHECK = "additional_check"  # Add a new capability/check
+    SCOPE_EXPANSION = "scope_expansion"  # Expand scope to include new types
+    CONFIGURATION_CHANGE = "configuration_change"  # Change configuration
+    PREREQUISITE_INSTALL = "prerequisite_install"  # Install prerequisite
+
 
 @dataclass
 class Recommendation:
     """A recommendation for additional checks or scope changes."""
+
     recommendation_id: str
     type: str
     capability_id: str
     title: str
     description: str
-    rationale: str                           # Why this is recommended
-    evidence: List[str] = field(default_factory=list)  # Evidence supporting recommendation
-    risk_level: str = "low"                  # low, medium, high, critical
-    prerequisites: List[str] = field(default_factory=list)
-    estimated_effort: str = "medium"         # low, medium, high
-    test_types: List[str] = field(default_factory=list)
+    rationale: str  # Why this is recommended
+    evidence: list[str] = field(default_factory=list)  # Evidence supporting recommendation
+    risk_level: str = "low"  # low, medium, high, critical
+    prerequisites: list[str] = field(default_factory=list)
+    estimated_effort: str = "medium"  # low, medium, high
+    test_types: list[str] = field(default_factory=list)
     status: str = "pending"
     created_at: str = field(default_factory=lambda: datetime.utcnow().isoformat() + "Z")
-    reviewed_at: Optional[str] = None
-    reviewed_by: Optional[str] = None
-    review_decision: Optional[str] = None    # approved/declined/deferred
+    reviewed_at: str | None = None
+    reviewed_by: str | None = None
+    review_decision: str | None = None  # approved/declined/deferred
 
-    def to_dict(self) -> Dict:
+    def to_dict(self) -> dict:
         return {
             "recommendation_id": self.recommendation_id,
             "type": self.type,
@@ -77,8 +84,9 @@ class Recommendation:
             "created_at": self.created_at,
             "reviewed_at": self.reviewed_at,
             "reviewed_by": self.reviewed_by,
-            "review_decision": self.review_decision
+            "review_decision": self.review_decision,
         }
+
 
 @dataclass
 class ApprovalBinding:
@@ -86,25 +94,28 @@ class ApprovalBinding:
     Exact approval binding to run, scope, plan revision, content hash, and policy version.
     Material changes invalidate this binding.
     """
+
     binding_id: str
     plan_content_hash: str
     plan_revision: int
     project_name: str
-    scope_types: List[str]
+    scope_types: list[str]
     risk_approval: str
     policy_version: str
-    approved_checks: List[str] = field(default_factory=list)  # Check keys
-    excluded_checks: List[str] = field(default_factory=list)
-    approved_recommendations: List[str] = field(default_factory=list)  # recommendation_ids
-    declined_recommendations: List[str] = field(default_factory=list)
-    deferred_recommendations: List[str] = field(default_factory=list)
+    approved_checks: list[str] = field(default_factory=list)  # Check keys
+    excluded_checks: list[str] = field(default_factory=list)
+    approved_recommendations: list[str] = field(default_factory=list)  # recommendation_ids
+    declined_recommendations: list[str] = field(default_factory=list)
+    deferred_recommendations: list[str] = field(default_factory=list)
     approved_at: str = field(default_factory=lambda: datetime.utcnow().isoformat() + "Z")
     approved_by: str = ""
     valid: bool = True
-    invalidation_reason: Optional[str] = None
-    invalidated_at: Optional[str] = None
+    invalidation_reason: str | None = None
+    invalidated_at: str | None = None
+    source_path: str = ""
+    execution_bindings: dict[str, Any] = field(default_factory=dict)
 
-    def to_dict(self) -> Dict:
+    def to_dict(self) -> dict:
         return {
             "binding_id": self.binding_id,
             "plan_content_hash": self.plan_content_hash,
@@ -122,7 +133,9 @@ class ApprovalBinding:
             "approved_by": self.approved_by,
             "valid": self.valid,
             "invalidation_reason": self.invalidation_reason,
-            "invalidated_at": self.invalidated_at
+            "invalidated_at": self.invalidated_at,
+            "source_path": self.source_path,
+            "execution_bindings": self.execution_bindings,
         }
 
 
@@ -130,20 +143,22 @@ class ApprovalBinding:
 # Recommendation Manager
 # ==============================================================================
 
+
 class RecommendationManager:
     """Manages recommendations and their review/approval lifecycle."""
 
-    def __init__(self, capability_registry: 'CapabilityRegistry'):
+    def __init__(self, capability_registry: CapabilityRegistry):
         self.capability_registry = capability_registry
-        self.recommendations: Dict[str, 'Recommendation'] = {}
+        self.recommendations: dict[str, Recommendation] = {}
 
-    def create_recommendations(self,
-                               plan_checks: List[Dict],
-                               capability_registry: 'CapabilityRegistry',
-                               project_scope: 'ProjectScope',
-                               project_profile: Dict) -> List[Dict]:
+    def create_recommendations(
+        self,
+        plan_checks: list[dict],
+        capability_registry: CapabilityRegistry,
+        project_scope: ProjectScope,
+        project_profile: dict,
+    ) -> list[dict]:
         """Create recommendations from plan checks with NOT_APPLICABLE/UNSUPPORTED states."""
-        from asta.planner import PlanCheck, CheckState
 
         def _get(obj, key, default=None):
             if isinstance(obj, dict):
@@ -163,7 +178,11 @@ class RecommendationManager:
                 continue
 
             test_types = _get(capability, "test_types", [])
-            scope_types = project_scope.types if hasattr(project_scope, "types") else project_scope.get("types", [])
+            scope_types = (
+                project_scope.types
+                if hasattr(project_scope, "types")
+                else project_scope.get("types", [])
+            )
             scope_overlap = set(test_types) & set(scope_types)
             if not scope_overlap:
                 continue
@@ -183,7 +202,7 @@ class RecommendationManager:
                 risk_level=capability.risk_level,
                 prerequisites=capability.prerequisites,
                 estimated_effort=self._estimate_effort(capability),
-                test_types=list(scope_overlap)
+                test_types=list(scope_overlap),
             )
 
             self.recommendations[rec_id] = recommendation
@@ -196,7 +215,7 @@ class RecommendationManager:
         content = f"{capability_id}{datetime.utcnow().isoformat()}"
         return f"rec_{hashlib.sha256(content.encode()).hexdigest()[:12]}"
 
-    def _estimate_effort(self, capability: 'Capability') -> str:
+    def _estimate_effort(self, capability: Capability) -> str:
         """Estimate effort to enable capability."""
         missing_prereqs = len(capability.prerequisites)
         if missing_prereqs == 0:
@@ -206,17 +225,19 @@ class RecommendationManager:
         else:
             return "high"
 
-    def get_recommendation(self, recommendation_id: str) -> Optional['Recommendation']:
+    def get_recommendation(self, recommendation_id: str) -> Recommendation | None:
         return self.recommendations.get(recommendation_id)
 
-    def list_pending_recommendations(self) -> List['Recommendation']:
+    def list_pending_recommendations(self) -> list[Recommendation]:
         return [r for r in self.recommendations.values() if r.status == "pending"]
 
-    def review_recommendation(self,
-                              recommendation_id: str,
-                              decision: str,  # approved/declined/deferred
-                              reviewer: str,
-                              reason: str = "") -> bool:
+    def review_recommendation(
+        self,
+        recommendation_id: str,
+        decision: str,  # approved/declined/deferred
+        reviewer: str,
+        reason: str = "",
+    ) -> bool:
         """Record user's review decision for a recommendation."""
         rec = self.recommendations.get(recommendation_id)
         if not rec:
@@ -232,10 +253,10 @@ class RecommendationManager:
 
         return True
 
-    def get_approved_recommendations(self) -> List['Recommendation']:
+    def get_approved_recommendations(self) -> list[Recommendation]:
         return [r for r in self.recommendations.values() if r.status == "approved"]
 
-    def get_declined_recommendations(self) -> List['Recommendation']:
+    def get_declined_recommendations(self) -> list[Recommendation]:
         return [r for r in self.recommendations.values() if r.status == "declined"]
 
 
@@ -243,33 +264,42 @@ class RecommendationManager:
 # Approval Binding Manager
 # ==============================================================================
 
+
 class ApprovalBindingManager:
     """Manages exact approval bindings with invalidation on material changes."""
 
     def __init__(self):
-        self.bindings: Dict[str, 'ApprovalBinding'] = {}
+        self.bindings: dict[str, ApprovalBinding] = {}
 
-    def create_binding(self,
-                       plan: Dict,
-                       project_name: str,
-                       scope_types: List[str],
-                       risk_approval: str,
-                       approved_checks: List[str],
-                       excluded_checks: List[str],
-                       approved_recommendations: List[str],
-                       declined_recommendations: List[str],
-                       deferred_recommendations: List[str],
-                       approved_by: str) -> 'ApprovalBinding':
+    def create_binding(
+        self,
+        plan: dict,
+        project_name: str,
+        scope_types: list[str],
+        risk_approval: str,
+        approved_checks: list[str],
+        excluded_checks: list[str],
+        approved_recommendations: list[str],
+        declined_recommendations: list[str],
+        deferred_recommendations: list[str],
+        approved_by: str,
+        source_path: str = "",
+        execution_bindings: dict[str, Any] | None = None,
+    ) -> ApprovalBinding:
         """Create an approval binding for a plan."""
 
         content_hash = plan.content_hash if hasattr(plan, "content_hash") else plan["content_hash"]
         plan_rev = plan.plan_revision if hasattr(plan, "plan_revision") else plan["plan_revision"]
         scope_types = plan.scope_types if hasattr(plan, "scope_types") else plan["scope_types"]
         prov = plan.provenance if hasattr(plan, "provenance") else plan["provenance"]
-        policy_ver = prov.policy_version if hasattr(prov, "policy_version") else prov["policy_version"]
+        policy_ver = (
+            prov.policy_version if hasattr(prov, "policy_version") else prov["policy_version"]
+        )
 
         timestamp = datetime.utcnow().isoformat()
-        binding_id = f"bind_{hashlib.sha256(f'{content_hash}{timestamp}'.encode()).hexdigest()[:12]}"
+        binding_id = (
+            f"bind_{hashlib.sha256(f'{content_hash}{timestamp}'.encode()).hexdigest()[:12]}"
+        )
 
         binding = ApprovalBinding(
             binding_id=binding_id,
@@ -284,19 +314,23 @@ class ApprovalBindingManager:
             approved_recommendations=approved_recommendations,
             declined_recommendations=declined_recommendations,
             deferred_recommendations=deferred_recommendations,
-            approved_by=approved_by
+            approved_by=approved_by,
+            source_path=source_path,
+            execution_bindings=dict(execution_bindings or {}),
         )
 
         self.bindings[binding_id] = binding
         return binding
 
-    def get_binding(self, binding_id: str) -> Optional['ApprovalBinding']:
+    def get_binding(self, binding_id: str) -> ApprovalBinding | None:
         return self.bindings.get(binding_id)
 
-    def get_latest_binding(self, project_name: str) -> Optional['ApprovalBinding']:
+    def get_latest_binding(self, project_name: str) -> ApprovalBinding | None:
         """Get the latest binding for a project."""
+
         def _get_name(b):
             return b.project_name if hasattr(b, "project_name") else b["project_name"]
+
         def _get_approved_at(b):
             return b.approved_at if hasattr(b, "approved_at") else b["approved_at"]
 
@@ -305,7 +339,7 @@ class ApprovalBindingManager:
             return None
         return max(project_bindings, key=_get_approved_at)
 
-    def validate_binding(self, binding: 'ApprovalBinding', plan: Any) -> Tuple[bool, str]:
+    def validate_binding(self, binding: ApprovalBinding, plan: Any) -> tuple[bool, str]:
         """
         Validate if an approval binding is still valid for a plan.
         Returns (is_valid, reason_if_invalid).
@@ -314,11 +348,16 @@ class ApprovalBindingManager:
         plan_rev = plan.plan_revision if hasattr(plan, "plan_revision") else plan["plan_revision"]
         scope_types = plan.scope_types if hasattr(plan, "scope_types") else plan["scope_types"]
         prov = plan.provenance if hasattr(plan, "provenance") else plan["provenance"]
-        policy_ver = prov.policy_version if hasattr(prov, "policy_version") else prov["policy_version"]
+        policy_ver = (
+            prov.policy_version if hasattr(prov, "policy_version") else prov["policy_version"]
+        )
 
         # Check plan content hash matches
         if binding.plan_content_hash != content_hash:
-            return False, f"Plan content hash changed: {binding.plan_content_hash[:8]}... -> {content_hash[:8]}..."
+            return (
+                False,
+                f"Plan content hash changed: {binding.plan_content_hash[:8]}... -> {content_hash[:8]}...",
+            )
 
         # Check plan revision matches
         if binding.plan_revision != plan_rev:
@@ -349,10 +388,9 @@ class ApprovalBindingManager:
         binding.invalidated_at = datetime.utcnow().isoformat() + "Z"
         return True
 
-    def check_and_invalidate_on_change(self,
-                                        binding_id: str,
-                                        old_plan: Dict,
-                                        new_plan: Dict) -> Tuple[bool, str]:
+    def check_and_invalidate_on_change(
+        self, binding_id: str, old_plan: dict, new_plan: dict
+    ) -> tuple[bool, str]:
         """
         Check if plan change invalidates the binding.
         Returns (was_invalidated, reason).
@@ -378,12 +416,11 @@ class ApprovalBindingManager:
 # Recommendation Review Workflow
 # ==============================================================================
 
+
 class RecommendationReviewWorkflow:
     """Orchestrates the recommendation review and approval binding process."""
 
-    def __init__(self,
-                 capability_registry: 'CapabilityRegistry',
-                 project_path: Path):
+    def __init__(self, capability_registry: CapabilityRegistry, project_path: Path):
         self.capability_registry = capability_registry
         self.project_path = project_path
         self.rec_manager = RecommendationManager(capability_registry)
@@ -421,28 +458,31 @@ class RecommendationReviewWorkflow:
 
         # Save recommendations
         recs_file = workspace / "recommendations.json"
-        recs_file.write_text(json.dumps([r.to_dict() for r in self.rec_manager.recommendations.values()], indent=2))
+        recs_file.write_text(
+            json.dumps([r.to_dict() for r in self.rec_manager.recommendations.values()], indent=2)
+        )
 
         # Save bindings
         bindings_file = workspace / "approval_bindings.json"
-        bindings_file.write_text(json.dumps([b.to_dict() for b in self.binding_manager.bindings.values()], indent=2))
+        bindings_file.write_text(
+            json.dumps([b.to_dict() for b in self.binding_manager.bindings.values()], indent=2)
+        )
 
-    def generate_recommendations_for_plan(self,
-                                          plan: Any,
-                                          project_scope: 'ProjectScope',
-                                          project_profile: Dict) -> List[Dict]:
+    def generate_recommendations_for_plan(
+        self, plan: Any, project_scope: ProjectScope, project_profile: dict
+    ) -> list[dict]:
         """Generate recommendations for a plan."""
         checks = plan.checks if hasattr(plan, "checks") else plan["checks"]
         recommendations = self.rec_manager.create_recommendations(
             plan_checks=checks,
             capability_registry=self.capability_registry,
             project_scope=project_scope,
-            project_profile=project_profile
+            project_profile=project_profile,
         )
         self._save_to_workspace()
         return recommendations
 
-    def present_recommendations_for_review(self, plan: Dict) -> List[Dict]:
+    def present_recommendations_for_review(self, plan: dict) -> list[dict]:
         """Get pending recommendations for user review."""
         pending = self.rec_manager.list_pending_recommendations()
 
@@ -461,11 +501,13 @@ class RecommendationReviewWorkflow:
             if rec.prerequisites:
                 print(f"   Prerequisites: {', '.join(rec.prerequisites)}")
             if rec.evidence:
-                print(f"   Evidence: {', '.join(rec.evidence[:3])}{'...' if len(rec.evidence) > 3 else ''}")
+                print(
+                    f"   Evidence: {', '.join(rec.evidence[:3])}{'...' if len(rec.evidence) > 3 else ''}"
+                )
 
         return pending
 
-    def review_recommendations_interactive(self, plan: Dict, reviewer: str) -> Dict[str, str]:
+    def review_recommendations_interactive(self, plan: dict, reviewer: str) -> dict[str, str]:
         """Interactive recommendation review (CLI integration)."""
         pending = self.rec_manager.list_pending_recommendations()
 
@@ -492,7 +534,7 @@ class RecommendationReviewWorkflow:
                 recommendation_id=rec.recommendation_id,
                 decision=decision,
                 reviewer=reviewer,
-                reason=reason
+                reason=reason,
             )
 
             decisions[rec.recommendation_id] = decision
@@ -500,21 +542,26 @@ class RecommendationReviewWorkflow:
         self._save_to_workspace()
         return decisions
 
-    def create_approval_binding(self,
-                                plan: Dict,
-                                project_name: str,
-                                scope_types: List[str],
-                                risk_approval: str,
-                                approved_checks: List[str],
-                                excluded_checks: List[str],
-                                reviewer: str) -> Dict:
+    def create_approval_binding(
+        self,
+        plan: dict,
+        project_name: str,
+        scope_types: list[str],
+        risk_approval: str,
+        approved_checks: list[str],
+        excluded_checks: list[str],
+        reviewer: str,
+        source_path: str = "",
+        execution_bindings: dict[str, Any] | None = None,
+    ) -> dict:
         """Create approval binding after recommendation review."""
 
         # Get recommendation decisions
         approved_recs = self.rec_manager.get_approved_recommendations()
         declined_recs = self.rec_manager.get_declined_recommendations()
-        deferred_recs = [r for r in self.rec_manager.recommendations.values()
-                        if r.status == "deferred"]
+        deferred_recs = [
+            r for r in self.rec_manager.recommendations.values() if r.status == "deferred"
+        ]
 
         # Determine approved checks (included + approved recommendations)
         all_approved_checks = list(approved_checks)
@@ -533,13 +580,15 @@ class RecommendationReviewWorkflow:
             approved_recommendations=[r.recommendation_id for r in approved_recs],
             declined_recommendations=[r.recommendation_id for r in declined_recs],
             deferred_recommendations=[r.recommendation_id for r in deferred_recs],
-            approved_by=reviewer
+            approved_by=reviewer,
+            source_path=source_path,
+            execution_bindings=execution_bindings,
         )
 
         self._save_to_workspace()
         return binding
 
-    def validate_existing_binding(self, plan: Dict, project_name: str) -> Tuple[bool, str]:
+    def validate_existing_binding(self, plan: dict, project_name: str) -> tuple[bool, str]:
         """Validate if existing binding is still valid for current plan."""
         binding = self.binding_manager.get_latest_binding(project_name)
         if not binding:
@@ -547,33 +596,37 @@ class RecommendationReviewWorkflow:
 
         return self.binding_manager.validate_binding(binding, plan)
 
-    def get_audit_trail(self) -> List[Dict]:
+    def get_audit_trail(self) -> list[dict]:
         """Get complete audit trail of recommendations and bindings."""
         trail = []
 
         for rec in self.rec_manager.recommendations.values():
-            trail.append({
-                "type": "recommendation",
-                "recommendation_id": rec.recommendation_id,
-                "title": rec.title,
-                "status": rec.status,
-                "created_at": rec.created_at,
-                "reviewed_at": rec.reviewed_at,
-                "reviewed_by": rec.reviewed_by,
-                "decision": rec.review_decision
-            })
+            trail.append(
+                {
+                    "type": "recommendation",
+                    "recommendation_id": rec.recommendation_id,
+                    "title": rec.title,
+                    "status": rec.status,
+                    "created_at": rec.created_at,
+                    "reviewed_at": rec.reviewed_at,
+                    "reviewed_by": rec.reviewed_by,
+                    "decision": rec.review_decision,
+                }
+            )
 
         for binding in self.binding_manager.bindings.values():
-            trail.append({
-                "type": "approval_binding",
-                "binding_id": binding.binding_id,
-                "plan_content_hash": binding.plan_content_hash[:12] + "...",
-                "plan_revision": binding.plan_revision,
-                "approved_at": binding.approved_at,
-                "approved_by": binding.approved_by,
-                "valid": binding.valid,
-                "invalidation_reason": binding.invalidation_reason
-            })
+            trail.append(
+                {
+                    "type": "approval_binding",
+                    "binding_id": binding.binding_id,
+                    "plan_content_hash": binding.plan_content_hash[:12] + "...",
+                    "plan_revision": binding.plan_revision,
+                    "approved_at": binding.approved_at,
+                    "approved_by": binding.approved_by,
+                    "valid": binding.valid,
+                    "invalidation_reason": binding.invalidation_reason,
+                }
+            )
 
         return sorted(trail, key=lambda x: x.get("created_at", x.get("approved_at", "")))
 
@@ -582,14 +635,18 @@ class RecommendationReviewWorkflow:
 # Public API
 # ==============================================================================
 
-def create_recommendation_manager(capability_registry: 'CapabilityRegistry') -> RecommendationManager:
+
+def create_recommendation_manager(capability_registry: CapabilityRegistry) -> RecommendationManager:
     return RecommendationManager(capability_registry)
+
 
 def create_approval_binding_manager() -> ApprovalBindingManager:
     return ApprovalBindingManager()
 
-def create_recommendation_workflow(capability_registry: 'CapabilityRegistry',
-                                   project_path: Path) -> RecommendationReviewWorkflow:
+
+def create_recommendation_workflow(
+    capability_registry: CapabilityRegistry, project_path: Path
+) -> RecommendationReviewWorkflow:
     return RecommendationReviewWorkflow(capability_registry, project_path)
 
 
@@ -597,22 +654,365 @@ def create_recommendation_workflow(capability_registry: 'CapabilityRegistry',
 # CLI Integration
 # ==============================================================================
 
-def approve_command(path: str, confirm_all: bool = False, show_plan: bool = False):
+
+def _resolve_plan_check_exclusions(
+    plan: Any,
+    exclude_checks: list[str] | tuple[str, ...] | None,
+) -> tuple[list[Any], str | None]:
+    """Validate and resolve requested --exclude tokens against persisted plan checks."""
+    tokens = [str(item).strip() for item in (exclude_checks or []) if str(item).strip()]
+    if not tokens:
+        return [], None
+
+    resolved: list[Any] = []
+    seen_caps: set[str] = set()
+    available = ", ".join(c.capability_id for c in plan.checks) or "none"
+
+    for token in tokens:
+        matches = [c for c in plan.checks if c.capability_id == token or c.key == token]
+        if not matches:
+            return (
+                [],
+                f"Unknown check ID '{token}' in --exclude. Available checks: {available}",
+            )
+        if len(matches) > 1:
+            return [], f"Ambiguous check ID '{token}' matched multiple checks in plan."
+        match = matches[0]
+        if match.capability_id not in seen_caps:
+            seen_caps.add(match.capability_id)
+            resolved.append(match)
+
+    return resolved, None
+
+
+def approve_command(
+    path: str | None = None,
+    confirm_all: bool = False,
+    show_plan: bool = False,
+    workspace_path: Path | None = None,
+    exclude_checks: list[str] | tuple[str, ...] | None = None,
+    non_interactive: bool = False,
+    quiet: bool = False,
+) -> dict[str, Any]:
     """CLI command for reviewing and approving checks."""
-    from asta.models import Project, ProjectScope
-    from asta.capability import CapabilityRegistry
-    from asta.inspection import inspect_project
+    import click
 
     if path is None:
-        path = click.prompt('Project path', type=click.Path(exists=True))
+        if non_interactive:
+            return {
+                "ok": False,
+                "status": "invalid_usage",
+                "exit_code": 2,
+                "error": "Project path is required when prompting is disabled.",
+                "data": {},
+            }
+        path = click.prompt("Project path", type=click.Path(exists=True))
 
-    approve_command_impl(path=path, confirm_all=confirm_all, show_plan=show_plan)
+    return approve_command_impl(
+        path=path,
+        confirm_all=confirm_all,
+        show_plan=show_plan,
+        workspace_path=workspace_path,
+        exclude_checks=exclude_checks,
+        non_interactive=non_interactive,
+        quiet=quiet,
+    )
 
-def approve_command_impl(path: str, confirm_all: bool = False, show_plan: bool = False):
+
+def approve_command_impl(
+    path: str,
+    confirm_all: bool = False,
+    show_plan: bool = False,
+    workspace_path: Path | None = None,
+    exclude_checks: list[str] | tuple[str, ...] | None = None,
+    non_interactive: bool = False,
+    quiet: bool = False,
+) -> dict[str, Any]:
     """Review and approve checks; high-risk checks await separate authorization."""
-    from asta.approval import approve_command as _approve_command
+    import click
 
-    _approve_command(path=path, confirm_all=confirm_all, show_plan=show_plan)
+    from asta.models import Project, resolve_workspace_path
+    from asta.persistence import PersistenceManager
+
+    def _say(message: str) -> None:
+        if not quiet:
+            click.echo(message)
+
+    ws_path = workspace_path if workspace_path is not None else resolve_workspace_path()
+    resolved_path = str(Path(path).resolve())
+
+    project = Project.load(resolved_path, ws_path)
+    if not project:
+        msg = "Project not found. Run 'asta project add' first."
+        _say(msg)
+        return {
+            "ok": False,
+            "status": "not_found",
+            "exit_code": 2,
+            "error": msg,
+            "data": {"project_path": resolved_path},
+        }
+
+    if getattr(project, "status", "active") == "archived":
+        msg = f"Project '{project.name}' is archived and read-only. Update status to active before approving."
+        _say(msg)
+        return {
+            "ok": False,
+            "status": "blocked",
+            "exit_code": 2,
+            "error": msg,
+            "data": {
+                "project_id": project.id,
+                "project_name": project.name,
+                "project_status": "archived",
+            },
+        }
+
+    plan = project.get_current_plan(ws_path)
+    if plan is None:
+        msg = (
+            "No saved plan found. Run 'asta plan <path> --types unit,integration' before approval."
+        )
+        _say(msg)
+        return {
+            "ok": False,
+            "status": "not_found",
+            "exit_code": 2,
+            "error": msg,
+            "data": {"project_id": project.id, "project_name": project.name},
+        }
+    if list(plan.scope_types) != list(project.scope.types):
+        msg = "The saved plan scope is stale. Regenerate it with 'asta plan' before approval."
+        _say(msg)
+        return {
+            "ok": False,
+            "status": "stale_plan",
+            "exit_code": 2,
+            "error": msg,
+            "data": {
+                "project_id": project.id,
+                "project_name": project.name,
+                "plan_revision": plan.plan_revision,
+            },
+        }
+
+    old_hash = plan.content_hash
+    excluded_targets, exclusion_err = _resolve_plan_check_exclusions(plan, exclude_checks)
+    if exclusion_err:
+        _say(exclusion_err)
+        return {
+            "ok": False,
+            "status": "invalid_usage",
+            "exit_code": 2,
+            "error": exclusion_err,
+            "data": {"project_id": project.id, "project_name": project.name},
+        }
+
+    newly_excluded_ids: list[str] = []
+    for target_check in excluded_targets:
+        if target_check.state != "excluded":
+            newly_excluded_ids.append(target_check.capability_id)
+            target_check.state = "excluded"
+            target_check.reason = "Excluded by user during approval"
+            target_check.execution_spec = {}
+    new_hash = plan.recompute_content_hash() if newly_excluded_ids else plan.content_hash
+
+    included = plan.get_included_checks()
+    awaiting_auth = plan.get_awaiting_authorization_checks()
+    excluded = plan.get_excluded_checks()
+    blocked = plan.get_blocked_checks()
+    unsupported = plan.get_unsupported_checks()
+
+    _say("--- Approval Review Plan ---")
+    _say(f"Project: {plan.project_name}")
+    _say(f"Plan Revision: {plan.plan_revision}")
+    _say(f"Content Hash: {plan.content_hash[:12]}...")
+    _say(f"Scope Types: {', '.join(plan.scope_types)}")
+    _say(f"Risk Approval: {plan.risk_approval}")
+    _say(f"AI-Off: {plan.ai_off}")
+    _say(f"Included checks: {len(included)}")
+    for check in included:
+        _say(f"  [INCLUDED] {check.key}: {check.title} (risk={check.risk_level})")
+        if getattr(check, "execution_spec", None):
+            spec = check.execution_spec
+            _say(
+                f"    Adapter: {spec.get('adapter_id')}@{spec.get('adapter_version')} | "
+                f"Selectors: {', '.join(spec.get('selectors', []))}"
+            )
+            _say(f"    Command: {' '.join(spec.get('command_argv', []))}")
+            _say(
+                f"    Network: disabled={not spec.get('network_policy', {}).get('enabled', False)} | "
+                f"Limits: timeout={spec.get('limits', {}).get('timeout_seconds')}s, "
+                f"memory={spec.get('limits', {}).get('memory_mb')}MB | "
+                f"Oracle: {spec.get('expectation_source')}"
+            )
+
+    if awaiting_auth:
+        _say(f"Awaiting separate authorization: {len(awaiting_auth)}")
+        for check in awaiting_auth:
+            _say(f"  [AWAITING AUTHORIZATION] {check.key}: {check.title} ({check.reason})")
+
+    if excluded:
+        _say(f"Excluded checks: {len(excluded)}")
+        for check in excluded:
+            _say(f"  [EXCLUDED] {check.capability_id} ({check.key}): {check.reason}")
+    if blocked:
+        _say(f"Blocked checks: {len(blocked)}")
+    if unsupported:
+        _say(f"Unsupported checks: {len(unsupported)}")
+
+    base_data = {
+        "project_id": project.id,
+        "project_name": project.name,
+        "plan_revision": plan.plan_revision,
+        "content_hash": new_hash,
+        "previous_plan_hash": old_hash,
+        "scope_types": list(plan.scope_types),
+        "included_checks": [c.capability_id for c in included],
+        "excluded_checks": [c.capability_id for c in excluded],
+        "newly_excluded_checks": list(newly_excluded_ids),
+        "awaiting_authorization_checks": [c.capability_id for c in awaiting_auth],
+        "blocked_checks": [c.capability_id for c in blocked],
+        "unsupported_checks": [c.capability_id for c in unsupported],
+    }
+
+    if show_plan:
+        _say("Plan shown without prompting for approval (--show-plan).")
+        return {
+            "ok": True,
+            "status": "shown",
+            "exit_code": 0,
+            "data": {**base_data, "persisted": False},
+        }
+
+    if not included:
+        msg = "No included checks to approve. Select a supported scope and regenerate the plan."
+        _say(msg)
+        return {
+            "ok": False,
+            "status": "no_included_checks",
+            "exit_code": 2,
+            "error": msg,
+            "data": base_data,
+        }
+
+    if confirm_all:
+        approved = True
+    elif non_interactive:
+        msg = "Approval confirmation required: pass --confirm-all when running non-interactively."
+        _say(msg)
+        return {
+            "ok": False,
+            "status": "confirmation_required",
+            "exit_code": 2,
+            "error": msg,
+            "data": base_data,
+        }
+    else:
+        approved = click.confirm(
+            f"Approve {len(included)} included check(s)?",
+            default=False,
+        )
+
+    if not approved:
+        msg = "Approval declined; no approval binding recorded."
+        _say(msg)
+        return {
+            "ok": False,
+            "status": "declined",
+            "exit_code": 2,
+            "error": msg,
+            "data": base_data,
+        }
+
+    registry = CapabilityRegistry()
+    workflow = RecommendationReviewWorkflow(registry, ws_path)
+    if newly_excluded_ids:
+        for existing_binding in workflow.binding_manager.bindings.values():
+            if (
+                existing_binding.project_name == project.name
+                and existing_binding.valid
+                and existing_binding.plan_content_hash != new_hash
+            ):
+                workflow.binding_manager.invalidate_binding(
+                    existing_binding.binding_id,
+                    f"Plan content hash changed due to approval exclusions ({old_hash[:12]}... -> {new_hash[:12]}...)",
+                )
+        plan.save(ws_path, project.id)
+
+    execution_bindings = {
+        c.capability_id: dict(c.execution_spec)
+        for c in included
+        if getattr(c, "execution_spec", None)
+    }
+    binding = workflow.create_approval_binding(
+        plan=plan,
+        project_name=project.name,
+        scope_types=plan.scope_types,
+        risk_approval=plan.risk_approval,
+        approved_checks=[c.capability_id for c in included],
+        excluded_checks=[c.capability_id for c in excluded],
+        reviewer="cli-user",
+        source_path=str(Path(project.source_path).resolve()),
+        execution_bindings=execution_bindings,
+    )
+
+    project.checks_included = [c.capability_id for c in included]
+    project.checks_excluded = [c.capability_id for c in excluded]
+    project.checks_blocked = [c.capability_id for c in blocked]
+    project.checks_unsupported = [c.capability_id for c in unsupported]
+    project.checks_awaiting_authorization = [c.capability_id for c in awaiting_auth]
+    project.save(ws_path)
+    PersistenceManager(ws_path).sync_project_record(project)
+
+    from asta.audit import AuditActorType, AuditEventType, AuditFacade, AuditSeverity
+
+    audit = AuditFacade(ws_path / ".asta" / "asta.db")
+    if newly_excluded_ids:
+        audit.logger.log_event(
+            event_type=AuditEventType.SCOPE_MODIFIED,
+            severity=AuditSeverity.INFO,
+            actor_type=AuditActorType.USER,
+            actor_id="cli-user",
+            actor_source="cli",
+            entity_type="plan",
+            entity_id=f"{project.id}:{plan.plan_revision}",
+            action="exclude_checks",
+            reason="User excluded check(s) during approval.",
+            metadata={
+                "excluded_checks": newly_excluded_ids,
+                "all_excluded_checks": [c.capability_id for c in excluded],
+                "previous_plan_hash": old_hash,
+                "new_plan_hash": new_hash,
+            },
+        )
+    audit.plan_approved(
+        actor_id="cli-user",
+        actor_source="cli",
+        plan_id=f"{project.id}:{plan.plan_revision}",
+        plan_hash=plan.content_hash,
+        approved_checks=[check.capability_id for check in included],
+        approved_recommendations=[],
+        excluded_checks=[c.capability_id for c in excluded],
+        reason="User approved the exact persisted plan revision.",
+    )
+
+    _say(f"Approved {len(binding.approved_checks)} check(s) (binding: {binding.binding_id})")
+    if awaiting_auth:
+        _say(f"  {len(awaiting_auth)} high-risk check(s) still await separate authorization.")
+
+    return {
+        "ok": True,
+        "status": "approved",
+        "exit_code": 0,
+        "data": {
+            **base_data,
+            "binding_id": binding.binding_id,
+            "approved_checks": list(binding.approved_checks),
+            "persisted": True,
+        },
+    }
+
 
 # ==============================================================================
 # CLI Integration
@@ -624,6 +1024,7 @@ if __name__ == "__main__":
 
     if len(sys.argv) > 1 and sys.argv[1] == "test":
         from asta.capability import CapabilityRegistry
+
         registry = CapabilityRegistry()
         manager = RecommendationManager(registry)
         print(f"RecommendationManager created with {len(registry.capabilities)} capabilities")

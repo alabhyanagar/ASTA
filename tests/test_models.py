@@ -3,18 +3,20 @@
 ASTA M1 Models Tests
 """
 
-import pytest
-import json
-import tempfile
-from pathlib import Path
 import sys
+from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from asta.models import (
-    Project, ProjectProfile, ProjectScope, ProjectConfig,
-    ProjectCredentials, ProjectDependencies, Workspace,
-    ProjectType, detect_project_profile, validate_project_intake
+    Project,
+    ProjectProfile,
+    ProjectType,
+    Workspace,
+    detect_project_profile,
+    validate_project_intake,
 )
 
 
@@ -182,7 +184,7 @@ class TestProjectModel:
         assert project.profile.detected_type == ProjectType.PYTHON
         assert project.scope.types == ["unit", "integration"]
         assert project.scope.risk_approval == "high"
-        assert project.ownership_confirmed == False
+        assert project.ownership_confirmed is False
 
     def test_project_save_load(self, tmp_path):
         """Project saves and loads correctly."""

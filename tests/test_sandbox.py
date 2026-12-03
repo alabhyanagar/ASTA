@@ -6,20 +6,19 @@ Both DockerSandbox and SubprocessSandbox must pass these tests.
 Run with: pytest tests/test_sandbox.py -v
 """
 
-import pytest
 import sys
 import tempfile
 from pathlib import Path
 
+import pytest
+
 from asta.worker.sandbox import (
-    BaseSandbox,
     ExecutionRequest,
-    ExecutionResult,
-    ResourceLimits,
-    NetworkPolicy,
     MountSpec,
-    SandboxFactory,
+    NetworkPolicy,
+    ResourceLimits,
     SandboxBackend,
+    SandboxFactory,
 )
 
 
@@ -42,7 +41,7 @@ class TestSandboxInterface:
     def test_basic_execution(self, sandbox):
         """Basic command execution works."""
         req = ExecutionRequest(
-            command=["echo", "hello world"],
+            command=[sys.executable, "-c", "print('hello world')"],
             workdir="/workspace",
             env={},
             resource_limits=ResourceLimits(),
@@ -132,7 +131,7 @@ class TestSandboxInterface:
                 timeout_seconds=10,
             )
             sandbox.prepare(req)
-            result = sandbox.execute(req)
+            sandbox.execute(req)
             # Write should fail on read-only mount (or copy fallback prevents write to source)
             # On Windows with copy fallback, the write goes to the copy, not the source
             # So we verify the original file is unchanged
@@ -189,7 +188,7 @@ class TestSandboxInterface:
     def test_working_directory_isolation(self, sandbox):
         """Commands run in specified workdir."""
         req = ExecutionRequest(
-            command=["pwd"],
+            command=[sys.executable, "-c", "import os; print(os.getcwd())"],
             workdir="/workspace",
             env={},
             resource_limits=ResourceLimits(),
@@ -200,7 +199,9 @@ class TestSandboxInterface:
         sandbox.prepare(req)
         result = sandbox.execute(req)
         assert result.exit_code == 0
-        assert "/workspace" in result.stdout.strip()
+        cwd_path = Path(result.stdout.strip())
+        assert cwd_path.name == "workspace"
+        assert cwd_path.resolve() != Path.cwd().resolve()
         sandbox.cleanup()
 
     def test_output_truncation(self, sandbox):
@@ -224,7 +225,7 @@ class TestSandboxInterface:
     def test_cleanup_idempotent(self, sandbox):
         """cleanup() can be called multiple times without error."""
         req = ExecutionRequest(
-            command=["echo", "test"],
+            command=[sys.executable, "-c", "print('test')"],
             workdir="/workspace",
             env={},
             resource_limits=ResourceLimits(),
@@ -233,7 +234,8 @@ class TestSandboxInterface:
             timeout_seconds=10,
         )
         sandbox.prepare(req)
-        sandbox.execute(req)
+        result = sandbox.execute(req)
+        assert result.exit_code == 0
         sandbox.cleanup()
         sandbox.cleanup()  # Second call should not raise
         sandbox.cleanup()  # Third call should not raise
@@ -241,7 +243,7 @@ class TestSandboxInterface:
     def test_context_manager(self, sandbox):
         """Sandbox works as context manager."""
         req = ExecutionRequest(
-            command=["echo", "context manager test"],
+            command=[sys.executable, "-c", "print('context manager test')"],
             workdir="/workspace",
             env={},
             resource_limits=ResourceLimits(),
@@ -254,6 +256,7 @@ class TestSandboxInterface:
             result = sandbox.execute(req)
             assert result.exit_code == 0
         # cleanup called automatically
+        assert not sandbox.is_prepared
 
 
 class TestSandboxFactory:
@@ -264,8 +267,14 @@ class TestSandboxFactory:
         backends = SandboxFactory.detect_available_backends()
         assert SandboxBackend.SUBPROCESS in backends
 
-    def test_create_subprocess_fallback(self):
+    def test_create_subprocess_fallback(self, monkeypatch):
         """Factory creates SubprocessSandbox when Docker unavailable."""
+        class UnavailableDockerSandbox:
+            @property
+            def is_available(self):
+                return False
+
+        monkeypatch.setattr(SandboxFactory, "_docker_sandbox_class", UnavailableDockerSandbox)
         sandbox = SandboxFactory.create(
             preferred=SandboxBackend.DOCKER,
             fallback=True
@@ -273,12 +282,78 @@ class TestSandboxFactory:
         assert sandbox.backend == SandboxBackend.SUBPROCESS
         sandbox.cleanup()
 
-    def test_create_no_fallback_raises(self):
+    def test_create_no_fallback_raises(self, monkeypatch):
         """Factory raises when preferred unavailable and no fallback."""
+        class UnavailableDockerSandbox:
+            @property
+            def is_available(self):
+                return False
+
+        monkeypatch.setattr(SandboxFactory, "_docker_sandbox_class", UnavailableDockerSandbox)
         with pytest.raises(RuntimeError):
             SandboxFactory.create(
                 preferred=SandboxBackend.DOCKER,
                 fallback=False
+            )
+
+    def test_create_fallback_when_docker_package_missing(self, monkeypatch):
+        """Factory falls back to SubprocessSandbox if docker package is missing."""
+        monkeypatch.setattr(SandboxFactory, "_docker_sandbox_class", None)
+        monkeypatch.setitem(sys.modules, "docker", None)
+        monkeypatch.delitem(sys.modules, "asta.worker.docker_sandbox", raising=False)
+
+        sandbox = SandboxFactory.create(
+            preferred=SandboxBackend.DOCKER,
+            fallback=True,
+        )
+        assert sandbox.backend == SandboxBackend.SUBPROCESS
+        sandbox.cleanup()
+
+    def test_create_no_fallback_raises_when_docker_package_missing(self, monkeypatch):
+        """Factory raises RuntimeError when docker package is missing and fallback=False."""
+        monkeypatch.setattr(SandboxFactory, "_docker_sandbox_class", None)
+        monkeypatch.setitem(sys.modules, "docker", None)
+        monkeypatch.delitem(sys.modules, "asta.worker.docker_sandbox", raising=False)
+
+        with pytest.raises(RuntimeError, match="Docker"):
+            SandboxFactory.create(
+                preferred=SandboxBackend.DOCKER,
+                fallback=False,
+            )
+
+    def test_detect_available_backends_when_docker_package_missing(self, monkeypatch):
+        """Backend detection skips Docker cleanly when docker package is missing."""
+        monkeypatch.setattr(SandboxFactory, "_docker_sandbox_class", None)
+        monkeypatch.setitem(sys.modules, "docker", None)
+        monkeypatch.delitem(sys.modules, "asta.worker.docker_sandbox", raising=False)
+
+        backends = SandboxFactory.detect_available_backends()
+        assert SandboxBackend.SUBPROCESS in backends
+        assert SandboxBackend.DOCKER not in backends
+
+    def test_create_surfaces_unrelated_import_errors(self, monkeypatch):
+        """Unrelated ModuleNotFoundError inside docker_sandbox is not hidden."""
+        import builtins
+
+        monkeypatch.setattr(SandboxFactory, "_docker_sandbox_class", None)
+        monkeypatch.delitem(sys.modules, "asta.worker.docker_sandbox", raising=False)
+
+        real_import = builtins.__import__
+
+        def fake_import(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "asta.worker.docker_sandbox":
+                raise ModuleNotFoundError(
+                    "No module named 'unrelated_dependency'",
+                    name="unrelated_dependency",
+                )
+            return real_import(name, globals, locals, fromlist, level)
+
+        monkeypatch.setattr(builtins, "__import__", fake_import)
+
+        with pytest.raises(ModuleNotFoundError, match="unrelated_dependency"):
+            SandboxFactory.create(
+                preferred=SandboxBackend.DOCKER,
+                fallback=True,
             )
 
 
