@@ -211,9 +211,7 @@ def prepare_run_scope(
             )
 
     try:
-        selected_types = (
-            normalize_scope_types(list(types)) if types else list(project.scope.types)
-        )
+        selected_types = normalize_scope_types(list(types)) if types else list(project.scope.types)
     except ValueError as exc:
         raise AstaCliError(
             str(exc),

@@ -262,9 +262,7 @@ def _collect_pytest_imports(tree: ast.Module) -> tuple[set[str], set[str], set[s
     return pytest_modules, raise_warn_names, approx_names
 
 
-def _is_approx_call(
-    node: ast.AST, pytest_modules: set[str], approx_names: set[str]
-) -> bool:
+def _is_approx_call(node: ast.AST, pytest_modules: set[str], approx_names: set[str]) -> bool:
     if not isinstance(node, ast.Call):
         return False
     func = node.func
@@ -387,9 +385,7 @@ def _classify_function_assertions(
     return "uncertain" if has_unresolved_call else "assertion_free"
 
 
-def _resolve_case_module(
-    source_root: Path, classname: str
-) -> tuple[Path | None, list[str]]:
+def _resolve_case_module(source_root: Path, classname: str) -> tuple[Path | None, list[str]]:
     parts = [part for part in (classname or "").split(".") if part]
     for split_idx in range(len(parts), 0, -1):
         mod_parts = parts[:split_idx]
@@ -407,9 +403,7 @@ def _resolve_case_module(
     return None, []
 
 
-def _find_case_function(
-    tree: ast.Module, class_parts: list[str], func_name: str
-) -> tuple[
+def _find_case_function(tree: ast.Module, class_parts: list[str], func_name: str) -> tuple[
     ast.FunctionDef | ast.AsyncFunctionDef | None,
     dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
     dict[str, ast.FunctionDef | ast.AsyncFunctionDef],

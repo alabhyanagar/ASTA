@@ -85,7 +85,10 @@ def sta_status(path: str | None = None, json_mode: bool = False) -> None:
             click.echo("--- Run State ---")
             click.echo(f"  Run ID: {run_id}")
             click.echo(f"  Status: {status_val}")
-            if target_project is not None and getattr(target_project, "status", "active") == "archived":
+            if (
+                target_project is not None
+                and getattr(target_project, "status", "active") == "archived"
+            ):
                 click.echo("  Project Status: archived (read-only history)")
             if latest_run.get("verdict"):
                 click.echo(f"  Overall Verdict: {latest_run['verdict']}")

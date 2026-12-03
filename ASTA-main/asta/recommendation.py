@@ -770,7 +770,9 @@ def approve_command_impl(
 
     plan = project.get_current_plan(ws_path)
     if plan is None:
-        msg = "No saved plan found. Run 'asta plan <path> --types unit,integration' before approval."
+        msg = (
+            "No saved plan found. Run 'asta plan <path> --types unit,integration' before approval."
+        )
         _say(msg)
         return {
             "ok": False,

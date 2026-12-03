@@ -442,7 +442,12 @@ class ReportComposer:
                 excluded_caps: list[str] = []
                 plan_rev = run_row["plan_revision"]
                 plan_file = (
-                    self.workspace_path / ".asta" / "projects" / project_id / "runs" / f"plan_{plan_rev}.json"
+                    self.workspace_path
+                    / ".asta"
+                    / "projects"
+                    / project_id
+                    / "runs"
+                    / f"plan_{plan_rev}.json"
                 )
                 if plan_file.is_file():
                     try:
@@ -501,10 +506,16 @@ class ReportComposer:
                                 }
                             )
                         raw_chk_state = str(chk["state"] or "").lower()
-                        if len(att_states) >= 2 and "failed" in att_states[:-1] and att_states[-1] == "passed":
+                        if (
+                            len(att_states) >= 2
+                            and "failed" in att_states[:-1]
+                            and att_states[-1] == "passed"
+                        ):
                             chk_status = "Flaky"
                         elif raw_chk_state == "completed":
-                            chk_status = _canonical_status(att_states[-1]) if att_states else "Passed"
+                            chk_status = (
+                                _canonical_status(att_states[-1]) if att_states else "Passed"
+                            )
                         elif raw_chk_state == "skipped":
                             chk_status = "Skipped"
                         elif raw_chk_state == "blocked":
@@ -516,7 +527,9 @@ class ReportComposer:
                         elif raw_chk_state == "cancelled":
                             chk_status = "Skipped"
                         else:
-                            chk_status = _canonical_status(att_states[-1]) if att_states else "Failed"
+                            chk_status = (
+                                _canonical_status(att_states[-1]) if att_states else "Failed"
+                            )
 
                         pm = plan_meta.get(cap_id, {})
                         spec = pm.get("execution_spec") or {}
@@ -528,10 +541,15 @@ class ReportComposer:
                                 "test_type": pm.get("test_type"),
                                 "domain": pm.get("domain"),
                                 "target": spec.get("target") or pm.get("target"),
-                                "tool_versions": spec.get("tool_versions") or pm.get("tool_versions") or {},
-                                "expectation_source": spec.get("expectation_source", "not recorded"),
+                                "tool_versions": spec.get("tool_versions")
+                                or pm.get("tool_versions")
+                                or {},
+                                "expectation_source": spec.get(
+                                    "expectation_source", "not recorded"
+                                ),
                                 "status": chk_status,
-                                "reason": chk["error_message"] or f"Recovered from SQLite check state '{raw_chk_state}'",
+                                "reason": chk["error_message"]
+                                or f"Recovered from SQLite check state '{raw_chk_state}'",
                                 "attempts": attempts,
                             }
                         )
@@ -550,15 +568,15 @@ class ReportComposer:
                     verdict = "No result"
 
                 partial_reason = (
-                    run_row["partial_reason"]
-                    if "partial_reason" in run_row.keys()
-                    else None
+                    run_row["partial_reason"] if "partial_reason" in run_row.keys() else None
                 )
                 run_status = str(run_row["state"])
                 disposition = (
                     "Rejected"
                     if failed_cnt > 0
-                    else ("Needs review" if run_status == "partial" or not passed_cnt else "Accepted")
+                    else (
+                        "Needs review" if run_status == "partial" or not passed_cnt else "Accepted"
+                    )
                 )
                 try:
                     scope_types = json.loads(run_row["scope_types_json"] or "[]")
@@ -581,7 +599,10 @@ class ReportComposer:
                             "scope_types": scope_types,
                             "excluded_checks": excluded_caps,
                             "partial_reason": partial_reason,
-                            "unmeasured": {"coverage": "not measured", "mutation_score": "not measured"},
+                            "unmeasured": {
+                                "coverage": "not measured",
+                                "mutation_score": "not measured",
+                            },
                             "checks": checks,
                         },
                         project,

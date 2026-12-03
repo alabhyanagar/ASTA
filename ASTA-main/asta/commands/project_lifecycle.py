@@ -358,7 +358,9 @@ def project_archive(path: str | None, json_mode: bool) -> None:
             click.echo(f"Project '{project.name}' is already archived (read-only).")
         else:
             click.echo(f"Project archived: {project.name} ({project.id})")
-            click.echo("  History/status/reports remain readable; new runs/plans/approvals are blocked.")
+            click.echo(
+                "  History/status/reports remain readable; new runs/plans/approvals are blocked."
+            )
     finish_command(
         json_mode=json_mode,
         command="project.archive",

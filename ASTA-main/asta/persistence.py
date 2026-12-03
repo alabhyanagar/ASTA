@@ -908,18 +908,13 @@ class BackupManager:
                         or len(content_hash) != 64
                         or any(char not in "0123456789abcdef" for char in content_hash)
                     ):
-                        raise BackupIntegrityError(
-                            f"Invalid SHA-256 content hash in {table_name}"
-                        )
+                        raise BackupIntegrityError(f"Invalid SHA-256 content hash in {table_name}")
                     if Path(file_path).name != content_hash:
                         raise BackupIntegrityError(
                             f"Artifact path does not match its content hash in {table_name}"
                         )
                     relative_path = (
-                        Path("by_hash")
-                        / content_hash[:2]
-                        / content_hash[2:4]
-                        / content_hash
+                        Path("by_hash") / content_hash[:2] / content_hash[2:4] / content_hash
                     ).as_posix()
                     if inventory.get(relative_path) != content_hash:
                         raise BackupIntegrityError(
@@ -1008,9 +1003,7 @@ class BackupManager:
                 "artifact_sha256": artifact_hashes,
             }
             manifest_path = staging_path / "manifest.json"
-            manifest_path.write_text(
-                json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
-            )
+            manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
             os.replace(staging_path, backup_path)
             return backup_path
         except BaseException:
@@ -1063,9 +1056,7 @@ class BackupManager:
                 raise BackupIntegrityError("Backup database SHA-256 verification failed")
             if artifact_inventory != manifest["artifact_sha256"]:
                 raise BackupIntegrityError("Backup artifact SHA-256 verification failed")
-            self._validate_artifact_references(
-                staged_db, staged_artifacts, artifact_inventory
-            )
+            self._validate_artifact_references(staged_db, staged_artifacts, artifact_inventory)
 
             if self.db_path.exists():
                 os.replace(self.db_path, rollback_db)
@@ -1099,6 +1090,7 @@ class BackupManager:
         if rollback_artifacts.exists():
             shutil.rmtree(rollback_artifacts)
         return True
+
 
 class RetentionManager:
     """Manages retention and cleanup of old data."""
@@ -1206,7 +1198,9 @@ class PersistenceManager:
             )
             conn.commit()
 
-    def has_active_run_for_project(self, project_id: str, extra_run_ids: list[str] | None = None) -> bool:
+    def has_active_run_for_project(
+        self, project_id: str, extra_run_ids: list[str] | None = None
+    ) -> bool:
         """Check whether any live active worker or executing run exists for a project."""
         with _sqlite_connection(self.db_path) as conn:
             tables = {
@@ -1262,7 +1256,7 @@ class PersistenceManager:
                 }
                 run_ids: set[str] = set(extra_run_ids or [])
                 if "run_state_machine" in tables:
-                    for (rid, state) in conn.execute(
+                    for rid, state in conn.execute(
                         "SELECT run_id, state FROM run_state_machine WHERE project_id = ?",
                         (project_id,),
                     ).fetchall():
@@ -1272,7 +1266,7 @@ class PersistenceManager:
                                 f"Cannot delete project '{project_id}' while run '{rid}' is '{state}'."
                             )
                 if "runs" in tables:
-                    for (rid, state) in conn.execute(
+                    for rid, state in conn.execute(
                         "SELECT id, status FROM runs WHERE project_id = ?",
                         (project_id,),
                     ).fetchall():
@@ -1421,12 +1415,17 @@ class PersistenceManager:
                 still_referenced: set[str] = set()
                 if "artifacts" in tables:
                     still_referenced.update(
-                        row[0] for row in conn.execute("SELECT DISTINCT content_hash FROM artifacts").fetchall()
+                        row[0]
+                        for row in conn.execute(
+                            "SELECT DISTINCT content_hash FROM artifacts"
+                        ).fetchall()
                     )
                 if "run_artifacts" in tables:
                     still_referenced.update(
                         row[0]
-                        for row in conn.execute("SELECT DISTINCT content_hash FROM run_artifacts").fetchall()
+                        for row in conn.execute(
+                            "SELECT DISTINCT content_hash FROM run_artifacts"
+                        ).fetchall()
                     )
 
                 for content_hash in sorted(candidate_files):

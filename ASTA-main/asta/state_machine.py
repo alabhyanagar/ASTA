@@ -263,8 +263,7 @@ class StateMachineEngine:
                 )
             """)
             cols = {
-                row[1]
-                for row in conn.execute("PRAGMA table_info(run_state_machine)").fetchall()
+                row[1] for row in conn.execute("PRAGMA table_info(run_state_machine)").fetchall()
             }
             if "partial_reason" not in cols:
                 conn.execute("ALTER TABLE run_state_machine ADD COLUMN partial_reason TEXT")
