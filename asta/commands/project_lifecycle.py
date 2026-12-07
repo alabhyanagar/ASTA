@@ -374,6 +374,8 @@ def project_archive(path: str | None, json_mode: bool) -> None:
 @click.argument("path", type=str, required=False)
 @click.option(
     "--confirm-delete",
+    "--confirm",
+    "confirm_delete",
     is_flag=True,
     help="Confirm removal of ASTA project state (required in --json / non-interactive mode).",
 )

@@ -1,0 +1,274 @@
+"""ASTA diff command: compare two runs to show regressions, fixes, and duration deltas."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import click
+
+from asta.commands.common import (
+    EXIT_BLOCKED_OR_INVALID,
+    EXIT_SUCCESS,
+    AstaCliError,
+    finish_command,
+    resolve_project_for_cli,
+)
+from asta.models import resolve_workspace_path
+from asta.reporting import ReportComposer
+
+
+@click.command("diff", help="Compare two runs to show regressions, fixed tests, and duration deltas")
+@click.argument("run_a", type=str, required=True)
+@click.argument("run_b", type=str, required=True)
+@click.option("--project", "project_path", type=str, default=None, help="Project path (optional)")
+@click.option("--json", "json_mode", is_flag=True, help="Output structured JSON")
+def sta_diff(run_a: str, run_b: str, project_path: str | None, json_mode: bool) -> None:
+    """Compare two runs to show regressions, fixed tests, and duration deltas."""
+    workspace_path = resolve_workspace_path()
+
+    composer = ReportComposer(workspace_path)
+
+    if project_path:
+        project, _ = resolve_project_for_cli(
+            project_path, workspace_path, json_mode=json_mode, command="diff"
+        )
+        run_a_data = _load_run(composer, run_a, project.source_path)
+        run_b_data = _load_run(composer, run_b, project.source_path)
+        project_name = project.name
+    else:
+        run_a_data, project_a = _load_run_with_project(composer, run_a)
+        if not run_a_data:
+            raise AstaCliError(
+                f"Run {run_a} not found. Specify --project if needed.",
+                exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="not_found",
+                error_code="run_not_found",
+                command="diff",
+            )
+        project_source = project_a.get("source_path")
+        project_name = project_a.get("name", "unknown")
+        run_b_data = _load_run(composer, run_b, project_source)
+
+    if not run_a_data:
+        raise AstaCliError(
+            f"Run {run_a} not found for project {project_name}",
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="not_found",
+            error_code="run_not_found",
+            command="diff",
+        )
+
+    if not run_b_data:
+        raise AstaCliError(
+            f"Run {run_b} not found for project {project_name}",
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="not_found",
+            error_code="run_not_found",
+            command="diff",
+        )
+
+    # Compare runs
+    diff_result = _diff_runs(run_a_data, run_b_data)
+
+    if json_mode:
+        finish_command(
+            json_mode=json_mode,
+            command="diff",
+            status="completed",
+            exit_code=EXIT_SUCCESS,
+            data=diff_result,
+        )
+        return
+
+    # Human-readable output
+    click.echo(f"Run Comparison: {run_a} → {run_b}")
+    click.echo(f"Project: {project_name}")
+    click.echo()
+
+    # Summary
+    click.echo("=== Summary ===")
+    click.echo(f"  Regressions (passed→failed): {len(diff_result['regressions'])}")
+    click.echo(f"  Fixes (failed→passed): {len(diff_result['fixes'])}")
+    click.echo(f"  New flaky: {len(diff_result['new_flaky'])}")
+    click.echo(f"  Resolved flaky: {len(diff_result['resolved_flaky'])}")
+    click.echo(f"  New tests: {len(diff_result['new_tests'])}")
+    click.echo(f"  Removed tests: {len(diff_result['removed_tests'])}")
+    click.echo(f"  Duration delta: {diff_result['total_duration_delta']:.2f}s")
+    click.echo()
+
+    if diff_result['regressions']:
+        click.echo("=== Regressions (Passed → Failed) ===")
+        for item in diff_result['regressions']:
+            click.echo(f"  ✗ {item['check_key']} ({item['test_type']})")
+            click.echo(f"    Run A: {item['run_a_status']} ({item['run_a_duration']:.2f}s)")
+            click.echo(f"    Run B: {item['run_b_status']} ({item['run_b_duration']:.2f}s)")
+            if item.get('run_b_reason'):
+                click.echo(f"    Reason: {item['run_b_reason']}")
+        click.echo()
+
+    if diff_result['fixes']:
+        click.echo("=== Fixes (Failed → Passed) ===")
+        for item in diff_result['fixes']:
+            click.echo(f"  ✓ {item['check_key']} ({item['test_type']})")
+            click.echo(f"    Run A: {item['run_a_status']} ({item['run_a_duration']:.2f}s)")
+            click.echo(f"    Run B: {item['run_b_status']} ({item['run_b_duration']:.2f}s)")
+        click.echo()
+
+    if diff_result['duration_changes']:
+        click.echo("=== Significant Duration Changes (>10%) ===")
+        for item in diff_result['duration_changes']:
+            direction = "↑" if item['delta'] > 0 else "↓"
+            click.echo(f"  {direction} {item['check_key']}: {item['run_a_duration']:.2f}s → {item['run_b_duration']:.2f}s ({item['delta_pct']:+.1f}%)")
+        click.echo()
+
+    finish_command(
+        json_mode=json_mode,
+        command="diff",
+        status="completed",
+        exit_code=EXIT_SUCCESS,
+        data=diff_result,
+    )
+
+
+def _load_run_with_project(
+    composer: ReportComposer, run_id: str
+) -> tuple[dict | None, dict | None]:
+    """Find a run by exact or prefix match across all projects."""
+    selected = composer.select_run(run_id=run_id)
+    if selected is not None:
+        return selected
+    for summary, project, _ in composer.discover_runs():
+        if str(summary.get("run_id", "")).startswith(run_id):
+            return summary, project
+    return None, None
+
+
+def _load_run(
+    composer: ReportComposer, run_id: str, project_source: str | Path | None
+) -> dict | None:
+    """Load run data from ReportComposer (supports exact or prefix run_id)."""
+    selected = composer.select_run(run_id=run_id, project_path=project_source)
+    if selected is not None:
+        return selected[0]
+    for summary, project, _ in composer.discover_runs():
+        if project_source and Path(project.get("source_path", "")).resolve() != Path(project_source).resolve():
+            continue
+        if str(summary.get("run_id", "")).startswith(run_id):
+            return summary
+    return None
+
+
+def _diff_runs(run_a: dict, run_b: dict) -> dict:
+    """Compare two run summaries and return diff."""
+    # Build check maps by check_key
+    checks_a = {c["check_key"]: c for c in run_a.get("checks", [])}
+    checks_b = {c["check_key"]: c for c in run_b.get("checks", [])}
+
+    all_keys = set(checks_a.keys()) | set(checks_b.keys())
+
+    regressions = []
+    fixes = []
+    new_flaky = []
+    resolved_flaky = []
+    new_tests = []
+    removed_tests = []
+    duration_changes = []
+
+    total_duration_a = sum(c.get("attempts", [{}])[0].get("duration_seconds", 0) for c in run_a.get("checks", []))
+    total_duration_b = sum(c.get("attempts", [{}])[0].get("duration_seconds", 0) for c in run_b.get("checks", []))
+
+    for key in all_keys:
+        check_a = checks_a.get(key)
+        check_b = checks_b.get(key)
+
+        if check_a is None:
+            new_tests.append({
+                "check_key": key,
+                "test_type": check_b.get("test_type", "unknown"),
+                "status": check_b.get("status"),
+            })
+            continue
+        if check_b is None:
+            removed_tests.append({
+                "check_key": key,
+                "test_type": check_a.get("test_type", "unknown"),
+                "status": check_a.get("status"),
+            })
+            continue
+
+        status_a = check_a.get("status")
+        status_b = check_b.get("status")
+
+        # Duration comparison
+        duration_a = _get_check_duration(check_a)
+        duration_b = _get_check_duration(check_b)
+
+        if duration_a > 0 and duration_b > 0:
+            delta = duration_b - duration_a
+            delta_pct = (delta / duration_a) * 100 if duration_a > 0 else 0
+            if abs(delta_pct) >= 10:  # 10% threshold
+                duration_changes.append({
+                    "check_key": key,
+                    "test_type": check_b.get("test_type", check_a.get("test_type")),
+                    "run_a_duration": duration_a,
+                    "run_b_duration": duration_b,
+                    "delta": delta,
+                    "delta_pct": delta_pct,
+                })
+
+        # Status transitions
+        if status_a == "Passed" and status_b in ("Failed", "Error"):
+            regressions.append({
+                "check_key": key,
+                "test_type": check_b.get("test_type", check_a.get("test_type")),
+                "run_a_status": status_a,
+                "run_b_status": status_b,
+                "run_a_duration": duration_a,
+                "run_b_duration": duration_b,
+                "run_b_reason": check_b.get("reason"),
+            })
+        elif status_a in ("Failed", "Error") and status_b == "Passed":
+            fixes.append({
+                "check_key": key,
+                "test_type": check_b.get("test_type", check_a.get("test_type")),
+                "run_a_status": status_a,
+                "run_b_status": status_b,
+                "run_a_duration": duration_a,
+                "run_b_duration": duration_b,
+            })
+        elif status_a != "Flaky" and status_b == "Flaky":
+            new_flaky.append({
+                "check_key": key,
+                "test_type": check_b.get("test_type", check_a.get("test_type")),
+                "run_a_status": status_a,
+                "run_b_status": status_b,
+            })
+        elif status_a == "Flaky" and status_b != "Flaky":
+            resolved_flaky.append({
+                "check_key": key,
+                "test_type": check_b.get("test_type", check_a.get("test_type")),
+                "run_a_status": status_a,
+                "run_b_status": status_b,
+            })
+
+    return {
+        "run_a": run_a.get("run_id"),
+        "run_b": run_b.get("run_id"),
+        "regressions": regressions,
+        "fixes": fixes,
+        "new_flaky": new_flaky,
+        "resolved_flaky": resolved_flaky,
+        "new_tests": new_tests,
+        "removed_tests": removed_tests,
+        "duration_changes": duration_changes,
+        "total_duration_delta": total_duration_b - total_duration_a,
+    }
+
+
+def _get_check_duration(check: dict) -> float:
+    """Extract duration from check's latest attempt."""
+    attempts = check.get("attempts", [])
+    if not attempts:
+        return 0.0
+    return attempts[-1].get("duration_seconds", 0.0)

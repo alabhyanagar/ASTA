@@ -9,12 +9,17 @@ from asta.commands import (
     project_update,
     sta_approve,
     sta_cancel,
+    sta_diff,
+    sta_draft,
+    sta_init,
     sta_inspect,
     sta_plan,
     sta_report,
     sta_rerun,
     sta_run,
     sta_status,
+    sta_suggest,
+    sta_test,
 )
 from asta.commands.common import AstaGroup
 
@@ -39,6 +44,8 @@ project_group.add_command(project_update)
 project_group.add_command(project_archive)
 project_group.add_command(project_delete)
 
+cli.add_command(sta_test)
+cli.add_command(sta_init)
 cli.add_command(sta_inspect)
 cli.add_command(sta_plan)
 cli.add_command(sta_approve)
@@ -47,6 +54,9 @@ cli.add_command(sta_status)
 cli.add_command(sta_cancel)
 cli.add_command(sta_rerun)
 cli.add_command(sta_report)
+cli.add_command(sta_suggest)
+cli.add_command(sta_draft)
+cli.add_command(sta_diff)
 
 
 def main() -> None:

@@ -18,9 +18,40 @@ EXIT_CANCELLED = 3
 EXIT_INTERNAL_ERROR = 4
 
 KNOWN_TOP_LEVEL_COMMANDS = frozenset(
-    {"project", "inspect", "plan", "approve", "run", "status", "cancel", "rerun", "report"}
+    {"project", "inspect", "plan", "approve", "run", "status", "cancel", "rerun", "report", "test", "init"}
 )
 KNOWN_PROJECT_SUBCOMMANDS = frozenset({"add", "update", "archive", "delete"})
+
+
+class AstaGroup(click.Group):
+    """Custom Click group with global --verbose and --json options."""
+
+    def add_command(self, cmd, name=None):
+        # Add global options to each command
+        if not hasattr(cmd, 'params') or cmd.params is None:
+            cmd.params = []
+
+        # Check if --verbose/-v already exists
+        has_verbose = any(p.name in ('verbose', 'v') for p in cmd.params)
+        if not has_verbose:
+            cmd.params.append(click.Option(
+                param_decls=['--verbose', '-v'],
+                is_flag=True,
+                help='Verbose output',
+                expose_value=True,
+            ))
+
+        # Check if --json already exists
+        has_json = any(p.name == 'json_mode' for p in cmd.params)
+        if not has_json:
+            cmd.params.append(click.Option(
+                param_decls=['--json'],
+                is_flag=True,
+                help='Output structured JSON',
+                expose_value=True,
+            ))
+
+        super().add_command(cmd, name=name)
 
 
 class AstaCliError(click.ClickException):
@@ -138,12 +169,9 @@ def resolve_project_for_cli(
             )
         path = click.prompt("Project path", type=str)
 
-    try:
-        resolved_path = str(Path(path).resolve())
-    except (OSError, ValueError):
-        resolved_path = str(path)
-
-    project = Project.load(resolved_path, workspace_path)
+    # Use the original path for project loading (not resolved)
+    # Project.load() will handle path resolution internally
+    project = Project.load(path, workspace_path)
     if project is None:
         project = Project.load(str(path), workspace_path)
     if project is None:
@@ -152,7 +180,7 @@ def resolve_project_for_cli(
             exit_code=EXIT_BLOCKED_OR_INVALID,
             status="not_found",
             error_code="project_not_found",
-            data={"project_path": resolved_path},
+            data={"project_path": path},
             command=command,
         )
     return project, str(Path(project.source_path).resolve())

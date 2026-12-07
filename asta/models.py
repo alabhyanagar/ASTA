@@ -260,8 +260,9 @@ class Project:
         if not projects_dir.exists():
             return None
 
+        import os
         try:
-            resolved_target = str(Path(source_path).resolve())
+            resolved_target = os.path.normcase(str(Path(source_path).resolve()))
         except (OSError, ValueError):
             resolved_target = None
 
@@ -272,14 +273,18 @@ class Project:
             if project_file.exists():
                 data = json.loads(project_file.read_text())
                 stored_source = data.get("source_path")
-                if stored_source == source_path:
-                    return cls.from_dict(data)
+
+                # First try resolved path comparison (handles relative vs absolute paths & Windows case)
                 if resolved_target and stored_source:
                     try:
-                        if str(Path(stored_source).resolve()) == resolved_target:
+                        if os.path.normcase(str(Path(stored_source).resolve())) == resolved_target:
                             return cls.from_dict(data)
                     except (OSError, ValueError):
                         pass
+
+                # Fallback to exact string match for exact matches
+                if stored_source == source_path:
+                    return cls.from_dict(data)
 
         return None
 

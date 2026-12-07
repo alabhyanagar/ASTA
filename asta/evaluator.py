@@ -215,30 +215,9 @@ class AssertionAnalysisResult:
 
 _TRIVIAL_BUILTINS = frozenset(
     {
-        "abs",
-        "all",
-        "any",
-        "bool",
-        "dict",
-        "enumerate",
-        "float",
-        "int",
-        "isinstance",
-        "issubclass",
-        "len",
-        "list",
-        "max",
-        "min",
-        "print",
-        "range",
-        "repr",
-        "set",
-        "sorted",
-        "str",
-        "sum",
-        "tuple",
-        "type",
-        "zip",
+        "abs", "all", "any", "bool", "dict", "enumerate", "float", "int",
+        "isinstance", "issubclass", "len", "list", "max", "min", "print",
+        "range", "repr", "set", "sorted", "str", "sum", "tuple", "type", "zip",
     }
 )
 
@@ -314,7 +293,7 @@ def _classify_function_assertions(
     depth: int = 0,
 ) -> str:
     """Return 'verified', 'assertion_free', or 'uncertain' for one parsed function."""
-    nodes = _collect_nodes = _iter_shallow_statements(func_node)
+    nodes = _iter_shallow_statements(func_node)
     local_helpers: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
     for stmt in func_node.body:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -335,7 +314,7 @@ def _classify_function_assertions(
 
     seen = set(visited or ())
     has_unresolved_call = False
-    for node in _collect_nodes:
+    for node in nodes:
         if not isinstance(node, ast.Call):
             continue
         if _is_approx_call(node, pytest_modules, approx_names):
@@ -471,7 +450,7 @@ def analyze_executed_pytest_assertions(
 
         module_path, class_parts = _resolve_case_module(root, classname)
         if module_path is None or not func_name:
-            uncertain.append(case_label or "<unknown>")
+            uncertain.append(case_label)
             continue
 
         cached = parsed_cache.get(module_path)
@@ -526,7 +505,7 @@ def analyze_executed_pytest_assertions(
             )
         if uncertain:
             reasons.append(
-                "executed tests with unresolvable assertion helpers: " + ", ".join(uncertain)
+                "executed tests with unresolved custom assertion helpers (cannot verify assertions): " + ", ".join(uncertain)
             )
         return AssertionAnalysisResult(
             status="uncertain" if uncertain else "assertion_free",
@@ -643,10 +622,12 @@ class DeterministicEvaluator:
             )
 
         if raw_outcome in ("resource_killed", "malformed_output", "error"):
+            # Use failure_reason from adapter output if available, otherwise describe the raw outcome
+            reason = failure_reason or f"Adapter execution {raw_outcome}"
             return AttemptEvaluation(
                 status=AttemptStatus.ERROR,
                 expectation_source=norm_source,
-                reason=failure_reason or f"Adapter returned {raw_outcome}",
+                reason=reason,
                 evidence_verified=True,
                 authoritative_oracle=authoritative,
             )
@@ -842,3 +823,85 @@ class DeterministicEvaluator:
             unmeasured=safe_unmeasured,
             quality_reason=quality_reason,
         )
+
+    def evaluate_quality_gates(
+        self,
+        run_eval: RunEvaluation,
+        coverage_threshold: float | None = None,
+        mutation_threshold: float | None = None,
+        coverage_data: dict[str, float] | None = None,
+        mutation_data: dict[str, float] | None = None,
+    ) -> dict[str, Any]:
+        """
+        Evaluate quality gates based on coverage and mutation scores.
+
+        Args:
+            run_eval: RunEvaluation from evaluate_run
+            coverage_threshold: Minimum required coverage percentage (0-100)
+            mutation_threshold: Minimum required mutation score (0-100)
+            coverage_data: Per-module coverage data {module: coverage_percent}
+            mutation_data: Per-module mutation score data {module: mutation_score}
+
+        Returns:
+            Dict with gate results: passed, details, exit_code
+        """
+        results = {
+            "passed": True,
+            "details": [],
+            "exit_code": 0,
+        }
+
+        # Coverage gate
+        if coverage_threshold is not None:
+            overall_coverage = 0.0
+            if coverage_data:
+                # Weight by lines of code if available, otherwise simple average
+                total = sum(coverage_data.values())
+                count = len(coverage_data)
+                overall_coverage = total / count if count > 0 else 0.0
+            else:
+                # Try to get from unmeasured
+                cov_str = run_eval.unmeasured.get("coverage", "0")
+                try:
+                    overall_coverage = float(cov_str) * 100 if float(cov_str) <= 1 else float(cov_str)
+                except (ValueError, TypeError):
+                    overall_coverage = 0.0
+
+            passed = overall_coverage >= coverage_threshold
+            results["passed"] = results["passed"] and passed
+            results["details"].append({
+                "gate": "coverage",
+                "threshold": coverage_threshold,
+                "actual": overall_coverage,
+                "passed": passed,
+            })
+            if not passed:
+                results["exit_code"] = 1
+
+        # Mutation gate
+        if mutation_threshold is not None:
+            overall_mutation = 0.0
+            if mutation_data:
+                total = sum(mutation_data.values())
+                count = len(mutation_data)
+                overall_mutation = total / count if count > 0 else 0.0
+            else:
+                # Try to get from unmeasured
+                mut_str = run_eval.unmeasured.get("mutation_score", "0")
+                try:
+                    overall_mutation = float(mut_str) * 100 if float(mut_str) <= 1 else float(mut_str)
+                except (ValueError, TypeError):
+                    overall_mutation = 0.0
+
+            passed = overall_mutation >= mutation_threshold
+            results["passed"] = results["passed"] and passed
+            results["details"].append({
+                "gate": "mutation",
+                "threshold": mutation_threshold,
+                "actual": overall_mutation,
+                "passed": passed,
+            })
+            if not passed:
+                results["exit_code"] = 1
+
+        return results

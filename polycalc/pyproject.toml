@@ -1,0 +1,19 @@
+[project]
+name = "polycalc"
+version = "1.0.0"
+description = "PolyCalc multi-stack demo project for ASTA"
+dependencies = [
+    "fastapi>=0.110.0",
+    "uvicorn>=0.29.0",
+    "pydantic>=2.7.0",
+    "httpx>=0.27.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["backend/tests"]
+addopts = "-q --tb=short"
+markers = [
+    "unit: Unit tests",
+    "integration: Integration tests",
+    "api: API tests",
+]

@@ -23,7 +23,8 @@ from asta.worker.runner import BlockedExecutionError, PreflightError, WorkerRunn
 @click.argument("path", type=str, required=False)
 @click.option("--types", multiple=True, help="Select types from the saved project scope.")
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON.")
-def sta_rerun(path: str | None, types: tuple[str, ...], json_mode: bool) -> None:
+@click.option("--flake-check", is_flag=True, help="Quarantine flaky tests: only rerun flaky checks from prior run.")
+def sta_rerun(path: str | None, types: tuple[str, ...], json_mode: bool, flake_check: bool) -> None:
     """Revalidate target/plan/approval/policy and execute rerun preserving prior results."""
     workspace_path = resolve_workspace_path()
     project, resolved_path = resolve_project_for_cli(
@@ -70,6 +71,8 @@ def sta_rerun(path: str | None, types: tuple[str, ...], json_mode: bool) -> None
         click.echo(f"  Project: {project.name}")
         click.echo(f"  Prior run ID: {prior_run_id}")
         click.echo(f"  Prior run status: {prior_run.get('status', 'unknown')}")
+        if flake_check:
+            click.echo("  Mode: Flake check (quarantine flaky tests from prior run)")
         click.echo("  Preserving prior runs, attempt history, and evidence.")
 
     runner = WorkerRunner(workspace_path)
@@ -80,6 +83,7 @@ def sta_rerun(path: str | None, types: tuple[str, ...], json_mode: bool) -> None
             selected_types=selected_types,
             prior_run_id=prior_run_id,
             progress_cb=progress,
+            flake_check=flake_check,
         )
     except PreflightError as exc:
         raise AstaCliError(
@@ -117,6 +121,7 @@ def sta_rerun(path: str | None, types: tuple[str, ...], json_mode: bool) -> None
 
     data = summary.to_dict()
     data["prior_run_id"] = prior_run_id
+    data["flake_check"] = flake_check
     status, exit_code, error_message, error_code = run_summary_outcome(summary)
     finish_command(
         json_mode=json_mode,

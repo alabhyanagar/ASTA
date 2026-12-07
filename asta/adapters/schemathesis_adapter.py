@@ -48,14 +48,14 @@ SCHEMATHESIS_ADAPTER_MANIFEST = validate_manifest(
         "adapter_id": "schemathesis_adapter",
         "contract_version": "1.0.0",
         "adapter_version": "1.0.0",
-        "capabilities": ["schemathesis_api"],
-        "taxonomy_tags": {
-            "test_levels": ["api"],
-            "domains": ["api"],
-            "techniques": ["contract_test"],
-            "validation_intents": ["contract_compliance"],
-        },
-        "applicability_signals": [
+        "capabilities": ("schemathesis_api",),
+        "taxonomy_tags": (
+            ("test_levels", ("api",)),
+            ("domains", ("api",)),
+            ("techniques", ("contract_test",)),
+            ("validation_intents", ("contract_compliance",)),
+        ),
+        "applicability_signals": (
             {
                 "name": "openapi_spec",
                 "category": "api_spec",
@@ -74,14 +74,14 @@ SCHEMATHESIS_ADAPTER_MANIFEST = validate_manifest(
                 "required": True,
                 "description": "Target scoped egress policy",
             },
-        ],
+        ),
         "support_state": "supported",
         "risk_class": "Needs approval",
-        "prerequisites": ["docker-worker", "schemathesis==4.34.2", "httpx==0.28.1", "Python 3.12+"],
+        "prerequisites": ("docker-worker", "schemathesis==4.34.2", "httpx==0.28.1", "Python 3.12+"),
         "tool_name": "schemathesis",
         "tool_version": "4.34.2",
         "license": "MIT",
-        "supported_os": ["linux"],
+        "supported_os": ("linux",),
         "supported_runtime": "python>=3.12",
         "command_template": {
             "executable": "python",
@@ -105,7 +105,7 @@ SCHEMATHESIS_ADAPTER_MANIFEST = validate_manifest(
             "max_processes": 20,
             "output_mb": 3,
         },
-        "unsupported_conditions": ["Unsupported OpenAPI version", "No operations in specification"],
+        "unsupported_conditions": ("Unsupported OpenAPI version", "No operations in specification"),
     }
 )
 

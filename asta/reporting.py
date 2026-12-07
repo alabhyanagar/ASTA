@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import html
 import json
@@ -11,6 +12,7 @@ import sqlite3
 import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass
+from io import StringIO
 from pathlib import Path
 from typing import Any
 
@@ -978,8 +980,8 @@ class ReportComposer:
         output_dir: str | Path | None = None,
         extra_canaries: Iterable[str] = (),
     ) -> list[GeneratedReport]:
-        if report_format not in {"all", "markdown", "json"}:
-            raise ValueError("report_format must be 'all', 'markdown', or 'json'")
+        if report_format not in {"all", "markdown", "json", "html", "junit", "sarif", "csv", "pdf"}:
+            raise ValueError("report_format must be 'all', 'markdown', 'json', 'html', 'junit', 'sarif', 'csv', or 'pdf'")
         run_id = _safe_run_id(summary.get("run_id"))
         persistence = PersistenceManager(self.workspace_path)
         report = self.build_report(
@@ -1025,6 +1027,36 @@ class ReportComposer:
                     self.render_markdown(report).encode("utf-8"),
                 )
             )
+        if report_format in {"all", "html"}:
+            outputs.append((
+                "report.html",
+                "report_html",
+                self.render_html(report).encode("utf-8"),
+            ))
+        if report_format in {"all", "junit"}:
+            outputs.append((
+                "junit.xml",
+                "report_junit",
+                self.render_junit_xml(report).encode("utf-8"),
+            ))
+        if report_format in {"all", "sarif"}:
+            outputs.append((
+                "report.sarif",
+                "report_sarif",
+                self.render_sarif(report).encode("utf-8"),
+            ))
+        if report_format in {"all", "csv"}:
+            outputs.append((
+                "report.csv",
+                "report_csv",
+                self.render_csv(report).encode("utf-8"),
+            ))
+        if report_format in {"all", "pdf"}:
+            outputs.append((
+                "report.pdf",
+                "report_pdf",
+                self.render_pdf(report).encode("utf-8"),
+            ))
 
         generated: list[GeneratedReport] = []
         for filename, artifact_type, content in outputs:
@@ -1163,3 +1195,431 @@ class ReportComposer:
         lines.extend(["", "## Recommendations", ""])
         lines.extend(f"- {md(item)}" for item in report["recommendations"])
         return "\n".join(lines) + "\n"
+
+    @staticmethod
+    def render_html(report: dict[str, Any]) -> str:
+        """Render a self-contained interactive HTML report with search/filter capabilities."""
+        checks = report["checks"]
+        counts = {
+            status: sum(check["status"] == status for check in checks)
+            for status in ATTEMPT_STATUSES
+        }
+
+        # Build checks data for JavaScript
+        checks_json = json.dumps(checks)
+
+        return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ASTA Test Report - {html.escape(report['run_id'])}</title>
+    <style>
+        * {{ box-sizing: border-box; }}
+        body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; margin: 0; padding: 20px; background: #f5f5f5; }}
+        .container {{ max-width: 1200px; margin: 0 auto; background: white; border-radius: 8px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); overflow: hidden; }}
+        header {{ background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 30px; }}
+        header h1 {{ margin: 0; font-size: 2rem; }}
+        header .meta {{ opacity: 0.9; margin-top: 10px; font-size: 0.9rem; }}
+        .summary {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 15px; padding: 20px; background: #f8f9fa; }}
+        .stat-card {{ background: white; padding: 20px; border-radius: 8px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); text-align: center; }}
+        .stat-card h3 {{ margin: 0 0 10px; font-size: 0.85rem; color: #666; text-transform: uppercase; letter-spacing: 0.5px; }}
+        .stat-card .count {{ font-size: 2.5rem; font-weight: 700; }}
+        .stat-passed .count {{ color: #28a745; }}
+        .stat-failed .count {{ color: #dc3545; }}
+        .stat-flaky .count {{ color: #ffc107; }}
+        .stat-skipped .count {{ color: #6c757d; }}
+        .stat-blocked .count {{ color: #17a2b8; }}
+        .stat-inconclusive .count {{ color: #6f42c1; }}
+        .stat-unsupported .count {{ color: #fd7e14; }}
+        .stat-error .count {{ color: #dc3545; }}
+        main {{ padding: 20px; }}
+        .toolbar {{ display: flex; gap: 10px; margin-bottom: 20px; flex-wrap: wrap; align-items: center; }}
+        .toolbar input {{ flex: 1; min-width: 200px; padding: 10px 15px; border: 1px solid #ddd; border-radius: 4px; font-size: 1rem; }}
+        .toolbar select {{ padding: 10px 15px; border: 1px solid #ddd; border-radius: 4px; font-size: 1rem; }}
+        table {{ width: 100%; border-collapse: collapse; }}
+        th, td {{ padding: 12px 15px; text-align: left; border-bottom: 1px solid #eee; }}
+        th {{ background: #f8f9fa; font-weight: 600; position: sticky; top: 0; }}
+        tr:hover {{ background: #f8f9fa; }}
+        .status {{ display: inline-block; padding: 4px 12px; border-radius: 20px; font-size: 0.8rem; font-weight: 500; text-transform: capitalize; }}
+        .status-passed {{ background: #d4edda; color: #155724; }}
+        .status-failed {{ background: #f8d7da; color: #721c24; }}
+        .status-flaky {{ background: #fff3cd; color: #856404; }}
+        .status-skipped {{ background: #e2e3e5; color: #383d41; }}
+        .status-blocked {{ background: #d1ecf1; color: #0c5460; }}
+        .status-inconclusive {{ background: #e2d9f3; color: #383838; }}
+        .status-unsupported {{ background: #ffe0b2; color: #e65100; }}
+        .status-error {{ background: #f8d7da; color: #721c24; }}
+        .details-btn {{ background: none; border: 1px solid #667eea; color: #667eea; padding: 4px 12px; border-radius: 4px; cursor: pointer; font-size: 0.8rem; }}
+        .details-btn:hover {{ background: #667eea; color: white; }}
+        .modal {{ display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.5); z-index: 1000; justify-content: center; align-items: center; }}
+        .modal.open {{ display: flex; }}
+        .modal-content {{ background: white; border-radius: 8px; max-width: 800px; width: 90%; max-height: 80vh; overflow-y: auto; }}
+        .modal-header {{ padding: 20px; border-bottom: 1px solid #eee; display: flex; justify-content: space-between; align-items: center; }}
+        .modal-body {{ padding: 20px; }}
+        .evidence-item {{ background: #f8f9fa; padding: 10px; margin: 10px 0; border-radius: 4px; font-family: monospace; font-size: 0.85rem; }}
+        .close-btn {{ background: none; border: none; font-size: 1.5rem; cursor: pointer; color: #666; }}
+    </style>
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>ASTA Test Report</h1>
+            <div class="meta">
+                Run ID: {html.escape(report['run_id'])} | Project: {html.escape(report['project']['name'])} |
+                Verdict: <strong>{html.escape(report['verdict'])}</strong> | Quality: <strong>{html.escape(report['quality_disposition'])}</strong>
+            </div>
+        </header>
+        <div class="summary">
+            <div class="stat-card stat-passed"><h3>Passed</h3><div class="count">{counts.get('Passed', 0)}</div></div>
+            <div class="stat-card stat-failed"><h3>Failed</h3><div class="count">{counts.get('Failed', 0)}</div></div>
+            <div class="stat-card stat-flaky"><h3>Flaky</h3><div class="count">{counts.get('Flaky', 0)}</div></div>
+            <div class="stat-card stat-skipped"><h3>Skipped</h3><div class="count">{counts.get('Skipped', 0)}</div></div>
+            <div class="stat-card stat-blocked"><h3>Blocked</h3><div class="count">{counts.get('Blocked', 0)}</div></div>
+            <div class="stat-card stat-inconclusive"><h3>Inconclusive</h3><div class="count">{counts.get('Inconclusive', 0)}</div></div>
+            <div class="stat-card stat-unsupported"><h3>Unsupported</h3><div class="count">{counts.get('Unsupported', 0)}</div></div>
+            <div class="stat-card stat-error"><h3>Error</h3><div class="count">{counts.get('Error', 0)}</div></div>
+        </div>
+        <main>
+            <div class="toolbar">
+                <input type="text" id="search" placeholder="Search checks...">
+                <select id="status-filter">
+                    <option value="">All Statuses</option>
+                    <option value="Passed">Passed</option>
+                    <option value="Failed">Failed</option>
+                    <option value="Flaky">Flaky</option>
+                    <option value="Skipped">Skipped</option>
+                    <option value="Blocked">Blocked</option>
+                    <option value="Inconclusive">Inconclusive</option>
+                    <option value="Unsupported">Unsupported</option>
+                    <option value="Error">Error</option>
+                </select>
+            </div>
+            <table id="checks-table">
+                <thead>
+                    <tr>
+                        <th>Check</th>
+                        <th>Type</th>
+                        <th>Domain</th>
+                        <th>Status</th>
+                        <th>Reason</th>
+                        <th>Actions</th>
+                    </tr>
+                </thead>
+                <tbody id="checks-body">
+                </tbody>
+            </table>
+        </main>
+    </div>
+    <div class="modal" id="detail-modal">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h2 id="modal-title">Check Details</h2>
+                <button class="close-btn" onclick="closeModal()">&times;</button>
+            </div>
+            <div class="modal-body" id="modal-body"></div>
+        </div>
+    </div>
+    <script>
+        const checksData = {checks_json};
+        const tbody = document.getElementById('checks-body');
+        const searchInput = document.getElementById('search');
+        const statusFilter = document.getElementById('status-filter');
+
+        function renderTable() {{
+            const search = searchInput.value.toLowerCase();
+            const status = statusFilter.value;
+            tbody.innerHTML = '';
+            checksData.forEach(check => {{
+                if (search && !check.check_key.toLowerCase().includes(search) &&
+                    !check.test_type.toLowerCase().includes(search) &&
+                    !check.domain.toLowerCase().includes(search)) {{
+                    return;
+                }}
+                if (status && check.status !== status) return;
+
+                const tr = document.createElement('tr');
+                tr.innerHTML = `
+                    <td><strong>${{escapeHtml(check.check_key)}}</strong></td>
+                    <td>${{escapeHtml(check.test_type)}}</td>
+                    <td>${{escapeHtml(check.domain || 'N/A')}}</td>
+                    <td><span class="status status-${{check.status.toLowerCase()}}">${{escapeHtml(check.status)}}</span></td>
+                    <td>${{escapeHtml(check.reason || 'Not recorded')}}</td>
+                    <td><button class="details-btn" onclick="showDetails('${{escapeJs(check.check_id)}}')">Details</button></td>
+                `;
+                tbody.appendChild(tr);
+            }});
+        }}
+
+        function escapeHtml(text) {{
+            const div = document.createElement('div');
+            div.textContent = text;
+            return div.innerHTML;
+        }}
+        function escapeJs(text) {{
+            return text.replace(/'/g, "\\\\'").replace(/"/g, '\\\\"');
+        }}
+
+        function showDetails(checkId) {{
+            const check = checksData.find(c => c.check_id === checkId);
+            if (!check) return;
+            document.getElementById('modal-title').textContent = check.check_key;
+            let html = `<p><strong>Type:</strong> ${{escapeHtml(check.test_type)}}</p>`;
+            html += `<p><strong>Domain:</strong> ${{escapeHtml(check.domain || 'N/A')}}</p>`;
+            html += `<p><strong>Status:</strong> <span class="status status-${{check.status.toLowerCase()}}">${{escapeHtml(check.status)}}</span></p>`;
+            html += `<p><strong>Reason:</strong> ${{escapeHtml(check.reason || 'Not recorded')}}</p>`;
+            html += `<p><strong>Attempts:</strong></p>`;
+            check.attempts.forEach((attempt, i) => {{
+                html += `<div class="evidence-item"><strong>Attempt ${{i+1}}:</strong> ${{escapeHtml(attempt.status)}} (exit: ${{attempt.exit_code}}, duration: ${{attempt.duration_seconds}}s)</div>`;
+                attempt.evidence.forEach(ev => {{
+                    html += `<div class="evidence-item">Artifact: ${{ev.artifact_id}}, SHA256: ${{ev.sha256 || 'N/A'}}, Integrity: ${{ev.integrity}}</div>`;
+                }});
+            }});
+            document.getElementById('modal-body').innerHTML = html;
+            document.getElementById('detail-modal').classList.add('open');
+        }}
+
+        function closeModal() {{
+            document.getElementById('detail-modal').classList.remove('open');
+        }}
+
+        searchInput.addEventListener('input', renderTable);
+        statusFilter.addEventListener('change', renderTable);
+
+        // Close modal on outside click
+        document.getElementById('detail-modal').addEventListener('click', (e) => {{
+            if (e.target === e.currentTarget) closeModal();
+        }});
+
+        // ESC key to close modal
+        document.addEventListener('keydown', (e) => {{
+            if (e.key === 'Escape') closeModal();
+        }});
+
+        renderTable();
+    </script>
+</body>
+</html>"""
+
+    @staticmethod
+    def render_junit_xml(report: dict[str, Any]) -> str:
+        """Render consolidated JUnit XML for CI/CD integration."""
+        lines = [
+            '<?xml version="1.0" encoding="UTF-8"?>',
+            f'<testsuites name="ASTA-{html.escape(report["run_id"])}" timestamp="{html.escape(report["timestamps"].get("completed_at", ""))}">',
+        ]
+        for check in report["checks"]:
+            if not check["attempts"]:
+                continue
+            attempt = check["attempts"][-1]  # Use last attempt
+            status = attempt["status"]
+            lines.append(
+                f'  <testsuite name="{html.escape(check["check_key"])}" tests="1" '
+                f'failures="{1 if status == "Failed" else 0}" errors="{1 if status == "Error" else 0}" '
+                f'skipped="{1 if status == "Skipped" else 0}" time="{attempt.get("duration_seconds", 0):.3f}">'
+            )
+            lines.append(
+                f'    <testcase name="{html.escape(check["check_key"])}" classname="{html.escape(check["test_type"])}" '
+                f'time="{attempt.get("duration_seconds", 0):.3f}">'
+            )
+            if status == "Failed":
+                lines.append('      <failure message="Test failed">')
+                lines.append(f'        <![CDATA[{html.escape(attempt.get("reason", "Test failed"))}]]>')
+                lines.append('      </failure>')
+            elif status == "Error":
+                lines.append('      <error message="Execution error">')
+                lines.append(f'        <![CDATA[{html.escape(attempt.get("reason", "Execution error"))}]]>')
+                lines.append('      </error>')
+            elif status == "Skipped":
+                lines.append(f'      <skipped message="Skipped: {html.escape(attempt.get("reason", "No reason"))}"/>')
+            lines.append('    </testcase>')
+            lines.append('  </testsuite>')
+        lines.append('</testsuites>')
+        return "\n".join(lines)
+
+    @staticmethod
+    def render_sarif(report: dict[str, Any]) -> str:
+        """Render SARIF format for GitHub Code Scanning / GitLab Security."""
+        sarif = {
+            "version": "2.1.0",
+            "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",
+            "runs": [{
+                "tool": {
+                    "driver": {
+                        "name": "ASTA",
+                        "version": "1.0.0",
+                        "informationUri": "https://github.com/asta/asta",
+                    }
+                },
+                "results": [],
+                "invocations": [{
+                    "executionSuccessful": True,
+                    "startTimeUtc": report["timestamps"].get("started_at"),
+                    "endTimeUtc": report["timestamps"].get("completed_at"),
+                }]
+            }]
+        }
+        rule_map = {}
+        for finding in report.get("findings", []):
+            rule_id = finding.get("rule_id") or finding["title"][:50]
+            if rule_id not in rule_map:
+                rule_map[rule_id] = {
+                    "id": rule_id,
+                    "name": finding["title"],
+                    "shortDescription": {"text": finding["title"]},
+                    "fullDescription": {"text": finding.get("actual", "")},
+                    "defaultConfiguration": {"level": finding["severity"].lower() if finding["severity"] in ["error", "warning", "note"] else "warning"},
+                }
+                sarif["runs"][0]["tool"]["driver"].setdefault("rules", []).append(rule_map[rule_id])
+
+            for check in report["checks"]:
+                if check["check_id"] == finding.get("check_id"):
+                    sarif["runs"][0]["results"].append({
+                        "ruleId": rule_id,
+                        "level": finding["severity"].lower() if finding["severity"] in ["error", "warning", "note"] else "warning",
+                        "message": {"text": finding.get("actual", finding["title"])},
+                        "locations": [{
+                            "physicalLocation": {
+                                "artifactLocation": {"uri": finding.get("file_path", check["check_key"])},
+                                "region": {"startLine": finding.get("line", 1)},
+                            }
+                        }],
+                    })
+                    break
+
+        return json.dumps(sarif, indent=2)
+
+    @staticmethod
+    def render_csv(report: dict[str, Any]) -> str:
+        """Render CSV traceability matrix for QA sign-off."""
+
+        output = StringIO()
+        writer = csv.writer(output)
+        writer.writerow([
+            "Run ID", "Project", "Check Key", "Check ID", "Test Type", "Domain",
+            "Status", "Reason", "Exit Code", "Duration (s)", "Attempts Count",
+            "Evidence Count", "JUnit Valid", "Tool Versions", "Severity", "Finding"
+        ])
+
+        for check in report["checks"]:
+            finding = next((f for f in report["findings"] if f["check_id"] == check["check_id"]), None)
+            attempts = check.get("attempts", [])
+            last_attempt = attempts[-1] if attempts else {}
+            evidence_count = sum(len(a.get("evidence", [])) for a in attempts)
+            tool_versions = ", ".join(f"{k}={v}" for k, v in check.get("tool_versions", {}).items())
+
+            writer.writerow([
+                report["run_id"],
+                report["project"]["name"],
+                check["check_key"],
+                check["check_id"],
+                check["test_type"],
+                check.get("domain", "") or "",
+                check["status"],
+                check["reason"] or "",
+                last_attempt.get("exit_code", ""),
+                last_attempt.get("duration_seconds", ""),
+                len(attempts),
+                evidence_count,
+                last_attempt.get("junit_valid", ""),
+                tool_versions,
+                finding["severity"] if finding else "",
+                finding["title"] if finding else "",
+            ])
+
+        return output.getvalue()
+
+    @staticmethod
+    def render_pdf(report: dict[str, Any]) -> str:
+        """Render PDF executive summary (returns base64 encoded PDF using reportlab if available)."""
+        try:
+            import base64
+            from io import BytesIO
+
+            from reportlab.lib import colors
+            from reportlab.lib.pagesizes import letter
+            from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+            from reportlab.lib.units import inch
+            from reportlab.platypus import (
+                PageBreak,
+                Paragraph,
+                SimpleDocTemplate,
+                Spacer,
+                Table,
+                TableStyle,
+            )
+
+            buffer = BytesIO()
+            doc = SimpleDocTemplate(buffer, pagesize=letter, topMargin=0.75*inch, bottomMargin=0.75*inch)
+            styles = getSampleStyleSheet()
+
+            # Custom styles
+            title_style = ParagraphStyle('CustomTitle', parent=styles['Title'], fontSize=24, spaceAfter=6, textColor=colors.HexColor('#667eea'))
+            heading_style = ParagraphStyle('CustomHeading', parent=styles['Heading1'], fontSize=16, spaceBefore=12, spaceAfter=6, textColor=colors.HexColor('#333'))
+            subheading_style = ParagraphStyle('CustomSubHeading', parent=styles['Heading2'], fontSize=13, spaceBefore=8, spaceAfter=4, textColor=colors.HexColor('#555'))
+            body_style = ParagraphStyle('CustomBody', parent=styles['Normal'], fontSize=10, spaceAfter=4)
+            small_style = ParagraphStyle('CustomSmall', parent=styles['Normal'], fontSize=8, spaceAfter=2, textColor=colors.HexColor('#666'))
+
+            story = []
+
+            # Title page
+            story.append(Paragraph("ASTA Test Report", title_style))
+            story.append(Spacer(1, 12))
+            story.append(Paragraph(f"Run ID: {report['run_id']}", body_style))
+            story.append(Paragraph(f"Project: {report['project']['name']}", body_style))
+            story.append(Paragraph(f"Run Status: {report['run_status']}", body_style))
+            story.append(Paragraph(f"Overall Verdict: <b>{report['verdict']}</b>", body_style))
+            story.append(Paragraph(f"Quality Disposition: <b>{report['quality_disposition']}</b>", body_style))
+            story.append(Spacer(1, 24))
+
+            # Summary table
+            counts = {status: sum(check["status"] == status for check in report["checks"]) for status in ATTEMPT_STATUSES}
+            summary_data = [["Status", "Count"]]
+            for status in ATTEMPT_STATUSES:
+                summary_data.append([status, str(counts.get(status, 0))])
+            summary_table = Table(summary_data, colWidths=[3*inch, 1.5*inch])
+            summary_table.setStyle(TableStyle([
+                ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#667eea')),
+                ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
+                ('ALIGN', (0, 0), (-1, -1), 'LEFT'),
+                ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+                ('FONTSIZE', (0, 0), (-1, -1), 10),
+                ('BOTTOMPADDING', (0, 0), (-1, -1), 6),
+                ('GRID', (0, 0), (-1, -1), 1, colors.grey),
+                ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, colors.HexColor('#f5f5f5')]),
+            ]))
+            story.append(Paragraph("Execution Summary", heading_style))
+            story.append(summary_table)
+            story.append(Spacer(1, 24))
+
+            # Checks table
+            story.append(Paragraph("Check Details", heading_style))
+            checks_data = [["Check", "Type", "Domain", "Status", "Reason"]]
+            for check in report["checks"]:
+                reason = check["reason"][:80] + "..." if len(check["reason"]) > 80 else check["reason"]
+                checks_data.append([
+                    check["check_key"],
+                    check["test_type"],
+                    check["domain"] or "N/A",
+                    check["status"],
+                    reason or "Not recorded",
+                ])
+            checks_table = Table(checks_data, colWidths=[2*inch, 1*inch, 1*inch, 1*inch, 3*inch])
+            checks_table.setStyle(TableStyle([
+                ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#667eea')),
+                ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
+                ('ALIGN', (0, 0), (-1, -1), 'LEFT'),
+                ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+                ('FONTSIZE', (0, 0), (-1, -1), 8),
+                ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
+                ('GRID', (0, 0), (-1, -1), 1, colors.grey),
+                ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, colors.HexColor('#f5f5f5')]),
+            ]))
+            story.append(checks_table)
+
+            doc.build(story)
+            pdf_bytes = buffer.getvalue()
+            return base64.b64encode(pdf_bytes).decode('utf-8')
+        except ImportError:
+            # Fallback: return a note that reportlab is not available
+            return "PDF generation requires 'reportlab' package. Install with: pip install reportlab"

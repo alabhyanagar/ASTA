@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import uuid
 from collections.abc import Callable
@@ -16,6 +17,8 @@ from pathlib import Path
 from typing import Any
 
 import jsonschema
+
+logger = logging.getLogger(__name__)
 
 from asta.adapters.manifest import AdapterRegistry, validate_command_args
 from asta.adapters.pytest_adapter import PytestAdapter, PytestExecutionOutput
@@ -486,6 +489,268 @@ class WorkerRunner:
                     return f"Configured test selector '{sel}' does not exist in target project"
         return None
 
+    def _prepare_environments(
+        self,
+        project: Project,
+        checks: list[PlanCheck],
+        source_path: Path,
+        progress_cb: Callable[[str], None] | None = None,
+    ) -> None:
+        """
+        Phase 1: Prepare test environments by installing dependencies.
+
+        Groups checks by adapter and runs dependency installation once per adapter type.
+        """
+        # Collect unique adapters and their lockfiles
+        adapter_lockfiles: dict[str, list[str]] = {}
+
+        for check in checks:
+            if check.state != "included":
+                continue
+
+            adapter_id = check.adapter_id
+            spec = check.execution_spec or {}
+            lockfiles = spec.get("lockfiles", [])
+
+            if adapter_id not in adapter_lockfiles:
+                adapter_lockfiles[adapter_id] = []
+
+            # Add lockfiles if not already present
+            for lf in lockfiles:
+                if lf not in adapter_lockfiles[adapter_id]:
+                    adapter_lockfiles[adapter_id].append(lf)
+
+        # Also detect lockfiles from project structure
+        from asta.inspection import inspect_project
+        inspection = inspect_project(str(source_path))
+
+        # Map adapter IDs to common lockfile patterns
+        lockfile_patterns = {
+            "pytest_adapter": ["requirements.txt", "requirements-dev.txt", "pyproject.toml", "Pipfile", "poetry.lock"],
+            "junit_adapter": ["pom.xml", "build.gradle", "build.gradle.kts"],
+            "jest_adapter": ["package-lock.json", "pnpm-lock.yaml", "yarn.lock"],
+            "go_test_adapter": ["go.mod", "go.sum"],
+            "dotnet_test_adapter": ["*.csproj", "*.sln"],
+            "playwright_adapter": ["package-lock.json", "pnpm-lock.yaml", "yarn.lock"],
+        }
+
+        for check in checks:
+            if check.state != "included":
+                continue
+
+            adapter_id = check.adapter_id
+            patterns = lockfile_patterns.get(adapter_id, [])
+
+            if adapter_id not in adapter_lockfiles:
+                adapter_lockfiles[adapter_id] = []
+
+            for pattern in patterns:
+                if pattern.startswith("*"):
+                    # Glob pattern
+                    import glob
+                    matches = glob.glob(str(source_path / "**" / pattern), recursive=True)
+                    for match in matches:
+                        rel = Path(match).relative_to(source_path).as_posix()
+                        if rel not in adapter_lockfiles[adapter_id]:
+                            adapter_lockfiles[adapter_id].append(rel)
+                else:
+                    # Direct file
+                    if (source_path / pattern).exists():
+                        if pattern not in adapter_lockfiles[adapter_id]:
+                            adapter_lockfiles[adapter_id].append(pattern)
+
+        # Run dependency installation for each adapter
+        for adapter_id, lockfiles in adapter_lockfiles.items():
+            if not lockfiles:
+                continue
+
+            if progress_cb:
+                progress_cb(f"Preparing {adapter_id} environment ({', '.join(lockfiles)})...")
+
+            # Find a check for this adapter to get the spec
+            adapter_check = next((c for c in checks if c.adapter_id == adapter_id and c.state == "included"), None)
+            if not adapter_check:
+                continue
+
+            spec = adapter_check.execution_spec or {}
+            limits_cfg = spec.get("limits", {})
+            limits = ResourceLimits(
+                cpu_cores=float(limits_cfg.get("cpu_cores", 2.0)),
+                memory_mb=int(limits_cfg.get("memory_mb", 2048)),
+                disk_mb=int(limits_cfg.get("disk_mb", 512)),
+                max_processes=int(limits_cfg.get("max_processes", 50)),
+                wall_clock_seconds=int(limits_cfg.get("timeout_seconds", 300)),
+                output_mb=int(limits_cfg.get("output_mb", 5)),
+            )
+
+            req = ExecutionRequest(
+                command=spec.get("command_argv", ["python", "-m", "pytest"]),  # Placeholder
+                workdir="/workspace/source",
+                env={},
+                resource_limits=limits,
+                network_policy=NetworkPolicy(enabled=False, allowed_hosts=[], allow_dns=False),
+                mounts=[MountSpec(source=str(source_path), target="/workspace/source", read_only=True)],
+                timeout_seconds=int(limits_cfg.get("timeout_seconds", 300)),
+            )
+
+            sandbox = self._sandbox_factory(run_id=f"prep-{uuid.uuid4().hex[:8]}", cancel_check=lambda: False)
+            try:
+                sandbox.prepare_env(req, lockfiles=lockfiles)
+            except Exception as exc:
+                logger.warning(f"Dependency installation for {adapter_id} failed: {exc}")
+                # Non-fatal - execution phase will fail if deps missing
+            finally:
+                sandbox.cleanup()
+
+    def _start_sidecar(
+        self,
+        run_id: str,
+        worker_id: str,
+        source_path: Path,
+        sidecar_config: dict[str, Any],
+        progress_cb: Callable[[str], None] | None = None,
+    ) -> tuple:
+        """
+        Start a sidecar container for local API/system testing.
+
+        Creates an internal Docker bridge network, starts the sidecar container,
+        and returns the container, network name, and health check URL.
+        """
+
+        start_cmd = sidecar_config.get("start_cmd")
+        health_url = sidecar_config.get("health_url", "/health")
+
+        if not start_cmd:
+            raise ValueError("Sidecar start_cmd is required")
+
+        # Create internal bridge network for worker + sidecar communication
+        network_name = f"asta-sidecar-{run_id}"
+        try:
+            network = self._sandbox_factory(run_id=run_id)._client.networks.create(
+                name=network_name,
+                driver="bridge",
+                internal=True,  # No external internet access
+                enable_ipv6=False,
+                attachable=False,
+                labels={"asta.managed": "true", "asta.run_id": run_id, "asta.type": "sidecar"},
+            )
+        except Exception as exc:
+            raise RuntimeError(f"Failed to create sidecar network: {exc}") from exc
+
+        # Start sidecar container
+        # We'll use a temporary sandbox to start the sidecar
+        sandbox = self._sandbox_factory(run_id=run_id, cancel_check=lambda: False)
+        try:
+            # Build sidecar execution request
+            limits = ResourceLimits(
+                cpu_cores=2.0,
+                memory_mb=1024,
+                disk_mb=512,
+                max_processes=50,
+                wall_clock_seconds=300,
+                output_mb=10,
+            )
+
+            # Parse start command into argv
+            import shlex
+            start_argv = shlex.split(start_cmd)
+
+            req = ExecutionRequest(
+                command=start_argv,
+                workdir="/workspace/source",
+                env={},
+                resource_limits=limits,
+                network_policy=NetworkPolicy(
+                    enabled=True,
+                    allowed_hosts=[],
+                    allow_dns=False,
+                    scoped_api_egress=False,
+                ),
+                mounts=[MountSpec(source=str(source_path), target="/workspace/source", read_only=True)],
+                timeout_seconds=300,
+            )
+
+            # Prepare with internal network
+            sandbox._network_name = network_name
+            sandbox._network = network
+            sandbox._docker_mounts = sandbox._prepare_mounts(req.mounts)
+            sandbox._prepared = True
+
+            # Start sidecar
+            host_config = sandbox._build_host_config(req)
+            host_config["network_mode"] = network_name
+
+            container = sandbox._client.api.create_container(
+                image=sandbox._image,
+                command=start_argv,
+                working_dir=req.workdir,
+                environment={},
+                host_config=host_config,
+                user="1000:1000",
+                stdin_open=False,
+                labels={"asta.managed": "true", "asta.run_id": run_id, "asta.type": "sidecar"},
+            )
+            sidecar_container = sandbox._client.containers.get(container["Id"])
+            sidecar_container.start()
+
+            # Get health check URL (container name + health path)
+            # In internal network, containers can reach each other by name
+            sidecar_health_url = f"http://{sidecar_container.name}{health_url}"
+
+            return sidecar_container, network_name, sidecar_health_url
+
+        except Exception as exc:
+            # Cleanup on failure
+            try:
+                network.remove()
+            except Exception:
+                pass
+            raise RuntimeError(f"Failed to start sidecar: {exc}") from exc
+
+    def _wait_for_sidecar_health(
+        self,
+        health_url: str,
+        timeout: int = 60,
+        interval: float = 2.0,
+    ) -> None:
+        """Poll sidecar health endpoint until ready or timeout."""
+        import time
+
+        import requests
+
+        start_time = time.time()
+        last_error = None
+
+        while time.time() - start_time < timeout:
+            try:
+                response = requests.get(health_url, timeout=5)
+                if response.status_code == 200:
+                    return
+                last_error = f"Health check returned {response.status_code}"
+            except requests.exceptions.RequestException as exc:
+                last_error = str(exc)
+
+            time.sleep(interval)
+
+        raise RuntimeError(f"Sidecar health check failed after {timeout}s: {last_error}")
+
+    def _cleanup_sidecar(self, container, network_name: str) -> None:
+        """Stop and remove sidecar container and network."""
+        if container:
+            try:
+                container.kill(signal="SIGTERM")
+                container.remove(v=True, force=True)
+            except Exception:
+                pass
+
+        if network_name:
+            try:
+                client = self._sandbox_factory(run_id="cleanup")._client
+                network = client.networks.get(network_name)
+                network.remove()
+            except Exception:
+                pass
+
     def _resolve_api_credential(
         self, *, run_id: str, check_id: str, worker_id: str, execution_spec: dict[str, Any]
     ) -> tuple[str | None, str | None]:
@@ -701,6 +966,8 @@ class WorkerRunner:
         selected_types: list[str],
         explicit_timeout_assertion: bool = False,
         progress_cb: Callable[[str], None] | None = None,
+        fail_fast: bool = False,
+        timeout_override: int | None = None,
     ) -> RunExecutionSummary:
         """Validate approvals & isolation gate, execute approved checks in Docker, evaluate, and persist."""
         from asta.capability import CapabilityRegistry
@@ -727,9 +994,27 @@ class WorkerRunner:
         source_path = Path(project.source_path).resolve()
         source_hash_before = compute_source_tree_hash(source_path)
 
+        # Initialize sidecar tracking variables
+        self._sidecar_config = None
+        self._sidecar_container = None
+        self._sidecar_network = None
+        self._sidecar_health_url = None
+        self._sidecar_started = False
+
+        # Check for sidecar configuration in any check's execution_spec
+        for check in included_checks:
+            spec = check.execution_spec or {}
+            api_exec = spec.get("api_execution", {})
+            if api_exec.get("sidecar", {}).get("enabled"):
+                self._sidecar_config = api_exec["sidecar"]
+                break
+
         # Preflight prerequisites & worker isolation check BEFORE starting any worker.
         prereq_blocker = self._check_target_prerequisites(project, included_checks)
         if prereq_blocker:
+            # Cleanup sidecar if it was started (shouldn't happen at this point, but defensive)
+            if self._sidecar_started:
+                self._cleanup_sidecar(self._sidecar_container, self._sidecar_network)
             summary = self._record_blocked_run(
                 run_id=run_id,
                 project=project,
@@ -742,8 +1027,35 @@ class WorkerRunner:
             )
             raise BlockedExecutionError(prereq_blocker, run_id=summary.run_id, exit_code=2)
 
+        # Phase 1: Prepare environment (install dependencies) for each adapter
+        if progress_cb:
+            progress_cb("Preparing test environments (installing dependencies)...")
+
+        self._prepare_environments(project, included_checks, source_path, progress_cb)
+
+        # Phase 1.5: Start sidecar if configured
+        if self._sidecar_config:
+            if progress_cb:
+                progress_cb(f"Starting sidecar: {self._sidecar_config.get('start_cmd', 'unknown')}...")
+            self._sidecar_container, self._sidecar_network, self._sidecar_health_url = self._start_sidecar(
+                run_id=run_id,
+                worker_id=worker_id,
+                source_path=source_path,
+                sidecar_config=self._sidecar_config,
+                progress_cb=progress_cb,
+            )
+            self._sidecar_started = True
+
+            # Wait for sidecar health check
+            if progress_cb:
+                progress_cb(f"Waiting for sidecar health check at {self._sidecar_health_url}...")
+            self._wait_for_sidecar_health(self._sidecar_health_url, timeout=60)
+
         worker_ok, worker_reason, image_prov = self._check_docker_worker_ready(run_id)
         if not worker_ok:
+            # Cleanup sidecar if worker not ready
+            if self._sidecar_started:
+                self._cleanup_sidecar(self._sidecar_container, self._sidecar_network)
             summary = self._record_blocked_run(
                 run_id=run_id,
                 project=project,
@@ -930,6 +1242,53 @@ class WorkerRunner:
                     "attempts": attempt_records,
                 }
             )
+
+            # fail_fast: stop on first failure
+            if fail_fast and chk_eval.status in (AttemptStatus.FAILED, AttemptStatus.ERROR):
+                if progress_cb:
+                    progress_cb(f"fail_fast triggered: stopping after {plan_check.capability_id} ({chk_eval.status.value})")
+                # Skip remaining checks
+                for remaining_idx in range(idx + 1, len(included_checks)):
+                    remaining_check = included_checks[remaining_idx]
+                    remaining_check_id = sm_checks[remaining_idx]["check_id"]
+                    self.state_machine.engine.transition_check(
+                        remaining_check_id,
+                        CheckState.SKIPPED,
+                        actor=worker_id,
+                        reason="Skipped due to fail_fast",
+                    )
+                    ev = self.evaluator.evaluate_attempt(
+                        adapter_output=None,
+                        expectation_source=remaining_check.execution_spec.get("expectation_source"),
+                        cancelled_before_start=True,
+                    )
+                    chk_eval = self.evaluator.evaluate_check_attempts(
+                        check_id=remaining_check_id,
+                        check_key=remaining_check.key,
+                        capability_id=remaining_check.capability_id,
+                        attempts=[ev],
+                    )
+                    check_evaluations.append(chk_eval)
+                    check_details.append(
+                        {
+                            "check_id": remaining_check_id,
+                            "check_key": remaining_check.key,
+                            "capability_id": remaining_check.capability_id,
+                            "test_type": remaining_check.test_type,
+                            "domain": remaining_check.domain,
+                            "target": (remaining_check.execution_spec or {}).get("target")
+                            or remaining_check.target,
+                            "tool_versions": (remaining_check.execution_spec or {}).get("tool_versions")
+                            or remaining_check.tool_versions,
+                            "expectation_source": (remaining_check.execution_spec or {}).get(
+                                "expectation_source", "not recorded"
+                            ),
+                            "status": chk_eval.status.value,
+                            "reason": chk_eval.reason,
+                            "attempts": [],
+                        }
+                    )
+                break
 
             if cancelled:
                 if (
@@ -1208,8 +1567,13 @@ class WorkerRunner:
             except Exception:
                 pass
         finally:
-            if run_canaries is not None:
-                run_canaries.clear()
+            # Cleanup sidecar if it was started
+            if self._sidecar_started:
+                if progress_cb:
+                    progress_cb("Cleaning up sidecar...")
+                self._cleanup_sidecar(self._sidecar_container, self._sidecar_network)
+        if run_canaries is not None:
+            run_canaries.clear()
         return summary
 
     def rerun_project(
@@ -1219,8 +1583,12 @@ class WorkerRunner:
         selected_types: list[str],
         prior_run_id: str | None = None,
         progress_cb: Callable[[str], None] | None = None,
+        flake_check: bool = False,
     ) -> RunExecutionSummary:
-        """Revalidate approvals and rerun a paused or completed project without overwriting prior history."""
+        """Revalidate approvals and rerun a paused or completed project without overwriting prior history.
+
+        If flake_check=True, only rerun checks that were marked as Flaky in the prior run.
+        """
         from asta.capability import CapabilityRegistry
 
         plan = project.get_current_plan(self.workspace_path)
@@ -1257,6 +1625,12 @@ class WorkerRunner:
                 progress_cb=progress_cb,
             )
 
+        # If flake_check mode, load prior run and filter to only flaky checks
+        if flake_check and prior_run_id:
+            included_checks = self._filter_flaky_checks(prior_run_id, included_checks)
+            if progress_cb:
+                progress_cb(f"Flake check mode: rerunning {len(included_checks)} flaky check(s) from run {prior_run_id}")
+
         self.audit.logger.log_event(
             event_type=AuditEventType.RERUN_REQUESTED,
             severity=AuditSeverity.INFO,
@@ -1267,7 +1641,7 @@ class WorkerRunner:
             entity_id=project.id,
             action="rerun",
             reason="User requested rerun; prior run and attempt history preserved",
-            metadata={"prior_run_id": prior_run_id, "plan_revision": plan.plan_revision},
+            metadata={"prior_run_id": prior_run_id, "plan_revision": plan.plan_revision, "flake_check": flake_check},
         )
         summary = self.execute_run(
             project=project,
@@ -1277,11 +1651,27 @@ class WorkerRunner:
         # Annotate link to prior run in persisted JSON without altering prior run files.
         summary_dict = summary.to_dict()
         summary_dict["prior_run_id"] = prior_run_id
+        summary_dict["flake_check"] = flake_check
         try:
             write_run_json_summary(self.workspace_path, project, summary_dict)
         except Exception:
             pass
         return summary
+
+    def _filter_flaky_checks(self, prior_run_id: str, included_checks: list[PlanCheck]) -> list[PlanCheck]:
+        """Filter checks to only those that were Flaky in the prior run."""
+        prior_checks = self.state_machine.engine.get_checks_for_run(prior_run_id)
+        flaky_check_keys = set()
+
+        for check in prior_checks:
+            if check.get("state") == "Flaky" or check.get("status") == "Flaky":
+                flaky_check_keys.add(check.get("check_key"))
+
+        if not flaky_check_keys:
+            # No flaky checks found, return empty list
+            return []
+
+        return [c for c in included_checks if c.key in flaky_check_keys]
 
     def _resume_paused_run(
         self,

@@ -43,6 +43,21 @@ coverage.xml
 # ASTA Runtime & Local State
 .asta/
 .remember/
+reports/
+*.db
+*.sqlite
+*.sqlite3
+
+# Local AI Agent Tooling & Environment Secrets
+.codex/
+.claude/
+.env
+.env.*
+!.env.example
+
+# Logs & Temporary Debug Scripts
+*.log
+debug_*.py
 
 # Node / Frontend (Phase 3 Web UI)
 node_modules/

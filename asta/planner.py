@@ -595,6 +595,17 @@ class DeterministicPlanner:
             if check.state != "included":
                 continue
 
+            # Determine test_level from capability
+            test_level = None
+            if check.capability_id == "pytest_unit":
+                test_level = "unit"
+            elif check.capability_id == "pytest_integration":
+                test_level = "integration"
+            elif check.capability_id == "pytest_regression":
+                test_level = "regression"
+            elif check.capability_id == "pytest_system":
+                test_level = "system"
+
             limits_dict = {
                 "timeout_seconds": timeout_ceiling,
                 "cpu_cores": PYTEST_ADAPTER_MANIFEST.limits.cpu_cores,
@@ -606,6 +617,7 @@ class DeterministicPlanner:
             command_argv = adapter.build_command(
                 selectors=selectors,
                 ignore_paths=ignore_paths,
+                test_level=test_level,
             )
             check.limits = dict(limits_dict)
             check.execution_spec = {

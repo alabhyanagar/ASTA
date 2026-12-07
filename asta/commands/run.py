@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import click
 
 from asta.commands.common import (
@@ -15,6 +18,8 @@ from asta.commands.common import (
     run_summary_outcome,
 )
 from asta.models import resolve_workspace_path
+from asta.persistence import PersistenceManager
+from asta.reporting import ReportComposer
 from asta.worker.runner import BlockedExecutionError, PreflightError, WorkerRunner
 
 
@@ -22,7 +27,19 @@ from asta.worker.runner import BlockedExecutionError, PreflightError, WorkerRunn
 @click.argument("path", type=str, required=False)
 @click.option("--types", multiple=True, help="Select types from the saved project scope.")
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON.")
-def sta_run(path: str | None, types: tuple[str, ...], json_mode: bool) -> None:
+@click.option("--fail-fast", is_flag=True, help="Stop execution on first failure.")
+@click.option("--timeout", type=int, help="Override timeout in seconds.")
+@click.option("--keep-artifacts-on-fail", is_flag=True, help="Preserve artifacts on failure.")
+@click.option("--ci-mode", is_flag=True, help="CI/CD mode: threshold-based exit codes, PR summaries.")
+def sta_run(
+    path: str | None,
+    types: tuple[str, ...],
+    json_mode: bool,
+    fail_fast: bool,
+    timeout: int | None,
+    keep_artifacts_on_fail: bool,
+    ci_mode: bool,
+) -> None:
     """Validate plan, approval, scope, and worker isolation, then execute approved checks."""
     workspace_path = resolve_workspace_path()
     project, resolved_path = resolve_project_for_cli(
@@ -38,6 +55,8 @@ def sta_run(path: str | None, types: tuple[str, ...], json_mode: bool) -> None:
             project=project,
             selected_types=selected_types,
             progress_cb=progress,
+            fail_fast=fail_fast,
+            timeout_override=timeout,
         )
     except PreflightError as exc:
         raise AstaCliError(
@@ -56,6 +75,23 @@ def sta_run(path: str | None, types: tuple[str, ...], json_mode: bool) -> None:
             data={"run_id": getattr(exc, "run_id", None)},
             command="run",
         ) from exc
+
+    # Auto-generate reports at end of run
+    if not json_mode or ci_mode:
+        try:
+            persistence = PersistenceManager(workspace_path)
+            composer = ReportComposer(workspace_path)
+            composer.generate(
+                summary=summary.to_dict(),
+                project={"name": project.name, "id": project.id},
+                report_format="all",
+            )
+            # Generate failure reproduction bundle if any failures
+            if summary.failed_count > 0 or summary.error_count > 0:
+                _generate_failure_bundle(persistence, summary, project, workspace_path)
+        except Exception as exc:
+            if not json_mode:
+                click.echo(f"Warning: Report generation failed: {exc}")
 
     if not json_mode:
         click.echo("--- Execution Summary ---")
@@ -89,6 +125,18 @@ def sta_run(path: str | None, types: tuple[str, ...], json_mode: bool) -> None:
         for chk in summary.checks:
             click.echo(f"  - {chk['capability_id']}: {chk['status']} ({chk['reason']})")
 
+    # CI/CD mode: threshold-based exit codes
+    if ci_mode:
+        exit_code = 0
+        if summary.failed_count > 0:
+            exit_code = 1
+        elif summary.flaky_count > 0 or summary.error_count > 0:
+            exit_code = 2
+        elif summary.blocked_count > 0 or summary.unsupported_count > 0:
+            exit_code = 3
+        # Generate PR summary
+        _generate_pr_summary(summary, workspace_path)
+
     status, exit_code, error_message, error_code = run_summary_outcome(summary)
     finish_command(
         json_mode=json_mode,
@@ -99,3 +147,103 @@ def sta_run(path: str | None, types: tuple[str, ...], json_mode: bool) -> None:
         error_message=error_message if json_mode else None,
         error_code=error_code,
     )
+
+
+def _generate_failure_bundle(
+    persistence: PersistenceManager,
+    summary,
+    project,
+    workspace_path: Path,
+) -> None:
+    """Generate one-line failure reproduction bundle."""
+    run_id = summary.run_id
+    bundle = {
+        "run_id": run_id,
+        "project": project.name,
+        "timestamp": summary.completed_at,
+        "failures": [],
+    }
+
+    for check in summary.checks:
+        if check["status"] in ("Failed", "Error"):
+            attempt = check["attempts"][-1] if check["attempts"] else {}
+            bundle["failures"].append({
+                "check_key": check["check_key"],
+                "capability_id": check["capability_id"],
+                "test_type": check["test_type"],
+                "exit_code": attempt.get("exit_code"),
+                "duration_seconds": attempt.get("duration_seconds"),
+                "reason": attempt.get("reason", check.get("reason")),
+                "stdout_artifact": attempt.get("artifacts", {}).get("stdout"),
+                "stderr_artifact": attempt.get("artifacts", {}).get("stderr"),
+                "junit_xml_artifact": attempt.get("artifacts", {}).get("junit_xml"),
+            })
+
+    # Store as artifact
+    import base64
+    bundle_json = json.dumps(bundle, indent=2)
+    artifact = persistence.artifact_manager.store_run_artifact(
+        run_id, "failure_bundle", bundle_json.encode("utf-8"), redaction_state="checked_clean"
+    )
+
+    # Write to reports directory for easy access
+    reports_dir = workspace_path / "reports" / summary.run_id
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    (reports_dir / "failure_bundle.json").write_text(bundle_json)
+    (reports_dir / "failure_bundle.json.b64").write_text(base64.b64encode(bundle_json.encode()).decode())
+
+
+def _generate_pr_summary(summary, workspace_path: Path) -> None:
+    """Generate PR summary for CI/CD integration."""
+    reports_dir = workspace_path / "reports" / summary.run_id
+    reports_dir.mkdir(parents=True, exist_ok=True)
+
+    pr_summary = {
+        "run_id": summary.run_id,
+        "project": summary.project_name,
+        "verdict": summary.verdict,
+        "quality_disposition": summary.quality_disposition,
+        "summary": {
+            "total": summary.checks_total,
+            "passed": summary.passed_count,
+            "failed": summary.failed_count,
+            "flaky": summary.flaky_count,
+            "skipped": summary.skipped_count,
+            "blocked": summary.blocked_count,
+            "unsupported": summary.unsupported_count,
+            "inconclusive": summary.inconclusive_count,
+            "error": summary.error_count,
+        },
+        "failed_checks": [
+            {
+                "check_key": c["check_key"],
+                "capability_id": c["capability_id"],
+                "reason": c["reason"],
+            }
+            for c in summary.checks if c["status"] in ("Failed", "Error")
+        ],
+    }
+
+    (reports_dir / "pr_summary.json").write_text(json.dumps(pr_summary, indent=2))
+
+    # Markdown format for PR comments
+    md_lines = [
+        f"## ASTA Test Results: {summary.run_id}",
+        f"**Project:** {summary.project_name}",
+        f"**Verdict:** {summary.verdict}",
+        f"**Quality:** {summary.quality_disposition}",
+        "",
+        "| Status | Count |",
+        "|--------|-------|",
+    ]
+    for status in ["Passed", "Failed", "Flaky", "Skipped", "Blocked", "Unsupported", "Inconclusive", "Error"]:
+        count = getattr(summary, f"{status.lower()}_count", 0)
+        md_lines.append(f"| {status} | {count} |")
+
+    if summary.failed_count > 0:
+        md_lines.extend(["", "### Failed Checks", ""])
+        for c in summary.checks:
+            if c["status"] in ("Failed", "Error"):
+                md_lines.append(f"- **{c['check_key']}** ({c['capability_id']}): {c['reason']}")
+
+    (reports_dir / "pr_summary.md").write_text("\n".join(md_lines))

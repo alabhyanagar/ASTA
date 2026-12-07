@@ -296,6 +296,163 @@ class DockerSandbox(BaseSandbox):
             self.cleanup()
             raise
 
+    def prepare_env(
+        self,
+        request: ExecutionRequest,
+        lockfiles: list[str] | None = None,
+        progress: ProgressCallback | None = None,
+    ) -> None:
+        """
+        Phase 1: Prepare environment by installing dependencies.
+
+        This runs a container with network access to install dependencies from lockfiles.
+        The container uses the same image but with network enabled for dependency resolution.
+
+        Args:
+            request: Execution request (used for image, mounts, etc.)
+            lockfiles: List of lockfile paths (requirements.txt, package-lock.json, pom.xml, etc.)
+            progress: Optional progress callback
+        """
+        self._cancel_event.clear()
+        self._last_cleanup_report = {}
+
+        try:
+            self._validate_request(request)
+            self._validate_mounts(request.mounts)
+
+            if not self.is_available:
+                raise RuntimeError(
+                    f"Docker backend unavailable: Linux engine or worker image '{self._image}' missing"
+                )
+
+            if progress:
+                progress("preparing", "Creating dependency installation environment...", 0.05)
+
+            # Create a network with internet access for dependency installation
+            network_name = f"{self.DEFAULT_NETWORK_NAME_PREFIX}-{self.sandbox_id}-deps"
+            try:
+                network = self._client.networks.create(
+                    name=network_name,
+                    driver="bridge",
+                    internal=False,  # Allow internet access for dependency resolution
+                    enable_ipv6=False,
+                    attachable=False,
+                    labels={"asta.managed": "true", "asta.sandbox_id": self.sandbox_id, "asta.phase": "deps", **self._labels},
+                )
+                self._network = network
+                self._network_name = network_name
+            except APIError as exc:
+                raise RuntimeError(f"Failed to create Docker network for dependency installation: {exc}") from exc
+
+            # Prepare mounts (same as execute phase)
+            self._docker_mounts = self._prepare_mounts(request.mounts)
+
+            # Build a command to install dependencies
+            install_cmd = self._build_install_command(request.command, lockfiles or [])
+
+            if progress:
+                progress("preparing", "Installing dependencies...", 0.1)
+
+            # Create and run container for dependency installation
+            host_config = self._build_host_config(request)
+            host_config["network_mode"] = network_name  # Use the network with internet
+
+            # Allow more env vars for package managers
+            install_env = self._build_allowlisted_env(
+                request.env,
+                allow_api_credential=False,
+            )
+            # Add package manager specific env vars
+            install_env.update({
+                "PIP_CACHE_DIR": "/workspace/outputs/.pip_cache",
+                "NPM_CACHE_DIR": "/workspace/outputs/.npm_cache",
+                "GRADLE_USER_HOME": "/workspace/outputs/.gradle",
+                "M2_HOME": "/workspace/outputs/.m2",
+                "GOCACHE": "/workspace/outputs/.gocache",
+                "DOTNET_NUGET_CACHE_DIR": "/workspace/outputs/.nuget",
+            })
+
+            labels = {
+                "asta.managed": "true",
+                "asta.sandbox_id": self.sandbox_id,
+                "asta.phase": "deps",
+                **self._labels,
+            }
+
+            try:
+                created = self._client.api.create_container(
+                    image=self._image,
+                    command=install_cmd,
+                    working_dir=request.workdir,
+                    environment=install_env,
+                    host_config=host_config,
+                    user="1000:1000",
+                    stdin_open=False,
+                    labels=labels,
+                )
+                container = self._client.containers.get(created["Id"])
+            except (APIError, DockerException) as exc:
+                self.cleanup()
+                raise RuntimeError(f"Failed to create dependency installation container: {exc}") from exc
+
+            self._container = container
+
+            if progress:
+                progress("preparing", f"Dependency container {container.short_id} created", 0.15)
+
+            try:
+                container.start()
+            except (APIError, DockerException) as exc:
+                self.cleanup()
+                raise RuntimeError(f"Failed to start dependency installation container: {exc}") from exc
+
+            if progress:
+                progress("preparing", f"Dependency container {container.short_id} started", 0.2)
+
+            # Wait for completion
+            self._wait_and_collect(container, request, progress, phase="deps")
+
+            if progress:
+                progress("preparing", "Dependencies installed successfully", 0.5)
+
+            # Now set up for execution phase (Phase 2)
+            self._prepared_request = request
+            self._prepared = True
+
+        except Exception:
+            self.cleanup()
+            raise
+
+    def _build_install_command(self, base_command: list[str], lockfiles: list[str]) -> list[str]:
+        """Build a command to install dependencies based on detected lockfiles."""
+        install_cmd = []
+
+        # Detect package managers from lockfiles
+        lockfile_set = set(lockfiles)
+
+        if any("requirements" in f or "pyproject.toml" in f for f in lockfile_set):
+            install_cmd = ["python", "-m", "pip", "install", "--no-cache-dir", "-r", "requirements.txt"]
+        elif any("package-lock.json" in f or "pnpm-lock.yaml" in f or "yarn.lock" in f for f in lockfile_set):
+            if any("pnpm-lock.yaml" in f for f in lockfile_set):
+                install_cmd = ["pnpm", "install", "--frozen-lockfile"]
+            elif any("yarn.lock" in f for f in lockfile_set):
+                install_cmd = ["yarn", "install", "--frozen-lockfile"]
+            else:
+                install_cmd = ["npm", "ci"]
+        elif any("pom.xml" in f for f in lockfile_set):
+            install_cmd = ["mvn", "dependency:go-offline", "-B"]
+        elif any("build.gradle" in f for f in lockfile_set):
+            install_cmd = ["gradle", "dependencies", "--no-daemon"]
+        elif any("go.mod" in f for f in lockfile_set):
+            install_cmd = ["go", "mod", "download"]
+        elif any(".csproj" in f or ".sln" in f for f in lockfile_set):
+            install_cmd = ["dotnet", "restore"]
+        else:
+            # No known lockfiles, just use base command
+            install_cmd = base_command
+
+        return install_cmd
+
     def execute(
         self,
         request: ExecutionRequest,
@@ -656,6 +813,7 @@ class DockerSandbox(BaseSandbox):
         container: docker.models.containers.Container,
         request: ExecutionRequest,
         progress: ProgressCallback | None,
+        phase: str | None = None,
     ) -> ExecutionResult:
         """Monitor container execution, enforcing wall-clock timeout, cancel, and disk caps."""
         start_time = time.monotonic()

@@ -1,0 +1,362 @@
+================================================================================
+ASTA (AUTONOMOUS SOFTWARE TESTING PLATFORM)
+INTERNSHIP REPORT AGENT CONTEXT & KNOWLEDGE PACK
+================================================================================
+Purpose: Feed this file to any AI agent / LLM to generate detailed, accurate,
+hallucination-free sections for an internship report covering planning,
+requirements, architecture, UML diagrams, implementation, database/API design,
+testing/results, personal internship experience, challenges, and appendices.
+
+--------------------------------------------------------------------------------
+SECTION 1: AGENT INSTRUCTIONS & GROUND-TRUTH RULES
+--------------------------------------------------------------------------------
+1. Use ONLY facts, file paths, module names, schemas, metrics, and outputs
+   documented in this file. Do NOT invent features, metrics, or test results.
+2. Distinguish clearly between:
+   - M1 / v1.0.0 Implemented & Verified capabilities (`pytest_adapter`,
+     `schemathesis_adapter`, `httpx_adapter`, Docker isolation, SQLite +
+     content-addressed artifacts, 7 report formats, unified CLI).
+   - M2 / Future Scope items (container execution runners for `jest_adapter`,
+     `go_test_adapter`, `junit_adapter`, `dotnet_test_adapter`,
+     `playwright_adapter`, `asta.yaml`-driven execution overrides, web UI,
+     AI-assisted draft generation).
+3. Leave Organization Profile sections 1.1 and 1.2 as placeholders unless the
+   user explicitly provides company details.
+4. Format outputs cleanly in academic/engineering prose suitable for a college
+   internship report (with tables, Mermaid diagrams, and verified CLI logs).
+
+--------------------------------------------------------------------------------
+SECTION 2: INTERNSHIP TIMELINE, ROLE & EXPERIENCE SUMMARY
+--------------------------------------------------------------------------------
+- Project Name: ASTA — Autonomous Software Testing Platform
+- Version: 1.0.0 (MIT License)
+- Internship Role: AI / ML & Software Engineering Intern
+- Active Internship Period on ASTA: 16-11-2026 to 06-12-2026
+  * Active Working Days (9 days, 8 hours/day = 72 hours):
+    1. 16-11-2026 (Mon): ASTA Requirements Analysis & Architecture Design
+       (PRD, SRS, TAD, threat model, architecture diagrams)
+    2. 17-11-2026 (Tue): TBD Resolution, Architectural Decisions & Content
+       Baseline (15 TBDs resolved, 12 ADRs in ADR_REGISTER.md)
+    3. 18-11-2026 (Wed): Project Intake, Configuration, Schema & Inspection
+       (models.py, configuration.py, schema.py, toml_validator.py, inspection.py)
+    4. 19-11-2026 (Thu): Test Taxonomy, Scope, Language Boundary & Capability
+       Registry (taxonomy.py, scope.py, language_boundary.py, capability.py)
+    5. 20-11-2026 (Fri): Deterministic Planner, Approval Workflow, Persistence &
+       Audit (planner.py, recommendation.py, persistence.py, audit.py,
+       credentials.py, state_machine.py)
+    6. 23-11-2026 (Mon): Isolated Docker Sandbox, Egress Guard & Sidecar
+       Infrastructure (docker_sandbox.py, sandbox.py, egress.py, entrypoint.py,
+       Dockerfile, sidecars.py)
+    7. 24-11-2026 (Tue): Test Adapters, API Execution & Worker Runner
+       (adapters/*, api_worker.py, runner.py)
+    8. 03-12-2026 (Thu): Evaluator, Reporting, CLI, Test Hardening & Gate D
+       Release (evaluator.py, reporting.py, cli.py, commands/*, 270+ tests,
+       hardcoded path fixes, keyring setup, 65-package audit, v1.0.0)
+    9. 04-12-2026 (Fri): Documentation Reorganization, Docker Build & PolyCalc
+       Demo Hardening (40+ docs organized into docs/, asta-worker:1.0 Docker
+       image build & fixes, PolyCalc demo app, DEMO_SCRIPT.md, PRESENTATION.md,
+       CLI/worker bug fixes, verified live run)
+  * Holidays Preserved:
+    - Weekends: 21-11, 22-11, 28-11, 29-11, 05-12, 06-12
+    - Examination Holiday Period: 25-11-2026 to 02-12-2026
+    - Office Presentation Holiday: 07-12-2026
+- Development Environment:
+  Windows 11, Docker Desktop (Linux containers via WSL2), Python 3.12.10,
+  pytest 9.2.0, uv / venv, SQLite, Git, VS Code.
+- Key Personal Learnings:
+  1. Designing fail-closed security boundaries for untrusted code execution.
+  2. Separating AI drafting/suggestions from deterministic pass/fail verdicts.
+  3. Specification-driven engineering (PRD -> SRS -> TAD -> ADRs -> Traceability
+     -> Gate reviews).
+  4. End-to-end integration debugging across CLI UX, Windows PowerShell,
+     Docker build contexts, offline containers, and multi-stack test suites.
+
+--------------------------------------------------------------------------------
+SECTION 3: PROJECT IDENTITY, PROBLEM STATEMENT & OBJECTIVES
+--------------------------------------------------------------------------------
+Core Idea:
+ASTA is a CLI-first, locally installed, deterministic software testing and
+governance platform. It inspects a repository read-only, builds a versioned
+test plan with SHA-256 provenance, requires explicit human approval before
+running anything, executes approved checks inside hardened Docker containers,
+evaluates results deterministically from collected evidence, and produces
+auditable multi-format reports.
+
+Problem Statement:
+1. Fragmented Tooling: Separate test runners (pytest, vitest/jest, go test,
+   schemathesis) produce incompatible outputs and require manual glue code.
+2. Unsafe Local Execution: Running unvetted test suites on a developer host
+   exposes host files, environment secrets, and unrestricted network access.
+3. Non-Deterministic Verdicts: Ad-hoc scripts or unconstrained AI agents blur
+   heuristic guesses with verified pass/fail outcomes and omit untested scope.
+4. Missing Auditability: Standard terminal runs leave no cryptographic binding
+   between what was planned, approved, executed, and reported.
+
+Product Principles (Non-Negotiable):
+- User-directed multi-select scope (never silently expands scope).
+- Applicability is not authorization (applicable checks wait for approval).
+- Plan before execution (versioned plan with expectation provenance & limits).
+- Deterministic verdicts (AI never assigns Passed/Failed; AI-only = Inconclusive).
+- Safe defaults (read-only source mount, --network none, no host env secrets).
+- Honest scope reporting (explicitly reports Included, Excluded, Blocked,
+  Unsupported, Not Applicable, Awaiting Authorization, and Unmeasured).
+
+Target Personas:
+- Developer / Project Owner
+- QA Engineer
+- Security Reviewer
+- Performance Engineer
+- Administrator
+- Engineering Lead
+
+--------------------------------------------------------------------------------
+SECTION 4: PLANNING, METHODOLOGY & ARCHITECTURAL DECISIONS (M0 -> GATE D)
+--------------------------------------------------------------------------------
+Milestones & Gates:
+- M0 (Design Freeze — Gates A & B): PRD v0.9/1.0, SRS v0.9/1.0, TAD v0.9/1.0,
+  Security Threat Model, 15 TBDs resolved, 12 ADRs recorded, fail-closed schema
+  validation contracts.
+- M1a (Safe Skeleton): Project intake, static inspection, taxonomy/capability
+  registry, deterministic planner, approval workflow, SQLite persistence, and
+  audit logging with zero target code execution.
+- M1b (Isolated Execution — Gate C): DockerSandbox + pytest_adapter vertical
+  slice passing 7 live Gate C Docker isolation tests and adversarial suites.
+- M1c (API & Reporting): schemathesis_adapter, httpx_adapter, egress/SSRF
+  validator, sidecar orchestration, and 7-format ReportComposer with --replay.
+- M1d (Release Candidate — Gate D): Full CLI suite (`test`, `init`, `diff`,
+  `rerun`), 270+ automated tests, 65-package legal/vulnerability audit clean,
+  MIT License, v1.0.0 release, documentation reorganization, PolyCalc demo.
+
+12 Architectural Decision Records (from `ADR_REGISTER.md` / `project-status-final.md`):
+- ADR-PYTHON-VERSION: Python 3.12.x as core runtime for M1.
+- ADR-WSL-ENV: Ubuntu 22.04 LTS + Windows 11 + Docker Desktop 4.30.x.
+- ADR-CLI-COMMANDS: `asta` CLI command; `asta.toml` schema v1.0.
+- ADR-NUMERIC-LIMITS: timeout 300s, memory 2048 MB (2 GB), CPU 2.0 cores,
+  processes 50, output 5 MB, API rate 60 req/min, disk 10 GB.
+- ADR-CREDENTIAL-UX: Environment / keyring references preferred; raw secrets
+  never persisted in DB or reports.
+- ADR-DATA-STORAGE: SQLite + SHA-256 content-addressed artifacts; versioned
+  schema migrations.
+- ADR-REPORT-SCHEMA: JSON report schema v1.0; ISO 8601 UTC timestamps;
+  90/365/730-day retention policies.
+- ADR-JUNIT-XML: JUnit XML included in M1 with conditional mapping.
+- ADR-ARCHIVE-INTAKE: Archive intake caps (500 files, 100 MB total, 50 MB/file).
+- ADR-OPENAPI-VERSION: OpenAPI 3.0/3.1 support; Schemathesis enabled.
+- ADR-SEC-BENCHMARK: 12-case adversarial isolation suite; fail-closed preflight.
+- ADR-QUALITY-THRESHOLDS: 5 severity levels; bug-garden >= 80% recall;
+  flaky <= 10%; false-positive <= 5%.
+- ADR-DEP-VULN: pip-audit + OSV-Scanner; critical/high block; medium warn.
+
+--------------------------------------------------------------------------------
+SECTION 5: SYSTEM REQUIREMENTS & TECH STACK
+--------------------------------------------------------------------------------
+Host Requirements:
+- OS: Windows 11 (WSL2 + Docker Desktop) or Linux (Ubuntu 22.04+)
+- Runtime: Python >= 3.12 (verified on Python 3.12.10)
+- Container Engine: Docker Desktop / Docker Engine
+
+Core Dependencies (`pyproject.toml`):
+- click>=8.1.0 (CLI framework)
+- docker>=7.0.0 (Docker Python SDK)
+- pydantic>=2.7.0 (data validation & models)
+- jsonschema>=4.22.0 (schema validation for reports & manifests)
+- PyYAML>=6.0.1 (YAML config & OpenAPI parsing)
+- httpx>=0.27.0 (HTTP client & API assertion adapter)
+- schemathesis>=4.0.0 (property-based OpenAPI testing)
+- requests>=2.32.3
+- keyring>=25.2.0 (secure credential reference backend)
+- pytest>=8.2.0 (Python test runner & ASTA's own test suite)
+- tomli>=2.0.1 (TOML parsing)
+
+Docker Worker Image (`asta/worker/Dockerfile`, tagged `asta-worker:1.0`):
+- Base: `python:3.12-slim`
+- Pre-installed packages: `pytest==8.4.2`, `httpx==0.28.1`,
+  `schemathesis==4.34.2`, `requests==2.34.2`, `PyYAML==6.0.2`,
+  `jsonschema==4.26.0`, `pydantic==2.14.4`, `fastapi==0.115.6`, `uvicorn==0.34.0`
+- Non-root user: `asta` (`1000:1000`), workdir `/workspace/source`,
+  entrypoint `/usr/local/bin/asta-worker-entrypoint`.
+
+--------------------------------------------------------------------------------
+SECTION 6: FULL CODEBASE & MODULE INVENTORY
+--------------------------------------------------------------------------------
+Top-Level Engine Modules (`asta/`):
+- `asta/cli.py`: Main Click group exposing `project` (`add`, `update`,
+  `archive`, `delete`), `inspect`, `plan`, `approve`, `run`, `status`,
+  `cancel`, `rerun`, `report`, `test`, `init`, `diff`, `suggest`, `draft`.
+- `asta/inspection.py`: Static read-only analyzer extracting `InspectionFact`
+  objects (`language`, `framework`, `manifest`, `build_command`, `test_command`,
+  `dependency`) across Python, JS/TS, Go, Java, C#.
+- `asta/taxonomy.py`: Canonical test dimensions (`unit`, `integration`, `api`,
+  `system`, `ui`, `regression`, `accessibility`), aliases, and `CanonicalCheckID`.
+- `asta/scope.py`: `normalize_scope_types()` supporting repeatable & CSV `--types`.
+- `asta/language_boundary.py`: Enforces language support boundaries.
+- `asta/capability.py`: `CapabilityRegistry` (built-ins: `pytest_unit`,
+  `pytest_integration`, `schemathesis_api`, `httpx_api_assert`) and
+  `ApplicabilityEvaluator` (states: `Applicable`, `Not applicable`,
+  `Unsupported`, `Blocked`, `Awaiting authorization`).
+- `asta/planner.py`: `create_plan()`, `Plan`, `PlanCheck`, `PlanProvenance`,
+  `compute_plan_content_hash()` (SHA-256), and `PlanChangeDetector`.
+- `asta/recommendation.py`: `RecommendationReviewWorkflow`, `approve_command()`,
+  `ApprovalBinding` bound to `plan_revision` & `content_hash`.
+- `asta/models.py`: `Project`, `ProjectScope`, `ProjectConfig`, workspace layout.
+- `asta/configuration.py`, `schema.py`, `toml_validator.py`: Fail-closed
+  `asta.toml` loading and validation.
+- `asta/persistence.py`: `PersistenceManager` managing `.asta/asta.db` SQLite
+  migrations and SHA-256 content-addressed `.asta/artifacts/by_hash/`.
+- `asta/audit.py`: `AuditFacade`, structured audit logging, and `SecretRedactor`.
+- `asta/credentials.py`: `CredentialInjectionManager` using env/keyring refs.
+- `asta/state_machine.py`: `RunStateMachine`, `RunState`, `CheckState`, `AttemptState`.
+- `asta/evaluator.py`: `DeterministicEvaluator` with 8 attempt statuses
+  (`Passed`, `Failed`, `Error`, `Flaky`, `Skipped`, `Blocked`, `Unsupported`,
+  `Inconclusive`), `QualityDisposition`, and `analyze_executed_pytest_assertions`.
+- `asta/reporting.py`: `ReportComposer` generating `report.json`,
+  `report_consolidated.md`, per-domain `report_<domain>.md`, `report.html`,
+  `junit.xml`, `report.sarif`, `report.csv`, and `report.pdf`, plus `--replay`.
+
+Worker & Isolation Subsystem (`asta/worker/`):
+- `asta/worker/docker_sandbox.py`: `DockerSandbox` enforcing `read_only=True`,
+  `/workspace/source:ro`, writable `/workspace/outputs:rw`, bounded tmpfs `/tmp`,
+  `--network none`, `cap_drop=["ALL"]`, `no-new-privileges:true`, CPU/memory/PID
+  limits, cancellation, and verified cleanup.
+- `asta/worker/sandbox.py`: `ExecutionRequest`, `MountSpec`, `NetworkPolicy`,
+  `ResourceLimits`, `ExecutionResult`.
+- `asta/worker/egress.py`: DNS resolution + IP validation blocking loopback,
+  private RFC1918, link-local, and metadata endpoints (SSRF/DNS rebinding guard).
+- `asta/worker/sidecars.py`: Ephemeral sidecar specifications (`POSTGRES_SIDECAR`,
+  `REDIS_SIDECAR`, `MYSQL_SIDECAR`, Kafka) + local app sidecar network wiring.
+- `asta/worker/entrypoint.py` & `api_worker.py`: Container execution wrappers.
+- `asta/worker/runner.py`: `WorkerRunner` orchestrating preflight checks,
+  source-tree SHA-256 before/after hashing, dependency prep, sidecar startup,
+  adapter invocation, secret redaction, evaluation, and persistence.
+
+Adapters (`asta/adapters/`):
+- `base.py` & `manifest.py`: `BaseAdapter`, `AdapterManifest`, `AdapterRegistry`.
+- Operational in M1 runner: `pytest_adapter.py`, `schemathesis_adapter.py`,
+  `httpx_adapter.py`.
+- M2 adapter scaffolds: `jest_adapter.py`, `go_test_adapter.py`,
+  `junit_adapter.py`, `dotnet_test_adapter.py`, `playwright_adapter.py`.
+
+--------------------------------------------------------------------------------
+SECTION 7: DATABASE SCHEMA, ARTIFACT STORE & POLYCALC DEMO SPEC
+--------------------------------------------------------------------------------
+SQLite Tables in `.asta/asta.db` (`asta/persistence.py`):
+1. `projects` — registered projects, source paths, lifecycle status
+2. `runs` — run metadata, status, verdict, quality_disposition, risk_approval
+3. `checks` — individual check results per run
+4. `attempts` — execution attempts, durations, exit codes
+5. `artifacts` — artifact IDs, types (`stdout`, `stderr`, `junit_xml`, `worker_meta`), SHA-256 hashes
+6. `run_artifacts` — report artifacts linked to runs
+7. `approvals` — approval bindings tied to plan revisions
+8. `audit_events` — immutable event log (scope_modified, plan_revision_created, etc.)
+9. `snapshots` — immutable run snapshots supporting `asta report --replay`
+10. `credential_refs` — non-secret credential pointers
+11. `schema_migrations` — migration version tracking
+
+PolyCalc Multi-Stack Demo Application (`D:\Alabhya\ASTA\polycalc\`):
+- `polycalc/backend/`: Python FastAPI (`app.py`) with `GET /health` and
+  `POST /calc` (`add`, `subtract`, `multiply`, `divide`, 400 on division by zero
+  or unknown op); `tests/unit/test_calc.py` (`@pytest.mark.unit`, 6 tests using
+  `TestClient(app)`); `tests/integration/test_api_integration.py` (`@pytest.mark.integration`).
+- `polycalc/frontend/`: React 18.2 + TypeScript 5.3 + Vite 5.0 + Vitest 1.2
+  (`tests/unit/Calculator.test.tsx`, `tests/integration/api.test.ts`).
+- `polycalc/calculator/`: Go microservice (`calc.go`, `calc_test.go`, `go.mod`).
+- `polycalc/asta.yaml`, `pyproject.toml`, `requirements.txt`, `docker-compose.yml`.
+- Demo Docs: `DEMO_SCRIPT.md`, `PRESENTATION.md`, `DEMO_APPLICATION_DOCUMENTATION.md`.
+
+--------------------------------------------------------------------------------
+SECTION 8: READY-TO-RENDER MERMAID DIAGRAMS & ARCHITECTURE IMAGES
+--------------------------------------------------------------------------------
+Existing PNG Diagrams in Repository:
+- `docs/architecture/specs/architecture_overview.drawio.png`
+- `docs/architecture/specs/architecture_detailed.drawio.png`
+
+Mermaid UML Diagrams (copy directly into Markdown/HTML):
+1) Use Case Diagram:
+   Actors: Developer, QA Engineer, Security Reviewer, Engineering Lead
+   Use Cases: Inspect (`asta inspect`), Plan (`asta plan`), Approve (`asta approve`),
+   Run (`asta run` / `asta test`), Compare/Rerun (`asta diff` / `asta rerun`),
+   Report & Replay (`asta report`).
+
+2) Activity Diagram:
+   Start -> Read-Only Inspect -> Plan + SHA-256 Hash -> Approval Gate ->
+   Source Hash Before -> Isolated DockerSandbox -> Execute Adapter ->
+   Collect & Redact Evidence -> Verify Source Hash Unchanged ->
+   DeterministicEvaluator -> Persist SQLite & Artifacts -> ReportComposer -> End.
+
+3) Class / Component Diagram:
+   Core classes: `Project`, `CapabilityRegistry`, `Plan`, `WorkerRunner`,
+   `DockerSandbox`, `DeterministicEvaluator`, `PersistenceManager`, `ReportComposer`.
+
+4) Sequence Diagram:
+   `User -> CLI -> Planner/Approval -> WorkerRunner -> DockerSandbox -> Evaluator -> DB/Reports`.
+
+--------------------------------------------------------------------------------
+SECTION 9: CHALLENGES ENCOUNTERED & RESOLUTIONS
+--------------------------------------------------------------------------------
+1. `DockerSandbox._wait_and_collect()` `phase` TypeError:
+   - Symptom: Dependency prep failed with `unexpected keyword argument 'phase'`.
+   - Fix: Added `phase: str | None = None` to `_wait_and_collect` in `docker_sandbox.py`.
+2. Offline Worker Container Missing `fastapi`/`uvicorn` & `-m unit` Filtering:
+   - Symptom: `ModuleNotFoundError: No module named 'fastapi'` inside `--network none`
+     container because `_prepare_environments` cleaned up its temp container before
+     test execution; also `pytest -m unit` requires `@pytest.mark.unit`.
+   - Fix: Added `fastapi==0.115.6` and `uvicorn==0.34.0` to `asta/worker/Dockerfile`,
+     rebuilt `asta-worker:1.0`, added `@pytest.mark.unit` & `sys.path` alignment
+     in `polycalc/backend/tests/unit/test_calc.py`.
+3. `asta test` Command Bugs:
+   - Symptom: Crashed with `TypeError: finish_command() takes 0 positional arguments`,
+     failed to split comma-separated `--types`, ignored `--sidecar`/`--start-cmd`,
+     and created an approval binding rejected by `WorkerRunner`.
+   - Fix: Keyword-only `finish_command(...)`, `normalize_scope_types()`, sidecar
+     manifest wiring, and `approve_command(..., confirm_all=True)`.
+4. `asta report`, `asta diff`, and `asta project delete` Mismatches:
+   - Fix: Comma-separated `--format` support in `report.py`, `ReportComposer`-based
+     run lookup in `diff.py`, and `--confirm` alias for `--confirm-delete`.
+5. `polycalc` Cleanliness Fixes:
+   - Fix: Switched `test_api_integration.py` from `localhost:8000` to `TestClient(app)`,
+     removed duplicate `redis:` key in `docker-compose.yml`, and updated `DEMO_SCRIPT.md`
+     for Windows PowerShell.
+
+--------------------------------------------------------------------------------
+SECTION 10: VERIFIED TEST SUITES, METRICS & LIVE RUN EVIDENCE
+--------------------------------------------------------------------------------
+1. Gate D Release Verification: 270+ automated tests passing across `tests/`
+   (adversarial sandbox, egress SSRF, bug garden, state machine, persistence,
+   planner, models, CLI, reporting) + 65-package license/vuln audit clean.
+2. Post-Fix CLI & Reporting Verification:
+   `pytest tests/test_cli.py tests/test_reporting_m1c.py -q` -> 21 passed.
+3. Live Verified PolyCalc Execution (`asta run D:\Alabhya\ASTA\polycalc`):
+   - Run ID: `run_1ceb52512d69`
+   - Plan Revision: `1` (`Content Hash: 77916d878309...`, `AI-Off: True`)
+   - Approval Binding: `bind_bf72235ceccd`
+   - Status: `completed`
+   - Overall Verdict: `Passed in tested scope`
+   - Counts: `total=1, passed=1, failed=0, flaky=0, skipped=0, blocked=0, unsupported=0, inconclusive=0, error=0`
+   - `pytest_unit`: `Passed (All 6 executed test(s) passed)`
+   - `Source Unchanged`: `True (sha256=5e691abb31a2...)`
+   - `Cleanup Verified`: `True`
+
+--------------------------------------------------------------------------------
+SECTION 11: COPY-PASTE AGENT PROMPT TEMPLATES
+--------------------------------------------------------------------------------
+[Prompt 1 — Write Full Internship Report Sections]
+"Using ASTA_INTERNSHIP_REPORT_AGENT_FEED.txt as your single source of truth,
+write detailed, academic-grade prose for Section <X> (<Section Title>). Include
+exact module names, verified metrics, and tables where helpful. Do not invent
+any features outside the file."
+
+[Prompt 2 — Generate Planning & Methodology Chapters]
+"From Sections 2, 3, 4, and 9 of ASTA_INTERNSHIP_REPORT_AGENT_FEED.txt, draft
+the Introduction, Methodology (M0 to Gate D), Functional/Non-Functional
+Requirements, and ADR summary for my internship report."
+
+[Prompt 3 — Generate Architecture & UML Diagrams]
+"Using Sections 6, 7, and 8 of ASTA_INTERNSHIP_REPORT_AGENT_FEED.txt, write
+Section 3.4-3.6 (System Architecture, Data Flow, and Use Case / Activity /
+Class / Sequence Mermaid diagrams) with clear explanations for each diagram."
+
+[Prompt 4 — Generate Internship Experience, Challenges & Results]
+"Using Sections 2, 9, and 10 of ASTA_INTERNSHIP_REPORT_AGENT_FEED.txt, write my
+Internship Role & Learning Experience (1.3-1.4), Challenges & Resolutions (4.5),
+Results & Evaluation (5.1-5.4), and Conclusion (6.1-6.3)."
+================================================================================

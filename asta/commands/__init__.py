@@ -2,6 +2,8 @@
 
 from asta.commands.approve import sta_approve
 from asta.commands.cancel import sta_cancel
+from asta.commands.diff import sta_diff
+from asta.commands.draft import sta_draft
 from asta.commands.inspect import sta_inspect
 from asta.commands.plan import sta_plan
 from asta.commands.project_add import project_add
@@ -10,6 +12,8 @@ from asta.commands.report import sta_report
 from asta.commands.rerun import sta_rerun
 from asta.commands.run import sta_run
 from asta.commands.status import sta_status
+from asta.commands.suggest import sta_suggest
+from asta.commands.test import sta_init, sta_test
 
 __all__ = [
     "project_add",
@@ -24,4 +28,9 @@ __all__ = [
     "sta_cancel",
     "sta_rerun",
     "sta_report",
+    "sta_test",
+    "sta_init",
+    "sta_suggest",
+    "sta_draft",
+    "sta_diff",
 ]

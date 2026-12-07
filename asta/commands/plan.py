@@ -147,6 +147,15 @@ def _resolve_api_plan_inputs(
 @click.option(
     "--openapi-spec", default=None, help="OpenAPI JSON/YAML file inside the project source tree."
 )
+@click.option(
+    "--sidecar", is_flag=True, default=False, help="Start a sidecar service for local API/system testing."
+)
+@click.option(
+    "--start-cmd", default=None, help="Command to start the sidecar service."
+)
+@click.option(
+    "--health-url", default=None, help="Health check URL for sidecar readiness (e.g., /health)."
+)
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON.")
 def sta_plan(
     path: str | None,
@@ -154,6 +163,9 @@ def sta_plan(
     risk_approval: str | None,
     target_url: str | None,
     openapi_spec: str | None,
+    sidecar: bool,
+    start_cmd: str | None,
+    health_url: str | None,
     json_mode: bool,
 ) -> None:
     """Create and persist a versioned plan from the explicit project scope."""
@@ -205,6 +217,23 @@ def sta_plan(
     api_execution, api_facts = _resolve_api_plan_inputs(
         Path(project.source_path), config_data.get("api", {}), target_url, openapi_spec
     )
+
+    # Add sidecar configuration to api_execution
+    if sidecar:
+        if not start_cmd:
+            raise AstaCliError(
+                "--sidecar requires --start-cmd",
+                exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="invalid_usage",
+                error_code="missing_start_cmd",
+                command="plan",
+            )
+        api_execution["sidecar"] = {
+            "enabled": True,
+            "start_cmd": start_cmd,
+            "health_url": health_url or "/health",
+        }
+
     inspection_facts = list(facts.to_dict()["facts"]) + api_facts
     previous_plan = project.get_current_plan(workspace_path)
     plan_revision = previous_plan.plan_revision + 1 if previous_plan else 1

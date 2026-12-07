@@ -103,14 +103,14 @@ HTTPX_ADAPTER_MANIFEST = validate_manifest(
         "adapter_id": "httpx_adapter",
         "contract_version": "1.0.0",
         "adapter_version": "1.0.0",
-        "capabilities": ["httpx_api_assert"],
-        "taxonomy_tags": {
-            "test_levels": ["api"],
-            "domains": ["api"],
-            "techniques": ["api_assertion"],
-            "validation_intents": ["contract_compliance", "functional_correctness"],
-        },
-        "applicability_signals": [
+        "capabilities": ("httpx_api_assert",),
+        "taxonomy_tags": (
+            ("test_levels", ("api",)),
+            ("domains", ("api",)),
+            ("techniques", ("api_assertion",)),
+            ("validation_intents", ("contract_compliance", "functional_correctness")),
+        ),
+        "applicability_signals": (
             {
                 "name": "api_target_authorized",
                 "category": "authorization",
@@ -129,14 +129,14 @@ HTTPX_ADAPTER_MANIFEST = validate_manifest(
                 "required": True,
                 "description": "Target scoped egress policy",
             },
-        ],
+        ),
         "support_state": "supported",
         "risk_class": "Needs approval",
-        "prerequisites": ["docker-worker", "httpx==0.28.1", "Python 3.12+"],
+        "prerequisites": ("docker-worker", "httpx==0.28.1", "Python 3.12+"),
         "tool_name": "httpx",
         "tool_version": "0.28.1",
         "license": "BSD-3-Clause",
-        "supported_os": ["linux"],
+        "supported_os": ("linux",),
         "supported_runtime": "python>=3.12",
         "command_template": {
             "executable": "python",
@@ -160,7 +160,7 @@ HTTPX_ADAPTER_MANIFEST = validate_manifest(
             "max_processes": 10,
             "output_mb": 2,
         },
-        "unsupported_conditions": ["No authorized target", "No HTTPX assertions"],
+        "unsupported_conditions": ("No authorized target", "No HTTPX assertions"),
     }
 )
 

@@ -85,7 +85,19 @@ def test_generate_writes_per_domain_and_consolidated_reports_as_run_artifacts(tm
     generated = composer.generate(_summary(), _project())
     paths = {item.path.name for item in generated}
 
-    assert paths == {"report.json", "report_unit.md", "report_integration.md", "report_consolidated.md"}
+    # With report_format="all" (default), expect all formats
+    expected = {
+        "report.json",
+        "report_unit.md",
+        "report_integration.md",
+        "report_consolidated.md",
+        "report.html",
+        "junit.xml",
+        "report.sarif",
+        "report.csv",
+        "report.pdf",
+    }
+    assert paths == expected
     pm = PersistenceManager(tmp_path)
     for item in generated:
         content = item.path.read_bytes()

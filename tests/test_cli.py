@@ -262,8 +262,8 @@ class TestCLIWorkspacePathPropagation:
 
         rerun_calls = []
 
-        def fake_rerun(self, *, project, selected_types, prior_run_id=None, progress_cb=None):
-            rerun_calls.append((project.id, list(selected_types), prior_run_id))
+        def fake_rerun(self, *, project, selected_types, prior_run_id=None, progress_cb=None, flake_check=False):
+            rerun_calls.append((project.id, list(selected_types), prior_run_id, flake_check))
             return RunExecutionSummary(
                 run_id="run_test_002",
                 project_id=project.id,
@@ -301,7 +301,14 @@ class TestCLIWorkspacePathPropagation:
         assert rerun_res.exit_code == 0, rerun_res.output
         assert "Project: sample_project" in rerun_res.output
         assert "Prior run ID: run_test_001" in rerun_res.output
-        assert rerun_calls == [(project.id, ["unit"], "run_test_001")]
+        assert rerun_calls == [(project.id, ["unit"], "run_test_001", False)]
+
+        # Also test flake_check mode
+        rerun_calls.clear()
+        rerun_res = runner.invoke(cli, ["rerun", "sample_project", "--flake-check"])
+        assert rerun_res.exit_code == 0, rerun_res.output
+        assert "Flake check" in rerun_res.output
+        assert rerun_calls == [(project.id, ["unit"], "run_test_001", True)]
 
         report_res = runner.invoke(cli, ["report"])
         assert report_res.exit_code == 0, report_res.output

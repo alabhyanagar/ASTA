@@ -10,6 +10,7 @@ from typing import Any
 
 import jsonschema
 
+from asta.adapters.base import BaseAdapter
 from asta.adapters.manifest import (
     PYTEST_ADAPTER_MANIFEST,
     AdapterManifest,
@@ -225,11 +226,34 @@ def parse_junit_xml(
     )
 
 
-class PytestAdapter:
+class PytestAdapter(BaseAdapter):
     """Adapter for running approved pytest checks inside the isolated Docker worker."""
 
     def __init__(self, manifest: AdapterManifest = PYTEST_ADAPTER_MANIFEST) -> None:
-        self.manifest = manifest
+        self._manifest = manifest
+
+    @property
+    def manifest(self) -> AdapterManifest:
+        return self._manifest
+
+    def is_applicable(self, signals: Dict[str, Any]) -> bool:
+        """Check if pytest adapter is applicable given the project signals."""
+        # Require Python project manifest and pytest configuration
+        return (
+            signals.get("python_manifest", False)
+            and signals.get("pytest_config", False)
+        )
+
+    def detect(self, project_path: Path) -> bool:
+        """Detect if this adapter is applicable to the project."""
+        return (
+            (project_path / "pyproject.toml").exists()
+            or (project_path / "setup.py").exists()
+            or (project_path / "requirements.txt").exists()
+        ) and (
+            (project_path / "pytest.ini").exists()
+            or (project_path / "pyproject.toml").exists()
+        )
 
     def build_input(
         self,
@@ -237,6 +261,7 @@ class PytestAdapter:
         ignore_paths: list[str] | None = None,
         marker: str | None = None,
         flags: list[str] | None = None,
+        test_level: str | None = None,
     ) -> dict[str, Any]:
         """Validate and normalize structured adapter inputs."""
         if not selectors:
@@ -252,6 +277,7 @@ class PytestAdapter:
             "marker": checked_marker,
             "flags": checked_flags,
             "junit_xml_path": "/workspace/outputs/junit.xml",
+            "test_level": test_level,
         }
         try:
             jsonschema.validate(instance=payload, schema=self.manifest.input_schema)
@@ -265,6 +291,7 @@ class PytestAdapter:
         ignore_paths: list[str] | None = None,
         marker: str | None = None,
         flags: list[str] | None = None,
+        test_level: str | None = None,
     ) -> list[str]:
         """Build an allowlisted argv command (never shell strings)."""
         validated = self.build_input(
@@ -272,6 +299,7 @@ class PytestAdapter:
             ignore_paths=ignore_paths,
             marker=marker,
             flags=flags,
+            test_level=test_level,
         )
         argv = [
             self.manifest.command_template.executable,
@@ -286,6 +314,8 @@ class PytestAdapter:
             argv.append(f"--ignore={rel}")
         if validated["marker"]:
             argv.extend(["-m", validated["marker"]])
+        if validated.get("test_level"):
+            argv.extend(["-m", validated["test_level"]])
         argv.extend(validated["selectors"])
         return validate_command_args(self.manifest, argv)
 

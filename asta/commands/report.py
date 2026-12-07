@@ -24,9 +24,10 @@ from asta.reporting import ReportComposer, ReportError
 @click.option(
     "--format",
     "report_format",
-    type=click.Choice(["markdown", "json", "all"]),
+    type=str,
     default="all",
     show_default=True,
+    help="Report format(s): all, markdown, json, html, junit, sarif, csv, pdf (comma-separated allowed).",
 )
 @click.option("--output-dir", type=click.Path(file_okay=False, path_type=Path), default=None)
 @click.option(
@@ -96,14 +97,39 @@ def sta_report(
         )
         return
 
+    allowed_formats = {"all", "markdown", "json", "html", "junit", "sarif", "csv", "pdf"}
+    requested_formats = [item.strip().lower() for item in report_format.split(",") if item.strip()]
+    if not requested_formats or any(fmt not in allowed_formats for fmt in requested_formats):
+        raise AstaCliError(
+            f"Invalid --format '{report_format}'. Choose from: {', '.join(sorted(allowed_formats))}.",
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="invalid_usage",
+            error_code="invalid_format",
+            command="report",
+        )
+
     summary, project = selected
     try:
-        generated = composer.generate(
-            summary,
-            project,
-            report_format=report_format,
-            output_dir=output_dir,
-        )
+        if "all" in requested_formats:
+            generated = composer.generate(
+                summary,
+                project,
+                report_format="all",
+                output_dir=output_dir,
+            )
+        else:
+            generated = []
+            seen_paths: set[Path] = set()
+            for fmt in requested_formats:
+                for item in composer.generate(
+                    summary,
+                    project,
+                    report_format=fmt,
+                    output_dir=output_dir,
+                ):
+                    if item.path not in seen_paths:
+                        seen_paths.add(item.path)
+                        generated.append(item)
     except (ReportError, OSError, ValueError, RuntimeError) as exc:
         raise AstaCliError(
             str(exc),

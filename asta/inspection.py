@@ -12,6 +12,7 @@ import re
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
+from typing import Dict
 
 # ==============================================================================
 # Inspection Result Models
@@ -219,8 +220,121 @@ class StaticInspector:
                     source="static",
                 )
             )
+
+            # Add multi-stack detection
+            self._detect_stacks(detected_languages)
         else:
             self.result.unknown_facts.append("Primary programming language could not be determined")
+
+    def _detect_stacks(self, detected_languages: Dict[str, int]):
+        """Detect technology stacks from languages and frameworks."""
+        stack_definitions = {
+            "python-backend": {
+                "required_languages": ["python"],
+                "frameworks": ["fastapi", "django", "flask", "starlette", "aiohttp", "sanic", "bottle", "pyramid", "falcon"],
+                "confidence_boost": 20,
+            },
+            "python-cli": {
+                "required_languages": ["python"],
+                "frameworks": ["click", "typer", "argparse", "fire"],
+                "confidence_boost": 15,
+            },
+            "python-ml": {
+                "required_languages": ["python"],
+                "frameworks": ["tensorflow", "torch", "pytorch", "sklearn", "scikit-learn", "xgboost", "lightgbm", "keras"],
+                "confidence_boost": 20,
+            },
+            "javascript-frontend": {
+                "required_languages": ["javascript", "typescript"],
+                "frameworks": ["react", "vue", "svelte", "angular", "next", "nuxt"],
+                "confidence_boost": 20,
+            },
+            "javascript-backend": {
+                "required_languages": ["javascript", "typescript"],
+                "frameworks": ["express", "koa", "fastify", "nest", "hapi"],
+                "confidence_boost": 20,
+            },
+            "go-backend": {
+                "required_languages": ["go"],
+                "frameworks": ["gin", "echo", "fiber", "chi", "gorilla", "mux"],
+                "confidence_boost": 20,
+            },
+            "go-simple": {
+                "required_languages": ["go"],
+                "frameworks": [],  # No framework required - simple Go module
+                "confidence_boost": 15,
+            },
+            "java-backend": {
+                "required_languages": ["java"],
+                "frameworks": ["spring", "springboot", "quarkus", "micronaut", "helidon"],
+                "confidence_boost": 20,
+            },
+            "csharp-backend": {
+                "required_languages": ["csharp"],
+                "frameworks": ["aspnetcore", "dotnet"],
+                "confidence_boost": 20,
+            },
+            "rust-backend": {
+                "required_languages": ["rust"],
+                "frameworks": ["actix", "warp", "axum", "rocket", "tide"],
+                "confidence_boost": 20,
+            },
+            "rust-cli": {
+                "required_languages": ["rust"],
+                "frameworks": ["clap", "structopt"],
+                "confidence_boost": 15,
+            },
+        }
+
+        # Get detected frameworks
+        detected_frameworks = set()
+        for fact in self.result.facts:
+            if fact.category == "framework":
+                detected_frameworks.add(fact.name.lower())
+
+        stacks = []
+        for stack_name, stack_def in stack_definitions.items():
+            # Check required languages
+            required_langs = stack_def["required_languages"]
+            if not any(lang in detected_languages for lang in required_langs):
+                continue
+
+            # Check frameworks (skip if no frameworks required for this stack)
+            frameworks = stack_def.get("frameworks", [])
+            framework_match = True
+            if frameworks:
+                framework_match = any(fw in detected_frameworks for fw in frameworks)
+                if not framework_match:
+                    continue
+
+            score = sum(detected_languages.get(lang, 0) for lang in required_langs)
+            score += stack_def["confidence_boost"]
+
+            stacks.append({
+                "name": stack_name,
+                "score": score,
+                "languages": required_langs,
+                "frameworks": [fw for fw in stack_def["frameworks"] if fw in detected_frameworks],
+            })
+
+        # Sort by score
+        stacks.sort(key=lambda x: x["score"], reverse=True)
+
+        # Add top stacks as facts
+        for stack in stacks[:3]:  # Top 3 stacks
+            confidence = FactConfidence.HIGH if stack["score"] > 50 else FactConfidence.MEDIUM
+            self.result.facts.append(
+                InspectionFact(
+                    category="stack",
+                    name=stack["name"],
+                    confidence=confidence,
+                    evidence=[
+                        f"Languages: {', '.join(stack['languages'])}",
+                        f"Frameworks: {', '.join(stack['frameworks'])}",
+                    ],
+                    source="static",
+                )
+            )
 
     # ==========================================================================
     # Manifest Detection
@@ -280,16 +394,18 @@ class StaticInspector:
             "terraform": {"*.tf": "Terraform configuration", "*.tfvars": "Terraform variables"},
         }
 
+        ignore_dirs = {".git", ".venv", "venv", "node_modules", ".pytest_cache", "__pycache__", ".asta", "dist", "build"}
         for _category, patterns in manifest_patterns.items():
             for pattern, description in patterns.items():
-                if "*" in pattern:
-                    matches = list(self.project_path.rglob(pattern))
+                if "*" in pattern or "/" in pattern:
+                    raw_matches = list(self.project_path.rglob(pattern))
                 else:
-                    matches = (
-                        [self.project_path / pattern]
-                        if (self.project_path / pattern).exists()
-                        else []
-                    )
+                    raw_matches = list(self.project_path.rglob(pattern))
+
+                matches = [
+                    m for m in raw_matches
+                    if not any(part in ignore_dirs for part in m.relative_to(self.project_path).parts)
+                ]
 
                 for match in matches:
                     try:
@@ -383,41 +499,45 @@ class StaticInspector:
                 "build.gradle",
             ]
 
-            for manifest in manifest_files:
-                manifest_path = self.project_path / manifest
-                if manifest_path.exists():
-                    try:
-                        content = manifest_path.read_text(encoding="utf-8", errors="ignore").lower()
-                        for fw_name, patterns in frameworks.items():
-                            for pattern in patterns:
-                                if pattern.lower() in content:
-                                    self.result.facts.append(
-                                        InspectionFact(
-                                            category="framework",
-                                            name=fw_name,
-                                            confidence=FactConfidence.HIGH,
-                                            evidence=[f"Found in {manifest}: {pattern}"],
-                                            source="static",
-                                        )
-                                    )
-                                    # Also add as tool config for pytest
-                                    if fw_name == "pytest" and manifest in [
-                                        "pyproject.toml",
-                                        "setup.cfg",
-                                        "pytest.ini",
-                                    ]:
+            # Also check common subdirectories for manifests
+            subdirs = ["", "frontend/", "backend/", "client/", "server/", "app/", "calculator/"]
+
+            for subdir in subdirs:
+                for manifest in manifest_files:
+                    manifest_path = self.project_path / subdir / manifest
+                    if manifest_path.exists():
+                        try:
+                            content = manifest_path.read_text(encoding="utf-8", errors="ignore").lower()
+                            for fw_name, patterns in frameworks.items():
+                                for pattern in patterns:
+                                    if pattern.lower() in content:
                                         self.result.facts.append(
                                             InspectionFact(
-                                                category="tool",
-                                                name="pytest",
+                                                category="framework",
+                                                name=fw_name,
                                                 confidence=FactConfidence.HIGH,
-                                                evidence=[f"Found pytest config in {manifest}"],
+                                                evidence=[f"Found in {subdir}{manifest}: {pattern}"],
                                                 source="static",
                                             )
                                         )
-                                    break  # One match per framework per manifest
-                    except Exception:
-                        pass
+                                        # Also add as tool config for pytest
+                                        if fw_name == "pytest" and manifest in [
+                                            "pyproject.toml",
+                                            "setup.cfg",
+                                            "pytest.ini",
+                                        ]:
+                                            self.result.facts.append(
+                                                InspectionFact(
+                                                    category="tool",
+                                                    name="pytest",
+                                                    confidence=FactConfidence.HIGH,
+                                                    evidence=[f"Found pytest config in {manifest}"],
+                                                    source="static",
+                                                )
+                                            )
+                                        break  # One match per framework per manifest
+                        except Exception:
+                            pass
 
     # ==========================================================================
     # Dependency Detection
