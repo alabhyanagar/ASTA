@@ -25,17 +25,19 @@ This is a developer setup, not a signed installer or clean-machine release quali
 ### Installation
 
 ```powershell
-py -3.12 -m venv venv
-.\venv\Scripts\python.exe -m pip install --upgrade pip
-.\venv\Scripts\python.exe -m pip install -e ".[dev]"
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
 
 docker info
 docker build -t asta-worker:1.0 -f asta/worker/Dockerfile .
 docker image inspect asta-worker:1.0 --format 'ImageID={{.Id}}'
-.\venv\Scripts\asta.exe --help
+.\.venv\Scripts\asta.exe --help
 ```
 
-The locked runtime install/uninstall path was also verified in a disposable environment with `uv sync --locked --no-dev`. See the [deployment operations guide](final-docs/DEPLOYMENT_OPERATIONS_GUIDE.md) for its limits.
+*(Note: older docs refer to `venv/`; the current repository checkout uses `.venv/`.)*
+
+The locked runtime install/uninstall path was also verified in a disposable environment with `uv sync --locked --no-dev`. See the [deployment operations guide](../operations/DEPLOYMENT_OPERATIONS_GUIDE.md) for its limits.
 
 ## Typical CLI workflow
 
@@ -55,23 +57,24 @@ asta report $project --run-id '<run-id>' --format all
 asta report $project --run-id '<run-id>' --replay --json
 ```
 
-Project scope can also be configured in `asta.toml`. `asta plan` supports `--target-url` and `--openapi-spec` for an explicitly scoped API check. Other implemented commands include `asta project update`, `archive`, and `delete`; deletion removes ASTA-managed state and leaves the target source directory untouched. Use each command's `--help` for options, including `--json` and approval exclusions.
+Project scope can also be configured in `asta.toml`. `asta plan` supports `--target-url`, `--openapi-spec`, and `--sidecar` for explicitly scoped API checks. Additional `v1.0.0` CLI commands include `asta project update`, `archive`, `delete`, `asta test` (all-in-one shortcut), `asta init` (scaffolding config), `asta suggest` & `asta draft` (AI-free static gap analysis via `asta/ai/gap_analysis.py`), `asta diff` (run comparison), and `asta run --ci-mode` (`pr_summary.*` and `failure_bundle.json`). Report outputs cover Markdown, JSON (`1.0.0`), HTML, JUnit XML, SARIF, CSV, and PDF. Deletion removes ASTA-managed state and leaves the target source directory untouched. Use each command's `--help` for options, including `--json` and approval exclusions.
 
 ## Project layout
 
 ```text
-README.md, pyproject.toml, requirements.txt, uv.lock
-TECH_STACK.md, AGENT_HANDOFF.md, CHANGES.md
+pyproject.toml, requirements.txt, uv.lock, LICENSE
 asta/                   Shared CLI, planning, adapters, evaluation, reporting, persistence
-asta/commands/          CLI command handlers and project lifecycle
-asta/adapters/          pytest and checked API adapters
-asta/worker/            Docker worker, sandbox, egress controls, worker runners
+asta/ai/                AI-free static gap analysis & starter draft templates (v1.0.0)
+asta/commands/          CLI command handlers (`test`, `init`, `suggest`, `draft`, `diff`, core lifecycle)
+asta/adapters/          pytest, schemathesis, httpx (verified) + jest/go/junit/dotnet/playwright (M2a scaffolds)
+asta/worker/            Docker worker, sandbox, egress controls, sidecar scaffolds, worker runners
 apps/cli/               Entry-point wrapper for the shared CLI
 apps/mcp/               M2 placeholder; not a completed interface
 apps/api/               M3 REST API placeholder
 apps/web/               M3 web UI placeholder
+polycalc/               Multi-language demo app (FastAPI + React/Vitest + Go + docker-compose)
 tests/                  Unit, integration, CLI, Docker isolation, and E2E tests
-final-docs/              PRD, SRS, TAD, traceability, operations, and release evidence
+docs/                   Architecture specs, ADRs, milestone backlogs, operations, and release evidence
 ```
 
 ## Configuration and data
@@ -120,13 +123,13 @@ The Docker Gate C tests separately exercise the worker isolation boundary on the
 ## Milestone status
 
 - **M1a-M1d - COMPLETE FOR LOCAL DEVELOPMENT:** Planning and approval, isolated `pytest` and checked OpenAPI API execution, deterministic evaluation and reporting/replay, CLI lifecycle and JSON contracts, credential handling, and SQLite/artifact backup verification are implemented against the owner-approved local baseline.
-- **Owner-approved baseline:** `asta` CLI, `asta.toml`, local-folder intake, Python 3.12.6, Windows with Docker Desktop/WSL2 and `asta-worker:1.0`, with Safe-class checks as the default. See the [owner decisions](final-docs/RISKS_ASSUMPTIONS_OPEN_DECISIONS.md).
+- **Owner-approved baseline:** `asta` CLI, `asta.toml`, local-folder intake, Python 3.12.6, Windows with Docker Desktop/WSL2 and `asta-worker:1.0`, with Safe-class checks as the default. See the [owner decisions](../stakeholder/decisions/RISKS_ASSUMPTIONS_OPEN_DECISIONS.md).
 - **Deferred until external publication/release:** ASTA's own license selection and formal legal/redistribution review. Do not redistribute ASTA before those steps.
 - **Operations policy for local development:** Keep backups for 7 days; expiry is operator-managed and the period may be made editable later. Keep ASTA-managed project data until `asta project delete`. Backup/restore verifies database and artifact SHA-256 hashes. The full-workspace recovery drill is deferred.
 - **Upgrade/rollback:** Qualification is deferred until a second release version exists.
 - **External release sign-off:** Deferred, not granted. Remaining release and later-milestone policy items remain open where they apply.
-- **M2/M3:** Deferred. MCP is an M2 placeholder; API and web folders are M3 placeholders, not functional product interfaces.
+- **M2–M6:** Planned in [`ASTA_M2_M6_IMPLEMENTATION_BACKLOG.md`](../planning/milestones/ASTA_M2_M6_IMPLEMENTATION_BACKLOG.md) (`M2` core/multi-language/oracles/gated AI → `M3` agent loops → `M4` parallel/API/UI/PR-Jira → `M5` full QA domains → `M6` mobile/packaging/SaaS `v3.0.0`).
 
-See the [M1 backlog](final-docs/ASTA_M1_CLI_IMPLEMENTATION_BACKLOG.md), [traceability matrix](final-docs/TRACEABILITY_MATRIX.md), [benchmark report](final-docs/BUG_GARDEN_BENCHMARK_REPORT.md), and [open decisions](final-docs/RISKS_ASSUMPTIONS_OPEN_DECISIONS.md).
+See the [M1 backlog](../planning/milestones/ASTA_M1_CLI_IMPLEMENTATION_BACKLOG.md), [M2–M6 completion backlog](../planning/milestones/ASTA_M2_M6_IMPLEMENTATION_BACKLOG.md), [traceability matrix](../architecture/specs/TRACEABILITY_MATRIX.md), [benchmark report](../testing/BUG_GARDEN_BENCHMARK_REPORT.md), and [open decisions](../stakeholder/decisions/RISKS_ASSUMPTIONS_OPEN_DECISIONS.md).
 
 No automated test suite can prove an application is entirely defect-free.

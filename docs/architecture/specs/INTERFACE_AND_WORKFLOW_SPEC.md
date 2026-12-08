@@ -44,21 +44,27 @@ Include reason, evidence/prerequisite, adapter/version, risk, and whether it is 
 
 ## 3. Primary CLI workflow (M1)
 
-Candidate commands recorded in the TAD/SRS:
+Candidate commands recorded in the TAD/SRS (implemented via `asta` CLI + `asta.toml` per `ADR-013`):
 
 ```text
-testagent project add
-testagent inspect
-testagent plan
-testagent approve
-testagent run --types unit,integration,api,regression
-testagent status
-testagent cancel
-testagent rerun
-testagent report
+asta project {add,update,archive,delete}
+asta inspect
+asta plan
+asta approve
+asta run --types unit,integration,api,regression [--ci-mode]
+asta status
+asta cancel
+asta rerun
+asta report
 ```
 
-The exact executable name, full option syntax, stable exit-code table, interactive prompts, and shell completion remain TBD. SRS command operations are: `project add`, `inspect`, `plan`, `approve`, `run`, `status`, `cancel`, `rerun`, and `report`.
+Additional CLI commands implemented in `v1.0.0` beyond the original 9-command M1 baseline:
+
+- `asta test` — all-in-one inspect → plan → approve → run shortcut (`--changed-since` stubbed for M2b `ASTA-212`; `--fail-fast`/`--timeout`/`--keep-artifacts-on-fail` forwarding tracked in `ASTA-200B`).
+- `asta init` — scaffolds project configuration (updating from `asta.yaml` to schema-v1 `asta.toml` in `ASTA-200B`).
+- `asta suggest` & `asta draft` — AI-free static test-gap analysis and boilerplate starter templates in `.asta/drafts/` via `asta/ai/gap_analysis.py` (`--ai` gated drafting planned for M2d `ASTA-230`).
+- `asta diff <run_a> <run_b>` — compares two persisted runs for regressions, fixes, flaky transitions, and duration deltas.
+- Forward M2–M6 planned commands (`ASTA_M2_M6_IMPLEMENTATION_BACKLOG.md`): `asta heal` (M3a), `asta explore` (M3b), `asta fix` (M3d), and `asta publish` (M4c).
 
 ### 3.1 End-to-end flow
 

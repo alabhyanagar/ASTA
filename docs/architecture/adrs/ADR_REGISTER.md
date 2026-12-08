@@ -183,7 +183,7 @@ The project has not explicitly rejected a particular database, cloud provider, p
 ### ADR-023 — Stakeholder Decision C-04: AI Model/Provider
 
 - **Status:** Confirmed on 2026-12-03.
-- **Decision:** Local Ollama first (llama3.1:8b); remote providers optional, opt-in only; bounded schema-validated gateway; AI-off default.
+- **Decision:** Local Ollama first (`llama3.1:8b` in M1 baseline; `qwen2.5-coder` / optional `qwen2.5vl` tiered routing proposed in `ADR-041`); remote providers optional, opt-in only; bounded schema-validated gateway; AI-off default.
 - **Rationale:** Privacy-first; local-first aligns with M1 local-development baseline.
 - **Applied:** `asta/ai_gateway.py` (deferred to M2); AI-off default enforced in evaluator.
 
@@ -289,6 +289,52 @@ The project has not explicitly rejected a particular database, cloud provider, p
 - **Decision:** All Gate D blockers resolved; formal M1 release sign-off granted.
 - **Gate D Status:** **SIGNED OFF** - Formal M1 release sign-off granted.
 - **Release:** v1.0.0 (M1 Gate D Release Candidate) - signed tag `v1.0.0` pushed to origin.
+
+## 3. Proposed M2 & M3 Architectural Decisions (Merged Upgrade Plan)
+
+### ADR-036 — M2 Multi-Language Worker Images & Vitest Support
+
+- **Status:** Proposed (2026-12-08) for M2a (`ASTA-204`).
+- **Decision:** Keep thin ASTA-built per-ecosystem worker images (e.g., `asta-worker-node:1.0`, `asta-worker-go:1.0`, `asta-worker-jvm:1.0`, `asta-worker-dotnet:1.0`, `asta-worker-playwright:1.0`) containing `UID 1000:1000` (`asta`) and `/usr/local/bin/asta-worker-entrypoint`, rather than swapping `DockerSandbox` to bare upstream images; extend `JestAdapter` to support Vitest (`vitest run`) alongside Jest.
+- **Rationale:** `DockerSandbox` enforces `user="1000:1000"`, `read_only=True`, `worker_meta.json` generation, and `os.killpg` cleanup via `asta-worker-entrypoint`; `polycalc/frontend` uses Vitest rather than Jest.
+- **Consequences:** Preserves Gate C sandbox invariants across all newly enabled languages.
+
+### ADR-037 — Project-Scoped Read-Only Dependency Cache & Hardened Sidecars
+
+- **Status:** Proposed (2026-12-08) for M2a (`ASTA-201`–`ASTA-203`).
+- **Decision:** Cache installed dependencies under project-scoped `.asta/env_cache/<project_id>/<lockfile+image+arch_hash>/` using explicit writable target/prefix flags during `prepare_env()`, then mount `:ro` into execution containers; run app and `SidecarManager` infrastructure sidecars on `internal=True` Docker networks using container-internal health probes rather than host-side HTTP requests.
+- **Rationale:** Fixes `read_only=True` install failures and host-to-internal-bridge DNS failures while preventing cross-project cache poisoning.
+- **Consequences:** Requires ephemeral writable `tmpfs`/volume mounts for DB data directories (e.g., `/var/lib/postgresql/data`) and explicit origin/binding validation updates.
+
+### ADR-038 — Coverage Schema Extension Preserving `"not measured"` Contract
+
+- **Status:** Proposed (2026-12-08) for M2b (`ASTA-210`).
+- **Decision:** Add an optional `"coverage"` object (`line_rate`, `branch_rate`, `per_file`) to `REPORT_JSON_SCHEMA` (removing `"coverage"` from `unmeasured_metrics` only when measured) rather than writing numbers into `unmeasured_metrics`, and bundle `pytest-cov` in `asta-worker`.
+- **Rationale:** Preserves `FR-EVAL-010` (`"not measured"` when no parser ran) and keeps `unmeasured_metrics` `const: "not measured"` contract intact.
+
+### ADR-039 — Hash-Bound AI Drafts & `ERROR`-Only Bounded Self-Healing
+
+- **Status:** Proposed (2026-12-08) for M2d (`ASTA-230`–`ASTA-231`) and M3a (`ASTA-301`–`ASTA-302`).
+- **Decision:** Keep `ai_off = True` by default and local Ollama first (`ADR-023`, `ADR-028`, `ADR-030`); isolate `asta draft --ai` writes to `.asta/drafts/<plan_hash>/` with SHA-256 hashes bound in `ApprovalBinding` and an explicit `--allow-ai-drafts` guard on `asta test`; restrict default `asta heal` (`max_attempts <= 3`) to `AttemptStatus.ERROR` (imports, syntax, fixtures) while blocking assertion weakening or new target-module mocking unless `--allow-assertion-update` is passed.
+- **Rationale:** Prevents `asta test` (`confirm_all=True`) from silently running unreviewed AI code and prevents self-healing loops from creating fake passes that mask real application bugs.
+
+### ADR-040 — URL-Only Black-Box Intake, Target-Scoped Browser Egress Proxy & Session `storageState`
+
+- **Status:** Proposed (2026-12-08) for M2a–M2c (`ASTA-204`, `ASTA-211`, `ASTA-214`, `ASTA-224`).
+- **Decision:** Expand `FR-PROJ-001` in M2c to allow `asta project add <url> --black-box` without local source directories; lift the `api_worker`-only check in `DockerSandbox._setup_network()` via a target-allowlisted browser egress proxy for Playwright; support ephemeral sandboxed login-session `storageState` / token-exchange handoff via `CredentialResolver` without persisting raw session secrets.
+- **Rationale:** Pure black-box UI/login QA workflows require live DOM/form inspection and authenticated multi-component browser runs inside isolated containers.
+
+### ADR-041 — Requirements/Spec Oracle Ingestion, Tiered Model Routing & Exploratory Browser Agent
+
+- **Status:** Proposed (2026-12-08) for M2c–M3a (`ASTA-221`, `ASTA-225`, `ASTA-230`, `ASTA-233`, `ASTA-303`).
+- **Decision:** Ingest PRDs, user stories, and acceptance criteria into structured `RequirementOracle` records (`ExpectationSource.USER_CRITERIA`); route `LLMClient` tasks across local-first Ollama (`qwen2.5-coder` / optional `qwen2.5vl`) and opt-in frontier cloud models (`ADR-028`) using a 4-step pipeline (context -> JSON scenario matrix -> parametrized test code + synthetic data -> AST/hash validation); add a bounded exploratory Playwright agent (`asta explore`) emitting candidate drafts only.
+- **Rationale:** Code-only context cannot detect missing features or wrong business logic; structured matrices + parametrization scale test case creation without LLM token blowup, and exploratory drafts remain subject to human approval.
+
+### ADR-042 — Parallel Worker Leases (`max_workers > 1`) & Opt-In PR/Jira Publishing
+
+- **Status:** Proposed (2026-12-08) for M3b (`ASTA-313`, `ASTA-314`).
+- **Decision:** Replace the single global `active_worker` lock with per-check worker leases, isolated scratch/sidecar ports, and `--max-workers N` bounds in M3b; restrict GitHub/GitLab PR commenting and Jira/GitHub/Linear issue creation (`asta publish`) behind explicit `--publish` allowlists and `SecretRedactor`.
+- **Rationale:** Browser and multi-language suites require concurrent execution to stay fast while maintaining isolated cleanup, and external issue/PR publishing must never fire implicitly.
 
 ```text
 ADR-NNN — <decision title>

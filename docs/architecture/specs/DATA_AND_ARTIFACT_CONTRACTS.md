@@ -121,7 +121,9 @@ Never trust artifact file names as paths. Report references resolve by ID/hash, 
 
 ## 6. Human and machine report contract outline
 
-M1 report formats: Markdown and versioned JSON. M3 candidate formats: HTML, JUnit XML, and SARIF for compatible security findings. Each run creates one report per selected domain and one consolidated report.
+Baseline formats: Markdown and versioned JSON (`REPORT_JSON_SCHEMA` `1.0.0`). Additional formats already implemented in `v1.0.0` (`asta/reporting.py` and `asta/commands/run.py`): interactive HTML (`report.html`), consolidated JUnit XML (`junit.xml`), SARIF v2.1.0 (`report.sarif`), CSV (`report.csv`), PDF (`report.pdf` via optional `reportlab`), `failure_bundle.json`, and `--ci-mode` PR summaries (`pr_summary.json` / `pr_summary.md`). Each run creates one report per selected domain and one consolidated report.
+
+Proposed M2b additions (`ADR-038`, `ASTA-210`, `ASTA-211`): additive `"coverage"` object (`line_rate`, `branch_rate`, `per_file`) keeping `"unmeasured_metrics"` as `"not measured"` when unmeasured, plus `ArtifactKind.SCREENSHOT` (`.png`) and `ArtifactKind.TRACE` (`.zip`) for Playwright E2E failures. Ephemeral `storageState` / session tokens (`ASTA-214`) must never be persisted as ordinary artifacts or DB records.
 
 Required report content from the SRS:
 

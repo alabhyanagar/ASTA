@@ -16,9 +16,11 @@
 - **Core Engine**: Capability registry, planner, inspection, models, persistence, state machine, taxonomy, language boundary, credentials, scope, schema, audit
 - **Adapters**: pytest, schemathesis, httpx adapters with manifests
 - **Worker**: Docker sandbox, subprocess sandbox, API worker, egress enforcement, runner
-- **CLI**: Full command suite (project, inspect, plan, approve, run, status, cancel, rerun, report)
-- **Evaluator**: DeterministicEvaluator with 8 attempt statuses
-- **Reporting**: Multi-format (Markdown, JSON, HTML) with replay
+- **CLI**: Full command suite (`project`, `inspect`, `plan`, `approve`, `run`, `status`, `cancel`, `rerun`, `report`) plus `test`, `init`, `suggest`, `draft` (AI-free static gap analysis via `asta/ai/gap_analysis.py`), `diff`, and `--ci-mode` (`pr_summary.*`, `failure_bundle.json`)
+- **Evaluator**: `DeterministicEvaluator` with 8 attempt statuses (plus implemented-but-unwired `evaluate_quality_gates()`)
+- **Reporting**: Multi-format (`Markdown`, `JSON`, `HTML`, `JUnit XML`, `SARIF v2.1.0`, `CSV`, `PDF`) with deterministic replay
+- **Demo & Unwired M2 Scaffolds**: Multi-language `polycalc/` demo app (`FastAPI` + `React/Vitest` + `Go` + `docker-compose.yml`), `SidecarManager` (`postgres`, `redis`, `mysql`, `kafka`), and 5 registered-but-unwired adapters (`jest_adapter`, `go_test_adapter`, `junit_adapter`, `dotnet_test_adapter`, `playwright_adapter`)
+- **Known `v1.0.0` Defects Deferred to `M2a-Pre` (`v1.0.1`)**: `WorkerRunner` `progress_cb` `NameError` in sidecar cleanup (`runner.py`), dropped CLI flags & `asta.yaml` vs. `asta.toml` mismatch in `test.py`/`run.py`, 51 `ruff` lint errors, 2,029 pytest deprecation/collection warnings, and automated 7-day backup pruning (`D-11`)
 - **State Machine**: Full lifecycle management
 - **Egress Control**: SSRF/DNS rebinding protection
 

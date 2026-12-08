@@ -92,21 +92,20 @@ Testing an existing application requires understanding its structure, choosing t
 
 ### Must-Have / M2 AI and core adapters
 
-- Schema-validated AI gateway, bounded inputs, invalid-output retries, degradation/fallback.
-- Local Ollama is proposed first; remote compatible providers remain optional and off by default pending policy.
-- REST schema/contract and API checks, with authentication/authorization when criteria are supplied.
-- Web checks: crawl/navigation/forms/responsive/accessibility and evidence capture.
-- Static code/security, secrets, dependency, and code-quality checks where adapters are verified.
-- AI claims linked to evidence and marked inferred/confirmed.
+- Baseline `v1.0.1` (`M2a-Pre`) bugfix & hygiene closure (sidecar teardown fix, `asta test`/`run`/`init` CLI fixes, lint & deprecation cleanup, automated 7-day backup pruning).
+- App & infrastructure sidecars (`SidecarManager` for Postgres/Redis/MySQL/Kafka) and project-scoped persistent read-only dependency caching.
+- Multi-language test execution adapters (Jest/Vitest, Go, JUnit, .NET) in hardened language worker images, plus web/browser checks (Playwright crawl/navigation/forms/accessibility + screenshot/trace capture, target-scoped browser egress, and authenticated `storageState` session handoff).
+- Line/branch code coverage collection with run-over-run coverage diffs, plus `--changed-since` git-diff regression scoping.
+- Static code/security, secrets, and dependency vulnerability checks (`Semgrep`, `Bandit`, `Gitleaks`, `pip-audit`, `OSV-Scanner`) where adapters are verified.
+- URL-only black-box intake, live Playwright DOM/form crawling, PRD/ticket oracle ingestion, deterministic AST symbol context extraction, MCP server integration, and tiered schema-validated AI gateway (local Ollama coding/vision models first; remote frontier providers optional and off by default pending opt-in/preview policy).
+- Gated 4-step AI test case creation (`asta draft --ai`) generating parametrized suites & synthetic data matrices under `--focus` strictly into `.asta/drafts/` with hash-bound approval; AI claims linked to evidence and marked inferred/confirmed.
 
-### Later / M3 and beyond
+### Later / M3–M6 Roadmap (Agent Loops, Interfaces, Full QA Domains & SaaS)
 
-- REST API and React/TypeScript web UI over the same core services.
-- Run comparison and richer analyzer/finding aggregation.
-- Bounded Locust or equivalent performance adapter; passive ZAP.
-- HTML/JUnit XML/SARIF exports when adapter and schema support are verified.
-- Database testing, visual baselines, cross-browser, GraphQL/WebSocket/SOAP, fuzz/property/mutation, container/Kubernetes, fix mode, CI integrations, multi-user roles, Android/mobile.
-- Hosted or multi-worker deployment only after isolation, persistence, authorization, and scale requirements are defined.
+- **M3 (`v1.5.0`–`v1.8.0` — Autonomous QA Agent Loops):** Bounded self-healing loop (`asta heal`, `ERROR`-only first with AST/anti-mocking guardrails); bounded exploratory browser agent (`asta explore`) + iterative `Observe → Propose Next Plan` loop; cross-layer root-cause triage, finding clustering, per-bug issue cards & evidence-cited AI explanations; opt-in branch-isolated source fix mode (`asta fix`).
+- **M4 (`v2.0.0`–`v2.2.0` — Platform Scale, Interfaces & Team Integrations):** Parallel single-host worker pool (`max_workers > 1`); FastAPI REST API + React/TypeScript Web UI + embedded trace/video replay; opt-in GitHub/GitLab PR comments + deduplicated Jira/GitHub/Linear issue sync (`asta publish`).
+- **M5 (`v2.3.0`–`v2.6.0` — Full QA Domain & Protocol Coverage):** Responsive layout & visual regression baselines across Chromium/Firefox/WebKit; controlled mutation testing (`mutmut`/`Stryker`); sandboxed third-party service mocks (SMTP/WireMock/webhooks); GraphQL/WebSocket/SOAP/gRPC & async job/queue verification; DB migration/rollback & multi-persona seeds; IDOR/BOLA multi-role AuthZ matrices; bounded `Locust` & passive/active `OWASP ZAP`; K8s/Helm/Terraform/container policy checks.
+- **M6 (`v2.7.0`–`v3.0.0` — Mobile, Packaging & Multi-Tenant Cloud/Hybrid SaaS):** Android/iOS device & emulator adapters; signed installer/PyPI/multi-arch worker packaging + legal/upgrade qualification; `Firecracker`/`Kata` microVMs, PostgreSQL + S3 + distributed queue, multi-tenant OAuth/RBAC/encryption, Git OAuth intake, Cloud KMS; hybrid self-hosted runner / private staging tunnel + hosted/BYOK AI pool & tenant metering/billing.
 
 ## 8. Testing catalogue
 

@@ -1,6 +1,6 @@
 # ASTA M1 CLI Implementation Backlog
 
-**Document status:** Planning baseline, ready for implementation planning review  
+**Document status:** M1 baseline complete (`v1.0.0`); retained as historical M0–M1d reference. For the finalized M2–M6 forward completion plan, see [`ASTA_M2_M6_IMPLEMENTATION_BACKLOG.md`](ASTA_M2_M6_IMPLEMENTATION_BACKLOG.md).  
 **Release target:** M1 — local CLI for Windows developers using WSL2 and Docker  
 **Implementation status:** Not started; this backlog does not claim that code, tests, or security controls exist.  
 **Baseline source:** `final-docs/PRD.md`, `SRS.md`, `TAD.md`, `ADR_REGISTER.md`, `INTERFACE_AND_WORKFLOW_SPEC.md`, `TAXONOMY_AND_ADAPTER_MATRIX.md`, `DATA_AND_ARTIFACT_CONTRACTS.md`, `SECURITY_THREAT_MODEL.md`, `FAILURE_RECOVERY_AND_STATE_MODEL.md`, `VERIFICATION_AND_QUALITY_PLAN.md`, and `TRACEABILITY_MATRIX.md`.

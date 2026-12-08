@@ -72,7 +72,7 @@ Checks may carry multiple tags. Deduplicate only if target, operation, and asser
 ### I. Code quality
 
 - Static analysis, quality scan, technical debt indicators, security code scan, lint.
-- Static analysis must not execute/import project modules. Coverage/quality measurements are “not measured” if no supported parser/runner exists; never report absent measurement as zero or pass.
+- Static analysis must not execute/import project modules. Coverage/quality measurements are “not measured” if no supported parser/runner exists; never report absent measurement as zero or pass. (`DeterministicEvaluator.evaluate_quality_gates()` exists in `asta/evaluator.py` as an implemented-but-unwired helper awaiting M2b coverage measurement in `ASTA-210`.)
 
 ### J. DevOps / delivery
 
@@ -105,10 +105,10 @@ Detection is evidence-based; absent evidence remains unknown. Applicability reso
 
 | Adapter family | Taxonomy covered | Planned phase/status | Tool candidates recorded in TAD/SRS | Required safety/evidence gate |
 |---|---|---|---|---|
-| Existing project test runner | Unit through E2E; regression/smoke/sanity | M1 candidate | Project-native runner; pytest is a candidate ecosystem | Explicit command; compatible runtime; source read-only; preserve test stdout/stderr, exit, versions, assertions and duration. |
-| Deterministic/schema generator | API/service contract; schema-based cases | M1/M2 candidate | Schemathesis; pytest/HTTPX | Approved target; schema version; deterministic input generation; reject out-of-scope URLs; preserve request/response evidence. |
-| REST/API adapter | REST, schema/contract, auth/authz, boundary/error | M2 candidate | Schemathesis; pytest/HTTPX | Authorization manifest, credential reference, request rate ceilings, redaction and oracle source. |
-| Browser/web adapter | Web navigation/forms/journeys/responsive | M2 candidate | Playwright | Isolated browser; approved host/redirects; screenshots/redaction; explicit business-flow oracle. |
+| Existing project test runner | Unit through E2E; regression/smoke/sanity | M1 verified (`pytest`); M2a scaffolds (`Jest/Vitest`, `Go`, `JUnit`, `.NET`) | `PytestAdapter` verified in M1. `JestAdapter`, `GoTestAdapter`, `JUnitAdapter`, and `DotNetTestAdapter` exist in `asta/adapters/` and `AdapterRegistry` as **implemented (unwired / unverified — M2a `ASTA-204`)**. | Explicit command; compatible runtime; source read-only; preserve test stdout/stderr, exit, versions, assertions and duration. |
+| Deterministic/schema generator | API/service contract; schema-based cases | M1 verified (`Schemathesis`, `HTTPX`) | `SchemathesisAdapter`; `HttpxAdapter` | Approved target; schema version; deterministic input generation; reject out-of-scope URLs; preserve request/response evidence. |
+| REST/API adapter | REST, schema/contract, auth/authz, boundary/error | M1/M2 candidate | Schemathesis; pytest/HTTPX | Authorization manifest, credential reference, request rate ceilings, redaction and oracle source. |
+| Browser/web adapter | Web navigation/forms/journeys/responsive | M2a/M2b candidate (`PlaywrightAdapter` scaffolded) | `PlaywrightAdapter` exists in `asta/adapters/` as **implemented (unwired / unverified — M2a/M2b `ASTA-204`, `ASTA-211`)** | Isolated browser; target-scoped egress proxy; approved host/redirects; screenshots/traces/redaction; explicit oracle or exploratory draft mode. |
 | Accessibility adapter | Web accessibility | M2 candidate | axe-core (possibly browser-integrated) | Supported browser; retain rule/tool versions and affected DOM/context; automated scan is not expert accessibility certification. |
 | Static/code quality | SAST, lint, quality, technical debt | M1/M2 candidate | Semgrep; Bandit | Static-only mode cannot import/execute project modules; source copy; rule database/version recorded. |
 | Secret scanning | Secret exposure | M2 candidate | Gitleaks | Source copy; findings redacted; test fixtures ensure canary secret not leaked to logs/reports. |
