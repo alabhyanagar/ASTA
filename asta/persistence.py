@@ -19,7 +19,7 @@ import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -87,11 +87,11 @@ class IDPolicy:
             return f"{self.prefix}{uuid.uuid4().hex[:self.length]}"
         elif self.format == IDFormat.CONTENT_HASH:
             if content is None:
-                content = datetime.utcnow().isoformat()
+                content = datetime.now(UTC).isoformat()
             return f"{self.prefix}{hashlib.sha256(content.encode()).hexdigest()[:self.length]}"
         elif self.format == IDFormat.COMPOSITE:
             if content is None:
-                content = datetime.utcnow().isoformat()
+                content = datetime.now(UTC).isoformat()
             return f"{self.prefix}{hashlib.sha256(content.encode()).hexdigest()[:self.length]}"
         elif self.format == IDFormat.SEQUENTIAL:
             # Would need a sequence generator
@@ -183,7 +183,7 @@ class SnapshotStore:
         content_hash = hashlib.sha256(content_json.encode()).hexdigest()
 
         snapshot_id = M1_ID_POLICIES[entity_type].generate(content_json)
-        created_at = datetime.utcnow().isoformat() + "Z"
+        created_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
         metadata = SnapshotMetadata(
             snapshot_id=snapshot_id,
@@ -445,7 +445,7 @@ class Migration:
     name: str
     up_sql: str
     down_sql: str
-    created_at: str = field(default_factory=lambda: datetime.utcnow().isoformat() + "Z")
+    created_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat().replace("+00:00", "Z"))
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -559,7 +559,7 @@ class MigrationManager:
         values = (
             migration.version.replace("'", "''"),
             migration.name.replace("'", "''"),
-            datetime.utcnow().isoformat() + "Z",
+            datetime.now(UTC).isoformat().replace("+00:00", "Z"),
             checksum,
         )
         script = f"""
@@ -650,7 +650,7 @@ class ArtifactManager:
                     content_hash,
                     redaction_state,
                     len(content),
-                    datetime.utcnow().isoformat() + "Z",
+                    datetime.now(UTC).isoformat().replace("+00:00", "Z"),
                 ),
             )
 
@@ -701,7 +701,7 @@ class ArtifactManager:
                     content_hash,
                     redaction_state,
                     len(content),
-                    datetime.utcnow().isoformat() + "Z",
+                    datetime.now(UTC).isoformat().replace("+00:00", "Z"),
                 ),
             )
         return {
@@ -964,10 +964,16 @@ class BackupManager:
                 raise BackupIntegrityError("Backup manifest contains an invalid artifact entry")
         return manifest
 
-    def create_backup(self, backup_name: str = None) -> Path:
+    def create_backup(
+        self,
+        backup_name: str = None,
+        *,
+        auto_prune: bool = False,
+        retention_days: int = 7,
+    ) -> Path:
         """Create a verified backup without leaving open SQLite handles."""
         if backup_name is None:
-            backup_name = f"backup_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}"
+            backup_name = f"backup_{datetime.now(UTC).strftime('%Y%m%d_%H%M%S')}"
         backup_name = self._validate_backup_name(backup_name)
 
         backup_path = self.backup_dir / backup_name
@@ -996,7 +1002,7 @@ class BackupManager:
             manifest = {
                 "format_version": self._FORMAT_VERSION,
                 "backup_name": backup_name,
-                "created_at": datetime.utcnow().isoformat() + "Z",
+                "created_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
                 "db_path": str(self.db_path),
                 "artifacts_path": str(self.artifacts_dir),
                 "db_sha256": self._sha256_file(backup_db_path),
@@ -1005,11 +1011,55 @@ class BackupManager:
             manifest_path = staging_path / "manifest.json"
             manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
             os.replace(staging_path, backup_path)
+            if auto_prune:
+                self.prune_expired_backups(retention_days=retention_days)
             return backup_path
         except BaseException:
             if staging_path.exists():
                 shutil.rmtree(staging_path)
             raise
+
+    def prune_expired_backups(
+        self,
+        retention_days: int = 7,
+        *,
+        now: datetime | None = None,
+    ) -> list[str]:
+        """Remove backup directories older than retention_days (D-11)."""
+        if retention_days < 0:
+            raise ValueError("retention_days must be non-negative")
+        reference_now = now or datetime.now(UTC)
+        if reference_now.tzinfo is None:
+            reference_now = reference_now.replace(tzinfo=UTC)
+        cutoff = reference_now - timedelta(days=retention_days)
+
+        pruned: list[str] = []
+        if not self.backup_dir.exists():
+            return pruned
+        for path in sorted(self.backup_dir.iterdir()):
+            if path.is_symlink() or not path.is_dir() or path.name.startswith("."):
+                continue
+            manifest_path = path / "manifest.json"
+            created_at: datetime | None = None
+            if manifest_path.exists() and not manifest_path.is_symlink():
+                try:
+                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    raw_ts = str(manifest.get("created_at", "")).strip()
+                    if raw_ts:
+                        created_at = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                        if created_at.tzinfo is None:
+                            created_at = created_at.replace(tzinfo=UTC)
+                except (OSError, ValueError, TypeError):
+                    created_at = None
+            if created_at is None:
+                try:
+                    created_at = datetime.fromtimestamp(path.stat().st_mtime, tz=UTC)
+                except OSError:
+                    continue
+            if created_at < cutoff:
+                shutil.rmtree(path)
+                pruned.append(path.name)
+        return pruned
 
     def list_backups(self) -> list[dict]:
         """List available backups."""

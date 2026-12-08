@@ -12,7 +12,7 @@ Enforces language-boundary decisions per check:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
@@ -33,6 +33,8 @@ class LanguageBoundary(StrEnum):
 
 class TestLanguage(StrEnum):
     """Supported test execution languages."""
+
+    __test__ = False
 
     PYTHON = "python"
     JAVASCRIPT = "javascript"
@@ -410,7 +412,9 @@ class BoundaryDeclaration:
     target_language: TestLanguage
     target_type: TargetType
     declared_by: str  # "user", "plan", "capability"
-    declared_at: str = field(default_factory=lambda: datetime.utcnow().isoformat() + "Z")
+    declared_at: str = field(
+        default_factory=lambda: datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    )
     runtime_ecosystem: str | None = None
     notes: str = ""
 

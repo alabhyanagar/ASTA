@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import jsonschema
@@ -112,9 +113,7 @@ def parse_go_test_json(output: str, extra_canaries: tuple = ()) -> GoTestSummary
         try:
             event = json.loads(line)
             action = event.get("Action", "")
-            package = event.get("Package", "")
             test = event.get("Test", "")
-            elapsed = event.get("Elapsed", 0)
 
             if action == "pass":
                 results["passed_count"] += 1

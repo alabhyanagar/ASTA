@@ -23,37 +23,6 @@ KNOWN_TOP_LEVEL_COMMANDS = frozenset(
 KNOWN_PROJECT_SUBCOMMANDS = frozenset({"add", "update", "archive", "delete"})
 
 
-class AstaGroup(click.Group):
-    """Custom Click group with global --verbose and --json options."""
-
-    def add_command(self, cmd, name=None):
-        # Add global options to each command
-        if not hasattr(cmd, 'params') or cmd.params is None:
-            cmd.params = []
-
-        # Check if --verbose/-v already exists
-        has_verbose = any(p.name in ('verbose', 'v') for p in cmd.params)
-        if not has_verbose:
-            cmd.params.append(click.Option(
-                param_decls=['--verbose', '-v'],
-                is_flag=True,
-                help='Verbose output',
-                expose_value=True,
-            ))
-
-        # Check if --json already exists
-        has_json = any(p.name == 'json_mode' for p in cmd.params)
-        if not has_json:
-            cmd.params.append(click.Option(
-                param_decls=['--json'],
-                is_flag=True,
-                help='Output structured JSON',
-                expose_value=True,
-            ))
-
-        super().add_command(cmd, name=name)
-
-
 class AstaCliError(click.ClickException):
     """Domain or usage CLI error with explicit exit code and structured JSON payload."""
 

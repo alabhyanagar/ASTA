@@ -9,6 +9,20 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from asta.adapters.manifest import (
+    AdapterManifest as ManifestAdapterManifest,
+)
+from asta.adapters.manifest import (
+    AdapterRegistry as ManifestAdapterRegistry,
+)
+from asta.adapters.manifest import (
+    ManifestValidationError,
+    validate_command_args,
+    validate_manifest,
+    validate_marker_expression,
+    validate_relative_selector,
+)
+
 
 class RawEvidence(BaseModel):
     """Raw evidence from adapter execution."""
@@ -111,6 +125,7 @@ class BaseAdapter(ABC):
         """Check if this adapter is applicable given the project signals."""
         ...
 
+    @abstractmethod
     def build_input(
         self,
         selectors: list[str],
@@ -171,9 +186,8 @@ class BaseAdapter(ABC):
         lockfiles: list[Path],
         workspace: Path,
     ) -> None:
-        """Prepare the execution environment (install dependencies, etc.)."""
-        # Default implementation - override in subclasses
-        pass
+        """Prepare the execution environment (override in subclasses when needed)."""
+        return None
 
     def plan_checks(
         self, scope: dict[str, Any], config: dict[str, Any]
@@ -182,21 +196,6 @@ class BaseAdapter(ABC):
         # Default implementation - override in subclasses
         return []
 
-
-# Import here to avoid circular dependency
-from asta.adapters.manifest import (
-    AdapterManifest as ManifestAdapterManifest,
-)
-from asta.adapters.manifest import (
-    AdapterRegistry as ManifestAdapterRegistry,
-)
-from asta.adapters.manifest import (
-    ManifestValidationError,
-    validate_command_args,
-    validate_manifest,
-    validate_marker_expression,
-    validate_relative_selector,
-)
 
 __all__ = [
     "RawEvidence",

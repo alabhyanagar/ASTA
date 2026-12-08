@@ -5,7 +5,6 @@ from asta.adapters.go_test_adapter import GOTEST_ADAPTER_MANIFEST, GoTestAdapter
 from asta.adapters.httpx_adapter import HTTPX_ADAPTER_MANIFEST, CheckedResponse, HttpxAdapter
 from asta.adapters.jest_adapter import JEST_ADAPTER_MANIFEST, JestAdapter
 from asta.adapters.junit_adapter import JUNIT_ADAPTER_MANIFEST, JUnitAdapter
-from asta.adapters.junit_adapter import parse_junit_xml as parse_junit_xml_junit
 from asta.adapters.manifest import (
     PYTEST_ADAPTER_MANIFEST,
     AdapterLimits,

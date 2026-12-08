@@ -6,6 +6,7 @@ import json
 import re
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any
 
 import jsonschema
@@ -236,7 +237,7 @@ class PytestAdapter(BaseAdapter):
     def manifest(self) -> AdapterManifest:
         return self._manifest
 
-    def is_applicable(self, signals: Dict[str, Any]) -> bool:
+    def is_applicable(self, signals: dict[str, Any]) -> bool:
         """Check if pytest adapter is applicable given the project signals."""
         # Require Python project manifest and pytest configuration
         return (

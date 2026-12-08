@@ -12,7 +12,6 @@ import re
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Dict
 
 # ==============================================================================
 # Inspection Result Models
@@ -226,7 +225,7 @@ class StaticInspector:
         else:
             self.result.unknown_facts.append("Primary programming language could not be determined")
 
-    def _detect_stacks(self, detected_languages: Dict[str, int]):
+    def _detect_stacks(self, detected_languages: dict[str, int]):
         """Detect technology stacks from languages and frameworks."""
         stack_definitions = {
             "python-backend": {

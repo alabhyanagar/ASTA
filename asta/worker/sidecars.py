@@ -350,7 +350,7 @@ class SidecarManager:
     def cleanup_sidecar(self, name: str) -> bool:
         """Stop and remove a sidecar container."""
         container = self._containers.pop(name, None)
-        spec = self._sidecar_specs.pop(name, None)
+        self._sidecar_specs.pop(name, None)
 
         if container:
             try:

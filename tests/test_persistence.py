@@ -304,3 +304,34 @@ def test_restore_rejects_tampered_backup_without_changing_live_workspace(
     shutil.rmtree(source_workspace)
     shutil.rmtree(target_workspace)
     shutil.rmtree(backup_root)
+
+
+def test_backup_manager_prunes_expired_backups_after_retention_window(tmp_path: Path):
+    from datetime import UTC, datetime, timedelta
+
+    workspace = tmp_path / "workspace"
+    backup_root = tmp_path / "backups"
+    manager = PersistenceManager(workspace)
+    _insert_backup_fixture(manager, workspace, "prune")
+    backup_manager = BackupManager(manager.db_path, manager.artifacts_dir, backup_root)
+
+    old_path = backup_manager.create_backup("expired-backup")
+    fresh_path = backup_manager.create_backup("fresh-backup")
+
+    now = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
+    old_manifest = json.loads((old_path / "manifest.json").read_text(encoding="utf-8"))
+    old_manifest["created_at"] = (now - timedelta(days=8)).isoformat().replace("+00:00", "Z")
+    (old_path / "manifest.json").write_text(json.dumps(old_manifest), encoding="utf-8")
+
+    fresh_manifest = json.loads((fresh_path / "manifest.json").read_text(encoding="utf-8"))
+    fresh_manifest["created_at"] = (now - timedelta(days=2)).isoformat().replace("+00:00", "Z")
+    (fresh_path / "manifest.json").write_text(json.dumps(fresh_manifest), encoding="utf-8")
+
+    pruned = backup_manager.prune_expired_backups(retention_days=7, now=now)
+    assert pruned == ["expired-backup"]
+    assert not old_path.exists()
+    assert fresh_path.exists()
+    assert [entry["backup_name"] for entry in backup_manager.list_backups()] == ["fresh-backup"]
+
+    shutil.rmtree(workspace)
+    shutil.rmtree(backup_root)

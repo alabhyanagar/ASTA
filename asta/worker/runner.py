@@ -18,8 +18,6 @@ from typing import Any
 
 import jsonschema
 
-logger = logging.getLogger(__name__)
-
 from asta.adapters.manifest import AdapterRegistry, validate_command_args
 from asta.adapters.pytest_adapter import PytestAdapter, PytestExecutionOutput
 from asta.audit import AuditActorType, AuditEventType, AuditFacade, AuditSeverity, SecretRedactor
@@ -49,6 +47,8 @@ from asta.reporting import ReportComposer
 from asta.state_machine import AttemptState, CheckState, RunState, RunStateMachine
 from asta.worker.docker_sandbox import DockerSandbox
 from asta.worker.sandbox import ExecutionRequest, MountSpec, NetworkPolicy, ResourceLimits
+
+logger = logging.getLogger(__name__)
 
 IGNORED_HASH_DIRS = frozenset(
     {".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".ruff_cache", ".asta"}
@@ -443,6 +443,11 @@ class WorkerRunner:
         self.retry_policy = retry_policy or RetryPolicy(max_retries=0)
         self.worker_image = worker_image
         self._sandbox_factory = sandbox_factory or self._default_sandbox_factory
+        self._sidecar_config = None
+        self._sidecar_container = None
+        self._sidecar_network = None
+        self._sidecar_health_url = None
+        self._sidecar_started = False
 
     def _default_sandbox_factory(
         self,
@@ -519,10 +524,6 @@ class WorkerRunner:
             for lf in lockfiles:
                 if lf not in adapter_lockfiles[adapter_id]:
                     adapter_lockfiles[adapter_id].append(lf)
-
-        # Also detect lockfiles from project structure
-        from asta.inspection import inspect_project
-        inspection = inspect_project(str(source_path))
 
         # Map adapter IDs to common lockfile patterns
         lockfile_patterns = {
@@ -968,6 +969,7 @@ class WorkerRunner:
         progress_cb: Callable[[str], None] | None = None,
         fail_fast: bool = False,
         timeout_override: int | None = None,
+        keep_artifacts_on_fail: bool = False,
     ) -> RunExecutionSummary:
         """Validate approvals & isolation gate, execute approved checks in Docker, evaluate, and persist."""
         from asta.capability import CapabilityRegistry
@@ -1203,6 +1205,8 @@ class WorkerRunner:
                             explicit_timeout_assertion=explicit_timeout_assertion,
                             cancel_check=_is_cancel_requested,
                             credential=credential,
+                            timeout_override=timeout_override,
+                            keep_artifacts_on_fail=keep_artifacts_on_fail,
                         )
                 finally:
                     self.credential_manager.cleanup_injections(run_id=run_id, check_id=check_id)
@@ -1345,6 +1349,7 @@ class WorkerRunner:
             cleanup_reports=cleanup_reports,
             cancelled=bool(cancelled or _is_cancel_requested()),
             run_canaries=run_canaries,
+            progress_cb=progress_cb,
         )
 
     def _analyze_pytest_assertions(
@@ -1385,6 +1390,7 @@ class WorkerRunner:
         cleanup_reports: list[dict[str, Any]],
         cancelled: bool,
         run_canaries: list[str] | None = None,
+        progress_cb: Callable[[str], None] | None = None,
     ) -> RunExecutionSummary:
         """Evaluate check outputs, generate reports atomically, and handle Partial recovery."""
         assertion_analysis = self._analyze_pytest_assertions(
@@ -1572,6 +1578,7 @@ class WorkerRunner:
                 if progress_cb:
                     progress_cb("Cleaning up sidecar...")
                 self._cleanup_sidecar(self._sidecar_container, self._sidecar_network)
+                self._sidecar_started = False
         if run_canaries is not None:
             run_canaries.clear()
         return summary
@@ -1865,6 +1872,27 @@ class WorkerRunner:
             cancelled=False,
         )
 
+    def _preserve_failed_scratch(
+        self, scratch_dir: Path, *, run_id: str, attempt_id: str
+    ) -> Path | None:
+        """Copy non-symlink scratch outputs on failure before sandbox cleanup deletes them."""
+        import shutil
+
+        dest_dir = self.workspace_path / ".asta" / "artifacts" / "failed_scratch" / run_id / attempt_id
+        try:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            for item in scratch_dir.rglob("*"):
+                if item.is_symlink() or not item.is_file():
+                    continue
+                rel = item.relative_to(scratch_dir)
+                target = dest_dir / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(item, target)
+            return dest_dir
+        except OSError as exc:
+            logger.warning("Failed to preserve failed scratch for %s: %s", attempt_id, exc)
+            return None
+
     def _execute_single_attempt(
         self,
         *,
@@ -1879,6 +1907,8 @@ class WorkerRunner:
         cancel_check: Callable[[], bool],
         credential: str | None = None,
         reuse_attempt_id: str | None = None,
+        timeout_override: int | None = None,
+        keep_artifacts_on_fail: bool = False,
     ) -> tuple[AttemptEvaluation, dict[str, Any], dict[str, Any]]:
         if reuse_attempt_id:
             attempt_id = reuse_attempt_id
@@ -1893,12 +1923,18 @@ class WorkerRunner:
 
         spec = plan_check.execution_spec
         limits_cfg = spec.get("limits", {})
+        bound_timeout = int(limits_cfg.get("timeout_seconds", 300))
+        effective_timeout = (
+            min(bound_timeout, max(1, int(timeout_override)))
+            if timeout_override is not None
+            else bound_timeout
+        )
         limits = ResourceLimits(
             cpu_cores=float(limits_cfg.get("cpu_cores", 2.0)),
             memory_mb=int(limits_cfg.get("memory_mb", 2048)),
             disk_mb=int(limits_cfg.get("disk_mb", 512)),
             max_processes=int(limits_cfg.get("max_processes", 50)),
-            wall_clock_seconds=int(limits_cfg.get("timeout_seconds", 300)),
+            wall_clock_seconds=effective_timeout,
             output_mb=int(limits_cfg.get("output_mb", 5)),
         )
         is_api_check = plan_check.adapter_id in {"httpx_adapter", "schemathesis_adapter"}
@@ -1919,7 +1955,7 @@ class WorkerRunner:
                 else NetworkPolicy(enabled=False, allowed_hosts=[], allow_dns=False)
             ),
             mounts=[MountSpec(source=str(source_path), target="/workspace/source", read_only=True)],
-            timeout_seconds=int(limits_cfg.get("timeout_seconds", 300)),
+            timeout_seconds=effective_timeout,
             output_format="json" if is_api_check else None,
         )
 
@@ -1960,6 +1996,16 @@ class WorkerRunner:
         except Exception as exc:
             sandbox_error = str(exc)
         finally:
+            if keep_artifacts_on_fail:
+                failed_exec = (
+                    exec_result is None
+                    or exec_result.exit_code != 0
+                    or exec_result.timed_out
+                    or exec_result.killed
+                )
+                scratch_dir = getattr(sandbox, "scratch_dir", None)
+                if failed_exec and scratch_dir is not None and scratch_dir.exists():
+                    self._preserve_failed_scratch(scratch_dir, run_id=run_id, attempt_id=attempt_id)
             sandbox.cleanup()
             # Drop the duplicate environment reference as soon as the container is gone.
             # The manager also wipes its per-check credential record in the outer finally.

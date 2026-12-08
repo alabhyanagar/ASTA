@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
@@ -39,7 +39,9 @@ class ApplicabilityResult:
     reason: str
     prerequisites: list[str] = field(default_factory=list)
     evidence: list[str] = field(default_factory=list)
-    evaluated_at: str = field(default_factory=lambda: datetime.utcnow().isoformat() + "Z")
+    evaluated_at: str = field(
+        default_factory=lambda: datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    )
 
     def to_dict(self) -> dict:
         return {

@@ -508,3 +508,311 @@ class TestProjectScopeSelection:
         assert "No test scope is selected" in plan_res.output
         project = Project.load(str(sample.resolve()), workspace)
         assert project.get_current_plan(workspace) is None
+
+
+class TestM2aPreCliAndRunnerWiring:
+    """Verify M2a-Pre fixes: asta init TOML schema, asta test forwarding, and runner wiring."""
+
+    def test_asta_init_generates_schema_valid_toml_and_yaml(self, tmp_path, monkeypatch):
+        from asta.schema import load_toml
+
+        sample = _create_sample_python_project(tmp_path)
+        monkeypatch.chdir(sample)
+        runner = CliRunner()
+
+        toml_res = runner.invoke(cli, ["init"])
+        assert toml_res.exit_code == 0, toml_res.output
+        toml_path = sample / "asta.toml"
+        assert toml_path.exists()
+        parsed, load_errors = load_toml(toml_path)
+        assert load_errors == []
+        assert parsed is not None
+        assert parsed["schema_version"] == 1
+        assert parsed["project"]["name"] == sample.name
+        assert "unit" in parsed["scope"]["types"]
+        assert parsed["execution"]["timeout_seconds"] == 300
+
+        yaml_path = sample / ".asta.yaml"
+        yaml_res = runner.invoke(cli, ["init", "--format", "yaml", "--output", str(yaml_path)])
+        assert yaml_res.exit_code == 0, yaml_res.output
+        assert yaml_path.exists()
+
+    def test_asta_test_confirms_ownership_and_forwards_flags(self, tmp_path, monkeypatch):
+        from asta.reporting import ReportComposer
+        from asta.worker.runner import RunExecutionSummary, WorkerRunner
+
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        sample = _create_sample_python_project(tmp_path)
+        monkeypatch.chdir(workspace)
+
+        captured_run_kwargs: dict[str, object] = {}
+        captured_report_kwargs: dict[str, object] = {}
+
+        def fake_execute_run(self, **kwargs):
+            captured_run_kwargs.update(kwargs)
+            project = kwargs["project"]
+            return RunExecutionSummary(
+                run_id="run_test_forward",
+                project_id=project.id,
+                project_name=project.name,
+                plan_revision=1,
+                content_hash="hash_forward",
+                binding_id="bind_forward",
+                status="Passed",
+                verdict="passed_in_tested_scope",
+                quality_disposition="accepted",
+                started_at="2026-12-08T00:00:00Z",
+                completed_at="2026-12-08T00:00:01Z",
+                scope_types=["unit"],
+                checks_total=1,
+                passed_count=1,
+                failed_count=0,
+                flaky_count=0,
+                skipped_count=0,
+                blocked_count=0,
+                unsupported_count=0,
+                inconclusive_count=0,
+                error_count=0,
+                source_hash_before="abc",
+                source_hash_after="abc",
+                source_unchanged=True,
+                worker_started=True,
+                cleanup={"cleanup_ok": True, "attempts": []},
+                unmeasured={},
+                checks=[],
+                excluded_checks=[],
+                exit_code=0,
+            )
+
+        def fake_generate(self, *args, **kwargs):
+            captured_report_kwargs["summary"] = kwargs.get("run_summary") or (
+                args[0] if args else None
+            )
+            captured_report_kwargs["project"] = kwargs.get("project") or (
+                args[1] if len(args) > 1 else None
+            )
+            return {}
+
+        monkeypatch.setattr(WorkerRunner, "execute_run", fake_execute_run)
+        monkeypatch.setattr(ReportComposer, "generate", fake_generate)
+
+        runner = CliRunner()
+        denied_res = runner.invoke(
+            cli,
+            ["test", str(sample), "--types", "unit", "--json"],
+        )
+        assert denied_res.exit_code == 2
+        assert Project.load(str(sample.resolve()), workspace) is None
+
+        res = runner.invoke(
+            cli,
+            [
+                "test",
+                str(sample),
+                "--confirm-ownership",
+                "--types",
+                "unit",
+                "--fail-fast",
+                "--timeout",
+                "42",
+                "--keep-artifacts-on-fail",
+                "--json",
+            ],
+        )
+        assert res.exit_code == 0, res.output
+        assert captured_run_kwargs["fail_fast"] is True
+        assert captured_run_kwargs["timeout_override"] == 42
+        assert captured_run_kwargs["keep_artifacts_on_fail"] is True
+        assert isinstance(captured_report_kwargs["project"], dict)
+        assert Project.load(str(sample.resolve()), workspace) is not None
+
+    def test_worker_runner_timeout_override_scratch_preservation_and_finalize_progress_cb(
+        self, tmp_path
+    ):
+        import shutil
+
+        from asta.planner import Plan, PlanCheck
+        from asta.recommendation import ApprovalBinding
+        from asta.worker.runner import WorkerRunner
+        from asta.worker.sandbox import ExecutionResult
+
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        sample = _create_sample_python_project(tmp_path)
+
+        recorded_requests = []
+
+        class _StubSandbox:
+            def __init__(self, *, run_id: str, cancel_check=None):
+                self.run_id = run_id
+                self.scratch_dir = tmp_path / "scratch_sandbox" / run_id
+                self.last_cleanup_report = {"cleanup_ok": True}
+
+            def prepare(self, req):
+                self.scratch_dir.mkdir(parents=True, exist_ok=True)
+                (self.scratch_dir / "failure_trace.log").write_text(
+                    "preserved failure scratch", encoding="utf-8"
+                )
+
+            def execute(self, req):
+                recorded_requests.append(req)
+                return ExecutionResult(
+                    exit_code=1,
+                    stdout="",
+                    stderr="failed intentionally",
+                    timed_out=False,
+                    killed=False,
+                    duration_seconds=0.05,
+                    resource_usage={},
+                    artifacts=[],
+                )
+
+            def read_output_file(self, filename: str, max_bytes: int = 1024):
+                raise ValueError(f"{filename} missing")
+
+            def cleanup(self):
+                if self.scratch_dir.exists():
+                    shutil.rmtree(self.scratch_dir)
+
+        project = Project.create(
+            str(sample),
+            workspace,
+            scope_types=["unit"],
+            risk_approval="low",
+            name="sample",
+        )
+        worker_runner = WorkerRunner(workspace, sandbox_factory=_StubSandbox)
+        run_id = "run_m2apre_unit"
+        worker_id = "worker_m2apre"
+        check_id = "chk_m2apre_1"
+        worker_runner.state_machine.start_run(
+            run_id=run_id,
+            project_id=project.id,
+            plan_revision=1,
+            content_hash="planhash_m2apre",
+            scope_types=["unit"],
+            risk_approval="low",
+            checks=[
+                {
+                    "check_id": check_id,
+                    "check_key": "pytest_unit",
+                    "capability_id": "pytest_unit",
+                }
+            ],
+        )
+        worker_runner.state_machine.start_worker(run_id, worker_id)
+        worker_runner.state_machine.start_checks(run_id, worker_id)
+
+        plan_check = PlanCheck(
+            key="pytest_unit",
+            title="Unit Tests",
+            description="Run unit tests",
+            capability_id="pytest_unit",
+            test_type="unit",
+            state="included",
+            adapter_id="pytest_adapter",
+            execution_spec={
+                "command_argv": ["pytest", "-q"],
+                "limits": {"timeout_seconds": 300},
+                "network_policy": {"enabled": False, "allowed_hosts": []},
+            },
+        )
+
+        _attempt_eval, attempt_detail, cleanup_report = worker_runner._execute_single_attempt(
+            run_id=run_id,
+            worker_id=worker_id,
+            check_id=check_id,
+            attempt_num=1,
+            plan_check=plan_check,
+            source_path=sample,
+            image_prov={"image": "asta-worker:test", "digest": "sha256:0"},
+            explicit_timeout_assertion=False,
+            cancel_check=lambda: False,
+            timeout_override=42,
+            keep_artifacts_on_fail=True,
+        )
+
+        assert cleanup_report["cleanup_ok"] is True
+        assert recorded_requests[0].timeout_seconds == 42
+        assert recorded_requests[0].resource_limits.wall_clock_seconds == 42
+        attempt_id = attempt_detail["attempt_id"]
+        preserved = (
+            workspace
+            / ".asta"
+            / "artifacts"
+            / "failed_scratch"
+            / run_id
+            / attempt_id
+            / "failure_trace.log"
+        )
+        assert preserved.exists()
+        assert preserved.read_text(encoding="utf-8") == "preserved failure scratch"
+
+        plan = Plan(
+            project_name=project.name,
+            plan_revision=1,
+            content_hash="planhash_m2apre",
+            generated_at="2026-12-08T00:00:00Z",
+            scope_types=["unit"],
+            risk_approval="low",
+            checks=[],
+            provenance={},
+        )
+        binding = ApprovalBinding(
+            binding_id="bind_m2apre",
+            plan_content_hash="planhash_m2apre",
+            plan_revision=1,
+            project_name=project.name,
+            scope_types=["unit"],
+            risk_approval="low",
+            policy_version="1.0",
+            approved_checks=["pytest_unit"],
+            excluded_checks=[],
+            approved_by="tester",
+        )
+        progress_messages: list[str] = []
+        cleaned_sidecars: list[tuple[object, object]] = []
+        worker_runner._sidecar_started = True
+        worker_runner._sidecar_container = "dummy-container"
+        worker_runner._sidecar_network = "dummy-network"
+        worker_runner._cleanup_sidecar = lambda container, network: cleaned_sidecars.append(
+            (container, network)
+        )
+        check_eval = worker_runner.evaluator.evaluate_check_attempts(
+            check_id=check_id,
+            check_key="pytest_unit",
+            capability_id="pytest_unit",
+            attempts=[_attempt_eval],
+        )
+        summary = worker_runner._finalize_execution_summary(
+            run_id=run_id,
+            worker_id=worker_id,
+            project=project,
+            plan=plan,
+            binding=binding,
+            selected_types=["unit"],
+            source_path=sample,
+            source_hash_before="hash_same",
+            source_hash_after="hash_same",
+            started_at="2026-12-08T00:00:00Z",
+            check_evaluations=[check_eval],
+            check_details=[
+                {
+                    "check_id": check_id,
+                    "check_key": "pytest_unit",
+                    "capability_id": "pytest_unit",
+                    "test_type": "unit",
+                    "status": "failed",
+                    "attempts": [attempt_detail],
+                }
+            ],
+            cleanup_reports=[cleanup_report],
+            cancelled=False,
+            progress_cb=progress_messages.append,
+        )
+        assert summary.run_id == run_id
+        assert summary.status == "partial"
+        assert "Cleaning up sidecar..." in progress_messages
+        assert cleaned_sidecars == [("dummy-container", "dummy-network")]
+        assert worker_runner._sidecar_started is False

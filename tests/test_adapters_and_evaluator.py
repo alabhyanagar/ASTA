@@ -460,3 +460,14 @@ class TestDeterministicEvaluator:
                     assert not any(node.module.startswith(p) for p in forbidden_prefixes), (
                         f"Forbidden AI import {node.module} in {py_file}"
                     )
+
+    def test_manifest_wildcard_import_resolves_all_exported_symbols(self):
+        import asta.adapters.manifest as manifest_mod
+        from asta.adapters.base import BaseAdapter
+
+        namespace: dict[str, object] = {}
+        exec("from asta.adapters.manifest import *", namespace)
+        for name in manifest_mod.__all__:
+            assert name in namespace, f"Broken __all__ export in manifest.py: {name}"
+        with pytest.raises(TypeError):
+            BaseAdapter()

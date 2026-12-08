@@ -21,6 +21,8 @@ from pathlib import Path
 class TestLevel(StrEnum):
     """Test execution level/strategy — the 'what' of testing."""
 
+    __test__ = False
+
     UNIT = "unit"
     INTEGRATION = "integration"
     COMPONENT = "component"

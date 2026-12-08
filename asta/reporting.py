@@ -1541,7 +1541,6 @@ class ReportComposer:
             from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
             from reportlab.lib.units import inch
             from reportlab.platypus import (
-                PageBreak,
                 Paragraph,
                 SimpleDocTemplate,
                 Spacer,
@@ -1556,9 +1555,7 @@ class ReportComposer:
             # Custom styles
             title_style = ParagraphStyle('CustomTitle', parent=styles['Title'], fontSize=24, spaceAfter=6, textColor=colors.HexColor('#667eea'))
             heading_style = ParagraphStyle('CustomHeading', parent=styles['Heading1'], fontSize=16, spaceBefore=12, spaceAfter=6, textColor=colors.HexColor('#333'))
-            subheading_style = ParagraphStyle('CustomSubHeading', parent=styles['Heading2'], fontSize=13, spaceBefore=8, spaceAfter=4, textColor=colors.HexColor('#555'))
             body_style = ParagraphStyle('CustomBody', parent=styles['Normal'], fontSize=10, spaceAfter=4)
-            small_style = ParagraphStyle('CustomSmall', parent=styles['Normal'], fontSize=8, spaceAfter=2, textColor=colors.HexColor('#666'))
 
             story = []
 

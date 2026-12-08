@@ -18,7 +18,7 @@ import threading
 import uuid
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 
@@ -403,7 +403,7 @@ class StateMachineEngine:
             if existing:
                 return False
 
-            now = datetime.utcnow().isoformat() + "Z"
+            now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
             conn.execute(
                 """
                 INSERT INTO run_state_machine
@@ -446,7 +446,7 @@ class StateMachineEngine:
                 "SELECT 1 FROM run_state_machine WHERE run_id = ?", (run_id,)
             ).fetchone():
                 return False
-            now = datetime.utcnow().isoformat() + "Z"
+            now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
             conn.execute(
                 "INSERT INTO run_state_machine (run_id, project_id, plan_revision, content_hash, state, scope_types_json, risk_approval, checks_total, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
@@ -516,7 +516,7 @@ class StateMachineEngine:
                     return False, f"Worker slot is occupied by {active[0]} for run {active[1]}"
 
             # Update state
-            now = datetime.utcnow().isoformat() + "Z"
+            now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
             updates = ["state = ?", "updated_at = ?"]
             params = [to_state.value, now]
 
@@ -619,7 +619,7 @@ class StateMachineEngine:
             if to_state not in VALID_CHECK_TRANSITIONS.get(from_state, set()):
                 return False, f"Invalid transition: {from_state.value} -> {to_state.value}"
 
-            now = datetime.utcnow().isoformat() + "Z"
+            now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
             updates = ["state = ?"]
             params = [to_state.value]
 
@@ -672,7 +672,7 @@ class StateMachineEngine:
                 sum(state == CheckState.FAILED.value for state in states),
                 sum(state == CheckState.BLOCKED.value for state in states),
                 sum(state == CheckState.UNSUPPORTED.value for state in states),
-                datetime.utcnow().isoformat() + "Z",
+                datetime.now(UTC).isoformat().replace("+00:00", "Z"),
                 run_id,
             ),
         )
@@ -685,7 +685,7 @@ class StateMachineEngine:
     ) -> bool:
         """Create a new attempt."""
         with self._lock, self._db_transaction() as conn:
-            now = datetime.utcnow().isoformat() + "Z"
+            now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
             conn.execute(
                 """
                 INSERT INTO attempt_state_machine
@@ -756,7 +756,7 @@ class StateMachineEngine:
                 effective_state = AttemptState.SKIPPED.value
                 effective_error = effective_error or "Run cancelled before attempt completion"
 
-            now = datetime.utcnow().isoformat() + "Z"
+            now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
             conn.execute(
                 """
                 UPDATE attempt_state_machine
@@ -791,14 +791,14 @@ class StateMachineEngine:
                 return False, f"Worker slot is occupied by {active[0]} for run {active[1]}"
 
             # Register this worker
-            now = datetime.utcnow().isoformat() + "Z"
+            now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
             conn.execute(
                 """
                 INSERT OR REPLACE INTO active_worker
                 (worker_id, run_id, started_at, heartbeat_at, pid)
                 VALUES (?, ?, ?, ?, ?)
             """,
-                (worker_id, run_id, datetime.utcnow().isoformat() + "Z", now, os.getpid()),
+                (worker_id, run_id, datetime.now(UTC).isoformat().replace("+00:00", "Z"), now, os.getpid()),
             )
             return True, "Worker slot acquired"
 
@@ -813,7 +813,7 @@ class StateMachineEngine:
         with self._db_transaction() as conn:
             conn.execute(
                 "UPDATE active_worker SET heartbeat_at = ? WHERE worker_id = ?",
-                (datetime.utcnow().isoformat() + "Z", worker_id),
+                (datetime.now(UTC).isoformat().replace("+00:00", "Z"), worker_id),
             )
             return True
 
@@ -899,7 +899,7 @@ class StateMachineEngine:
                         "DELETE FROM active_worker WHERE worker_id = ?", (worker["worker_id"],)
                     )
                     continue
-                now = datetime.utcnow().isoformat() + "Z"
+                now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
                 running_checks = conn.execute(
                     "SELECT check_id FROM check_state_machine WHERE run_id = ? AND state = ?",
                     (worker["run_id"], CheckState.RUNNING.value),
@@ -1012,7 +1012,7 @@ class StateMachineEngine:
                     CheckState.RUNNING.value,
                 ),
             ).fetchall()
-            now = datetime.utcnow().isoformat() + "Z"
+            now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
             for check in checks:
                 check_id = check["check_id"]
                 if check["state"] == CheckState.RUNNING.value:
@@ -1126,8 +1126,8 @@ class StateMachineEngine:
             ):
                 return False, "Create a new run to rerun checks from a terminal run", None
             number = int(check["attempt_count"]) + 1
-            attempt_id = f"att_{hashlib.sha256(f'{check_id}:{number}:{datetime.utcnow().isoformat()}'.encode()).hexdigest()[:16]}"
-            now = datetime.utcnow().isoformat() + "Z"
+            attempt_id = f"att_{hashlib.sha256(f'{check_id}:{number}:{datetime.now(UTC).isoformat()}'.encode()).hexdigest()[:16]}"
+            now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
             conn.execute(
                 "UPDATE check_state_machine SET state = ?, queued_at = ?, completed_at = NULL, attempt_count = ?, last_attempt_id = ? WHERE check_id = ?",
                 (CheckState.QUEUED.value, now, number, attempt_id, check_id),
@@ -1169,7 +1169,7 @@ class StateMachineEngine:
                 CheckState.BLOCKED.value,
                 CheckState.UNSUPPORTED.value,
             }
-            timestamp = datetime.utcnow().isoformat() + "Z"
+            timestamp = datetime.now(UTC).isoformat().replace("+00:00", "Z")
             payload = {
                 "run_id": run_id,
                 "project_id": run["project_id"],
@@ -1254,8 +1254,8 @@ class StateMachineEngine:
         metadata: dict = None,
     ):
         """Log state transition to audit log."""
-        transition_id = f"trans_{hashlib.sha256(f'{entity_type}{entity_id}{to_state}{datetime.utcnow().isoformat()}'.encode()).hexdigest()[:12]}"
-        timestamp = datetime.utcnow().isoformat() + "Z"
+        transition_id = f"trans_{hashlib.sha256(f'{entity_type}{entity_id}{to_state}{datetime.now(UTC).isoformat()}'.encode()).hexdigest()[:12]}"
+        timestamp = datetime.now(UTC).isoformat().replace("+00:00", "Z")
         safe_metadata = metadata or {}
         conn.execute(
             """
@@ -1325,7 +1325,7 @@ class StateMachineEngine:
 
     def _register_worker(self, conn, worker_id: str, run_id: str):
         """Register active worker."""
-        now = datetime.utcnow().isoformat() + "Z"
+        now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
         conn.execute(
             """
             INSERT OR REPLACE INTO active_worker
@@ -1387,7 +1387,7 @@ class RunStateMachine:
             checks = conn.execute(
                 "SELECT check_id, state FROM check_state_machine WHERE run_id = ?", (run_id,)
             ).fetchall()
-            now = datetime.utcnow().isoformat() + "Z"
+            now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
             for check in checks:
                 if check["state"] == CheckState.PENDING.value:
                     conn.execute(
@@ -1456,7 +1456,7 @@ class RunStateMachine:
                 to_state = RunState.COMPLETED
             else:
                 to_state = RunState.FAILED
-            now = datetime.utcnow().isoformat() + "Z"
+            now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
             conn.execute(
                 "UPDATE run_state_machine SET state = ?, completed_at = ?, updated_at = ?, worker_id = NULL WHERE run_id = ?",
                 (to_state.value, now, now, run_id),
@@ -1499,7 +1499,7 @@ class RunStateMachine:
                 RunState.PARTIAL,
             ):
                 return False, f"Cannot mark run Partial from state {from_state.value}"
-            now = datetime.utcnow().isoformat() + "Z"
+            now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
             updates = [
                 "state = ?",
                 "partial_reason = ?",

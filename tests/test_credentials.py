@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import sys
+import uuid
 from pathlib import Path
+
+import pytest
 
 from asta.audit import AuditEventType, AuditFacade
 from asta.credentials import (
@@ -170,3 +174,39 @@ def test_real_keyring_package_integration_uses_isolated_backend(tmp_path: Path) 
         )
     finally:
         keyring.set_keyring(original_keyring)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Credential Locker test")
+def test_live_windows_credential_manager_os_keyring_roundtrip() -> None:
+    """Verify real Windows Credential Locker store/resolve/cleanup round-trip when unlocked."""
+    import keyring
+    from keyring.errors import KeyringError, NoKeyringError
+
+    backend = keyring.get_keyring()
+    if "null" in type(backend).__name__.lower() or "fail" in type(backend).__name__.lower():
+        pytest.skip(f"No live Windows keyring backend active ({type(backend).__name__})")
+
+    service_name = f"asta-m2apre-{uuid.uuid4().hex[:8]}"
+    account_name = "smoke"
+    secret = f"ASTA_WINVAULT_{uuid.uuid4().hex}"
+    ref = _reference(
+        f"os-keyring:{service_name}:{account_name}",
+        reference_type=CredentialReferenceType.OS_KEYRING,
+    )
+
+    try:
+        keyring.set_password(service_name, account_name, secret)
+    except (NoKeyringError, KeyringError, OSError) as exc:
+        pytest.skip(f"Live Windows Credential Locker unavailable in this session: {exc}")
+    except Exception as exc:
+        if "Access is denied" in str(exc) or "pywintypes" in type(exc).__module__:
+            pytest.skip(f"Live Windows Credential Locker unavailable in this session: {exc}")
+        raise
+
+    try:
+        assert CredentialResolver().resolve(ref) == secret
+    finally:
+        try:
+            keyring.delete_password(service_name, account_name)
+        except Exception:
+            pass

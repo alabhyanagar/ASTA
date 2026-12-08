@@ -13,7 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -62,7 +62,9 @@ class Recommendation:
     estimated_effort: str = "medium"  # low, medium, high
     test_types: list[str] = field(default_factory=list)
     status: str = "pending"
-    created_at: str = field(default_factory=lambda: datetime.utcnow().isoformat() + "Z")
+    created_at: str = field(
+        default_factory=lambda: datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    )
     reviewed_at: str | None = None
     reviewed_by: str | None = None
     review_decision: str | None = None  # approved/declined/deferred
@@ -107,7 +109,9 @@ class ApprovalBinding:
     approved_recommendations: list[str] = field(default_factory=list)  # recommendation_ids
     declined_recommendations: list[str] = field(default_factory=list)
     deferred_recommendations: list[str] = field(default_factory=list)
-    approved_at: str = field(default_factory=lambda: datetime.utcnow().isoformat() + "Z")
+    approved_at: str = field(
+        default_factory=lambda: datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    )
     approved_by: str = ""
     valid: bool = True
     invalidation_reason: str | None = None
@@ -212,7 +216,7 @@ class RecommendationManager:
 
     def _generate_recommendation_id(self, capability_id: str) -> str:
         """Generate unique recommendation ID."""
-        content = f"{capability_id}{datetime.utcnow().isoformat()}"
+        content = f"{capability_id}{datetime.now(UTC).isoformat()}"
         return f"rec_{hashlib.sha256(content.encode()).hexdigest()[:12]}"
 
     def _estimate_effort(self, capability: Capability) -> str:
@@ -247,7 +251,7 @@ class RecommendationManager:
             return False
 
         rec.status = decision
-        rec.reviewed_at = datetime.utcnow().isoformat() + "Z"
+        rec.reviewed_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
         rec.reviewed_by = reviewer
         rec.review_decision = decision
 
@@ -296,7 +300,7 @@ class ApprovalBindingManager:
             prov.policy_version if hasattr(prov, "policy_version") else prov["policy_version"]
         )
 
-        timestamp = datetime.utcnow().isoformat()
+        timestamp = datetime.now(UTC).isoformat()
         binding_id = (
             f"bind_{hashlib.sha256(f'{content_hash}{timestamp}'.encode()).hexdigest()[:12]}"
         )
@@ -385,7 +389,7 @@ class ApprovalBindingManager:
 
         binding.valid = False
         binding.invalidation_reason = reason
-        binding.invalidated_at = datetime.utcnow().isoformat() + "Z"
+        binding.invalidated_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
         return True
 
     def check_and_invalidate_on_change(

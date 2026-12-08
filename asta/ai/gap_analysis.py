@@ -233,7 +233,7 @@ def _analyze_general_gaps(
             if "pytest" in content or "jest" in content or "vitest" in content:
                 has_test_runner = True
                 break
-        except:
+        except (OSError, UnicodeDecodeError):
             pass
 
     if not has_test_runner:

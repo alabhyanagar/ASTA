@@ -57,6 +57,7 @@ def sta_run(
             progress_cb=progress,
             fail_fast=fail_fast,
             timeout_override=timeout,
+            keep_artifacts_on_fail=keep_artifacts_on_fail,
         )
     except PreflightError as exc:
         raise AstaCliError(
@@ -182,7 +183,7 @@ def _generate_failure_bundle(
     # Store as artifact
     import base64
     bundle_json = json.dumps(bundle, indent=2)
-    artifact = persistence.artifact_manager.store_run_artifact(
+    persistence.artifact_manager.store_run_artifact(
         run_id, "failure_bundle", bundle_json.encode("utf-8"), redaction_state="checked_clean"
     )
 

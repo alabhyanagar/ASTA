@@ -24,7 +24,7 @@ import sqlite3
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -71,7 +71,9 @@ class CredentialReference:
     purpose: CredentialPurpose
     allowed_targets: list[str] = field(default_factory=list)  # Targets this credential can access
     description: str = ""
-    created_at: str = field(default_factory=lambda: datetime.utcnow().isoformat() + "Z")
+    created_at: str = field(
+        default_factory=lambda: datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    )
 
     def to_dict(self) -> dict:
         return {
@@ -410,10 +412,11 @@ class CredentialInjectionManager:
             # Create injection
             injection_id = f"inj_{secrets.token_hex(8)}"
             env_var = self._generate_env_var_name(ref)
-            injected_at = datetime.utcnow().isoformat() + "Z"
+            now_utc = datetime.now(UTC)
+            injected_at = now_utc.isoformat().replace("+00:00", "Z")
             expires_at = (
-                datetime.utcnow() + timedelta(minutes=30)
-            ).isoformat() + "Z"  # Short-lived
+                (now_utc + timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
+            )  # Short-lived
 
             # Audit the injection
             audit_event_id = self._audit_credential_injected(
@@ -540,7 +543,7 @@ class CredentialInjectionManager:
 
     def cleanup_injections(self, run_id: str = None, check_id: str = None):
         """Clean up expired or completed injections."""
-        now = datetime.utcnow().isoformat() + "Z"
+        now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
         with self._lock:
             to_remove = []
             for inj_id, injection in self._active_injections.items():

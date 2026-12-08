@@ -12,7 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -452,7 +452,7 @@ class DeterministicPlanner:
     ) -> PlanProvenance:
         """Generate provenance information."""
         return PlanProvenance(
-            generated_at=datetime.utcnow().isoformat() + "Z",
+            generated_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
             generated_by="asta-planner",
             scope_types=scope_types,
             plan_revision=plan_revision,

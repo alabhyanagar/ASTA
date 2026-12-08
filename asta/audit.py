@@ -18,7 +18,7 @@ import threading
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -466,7 +466,7 @@ class AuditLogger:
             )
             target.execute(
                 "INSERT INTO legacy_audit_imports (source_path, imported_at, event_count) VALUES (?, ?, ?)",
-                (source_key, datetime.utcnow().isoformat() + "Z", len(rows)),
+                (source_key, datetime.now(UTC).isoformat().replace("+00:00", "Z"), len(rows)),
             )
             target.commit()
         finally:
@@ -584,7 +584,7 @@ class AuditLogger:
             event_id=f"audit_{uuid.uuid4().hex[:16]}",
             event_type=event_type,
             severity=severity,
-            timestamp=datetime.utcnow().isoformat() + "Z",
+            timestamp=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
             actor_type=actor_type,
             actor_id=actor_id,
             actor_source=actor_source,

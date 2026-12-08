@@ -10,7 +10,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Optional
@@ -325,7 +325,7 @@ class Project:
         profile = detect_project_profile(path_obj)
 
         # Create project
-        now = datetime.utcnow().isoformat() + "Z"
+        now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
         project = cls(
             id=project_id,
             name=name or path_obj.name or "unnamed-project",

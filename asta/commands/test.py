@@ -31,6 +31,11 @@ from asta.scope import normalize_scope_types
 @click.option("--fail-fast", is_flag=True, help="Stop on first failure")
 @click.option("--timeout", type=int, help="Override timeout in seconds")
 @click.option("--keep-artifacts-on-fail", is_flag=True, help="Preserve artifacts on failure")
+@click.option(
+    "--confirm-ownership",
+    is_flag=True,
+    help="Confirm project ownership/authorization when auto-initializing an unregistered folder.",
+)
 @click.option("--verbose", "-v", is_flag=True, help="Verbose output")
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON")
 def sta_test(
@@ -45,24 +50,32 @@ def sta_test(
     fail_fast: bool,
     timeout: int | None,
     keep_artifacts_on_fail: bool,
+    confirm_ownership: bool,
     verbose: bool,
     json_mode: bool,
 ) -> None:
     """Run tests with a single command: inspect → plan → approve → run."""
     workspace_path = resolve_workspace_path()
 
-    # Resolve project
-    project, resolved_path = resolve_project_for_cli(
-        path or ".", workspace_path, json_mode=json_mode, command="test"
-    )
-
-    if project is None:
-        # No project exists, offer to initialize
-        if not json_mode:
-            click.echo("No ASTA project found. Initializing...")
-        _auto_init(resolved_path, json_mode)
+    # Resolve project (auto-initialize only when explicitly missing)
+    try:
         project, resolved_path = resolve_project_for_cli(
             path or ".", workspace_path, json_mode=json_mode, command="test"
+        )
+    except AstaCliError as exc:
+        if exc.error_code != "project_not_found":
+            raise
+        target_path = str(Path(path or ".").resolve())
+        if not json_mode:
+            click.echo("No ASTA project found. Initializing...")
+        _auto_init(
+            target_path,
+            workspace_path=workspace_path,
+            json_mode=json_mode,
+            confirm_ownership=confirm_ownership,
+        )
+        project, resolved_path = resolve_project_for_cli(
+            target_path, workspace_path, json_mode=json_mode, command="test"
         )
 
     # Determine test types (supports both repeatable --types and comma-separated values)
@@ -104,10 +117,9 @@ def sta_test(
         click.echo("Step 2/4: Creating test plan...")
 
     # We need to call the plan command programmatically
-    from asta.capability import CapabilityRegistry
+    from asta.models import ProjectScope
     from asta.persistence import PersistenceManager
     from asta.planner import create_plan
-    from asta.models import ProjectScope
 
     # Convert inspection to facts format
     inspection_facts = [fact.to_dict() for fact in inspection.get_high_confidence_facts()]
@@ -212,6 +224,9 @@ def sta_test(
             project=project,
             selected_types=selected_types,
             progress_cb=progress,
+            fail_fast=fail_fast,
+            timeout_override=timeout,
+            keep_artifacts_on_fail=keep_artifacts_on_fail,
         )
     except PreflightError as exc:
         raise AstaCliError(
@@ -236,7 +251,7 @@ def sta_test(
     composer = ReportComposer(workspace_path)
     composer.generate(
         summary=summary.to_dict(),
-        project={"name": project.name, "id": project.id},
+        project=project.to_dict(),
         report_format="all",
     )
 
@@ -257,25 +272,99 @@ def sta_test(
     )
 
 
-def _auto_init(project_path: Path, json_mode: bool) -> None:
-    """Auto-initialize an ASTA project."""
-    from click.testing import CliRunner
+def _auto_init(
+    project_path: Path,
+    *,
+    workspace_path: Path,
+    json_mode: bool,
+    confirm_ownership: bool = False,
+) -> None:
+    """Auto-initialize an ASTA project with explicit ownership validation."""
+    from asta.models import (
+        ConfirmationRequiredError,
+        UnsupportedIntakeError,
+        project_add_command,
+    )
 
-    from asta.commands.project_add import project_add
+    confirm_arg: bool | None = True if confirm_ownership else (False if json_mode else None)
+    try:
+        project_add_command(
+            str(project_path),
+            workspace_path=workspace_path,
+            confirm_ownership=confirm_arg,
+        )
+    except ConfirmationRequiredError as exc:
+        raise AstaCliError(
+            str(exc),
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="confirmation_required",
+            error_code="confirmation_required",
+            command="test",
+        ) from exc
+    except UnsupportedIntakeError as exc:
+        raise AstaCliError(
+            str(exc),
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="unsupported",
+            error_code="unsupported_intake",
+            command="test",
+        ) from exc
+    except ValueError as exc:
+        raise AstaCliError(
+            str(exc),
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="invalid_usage",
+            error_code="invalid_project",
+            command="test",
+        ) from exc
 
-    runner = CliRunner()
-    args = [str(project_path)] + (["--json"] if json_mode else [])
-    result = runner.invoke(project_add, args)
-    if result.exit_code != 0:
-        raise RuntimeError(f"Auto-init failed: {result.output}")
+
+def _render_asta_toml(project_name: str, scope_types: list[str]) -> str:
+    """Render a schema-v1 valid asta.toml document."""
+    import json as _json
+
+    quoted_name = _json.dumps(project_name)
+    quoted_types = ", ".join(_json.dumps(t) for t in (scope_types or ["unit", "integration"]))
+    return (
+        "schema_version = 1\n\n"
+        "[project]\n"
+        f"name = {quoted_name}\n"
+        'source = "."\n\n'
+        "[scope]\n"
+        f"types = [{quoted_types}]\n"
+        'risk_approval = "low"\n\n'
+        "[execution]\n"
+        "timeout_seconds = 300\n"
+        "max_workers = 1\n"
+    )
 
 
-@click.command("init", help="Generate declarative asta.yaml from project inspection")
+@click.command("init", help="Generate schema-v1 asta.toml from project inspection")
 @click.argument("path", type=str, required=False, default=".")
-@click.option("--output", "-o", type=click.Path(path_type=Path), help="Output file path (default: asta.yaml)")
-@click.option("--json", "json_mode", is_flag=True, help="Output JSON instead of YAML")
-def sta_init(path: str, output: Path | None, json_mode: bool) -> None:
-    """Create asta.yaml with detected stacks and configuration."""
+@click.option(
+    "--output",
+    "-o",
+    type=click.Path(path_type=Path),
+    help="Output file path (default: asta.toml, or asta.yaml with --format yaml)",
+)
+@click.option(
+    "--format",
+    "output_format",
+    type=click.Choice(["toml", "yaml", "json"]),
+    default="toml",
+    show_default=True,
+    help="Configuration format to generate.",
+)
+@click.option("--json", "json_mode", is_flag=True, help="Output structured JSON summary")
+def sta_init(
+    path: str,
+    output: Path | None,
+    output_format: str,
+    json_mode: bool,
+) -> None:
+    """Create asta.toml (default) or legacy YAML/JSON configuration from project inspection."""
+    import json as _json
+
     project_path = Path(path).resolve()
 
     if not project_path.exists():
@@ -288,22 +377,54 @@ def sta_init(path: str, output: Path | None, json_mode: bool) -> None:
         )
 
     inspection = inspect_project(str(project_path))
-
-    # Build configuration from inspection
     config = _build_config_from_inspection(inspection)
 
-    output_path = output or project_path / "asta.yaml"
+    default_name = "asta.toml" if output_format == "toml" else (
+        "asta.json" if output_format == "json" else "asta.yaml"
+    )
+    output_path = output or (project_path / default_name)
 
-    import yaml
-    if json_mode:
-        import json
-        output_path.write_text(json.dumps(config, indent=2))
+    if output_format == "toml":
+        scope_types = ["unit", "integration"]
+        toml_text = _render_asta_toml(project_path.name, scope_types)
+        output_path.write_text(toml_text, encoding="utf-8")
+        from asta.schema import load_toml
+
+        _, errors = load_toml(output_path)
+        if errors:
+            raise AstaCliError(
+                "; ".join(errors),
+                exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="invalid_config",
+                error_code="invalid_generated_toml",
+                command="init",
+            )
+    elif output_format == "json":
+        output_path.write_text(_json.dumps(config, indent=2), encoding="utf-8")
     else:
-        output_path.write_text(yaml.dump(config, sort_keys=False, default_flow_style=False))
+        import yaml
 
-    if not json_mode:
-        click.echo(f"Created {output_path}")
-        click.echo(f"Detected stacks: {', '.join(config.get('stacks', []))}")
+        output_path.write_text(
+            yaml.dump(config, sort_keys=False, default_flow_style=False),
+            encoding="utf-8",
+        )
+
+    if json_mode:
+        finish_command(
+            json_mode=True,
+            command="init",
+            status="created",
+            exit_code=EXIT_SUCCESS,
+            data={
+                "output_path": str(output_path),
+                "format": output_format,
+                "stacks": config.get("stacks", []),
+            },
+        )
+        return
+
+    click.echo(f"Created {output_path}")
+    click.echo(f"Detected stacks: {', '.join(config.get('stacks', []))}")
 
 
 def _build_config_from_inspection(inspection) -> dict:
