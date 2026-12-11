@@ -2177,6 +2177,7 @@ class WorkerRunner:
         cancelled: bool,
         worker_meta_bytes: bytes | None,
         artifact_refs: dict[str, Any],
+        axe_json_bytes: bytes | None = None,
     ) -> Any:
         """Dispatch raw execution evidence to the approved non-API language adapter."""
         adapter_id = plan_check.adapter_id
@@ -2256,6 +2257,7 @@ class WorkerRunner:
                 cancelled=cancelled,
                 worker_meta_bytes=worker_meta_bytes,
                 artifact_refs=artifact_refs,
+                axe_json_bytes=axe_json_bytes,
             )
         return self.pytest_adapter.parse_output(
             exit_code=exit_code,
@@ -2484,6 +2486,8 @@ class WorkerRunner:
         worker_meta_bytes: bytes | None = None
         coverage_bytes: bytes | None = None
         measured_coverage: CoverageReport | None = None
+        pw_media: list[tuple[str, str, bytes]] = []
+        axe_bytes: bytes | None = None
         exec_result = None
         cleanup_report: dict[str, Any] = {}
 
@@ -2535,6 +2539,38 @@ class WorkerRunner:
                     measured_coverage = parse_coverage_bytes(
                         plan_check.adapter_id, coverage_bytes
                     )
+            # Playwright media evidence (ASTA-211): collect failure media from
+            # the outputs scratch before cleanup deletes it. Binary media is
+            # stored byte-for-byte (text redaction would corrupt it); axe JSON
+            # is redacted structurally at storage time below.
+            if plan_check.adapter_id == "playwright_adapter" and exec_result is not None:
+                media_caps = {
+                    "screenshot": 10 * 1024 * 1024,
+                    "trace": 25 * 1024 * 1024,
+                    "video": 25 * 1024 * 1024,
+                    "axe_results": 5 * 1024 * 1024,
+                }
+                for rel in sorted(exec_result.artifacts or []):
+                    if not rel.startswith("pw_artifacts/"):
+                        continue
+                    if rel.endswith("storageState.json"):
+                        continue  # ephemeral auth material is never evidence (ASTA-214)
+                    lower = rel.lower()
+                    if lower.endswith(".png"):
+                        kind = "screenshot"
+                    elif lower.endswith(".zip"):
+                        kind = "trace"
+                    elif lower.endswith(".webm"):
+                        kind = "video"
+                    elif "axe" in lower and lower.endswith(".json"):
+                        kind = "axe_results"
+                    else:
+                        continue
+                    try:
+                        media_bytes = sandbox.read_output_file(rel, max_bytes=media_caps[kind])
+                    except ValueError:
+                        continue
+                    pw_media.append((rel, kind, media_bytes))
         except Exception as exc:
             sandbox_error = str(exc)
         finally:
@@ -2678,6 +2714,31 @@ class WorkerRunner:
                     tool=measured_coverage.tool,
                     artifact_id=cov_art["artifact_id"],
                 )
+            media_counters: dict[str, int] = {}
+            for _rel, kind, media_bytes in pw_media:
+                content = media_bytes
+                if kind == "axe_results":
+                    axe_text = media_bytes.decode("utf-8", errors="replace")
+                    redacted_axe, _ = SecretRedactor.redact_json_text(
+                        axe_text, extra_canaries=secret_canaries
+                    )
+                    content = redacted_axe.encode("utf-8")
+                    if axe_bytes is None:
+                        axe_bytes = content
+                media_counters[kind] = media_counters.get(kind, 0) + 1
+                suffix = media_counters[kind]
+                ref_key = kind if suffix == 1 else f"{kind}_{suffix}"
+                media_art = self.persistence.artifact_manager.store_artifact(
+                    attempt_id, kind, content, redaction_state="checked_clean"
+                )
+                artifact_refs[ref_key] = media_art
+                self.audit.artifact_created(
+                    media_art["artifact_id"],
+                    attempt_id,
+                    kind,
+                    media_art["content_hash"],
+                    media_art["size_bytes"],
+                )
 
             for ref in artifact_refs.values():
                 if not self.persistence.artifact_manager.verify_artifact_integrity(
@@ -2731,6 +2792,7 @@ class WorkerRunner:
                     cancelled=exec_result.cancelled,
                     worker_meta_bytes=worker_meta_bytes,
                     artifact_refs=artifact_refs,
+                    axe_json_bytes=axe_bytes,
                 )
             attempt_eval = self.evaluator.evaluate_attempt(
                 adapter_output=adapter_output,

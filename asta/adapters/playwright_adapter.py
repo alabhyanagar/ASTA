@@ -26,6 +26,49 @@ from asta.audit import SecretRedactor
 
 DOCTypes_OR_ENTITY_RE = re.compile(rb"<!\s*(DOCTYPE|ENTITY)\b", re.IGNORECASE)
 MAX_CASE_TEXT_CHARS = 2000
+_AXE_IMPACTS = frozenset({"critical", "serious", "moderate", "minor"})
+_SHARD_RE = re.compile(r"^(\d+)/(\d+)$")
+
+
+def parse_axe_results(data: Any) -> list[dict[str, Any]]:
+    """Normalize axe-core JSON results into deterministic violation records.
+
+    Each violation keeps the axe rule id as ``rule_id`` and preserves the
+    axe ``impact`` vocabulary (critical/serious/moderate/minor) as severity.
+    """
+    if not isinstance(data, dict):
+        raise ValueError("axe results must be a JSON object")
+    violations = data.get("violations", [])
+    if not isinstance(violations, list):
+        raise ValueError("axe results 'violations' must be an array")
+    findings: list[dict[str, Any]] = []
+    for item in violations:
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        impact = str(item.get("impact") or "unknown").lower()
+        severity = impact if impact in _AXE_IMPACTS else "unknown"
+        nodes = item.get("nodes") if isinstance(item.get("nodes"), list) else []
+        target: list[str] = []
+        if nodes and isinstance(nodes[0], dict):
+            raw_target = nodes[0].get("target") or []
+            if isinstance(raw_target, list):
+                for part in raw_target:
+                    if isinstance(part, str):
+                        target.append(part)
+                    elif isinstance(part, list):
+                        target.extend(str(p) for p in part if isinstance(p, str))
+        findings.append(
+            {
+                "rule_id": str(item["id"]),
+                "severity": severity,
+                "description": str(item.get("description") or item.get("help") or ""),
+                "help_url": str(item.get("helpUrl") or ""),
+                "node_count": len(nodes),
+                "target": target,
+            }
+        )
+    findings.sort(key=lambda f: (-f["node_count"], f["rule_id"]))
+    return findings
 
 
 class JUnitValidationError(ValueError):
@@ -88,6 +131,8 @@ class PlaywrightExecutionOutput:
     failure_reason: str | None = None
     cases: list[dict[str, Any]] = field(default_factory=list)
     artifact_refs: dict[str, Any] = field(default_factory=dict)
+    axe_violations: list[dict[str, Any]] = field(default_factory=list)
+    accessibility_violations: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -282,7 +327,7 @@ PLAYWRIGHT_ADAPTER_MANIFEST = validate_manifest(
                 "--project=", "--grep=", "--grep-invert=", "--retries=",
                 "--workers=", "--timeout=", "--global-timeout=", "--max-failures=",
                 "--update-snapshots", "--trace=", "--trace-dir=", "--screenshot=",
-                "--video=", "--output=", "--json", "--output-file="
+                "--video=", "--output=", "--json", "--output-file=", "--shard="
             ],
             "allow_shell": False,
         },
@@ -326,6 +371,8 @@ PLAYWRIGHT_ADAPTER_MANIFEST = validate_manifest(
                 "failure_reason": {"type": ["string", "null"]},
                 "cases": {"type": "array"},
                 "artifact_refs": {"type": "object"},
+                "axe_violations": {"type": "array", "items": {"type": "object"}},
+                "accessibility_violations": {"type": "integer", "minimum": 0},
             },
             "additionalProperties": False,
         },
@@ -427,6 +474,7 @@ class PlaywrightAdapter(BaseAdapter):
         flags: list[str] | None = None,
         accessibility: bool = True,
         viewport: list[int] | None = None,
+        shard: str | None = None,
     ) -> list[str]:
         """Build an allowlisted argv command (never shell strings)."""
         validated = self.build_input(
@@ -437,13 +485,24 @@ class PlaywrightAdapter(BaseAdapter):
             accessibility=accessibility,
             viewport=viewport,
         )
+        if shard is not None:
+            match = _SHARD_RE.match(shard)
+            if not match:
+                raise ManifestValidationError(f"Invalid Playwright shard: {shard!r}")
+            current, total = int(match.group(1)), int(match.group(2))
+            if total < 1 or current < 1 or current > total:
+                raise ManifestValidationError(f"Invalid Playwright shard: {shard!r}")
         argv = [
             self.manifest.command_template.executable,
             *self.manifest.command_template.base_args,
             *validated["flags"],
             "--reporter=junit",
             "--output=/workspace/outputs/pw_artifacts",
+            "--screenshot=only-on-failure",
+            "--trace=retain-on-failure",
         ]
+        if shard is not None:
+            argv.append(f"--shard={shard}")
         for rel in validated["ignore_paths"]:
             argv.append(f"--ignore={rel}")
         if validated["marker"]:
@@ -486,10 +545,19 @@ class PlaywrightAdapter(BaseAdapter):
         worker_meta_bytes: bytes | None = None,
         artifact_refs: dict[str, Any] | None = None,
         extra_canaries: tuple = (),
+        axe_json_bytes: bytes | None = None,
     ) -> PlaywrightExecutionOutput:
         """Validate execution evidence and map deterministically to PlaywrightExecutionOutput."""
         tool_version = self.extract_tool_version(stdout, worker_meta_bytes)
         refs = dict(artifact_refs or {})
+        axe_violations: list[dict[str, Any]] = []
+        if axe_json_bytes:
+            try:
+                axe_violations = parse_axe_results(
+                    json.loads(axe_json_bytes.decode("utf-8"))
+                )
+            except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+                axe_violations = []  # malformed axe evidence never changes the JUnit verdict
 
         if cancelled:
             return PlaywrightExecutionOutput(
@@ -632,6 +700,14 @@ class PlaywrightAdapter(BaseAdapter):
             raw_outcome = "error"
             failure_reason = f"Playwright exited with code {exit_code}"
 
+        if axe_violations and raw_outcome == "passed":
+            # Manifest evidence_mapping: accessibility_violations -> Failed.
+            rule_ids = ", ".join(v["rule_id"] for v in axe_violations[:5])
+            raw_outcome = "accessibility_violations"
+            failure_reason = (
+                f"Accessibility violations ({len(axe_violations)} rule(s)): {rule_ids}"
+            )
+
         return PlaywrightExecutionOutput(
             adapter_id=self.manifest.adapter_id,
             adapter_version=self.manifest.adapter_version,
@@ -650,4 +726,6 @@ class PlaywrightAdapter(BaseAdapter):
             failure_reason=failure_reason,
             cases=[case.to_dict() for case in summary.cases],
             artifact_refs=refs,
+            axe_violations=axe_violations,
+            accessibility_violations=len(axe_violations),
         )

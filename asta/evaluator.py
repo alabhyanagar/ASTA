@@ -678,6 +678,17 @@ class DeterministicEvaluator:
                 authoritative_oracle=True,
             )
 
+        if raw_outcome == "accessibility_violations":
+            # Playwright/axe accessibility evidence (ASTA-211): a deterministic
+            # tool finding, mapped to Failed per the adapter evidence_mapping.
+            return AttemptEvaluation(
+                status=AttemptStatus.FAILED,
+                expectation_source=norm_source,
+                reason=failure_reason or "Accessibility violations found",
+                evidence_verified=True,
+                authoritative_oracle=True,
+            )
+
         if raw_outcome == "passed":
             if not raw.get("junit_valid") or int(raw.get("tests_executed", 0)) <= 0:
                 return AttemptEvaluation(

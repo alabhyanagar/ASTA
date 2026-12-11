@@ -185,6 +185,15 @@ def _generate_failure_bundle(
                 "stdout_artifact": attempt.get("artifacts", {}).get("stdout"),
                 "stderr_artifact": attempt.get("artifacts", {}).get("stderr"),
                 "junit_xml_artifact": attempt.get("artifacts", {}).get("junit_xml"),
+                "screenshot_artifact": attempt.get("artifacts", {}).get("screenshot"),
+                "trace_artifact": attempt.get("artifacts", {}).get("trace"),
+                "video_artifact": attempt.get("artifacts", {}).get("video"),
+                "axe_results_artifact": attempt.get("artifacts", {}).get("axe_results"),
+                "pw_artifacts": {
+                    key: value
+                    for key, value in attempt.get("artifacts", {}).items()
+                    if key.startswith(("screenshot", "trace", "video", "axe"))
+                },
             })
 
     # Store as artifact
