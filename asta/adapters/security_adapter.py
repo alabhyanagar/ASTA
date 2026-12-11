@@ -1,0 +1,543 @@
+"""Security scanners adapter (ASTA-213): SAST, secrets, dependency vulns.
+
+Runs one fixed-argv scanner per check inside the dedicated offline security
+worker (``asta-worker-security:1.1``). Findings are normalized to a single
+shape, secret-bearing snippets are redacted before they can be stored, and
+the deterministic outcome derives from finding severities — never from the
+scanner's own exit-code conventions (each tool differs).
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+from asta.adapters.base import BaseAdapter
+from asta.adapters.manifest import (
+    AdapterManifest,
+    ManifestValidationError,
+    validate_manifest,
+)
+from asta.audit import SecretRedactor
+
+SECURITY_TOOLS = frozenset({"semgrep", "bandit", "gitleaks", "pip-audit", "osv-scanner"})
+
+TOOL_CAPABILITY: dict[str, str] = {
+    "semgrep": "security_sast",
+    "bandit": "security_bandit",
+    "gitleaks": "security_secrets",
+    "pip-audit": "security_sca",
+    "osv-scanner": "security_osv",
+}
+
+TOOL_OUTPUT_PATHS: dict[str, str] = {
+    "semgrep": "/workspace/outputs/scan_semgrep.json",
+    "bandit": "/workspace/outputs/scan_bandit.json",
+    "gitleaks": "/workspace/outputs/scan_gitleaks.json",
+    "pip-audit": "/workspace/outputs/scan_pip_audit.json",
+    "osv-scanner": "/workspace/outputs/scan_osv.json",
+}
+
+_SEVERITY_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+
+
+def _redact_snippet(text: Any, extra_canaries: tuple) -> str | None:
+    if not isinstance(text, str) or not text.strip():
+        return None
+    redacted, _ = SecretRedactor.redact_text(text.strip(), extra_canaries=extra_canaries)
+    return redacted[:500]
+
+
+def parse_semgrep_report(data: Any, *, extra_canaries: tuple = ()) -> list[dict[str, Any]]:
+    if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+        raise ValueError("semgrep report missing 'results' array")
+    severity_map = {"ERROR": "high", "WARNING": "medium", "INFO": "info", "CRITICAL": "critical"}
+    findings: list[dict[str, Any]] = []
+    for item in data["results"]:
+        if not isinstance(item, dict):
+            continue
+        extra = item.get("extra") if isinstance(item.get("extra"), dict) else {}
+        start = item.get("start") if isinstance(item.get("start"), dict) else {}
+        rule_id = str(item.get("check_id") or "semgrep.unknown")
+        lines = extra.get("lines") if isinstance(extra.get("lines"), dict) else {}
+        findings.append(
+            {
+                "tool": "semgrep",
+                "rule_id": rule_id,
+                "severity": severity_map.get(str(extra.get("severity", "")).upper(), "info"),
+                "title": str(extra.get("message") or rule_id),
+                "file_path": str(item.get("path") or ""),
+                "line": int(start.get("line") or 0) or None,
+                "snippet": _redact_snippet(lines.get("snippet"), extra_canaries),
+            }
+        )
+    return findings
+
+
+def parse_bandit_report(data: Any, *, extra_canaries: tuple = ()) -> list[dict[str, Any]]:
+    if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+        raise ValueError("bandit report missing 'results' array")
+    findings: list[dict[str, Any]] = []
+    for item in data["results"]:
+        if not isinstance(item, dict):
+            continue
+        rule_id = str(item.get("test_id") or "bandit.unknown")
+        findings.append(
+            {
+                "tool": "bandit",
+                "rule_id": rule_id,
+                "severity": str(item.get("issue_severity") or "info").lower(),
+                "title": str(item.get("issue_text") or rule_id),
+                "file_path": str(item.get("filename") or ""),
+                "line": int(item.get("line_number") or 0) or None,
+                "snippet": _redact_snippet(item.get("code"), extra_canaries),
+            }
+        )
+    return findings
+
+
+def parse_gitleaks_report(data: Any, *, extra_canaries: tuple = ()) -> list[dict[str, Any]]:
+    # Gitleaks findings carry the secret itself; it is never copied into a
+    # normalized finding (the scanner also runs with --redact=100).
+    if not isinstance(data, list):
+        raise ValueError("gitleaks report must be a JSON array")
+    findings: list[dict[str, Any]] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        rule_id = str(item.get("RuleID") or "gitleaks.unknown")
+        findings.append(
+            {
+                "tool": "gitleaks",
+                "rule_id": rule_id,
+                "severity": "high",
+                "title": str(item.get("Description") or rule_id),
+                "file_path": str(item.get("File") or ""),
+                "line": int(item.get("StartLine") or 0) or None,
+            }
+        )
+    return findings
+
+
+def parse_pip_audit_report(data: Any, *, extra_canaries: tuple = ()) -> list[dict[str, Any]]:
+    if not isinstance(data, dict) or not isinstance(data.get("dependencies"), list):
+        raise ValueError("pip-audit report missing 'dependencies' array")
+    findings: list[dict[str, Any]] = []
+    for dep in data["dependencies"]:
+        if not isinstance(dep, dict):
+            continue
+        for vuln in dep.get("vulns") or []:
+            if not isinstance(vuln, dict):
+                continue
+            advisory = str(vuln.get("id") or "pip-audit.unknown")
+            findings.append(
+                {
+                    "tool": "pip-audit",
+                    "rule_id": advisory,
+                    "severity": "high",
+                    "title": str(vuln.get("description") or advisory),
+                    "file_path": "",
+                    "line": None,
+                    "advisory_id": advisory,
+                    "package_name": str(dep.get("name") or ""),
+                    "package_version": str(dep.get("version") or ""),
+                }
+            )
+    return findings
+
+
+def parse_osv_report(data: Any, *, extra_canaries: tuple = ()) -> list[dict[str, Any]]:
+    if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+        raise ValueError("osv-scanner report missing 'results' array")
+    severity_map = {"CRITICAL": "critical", "HIGH": "high", "MODERATE": "medium", "LOW": "low"}
+    findings: list[dict[str, Any]] = []
+    for result in data["results"]:
+        if not isinstance(result, dict):
+            continue
+        for pkg_entry in result.get("packages") or []:
+            if not isinstance(pkg_entry, dict):
+                continue
+            package = pkg_entry.get("package") if isinstance(pkg_entry.get("package"), dict) else {}
+            source = pkg_entry.get("source") if isinstance(pkg_entry.get("source"), dict) else {}
+            for vuln in pkg_entry.get("vulnerabilities") or []:
+                if not isinstance(vuln, dict):
+                    continue
+                advisory = str(vuln.get("id") or "osv.unknown")
+                specific = (
+                    vuln.get("database_specific")
+                    if isinstance(vuln.get("database_specific"), dict)
+                    else {}
+                )
+                severity = severity_map.get(
+                    str(specific.get("severity") or "").upper(), "high"
+                )
+                findings.append(
+                    {
+                        "tool": "osv-scanner",
+                        "rule_id": advisory,
+                        "severity": severity,
+                        "title": str(vuln.get("summary") or advisory),
+                        "file_path": str(source.get("path") or ""),
+                        "line": None,
+                        "advisory_id": advisory,
+                        "package_name": str(package.get("name") or ""),
+                        "package_version": str(package.get("version") or ""),
+                    }
+                )
+    return findings
+
+
+PARSERS = {
+    "semgrep": parse_semgrep_report,
+    "bandit": parse_bandit_report,
+    "gitleaks": parse_gitleaks_report,
+    "pip-audit": parse_pip_audit_report,
+    "osv-scanner": parse_osv_report,
+}
+
+
+@dataclass(frozen=True)
+class SecurityExecutionOutput:
+    """Schema-validated raw evidence returned by SecurityAdapter."""
+
+    adapter_id: str
+    adapter_version: str
+    tool_name: str
+    tool_version: str
+    exit_code: int
+    duration_seconds: float
+    raw_outcome: str
+    tests_total: int
+    tests_executed: int
+    passed_count: int
+    failed_count: int
+    error_count: int
+    skipped_count: int
+    junit_valid: bool
+    failure_reason: str | None = None
+    cases: list[dict[str, Any]] = field(default_factory=list)
+    artifact_refs: dict[str, Any] = field(default_factory=dict)
+    tool: str = ""
+    findings: list[dict[str, Any]] = field(default_factory=list)
+    blocking_count: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+SECURITY_ADAPTER_MANIFEST = validate_manifest(
+    {
+        "adapter_id": "security_adapter",
+        "contract_version": "1.0.0",
+        "adapter_version": "1.0.0",
+        "capabilities": (
+            "security_sast",
+            "security_bandit",
+            "security_secrets",
+            "security_sca",
+            "security_osv",
+        ),
+        "taxonomy_tags": (
+            ("test_levels", ("security",)),
+            ("domains", ("backend", "frontend")),
+            ("techniques", ("static_analysis", "secrets_detection", "dependency_audit")),
+            ("validation_intents", ("security_posture",)),
+        ),
+        "applicability_signals": (
+            {
+                "name": "source_files",
+                "category": "language",
+                "required": True,
+                "description": "Source files present in the project",
+            },
+            {
+                "name": "dependency_manifest",
+                "category": "dependency",
+                "required": False,
+                "description": "Dependency lockfile or manifest present (SCA tools)",
+            },
+        ),
+        "support_state": "supported",
+        "risk_class": "Safe",
+        "prerequisites": ("docker-worker-asta-worker-security:1.1",),
+        "tool_name": "security",
+        "tool_version": "1.1.0",
+        "license": "MIT",
+        "supported_os": ("linux",),
+        "supported_runtime": "security-worker>=1.1",
+        "command_template": {
+            "executable": "semgrep",
+            "base_args": ["scan"],
+            "allowed_flags": ["--json", "--metrics=off", "--config=", "--output="],
+            "allow_shell": False,
+        },
+        "input_schema": {
+            "type": "object",
+            "required": ["tool"],
+            "properties": {
+                "tool": {"type": "string", "enum": sorted(SECURITY_TOOLS)},
+                "fail_on_severity": {"type": "string", "default": "high"},
+            },
+            "additionalProperties": False,
+        },
+        "output_schema": {
+            "type": "object",
+            "required": [
+                "adapter_id", "adapter_version", "tool_name", "tool_version",
+                "exit_code", "duration_seconds", "raw_outcome", "tests_total",
+                "tests_executed", "passed_count", "failed_count", "error_count",
+                "skipped_count", "junit_valid", "cases", "artifact_refs",
+                "tool", "findings", "blocking_count",
+            ],
+            "properties": {
+                "adapter_id": {"type": "string", "const": "security_adapter"},
+                "adapter_version": {"type": "string"},
+                "tool_name": {"type": "string", "const": "security"},
+                "tool_version": {"type": "string"},
+                "exit_code": {"type": "integer"},
+                "duration_seconds": {"type": "number", "minimum": 0},
+                "raw_outcome": {"type": "string"},
+                "tests_total": {"type": "integer", "minimum": 0},
+                "tests_executed": {"type": "integer", "minimum": 0},
+                "passed_count": {"type": "integer", "minimum": 0},
+                "failed_count": {"type": "integer", "minimum": 0},
+                "error_count": {"type": "integer", "minimum": 0},
+                "skipped_count": {"type": "integer", "minimum": 0},
+                "junit_valid": {"type": "boolean"},
+                "failure_reason": {"type": ["string", "null"]},
+                "cases": {"type": "array"},
+                "artifact_refs": {"type": "object"},
+                "tool": {"type": "string"},
+                "findings": {"type": "array", "items": {"type": "object"}},
+                "blocking_count": {"type": "integer", "minimum": 0},
+            },
+            "additionalProperties": False,
+        },
+        "evidence_mapping": {
+            "blocking_findings": "Failed",
+            "non_blocking_findings": "Passed",
+            "clean_scan": "Passed",
+            "malformed_or_missing_report": "Error",
+        },
+        "limits": {
+            "timeout_seconds": 600,
+            "cpu_cores": 2.0,
+            "memory_mb": 2048,
+            "disk_mb": 1024,
+            "max_processes": 50,
+            "output_mb": 10,
+            "junit_max_bytes": 10 * 1024 * 1024,
+        },
+        "unsupported_conditions": (
+            "No source files found",
+            "Security worker image asta-worker-security:1.1 unavailable",
+        ),
+    }
+)
+
+
+class SecurityAdapter(BaseAdapter):
+    """Offline security scanners (semgrep, bandit, gitleaks, pip-audit, osv-scanner)."""
+
+    def __init__(self, manifest: AdapterManifest = SECURITY_ADAPTER_MANIFEST) -> None:
+        self._manifest = manifest
+
+    @property
+    def manifest(self) -> AdapterManifest:
+        return self._manifest
+
+    @staticmethod
+    def output_path_for(tool: str) -> str:
+        if tool not in SECURITY_TOOLS:
+            raise ValueError(f"Unknown security tool: {tool!r}")
+        return TOOL_OUTPUT_PATHS[tool]
+
+    def is_applicable(self, signals: dict[str, Any]) -> bool:
+        return bool(signals.get("source_files") or signals.get("dependency_manifest"))
+
+    def detect(self, project_path: Path) -> bool:
+        return project_path.is_dir() and any(project_path.rglob("*.*"))
+
+    def build_input(
+        self,
+        selectors: list[str] | None = None,
+        ignore_paths: list[str] | None = None,
+        marker: str | None = None,
+        flags: list[str] | None = None,
+        tool: str = "semgrep",
+        fail_on_severity: str = "high",
+    ) -> dict[str, Any]:
+        """Validate structured security adapter input against the manifest schema."""
+        if tool not in SECURITY_TOOLS:
+            raise ManifestValidationError(f"Unknown security tool: {tool!r}")
+        return {"tool": tool, "fail_on_severity": fail_on_severity}
+
+    def build_command(
+        self,
+        tool: str,
+        *,
+        requirement_path: str = "/workspace/source/requirements.txt",
+    ) -> list[str]:
+        """Build one fixed, allowlisted scanner argv (never shell strings)."""
+        if tool not in SECURITY_TOOLS:
+            raise ValueError(f"Unknown security tool: {tool!r}")
+        output = self.output_path_for(tool)
+        if tool == "semgrep":
+            argv = [
+                "semgrep", "scan",
+                "--json",
+                "--metrics=off",
+                "--config=/opt/asta-security/rules.yml",
+                f"--output={output}",
+                "/workspace/source",
+            ]
+        elif tool == "bandit":
+            argv = [
+                "bandit", "-r", "/workspace/source",
+                "-f", "json", "-o", output, "-q",
+            ]
+        elif tool == "gitleaks":
+            argv = [
+                "gitleaks", "detect",
+                "--source=/workspace/source",
+                "--report-format=json",
+                f"--report-path={output}",
+                "--no-banner",
+                "--redact=100",
+            ]
+        elif tool == "pip-audit":
+            argv = [
+                "pip-audit",
+                "--format=json",
+                f"--output={output}",
+                "--cache-dir=/workspace/env_cache/vuln_db/pip-audit",
+                "--disable-pip",
+                f"--requirement={requirement_path}",
+            ]
+        else:  # osv-scanner
+            argv = [
+                "osv-scanner",
+                "--format=json",
+                f"--output={output}",
+                "--db-dir=/workspace/env_cache/vuln_db/osv",
+                "--offline",
+                "--recursive",
+                "/workspace/source",
+            ]
+        for token in argv:
+            if any(meta in token for meta in ";|&`$><\n\r"):
+                raise ManifestValidationError(f"Disallowed token in security argv: {token!r}")
+        return argv
+
+    def _base_output(self, tool: str, **kwargs: Any) -> SecurityExecutionOutput:
+        defaults: dict[str, Any] = {
+            "adapter_id": self.manifest.adapter_id,
+            "adapter_version": self.manifest.adapter_version,
+            "tool_name": "security",
+            "tool_version": self.manifest.tool_version,
+            "tests_total": 0,
+            "tests_executed": 0,
+            "passed_count": 0,
+            "failed_count": 0,
+            "error_count": 0,
+            "skipped_count": 0,
+            "junit_valid": False,
+            "failure_reason": None,
+            "cases": [],
+            "artifact_refs": {},
+            "tool": tool,
+            "findings": [],
+            "blocking_count": 0,
+        }
+        defaults.update(kwargs)
+        return SecurityExecutionOutput(**defaults)
+
+    def parse_output(
+        self,
+        *,
+        tool: str,
+        exit_code: int,
+        duration_seconds: float,
+        stdout: str,
+        stderr: str,
+        scan_json_bytes: bytes | None,
+        timed_out: bool = False,
+        killed: bool = False,
+        cancelled: bool = False,
+        worker_meta_bytes: bytes | None = None,
+        artifact_refs: dict[str, Any] | None = None,
+        extra_canaries: tuple = (),
+        fail_on_severity: str = "high",
+    ) -> SecurityExecutionOutput:
+        """Normalize one scanner report; outcome derives from severities."""
+        if tool not in SECURITY_TOOLS:
+            raise ValueError(f"Unknown security tool: {tool!r}")
+        refs = dict(artifact_refs or {})
+        duration = max(0.0, float(duration_seconds))
+        if cancelled or timed_out or killed:
+            outcome = (
+                "cancelled" if cancelled else "timed_out" if timed_out else "resource_killed"
+            )
+            return self._base_output(
+                tool,
+                exit_code=exit_code,
+                duration_seconds=duration,
+                raw_outcome=outcome,
+                artifact_refs=refs,
+            )
+        if scan_json_bytes is None:
+            return self._base_output(
+                tool,
+                exit_code=exit_code,
+                duration_seconds=duration,
+                raw_outcome="malformed_output",
+                failure_reason=f"Required scan report is missing (exit_code={exit_code})",
+                artifact_refs=refs,
+            )
+        try:
+            payload = json.loads(scan_json_bytes.decode("utf-8"))
+            findings = PARSERS[tool](payload, extra_canaries=extra_canaries)
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return self._base_output(
+                tool,
+                exit_code=exit_code,
+                duration_seconds=duration,
+                raw_outcome="malformed_output",
+                failure_reason=f"Scan report could not be parsed: {exc}",
+                artifact_refs=refs,
+            )
+        threshold = _SEVERITY_RANK.get(str(fail_on_severity).lower(), 3)
+        blocking = [
+            f for f in findings if _SEVERITY_RANK.get(str(f.get("severity", "info")), 0) >= threshold
+        ]
+        if blocking:
+            raw_outcome = "failed"
+            failure_reason = (
+                f"{tool} reported {len(blocking)} blocking finding(s) "
+                f"at or above {fail_on_severity} severity"
+            )
+            failed_count = len(blocking)
+            passed_count = 0
+        else:
+            raw_outcome = "passed"
+            failure_reason = None
+            failed_count = 0
+            passed_count = 1
+        return self._base_output(
+            tool,
+            exit_code=exit_code,
+            duration_seconds=duration,
+            raw_outcome=raw_outcome,
+            tests_total=len(findings),
+            tests_executed=1,
+            passed_count=passed_count,
+            failed_count=failed_count,
+            junit_valid=True,
+            failure_reason=failure_reason,
+            cases=findings,
+            artifact_refs=refs,
+            findings=findings,
+            blocking_count=len(blocking),
+        )

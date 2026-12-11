@@ -1,0 +1,39 @@
+FROM python:3.12-slim
+
+LABEL org.opencontainers.image.title="asta-worker-security" \
+      org.opencontainers.image.version="1.1.0" \
+      org.opencontainers.image.description="Isolated ASTA offline security scanning worker (ASTA-213)"
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    GITLEAKS_VERSION=8.21.2 \
+    OSV_SCANNER_VERSION=1.9.2
+
+# Python scanners; vulnerability DBs are synced during Phase-1 prepare_env
+# into the project env cache, so Phase-2 scans run strictly offline.
+RUN pip install --no-cache-dir semgrep bandit pip-audit
+
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
+    && curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+       | tar -xz -C /usr/local/bin gitleaks \
+    && curl -fsSL "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64" \
+       -o /usr/local/bin/osv-scanner \
+    && chmod +x /usr/local/bin/gitleaks /usr/local/bin/osv-scanner \
+    && apt-get purge -y curl \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN groupadd -g 1000 asta \
+    && useradd -u 1000 -g asta -m -d /home/asta -s /bin/sh asta \
+    && mkdir -p /workspace /workspace/source /workspace/outputs /workspace/env_cache /opt/asta-security \
+    && chown -R asta:asta /workspace /home/asta /opt/asta-security
+
+COPY --chown=asta:asta asta/worker/security_rules.yml /opt/asta-security/rules.yml
+COPY --chown=asta:asta asta/worker/entrypoint.py /usr/local/bin/asta-worker-entrypoint
+RUN chmod 0755 /usr/local/bin/asta-worker-entrypoint
+
+WORKDIR /workspace/source
+USER 1000:1000
+
+ENTRYPOINT ["python", "/usr/local/bin/asta-worker-entrypoint"]

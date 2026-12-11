@@ -321,6 +321,10 @@ def sta_plan(
             "api_assertions": api_execution["assertions"],
             "api_execution": api_execution,
             "service_sidecars": resolved_service_sidecars,
+            "security_tools": (config_data.get("security") or {}).get("tools"),
+            "security_fail_on_severity": (config_data.get("security") or {}).get(
+                "fail_on_severity", "high"
+            ),
         },
         plan_revision=plan_revision,
         previous_plan_hash=previous_plan.content_hash if previous_plan else None,

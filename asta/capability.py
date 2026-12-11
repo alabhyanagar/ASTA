@@ -635,6 +635,71 @@ class CapabilityRegistry:
                 )
             )
 
+        # ================================================================
+        # Security capabilities (ASTA-213) — offline worker, opt-in --types security
+        # ================================================================
+        def _sec_cap(cap_id: str, name: str, description: str, tool: str, signals: list) -> Capability:
+            return Capability(
+                capability_id=cap_id,
+                name=name,
+                description=description,
+                adapter_id="security_adapter",
+                test_types=["security"],
+                risk_level="low",
+                signals=signals,
+                prerequisites=["docker-worker-asta-worker-security:1.1"],
+                supported_os=["linux"],
+                supported_python=">=3.12",
+                version="1.1.0",
+                license="MIT",
+                tool_versions={tool: ">=0"},
+                evidence_mapping={
+                    "blocking_findings": "Failed",
+                    "clean_scan": "Passed",
+                    "malformed_or_missing_report": "Error",
+                },
+                limits={
+                    "timeout_seconds": 600,
+                    "memory_mb": 2048,
+                    "cpu_cores": 2.0,
+                    "process_limit": 50,
+                    "output_mb": 10,
+                },
+                unsupported_conditions=["No source files found"],
+            )
+
+        def _source_signal() -> CapabilitySignal:
+            return CapabilitySignal(
+                name="source_files",
+                category="language",
+                required=True,
+                description="Source files present in the project",
+            )
+
+        def _dep_signal(required: bool = True) -> CapabilitySignal:
+            return CapabilitySignal(
+                name="dependency_manifest",
+                category="dependency",
+                required=required,
+                description="Dependency lockfile or manifest present",
+            )
+
+        self.register(_sec_cap("security_sast", "Semgrep SAST",
+                               "Offline Semgrep static analysis in the security worker",
+                               "semgrep", [_source_signal()]))
+        self.register(_sec_cap("security_bandit", "Bandit Python SAST",
+                               "Offline Bandit Python security lint in the security worker",
+                               "bandit", [_source_signal()]))
+        self.register(_sec_cap("security_secrets", "Secrets scanning (gitleaks)",
+                               "Offline gitleaks secrets detection in the security worker",
+                               "gitleaks", [_source_signal()]))
+        self.register(_sec_cap("security_sca", "Dependency audit (pip-audit)",
+                               "Offline pip-audit vulnerability audit in the security worker",
+                               "pip-audit", [_dep_signal()]))
+        self.register(_sec_cap("security_osv", "Dependency audit (OSV-Scanner)",
+                               "Offline OSV-Scanner lockfile audit in the security worker",
+                               "osv-scanner", [_dep_signal()]))
+
     def register(self, capability: Capability) -> None:
         """Register a capability in the registry."""
         self.capabilities[capability.capability_id] = capability
@@ -784,6 +849,21 @@ class ApplicabilityEvaluator:
                 "poetry.lock",
             ]
             return any(f.get("name") in python_manifests for f in manifests)
+
+        elif signal.name == "source_files":
+            return len(facts_by_category.get("language", [])) > 0
+
+        elif signal.name == "dependency_manifest":
+            if facts_by_category.get("dependency"):
+                return True
+            lockfiles = {
+                "requirements.txt", "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
+                "go.mod", "go.sum", "pyproject.toml", "Pipfile.lock", "poetry.lock",
+                "Cargo.lock", "pom.xml",
+            }
+            return any(
+                f.get("name") in lockfiles for f in facts_by_category.get("manifest", [])
+            )
 
         elif signal.name == "pytest_config":
             # Check for pytest config files

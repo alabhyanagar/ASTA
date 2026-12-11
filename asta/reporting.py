@@ -309,7 +309,9 @@ REPORT_JSON_SCHEMA: dict[str, Any] = {
             "properties": {
                 "check_id": {"type": ["string", "null"]},
                 "title": {"type": "string"},
-                "kind": {"enum": ["test_failure", "flaky_result", "execution_error"]},
+                "kind": {
+                    "enum": ["test_failure", "flaky_result", "execution_error", "security_finding"]
+                },
                 "severity": {"enum": ["critical", "high", "medium", "low", "info", "unknown"]},
                 "status": {"enum": list(ATTEMPT_STATUSES)},
                 "expected": {"type": ["string", "null"]},
@@ -317,6 +319,11 @@ REPORT_JSON_SCHEMA: dict[str, Any] = {
                 "reproduction_command": {"type": ["string", "null"]},
                 "expectation_source": {"type": "string"},
                 "evidence": {"type": "array", "items": {"$ref": "#/$defs/evidence"}},
+                "rule_id": {"type": "string"},
+                "file_path": {"type": "string"},
+                "line": {"type": ["integer", "null"], "minimum": 0},
+                "advisory_id": {"type": "string"},
+                "package_name": {"type": "string"},
             },
         },
     },
@@ -857,6 +864,40 @@ class ReportComposer:
                     ],
                 }
             )
+
+        # Security scanner findings (ASTA-213) merge into the findings list;
+        # SARIF rendering consumes rule_id/file_path/line from the same objects.
+        _sev_map = {"serious": "high", "moderate": "medium", "minor": "low"}
+        for sec in summary.get("security_findings") or []:
+            if not isinstance(sec, dict) or not sec.get("rule_id"):
+                continue
+            severity = _sev_map.get(
+                str(sec.get("severity") or "unknown").lower(),
+                str(sec.get("severity") or "unknown").lower(),
+            )
+            if severity not in ("critical", "high", "medium", "low", "info", "unknown"):
+                severity = "unknown"
+            tool = str(sec.get("tool") or "security")
+            finding_obj: dict[str, Any] = {
+                "check_id": None,
+                "title": f"{tool}: {sec['rule_id']}",
+                "kind": "security_finding",
+                "severity": severity,
+                "status": "Failed" if severity in ("critical", "high") else "Passed",
+                "expected": None,
+                "actual": str(sec.get("title") or sec.get("snippet") or sec["rule_id"]),
+                "reproduction_command": "asta test --types security",
+                "expectation_source": "defined_universal_check",
+                "evidence": [],
+                "rule_id": str(sec["rule_id"]),
+                "file_path": str(sec.get("file_path") or ""),
+                "line": sec.get("line") if isinstance(sec.get("line"), int) else None,
+            }
+            if sec.get("advisory_id"):
+                finding_obj["advisory_id"] = str(sec["advisory_id"])
+            if sec.get("package_name"):
+                finding_obj["package_name"] = str(sec["package_name"])
+            findings.append(finding_obj)
 
         unmeasured = (
             summary.get("unmeasured") if isinstance(summary.get("unmeasured"), dict) else {}

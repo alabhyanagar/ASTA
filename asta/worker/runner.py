@@ -331,6 +331,32 @@ def validate_approval_and_execution_bindings(
                     f"Check '{check.capability_id}' ({check.adapter_id}) must enforce network disabled (network_policy.enabled=False)."
                 )
             validate_command_args(manifest, list(spec.get("command_argv", [])))
+        elif check.adapter_id == "security_adapter":
+            if net_policy.get("enabled", False):
+                raise PreflightError(
+                    f"Security check '{check.capability_id}' must enforce network disabled "
+                    "(Phase-2 scans run --network none; vuln DBs sync in Phase 1)."
+                )
+            from asta.adapters.security_adapter import SECURITY_TOOLS, SecurityAdapter
+
+            tool = spec.get("tool")
+            if tool not in SECURITY_TOOLS:
+                raise PreflightError(f"Security check '{check.capability_id}' has no bound tool.")
+            sec_adapter = SecurityAdapter()
+            expected_argv = sec_adapter.build_command(
+                tool=tool,
+                requirement_path=str(
+                    spec.get("requirement_path") or "/workspace/source/requirements.txt"
+                ),
+            )
+            if list(spec.get("command_argv", [])) != expected_argv:
+                raise PreflightError(
+                    f"Security check '{check.capability_id}' uses an unapproved scanner command."
+                )
+            if spec.get("output_path") != sec_adapter.output_path_for(tool):
+                raise PreflightError(
+                    f"Security check '{check.capability_id}' scan report path is not confined to /workspace/outputs."
+                )
         elif check.adapter_id == "playwright_adapter":
             if net_policy.get("enabled") is not True or not net_policy.get("allowed_targets"):
                 raise PreflightError(
@@ -413,7 +439,9 @@ def validate_approval_and_execution_bindings(
                 f"Adapter '{check.adapter_id}' is not permitted for sandboxed execution."
             )
 
-        if check.adapter_id in {"httpx_adapter", "schemathesis_adapter"}:
+        if check.adapter_id in {"httpx_adapter", "schemathesis_adapter", "security_adapter"}:
+            # Security scans are language-agnostic static analysis over the
+            # read-only source copy; the language boundary does not apply.
             continue
 
         lang_binding = boundary_engine.determine_binding(
@@ -505,6 +533,7 @@ class WorkerRunner:
         "playwright_adapter": "asta-worker-playwright:1.1",
         "junit_adapter": "asta-worker-java:1.1",
         "dotnet_test_adapter": "asta-worker-dotnet:1.1",
+        "security_adapter": "asta-worker-security:1.1",
     }
 
     def _image_for_adapter(self, adapter_id: str) -> str:
@@ -630,6 +659,10 @@ class WorkerRunner:
             "go_test_adapter": ["go.mod", "go.sum"],
             "dotnet_test_adapter": ["*.csproj", "*.sln"],
             "playwright_adapter": ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "package.json"],
+            "security_adapter": [
+                "requirements.txt", "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
+                "go.sum", "poetry.lock", "Pipfile.lock", "Cargo.lock", "pyproject.toml",
+            ],
         }
 
         adapter_lockfiles: dict[str, list[str]] = {}
@@ -1640,10 +1673,16 @@ class WorkerRunner:
         # Security findings (ASTA-213) ride attempt records into the summary.
         security_findings: list[dict[str, Any]] = []
         for detail in check_details:
-            if isinstance(detail, dict):
-                for finding in detail.get("security_findings", []) or []:
+            if not isinstance(detail, dict):
+                continue
+            for attempt in detail.get("attempts", []) or []:
+                if not isinstance(attempt, dict):
+                    continue
+                for finding in attempt.get("security_findings", []) or []:
                     if isinstance(finding, dict):
-                        security_findings.append(finding)
+                        enriched = dict(finding)
+                        enriched.setdefault("capability_id", detail.get("capability_id"))
+                        security_findings.append(enriched)
         run_eval: RunEvaluation = self.evaluator.evaluate_run(
             check_evaluations,
             tested_scope=selected_types,
@@ -2178,6 +2217,7 @@ class WorkerRunner:
         worker_meta_bytes: bytes | None,
         artifact_refs: dict[str, Any],
         axe_json_bytes: bytes | None = None,
+        scan_json_bytes: bytes | None = None,
     ) -> Any:
         """Dispatch raw execution evidence to the approved non-API language adapter."""
         adapter_id = plan_check.adapter_id
@@ -2258,6 +2298,23 @@ class WorkerRunner:
                 worker_meta_bytes=worker_meta_bytes,
                 artifact_refs=artifact_refs,
                 axe_json_bytes=axe_json_bytes,
+            )
+        if adapter_id == "security_adapter":
+            from asta.adapters.security_adapter import SecurityAdapter
+
+            return SecurityAdapter().parse_output(
+                tool=str(spec.get("tool") or ""),
+                exit_code=exit_code,
+                duration_seconds=duration_seconds,
+                stdout=stdout,
+                stderr=stderr,
+                scan_json_bytes=scan_json_bytes,
+                timed_out=timed_out,
+                killed=killed,
+                cancelled=cancelled,
+                worker_meta_bytes=worker_meta_bytes,
+                artifact_refs=artifact_refs,
+                fail_on_severity=str(spec.get("fail_on_severity") or "high"),
             )
         return self.pytest_adapter.parse_output(
             exit_code=exit_code,
@@ -2488,6 +2545,7 @@ class WorkerRunner:
         measured_coverage: CoverageReport | None = None
         pw_media: list[tuple[str, str, bytes]] = []
         axe_bytes: bytes | None = None
+        scan_bytes: bytes | None = None
         exec_result = None
         cleanup_report: dict[str, Any] = {}
 
@@ -2507,7 +2565,10 @@ class WorkerRunner:
                 except OSError:
                     pass
             exec_result = sandbox.execute(req)
-            if not is_api_check and plan_check.adapter_id != "go_test_adapter":
+            if not is_api_check and plan_check.adapter_id not in {
+                "go_test_adapter",
+                "security_adapter",
+            }:
                 try:
                     if plan_check.adapter_id == "dotnet_test_adapter":
                         trx_name = next(
@@ -2571,6 +2632,19 @@ class WorkerRunner:
                     except ValueError:
                         continue
                     pw_media.append((rel, kind, media_bytes))
+            if plan_check.adapter_id == "security_adapter" and not is_api_check:
+                scan_rel = str(spec.get("output_path") or "")
+                if scan_rel.startswith("/workspace/outputs/"):
+                    scan_rel = scan_rel[len("/workspace/outputs/") :]
+                else:
+                    scan_rel = ""
+                if scan_rel and ".." not in scan_rel.split("/"):
+                    try:
+                        scan_bytes = sandbox.read_output_file(
+                            scan_rel, max_bytes=10 * 1024 * 1024
+                        )
+                    except ValueError:
+                        scan_bytes = None
         except Exception as exc:
             sandbox_error = str(exc)
         finally:
@@ -2740,6 +2814,31 @@ class WorkerRunner:
                     media_art["size_bytes"],
                 )
 
+            if scan_bytes is not None:
+                # Scanner reports can contain secret material (e.g. gitleaks
+                # matches); redact structurally before storage or parsing.
+                try:
+                    scan_text = scan_bytes.decode("utf-8")
+                    redacted_scan_text, _ = SecretRedactor.redact_json_text(
+                        scan_text, extra_canaries=secret_canaries
+                    )
+                    scan_bytes = redacted_scan_text.encode("utf-8")
+                except (UnicodeDecodeError, ValueError):
+                    scan_bytes, _ = SecretRedactor.redact_bytes(
+                        scan_bytes, extra_canaries=secret_canaries
+                    )
+                scan_art = self.persistence.artifact_manager.store_artifact(
+                    attempt_id, "scan_report", scan_bytes, redaction_state="redacted"
+                )
+                artifact_refs["scan_report"] = scan_art
+                self.audit.artifact_created(
+                    scan_art["artifact_id"],
+                    attempt_id,
+                    "scan_report",
+                    scan_art["content_hash"],
+                    scan_art["size_bytes"],
+                )
+
             for ref in artifact_refs.values():
                 if not self.persistence.artifact_manager.verify_artifact_integrity(
                     ref["artifact_id"]
@@ -2793,6 +2892,7 @@ class WorkerRunner:
                     worker_meta_bytes=worker_meta_bytes,
                     artifact_refs=artifact_refs,
                     axe_json_bytes=axe_bytes,
+                    scan_json_bytes=scan_bytes,
                 )
             attempt_eval = self.evaluator.evaluate_attempt(
                 adapter_output=adapter_output,
@@ -2855,6 +2955,9 @@ class WorkerRunner:
         }
         if measured_coverage is not None:
             record["coverage"] = measured_coverage.to_dict()
+        serialized = record.get("adapter_output") or {}
+        if isinstance(serialized, dict) and serialized.get("findings"):
+            record["security_findings"] = serialized["findings"]
         return attempt_eval, record, cleanup_report
 
     def _parse_api_adapter_output(

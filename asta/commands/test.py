@@ -160,11 +160,24 @@ def sta_test(
         api_execution["allowed_hosts"] = [origin]
         api_execution["allow_private_targets"] = True
 
+    # Load [security]/[api]/[auth] references (values never enter config here;
+    # only credential references are bound by the planner).
+    _project_config: dict = {}
+    try:
+        from asta.configuration import load_project_configuration
+
+        _project_config = load_project_configuration(resolved_path) or {}
+    except Exception:
+        _project_config = {}
+    _security_cfg = _project_config.get("security") or {}
+
     # Create authorization manifest
     authorization_manifest = {
         "allowed_targets": list(api_execution.get("allowed_targets") or []),
         "api_execution": api_execution,
         "service_sidecars": resolved_service_sidecars,
+        "security_tools": _security_cfg.get("tools"),
+        "security_fail_on_severity": _security_cfg.get("fail_on_severity", "high"),
     }
 
     # Resolve --changed-since scoping before planning (full-suite overrides).

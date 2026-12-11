@@ -535,6 +535,21 @@ class DockerSandbox(BaseSandbox):
         norm_pkg = "." if package_dir in {"", "."} else package_dir.strip("/")
         pkg_root = "/workspace/source" if norm_pkg == "." else f"/workspace/source/{norm_pkg}"
 
+        if adapter_id == "security_adapter":
+            # Phase 1 (networked) syncs vulnerability DBs into the project
+            # env cache; Phase-2 scans mount it read-only and run offline.
+            return [
+                "sh",
+                "-c",
+                "pip-audit --cache-dir /workspace/env_cache/vuln_db/pip-audit "
+                "--format json --output /workspace/env_cache/vuln_db/pip_audit_sync.json "
+                "--disable-pip || true; "
+                "osv-scanner --format json "
+                "--output /workspace/env_cache/vuln_db/osv_sync.json "
+                "--db-dir=/workspace/env_cache/vuln_db/osv "
+                f"--recursive {pkg_root} || true; true",
+            ]
+
         if adapter_id == "pytest_adapter" or any("requirements" in f or "pyproject.toml" in f for f in lockfiles):
             req_candidates = [f for f in lockfiles if "requirements" in Path(f).name]
             target_arg = "--target=/workspace/env_cache/py" if has_env_cache else "--user"

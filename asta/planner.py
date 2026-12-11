@@ -546,6 +546,11 @@ class DeterministicPlanner:
         from asta.adapters.playwright_adapter import PLAYWRIGHT_ADAPTER_MANIFEST, PlaywrightAdapter
         from asta.adapters.pytest_adapter import PytestAdapter
         from asta.adapters.schemathesis_adapter import SCHEMATHESIS_ADAPTER_MANIFEST
+        from asta.adapters.security_adapter import (
+            SECURITY_ADAPTER_MANIFEST,
+            TOOL_CAPABILITY,
+            SecurityAdapter,
+        )
 
         authorization_manifest = authorization_manifest or {}
         api = authorization_manifest.get("api_execution") or {}
@@ -822,6 +827,83 @@ class DeterministicPlanner:
                 if pytest_scoping_spec is not None:
                     spec_payload["changed_since"] = pytest_scoping_spec
                 check.execution_spec = spec_payload
+                continue
+
+            if check.adapter_id == "security_adapter":
+                if check.state != "included":
+                    continue
+                tool = next(
+                    (t for t, cap in TOOL_CAPABILITY.items() if cap == check.capability_id),
+                    None,
+                )
+                if tool is None:
+                    check.state = "unsupported"
+                    check.reason = f"No security tool bound for capability '{check.capability_id}'."
+                    continue
+                enabled_tools = authorization_manifest.get("security_tools")
+                if enabled_tools and tool not in enabled_tools:
+                    check.state = "excluded"
+                    check.reason = (
+                        f"Security tool '{tool}' not enabled in [security].tools configuration."
+                    )
+                    continue
+                requirement_path = "/workspace/source/requirements.txt"
+                if tool == "pip-audit" and not (source_path / "requirements.txt").exists():
+                    check.state = "not_applicable"
+                    check.reason = (
+                        "Not applicable: pip-audit requires requirements.txt in the project root."
+                    )
+                    continue
+                if tool == "osv-scanner":
+                    lockfile_names = (
+                        "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "go.sum",
+                        "poetry.lock", "Pipfile.lock", "Cargo.lock",
+                    )
+                    found_lock = any(
+                        (source_path / name).exists() for name in lockfile_names
+                    )
+                    if not found_lock:
+                        check.state = "not_applicable"
+                        check.reason = (
+                            "Not applicable: osv-scanner requires a supported lockfile "
+                            "(package-lock.json, yarn.lock, go.sum, poetry.lock, ...)."
+                        )
+                        continue
+                sec_adapter = SecurityAdapter(SECURITY_ADAPTER_MANIFEST)
+                limits_dict = {
+                    "timeout_seconds": min(
+                        timeout_ceiling, SECURITY_ADAPTER_MANIFEST.limits.timeout_seconds
+                    ),
+                    "cpu_cores": SECURITY_ADAPTER_MANIFEST.limits.cpu_cores,
+                    "memory_mb": SECURITY_ADAPTER_MANIFEST.limits.memory_mb,
+                    "disk_mb": SECURITY_ADAPTER_MANIFEST.limits.disk_mb,
+                    "max_processes": SECURITY_ADAPTER_MANIFEST.limits.max_processes,
+                    "output_mb": SECURITY_ADAPTER_MANIFEST.limits.output_mb,
+                }
+                check.limits = dict(limits_dict)
+                check.execution_spec = {
+                    "schema_version": "1.0",
+                    "adapter_id": SECURITY_ADAPTER_MANIFEST.adapter_id,
+                    "adapter_version": SECURITY_ADAPTER_MANIFEST.adapter_version,
+                    "tool_name": "security",
+                    "tool": tool,
+                    "tool_versions": {tool: SECURITY_ADAPTER_MANIFEST.tool_version},
+                    "command_argv": sec_adapter.build_command(
+                        tool=tool, requirement_path=requirement_path
+                    ),
+                    "selectors": ["."],
+                    "ignore_paths": [],
+                    "source_path": resolved_source,
+                    "target": "local",
+                    "output_path": sec_adapter.output_path_for(tool),
+                    "fail_on_severity": str(
+                        authorization_manifest.get("security_fail_on_severity") or "high"
+                    ),
+                    "network_policy": {"enabled": False, "allowed_hosts": [], "allow_dns": False},
+                    "limits": limits_dict,
+                    "expectation_source": "existing_test",
+                    "evidence_requirements": ["exit_code", "stdout", "stderr", "scan_report"],
+                }
                 continue
 
             if check.state != "included":

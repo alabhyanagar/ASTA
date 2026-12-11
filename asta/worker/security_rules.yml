@@ -1,0 +1,34 @@
+# Minimal offline Semgrep ruleset baked into asta-worker-security:1.1.
+# Phase-2 scans run with --network none, so rules must be image-local;
+# the semgrep registry (--config auto) is intentionally not used.
+rules:
+  - id: asta.python.eval-call
+    patterns:
+      - pattern: eval(...)
+    message: Use of eval() is unsafe with untrusted input.
+    languages: [python]
+    severity: ERROR
+  - id: asta.python.exec-call
+    patterns:
+      - pattern: exec(...)
+    message: Use of exec() is unsafe with untrusted input.
+    languages: [python]
+    severity: ERROR
+  - id: asta.python.os-system
+    patterns:
+      - pattern: os.system(...)
+    message: os.system() executes shell commands; use subprocess with an argv list.
+    languages: [python]
+    severity: WARNING
+  - id: asta.python.pickle.loads
+    patterns:
+      - pattern: pickle.loads(...)
+    message: pickle.loads() can execute arbitrary code; never unpickle untrusted data.
+    languages: [python]
+    severity: ERROR
+  - id: asta.python.subprocess-shell-true
+    patterns:
+      - pattern: subprocess.$F(..., shell=True, ...)
+    message: shell=True in subprocess enables shell injection; pass an argv list.
+    languages: [python]
+    severity: WARNING
