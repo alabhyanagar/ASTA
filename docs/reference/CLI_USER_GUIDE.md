@@ -1,0 +1,791 @@
+# ASTA CLI User Guide & Command Manual
+
+**Latest ASTA Version:** `v1.1.0` *(Package metadata: `asta 1.1.0` · Milestone baseline: `M1 + M2a-Pre + M2a`)*  
+**CLI Entrypoints:** `asta` (alias: `sta`)  
+**Required Runtime:** Python `>= 3.12`, Docker Desktop / Linux Docker Engine (for isolated test execution)
+
+---
+
+## Table of Contents
+
+1. [Overview & How ASTA Works](#1-overview--how-asta-works)
+2. [Quick Reference: Which Command Should I Use?](#2-quick-reference-which-command-should-i-use)
+3. [Common End-to-End Workflows](#3-common-end-to-end-workflows)
+4. [Global Behavior, Exit Codes & `--json` Contract](#4-global-behavior-exit-codes--json-contract)
+5. [Root Entrypoint & Group Commands](#5-root-entrypoint--group-commands)
+   - [`asta` / `sta`](#asta--sta)
+   - [`asta project`](#asta-project)
+6. [Project Lifecycle Commands](#6-project-lifecycle-commands)
+   - [`asta project add`](#asta-project-add)
+   - [`asta project update`](#asta-project-update)
+   - [`asta project archive`](#asta-project-archive)
+   - [`asta project delete`](#asta-project-delete)
+7. [Discovery, Configuration & Gap Analysis Commands](#7-discovery-configuration--gap-analysis-commands)
+   - [`asta inspect`](#asta-inspect)
+   - [`asta init`](#asta-init)
+   - [`asta suggest`](#asta-suggest)
+   - [`asta draft`](#asta-draft)
+8. [Planning & Approval Commands](#8-planning--approval-commands)
+   - [`asta plan`](#asta-plan)
+   - [`asta approve`](#asta-approve)
+9. [Test Execution & Control Commands](#9-test-execution--control-commands)
+   - [`asta test`](#asta-test)
+   - [`asta run`](#asta-run)
+   - [`asta rerun`](#asta-rerun)
+   - [`asta status`](#asta-status)
+   - [`asta cancel`](#asta-cancel)
+10. [Reporting & Comparison Commands](#10-reporting--comparison-commands)
+    - [`asta report`](#asta-report)
+    - [`asta diff`](#asta-diff)
+11. [Appendix A: `asta.toml` Configuration Reference](#11-appendix-a-astatoml-configuration-reference)
+12. [Appendix B: Supported Docker Worker Images & Sidecars](#12-appendix-b-supported-docker-worker-images--sidecars)
+13. [Appendix C: Troubleshooting](#13-appendix-c-troubleshooting)
+
+---
+
+## 1. Overview & How ASTA Works
+
+ASTA (**Autonomous Software Testing Platform**) is a local-first CLI tool that inspects software repositories, builds deterministic test plans, enforces explicit ownership and check approvals, executes test suites inside locked-down Docker containers, and saves evidence-backed reports without modifying your target source code.
+
+### Key Concepts to Know Before Running Commands
+
+- **Workspace directory vs. Target project directory:**  
+  ASTA stores its database (`.asta/asta.db`), project registrations, plans, approvals, dependency caches (`.asta/env_cache/`), and generated reports (`reports/<run_id>/`) inside **your current working directory** (`workspace_path`). Run all commands for a workflow from the same workspace directory, and pass `<path>` pointing to the local repository you want to test.
+- **Zero mutation of target source:**  
+  Target repositories are mounted read-only (`/workspace/source:ro`) inside worker containers. Commands such as `project delete` remove only ASTA's workspace metadata and reports, never your source files.
+- **Explicit two-phase or one-shot workflows:**  
+  - **Controlled / Audited workflow:** `project add` → `plan` → `approve` → `run` → `report` / `diff`
+  - **Quick developer workflow:** `asta test <path>` (automatically initializes if needed, plans, approves, runs, and writes reports in one command)
+- **Non-interactive / Automation mode (`--json`):**  
+  Passing `--json` emits a single JSON envelope to `stdout` and never blocks on interactive prompts (for example, `project add --json` and `test --json` require `--confirm-ownership`, and `project delete --json` requires `--confirm-delete`).
+
+---
+
+## 2. Quick Reference: Which Command Should I Use?
+
+| Goal | Command to Run | Notes |
+|---|---|---|
+| Show CLI help | `asta --help` or `sta -h` | Works on every command/subcommand. |
+| Quick all-in-one local test run | `asta test <path>` | Inspects, auto-registers (with ownership confirmation), plans, approves, runs, and reports. |
+| Register a repository explicitly | `asta project add <path>` | Required before step-by-step `plan` / `approve` / `run`. |
+| Inspect detected stack/frameworks without registering | `asta inspect <path>` | Deterministic, fast, read-only check of languages & manifests. |
+| Generate an `asta.toml` (or legacy YAML/JSON) starter config | `asta init [path]` | Writes `asta.toml` by default into the target project folder. |
+| Find missing test coverage areas | `asta suggest <path>` | Static, AI-free test gap analysis. |
+| Generate starter draft test files for review | `asta draft <path>` | Writes template drafts to `.asta/drafts/` (or `--output-dir`). |
+| Create or update a versioned execution plan | `asta plan <path>` | Computes content-hashed checks, commands, limits, and network policy. |
+| Review and approve checks before execution | `asta approve <path>` | Binds approval to the exact plan revision hash. |
+| Execute the currently approved plan | `asta run <path>` | Runs approved checks inside Docker containers and generates reports. |
+| Execute checks with CI exit thresholds & PR summary | `asta run <path> --ci-mode` | Writes `pr_summary.json` / `pr_summary.md` and `failure_bundle.json` on failures. |
+| Re-run a project or quarantine flaky checks | `asta rerun <path>` | Preserves prior run history; add `--flake-check` to re-run only flaky checks. |
+| Check latest or active run status | `asta status [path]` | Reads persisted SQLite + JSON state without starting a worker. |
+| Stop an active run cleanly | `asta cancel [path]` | Stops container, marks unstarted checks `Skipped`, verifies cleanup. |
+| Export or replay run reports (`markdown`, `json`, `html`, `junit`, `sarif`, `csv`, `pdf`) | `asta report [path]` | Add `--replay --run-id <id>` to rebuild reports & verify stored evidence. |
+| Compare two runs for regressions or speed changes | `asta diff <run_a> <run_b>` | Highlights regressions, fixed checks, new/resolved flaky tests, and duration deltas. |
+| Change registered scope, risk level, timeouts, or status | `asta project update <path> ...` | Reactivates archived projects (`--status active`) or updates limits/scope. |
+| Lock a project to read-only history | `asta project archive <path>` | Blocks new plans/runs while keeping `status` and `report` readable. |
+| Remove all ASTA state for a project | `asta project delete <path>` | Deletes `.asta/` project state & matching reports; keeps target code untouched. |
+
+---
+
+## 3. Common End-to-End Workflows
+
+### Workflow A: Fast One-Shot Local Run (`asta test`)
+
+Use when you want to test a repository right away without running `project add`, `plan`, and `approve` manually:
+
+```powershell
+# Run default unit + integration tests on a local folder
+asta test D:\path\to\repo --confirm-ownership
+
+# Preview the generated plan without starting Docker containers
+asta test D:\path\to\repo --confirm-ownership --dry-run
+
+# Run only a single test level or scope
+asta test D:\path\to\repo --level unit --fail-fast
+```
+
+### Workflow B: Controlled / Audited Pipeline (`add` → `plan` → `approve` → `run` → `report`)
+
+Use in CI, formal QA reviews, API/sidecar testing, or whenever you want to inspect the exact command lines and exclusions before execution:
+
+```powershell
+# 1. Register project and confirm ownership
+asta project add D:\path\to\repo --types unit,integration --risk-approval low --confirm-ownership
+
+# 2. Inspect detected language, frameworks, manifests, and build/test commands
+asta inspect D:\path\to\repo
+
+# 3. Generate a deterministic, hashed execution plan
+asta plan D:\path\to\repo --types unit,integration
+
+# 4. Review plan checks (non-mutating preview) and then approve
+asta approve D:\path\to\repo --show-plan
+asta approve D:\path\to\repo --confirm-all
+
+# 5. Execute checks in isolated Docker worker containers
+asta run D:\path\to\repo
+
+# 6. Check run status or export specific report formats
+asta status D:\path\to\repo
+asta report D:\path\to\repo --format markdown,json,sarif
+```
+
+### Workflow C: Testing an API or Service with Ephemeral Sidecars
+
+Use when integration, API, or system tests need a locally booted app server (`--sidecar`) and/or backing containers (`--service-sidecar`):
+
+```powershell
+asta project add D:\path\to\api-repo --types unit,api,integration --risk-approval medium --confirm-ownership
+
+asta plan D:\path\to\api-repo `
+  --types unit,integration,api `
+  --openapi-spec openapi.yaml `
+  --sidecar `
+  --start-cmd "uvicorn app:app --host 0.0.0.0 --port 8000" `
+  --health-url /health `
+  --sidecar-port 8000 `
+  --service-sidecar postgres,redis
+
+asta approve D:\path\to\api-repo --confirm-all
+asta run D:\path\to\api-repo --ci-mode
+```
+
+### Workflow D: Diagnosing Coverage Gaps, Flakes, and Regressions
+
+```powershell
+# Identify missing test layers and draft templates
+asta suggest D:\path\to\repo
+asta draft D:\path\to\repo --output-dir .\drafts-review
+
+# Quarantine flaky checks after a run
+asta rerun D:\path\to\repo --flake-check
+
+# Compare baseline run against latest run
+asta diff run_abc123 run_def456 --project D:\path\to\repo
+```
+
+---
+
+## 4. Global Behavior, Exit Codes & `--json` Contract
+
+### Exit Codes
+
+| Exit Code | Meaning | Typical Triggers |
+|---:|---|---|
+| `0` | Success | Command completed and all executed checks passed (or metadata/report command succeeded). |
+| `1` | Test failures | Run completed with failed checks or error/partial failure outcomes. |
+| `2` | Blocked / Invalid usage / Not found | Missing project (`asta project add` needed), missing path, unconfirmed ownership in `--json` mode, stale or unapproved plan, archived project write attempt, invalid flags, no active run to cancel, or Docker/selector preflight failure. |
+| `3` | Cancelled | Run stopped via `asta cancel` (or cancelled in `--ci-mode` when blocked/unsupported conditions apply — see below). |
+| `4` | Internal error | Unexpected unhandled runtime exception inside CLI dispatch. |
+
+> **Note on `asta run --ci-mode`:** In addition to writing `pr_summary.json` and `pr_summary.md` under `reports/<run_id>/`, final command exit status is mapped through `run_summary_outcome(summary)` so passed runs exit `0`, failed runs exit `1`, and blocked/invalid states exit `2`.
+
+### Structured `--json` Envelope
+
+Every command supports `--json`. When enabled:
+- Exactly one JSON object is written to `stdout`.
+- Interactive prompts are never shown (missing required inputs or confirmations exit immediately with code `2`).
+- Schema (`CLI_JSON_SCHEMA_VERSION = "1.0.0"`):
+
+```json
+{
+  "schema_version": "1.0.0",
+  "command": "plan",
+  "status": "created",
+  "exit_code": 0,
+  "data": {},
+  "error": null
+}
+```
+
+On failure, `"error"` contains `{"code": "<error_code>", "message": "<details>"}`.
+
+---
+
+## 5. Root Entrypoint & Group Commands
+
+### `asta` / `sta`
+
+Root CLI group (`ASTA - Autonomous Software Testing Platform`). Both `asta` and `sta` invoke the identical command group (`asta.cli:cli`).
+
+- **When to use:** Check available top-level commands and global help.
+- **Syntax:**
+  ```text
+  asta [COMMAND] [ARGS]...
+  sta  [COMMAND] [ARGS]...
+  ```
+- **Options:**
+  - `-h`, `--help` — Show root help text listing all subcommands and exit.
+- **Examples:**
+  ```powershell
+  asta --help
+  sta --help
+  ```
+
+---
+
+### `asta project`
+
+Command group for managing project registrations and lifecycle state inside ASTA's workspace database.
+
+- **When to use:** When creating, updating, archiving, or deleting an ASTA project entry (without running tests directly).
+- **Syntax:**
+  ```text
+  asta project <subcommand> [ARGS]...
+  ```
+- **Subcommands:** `add`, `update`, `archive`, `delete`
+- **Options:**
+  - `-h`, `--help` — Show `project` group help.
+
+---
+
+## 6. Project Lifecycle Commands
+
+### `asta project add`
+
+**Purpose:** Register a local project folder into the current workspace, run static inspection, confirm ownership/authorization, and optionally persist an initial test scope and risk approval ceiling.
+
+- **When to use:** As the first step in a controlled workflow (`add` → `plan` → `approve` → `run`), or whenever registering a new repository in a workspace. Do **not** pass remote Git URLs or archive files (`.zip`/`.tar`); only local directories are supported.
+- **Syntax:**
+  ```text
+  asta project add PATH [OPTIONS]
+  ```
+- **Arguments:**
+  - `PATH` *(required, text)* — Local filesystem path to the project root directory.
+- **Options:**
+  - `--risk-approval [low|medium|high|critical]` — Set the project's allowed check risk ceiling (defaults to config/`low` if unset).
+  - `--types TEXT` *(repeatable)* — Select initial scope types (repeatable or comma-separated, e.g., `--types unit,integration` or `--types unit --types api`). Valid taxonomy types include `unit`, `integration`, `api`, `regression`, `system`, `ui`, `accessibility`, `security`, etc.
+  - `--confirm-ownership` *(flag)* — Explicitly confirm you own or are authorized to test the target repository without interactive prompting (**required** when `--json` is used).
+  - `--json` *(flag)* — Emit structured JSON (`command: "project.add"`, `status: "created"`).
+  - `-h`, `--help` — Show command help.
+- **Examples:**
+  ```powershell
+  # Interactive ownership prompt
+  asta project add D:\repos\my-app --types unit,integration
+
+  # Non-interactive / scriptable registration
+  asta project add D:\repos\my-app --types unit,integration,api --risk-approval medium --confirm-ownership --json
+  ```
+
+---
+
+### `asta project update`
+
+**Purpose:** Update a registered project's display name, test scope types, risk approval ceiling, default execution timeout, maximum worker count, or lifecycle status (`active` / `archived`).
+
+- **When to use:**
+  - To reactivate an archived project (`--status active`) so plans and runs can resume.
+  - To change `--types`, `--risk-approval`, `--timeout-seconds`, `--max-workers`, or `--name` without deleting project history.
+  - *Note:* Changing `--types` or `--risk-approval` automatically invalidates any prior approval bindings; run `asta plan` and `asta approve` afterward before running tests. At least one update flag must be supplied.
+- **Syntax:**
+  ```text
+  asta project update [PATH] [OPTIONS]
+  ```
+- **Arguments:**
+  - `PATH` *(optional, text)* — Path (or identifier) of the registered project. Prompts interactively if omitted unless `--json` is set (which requires `PATH`).
+- **Options:**
+  - `--name TEXT` — Update the project display name (must be non-empty).
+  - `--types TEXT` *(repeatable)* — Replace project scope test types (repeatable or comma-separated).
+  - `--risk-approval [low|medium|high|critical]` — Update required risk approval ceiling (case-insensitive).
+  - `--timeout-seconds INTEGER` — Update default execution timeout in seconds (must be `> 0`).
+  - `--max-workers INTEGER` — Update maximum worker count (must be `> 0`).
+  - `--status [active|archived]` — Set lifecycle status (`active` or `archived`).
+  - `--json` *(flag)* — Emit structured JSON (`command: "project.update"`, `status: "updated"`).
+  - `-h`, `--help` — Show command help.
+- **Examples:**
+  ```powershell
+  asta project update D:\repos\my-app --types unit,integration,api --risk-approval high
+  asta project update D:\repos\my-app --timeout-seconds 600 --max-workers 2
+  asta project update D:\repos\my-app --status active
+  ```
+
+---
+
+### `asta project archive`
+
+**Purpose:** Mark a registered project as `archived` (read-only historical mode).
+
+- **When to use:** When a repository is retired or frozen and you want to preserve its SQLite history, audit trail, run summaries, and reports for `asta status` and `asta report`, while blocking any accidental `plan`, `run`, `rerun`, or config mutations.
+- **Preconditions / Guards:** Blocked (exit code `2`) if the project currently has an active/running test run (`asta cancel` it first). Calling on an already-archived project is idempotent and exits `0`.
+- **Syntax:**
+  ```text
+  asta project archive [PATH] [OPTIONS]
+  ```
+- **Arguments:**
+  - `PATH` *(optional, text)* — Registered project path. Prompts if omitted (unless `--json`, which requires `PATH`).
+- **Options:**
+  - `--json` *(flag)* — Emit structured JSON (`command: "project.archive"`, `status: "archived"`).
+  - `-h`, `--help` — Show command help.
+- **Examples:**
+  ```powershell
+  asta project archive D:\repos\old-service
+  asta project archive D:\repos\old-service --json
+  ```
+
+---
+
+### `asta project delete`
+
+**Purpose:** Permanently delete all ASTA-owned state for a registered project (`.asta/projects/<id>/`, SQLite project/run/attempt rows, unreferenced content-addressed artifacts, matching `reports/<run_id>/` directories, and its approval bindings) **without touching the target project's source files**.
+
+- **When to use:** When cleaning up workspace state or removing an old registration cleanly.
+- **Preconditions / Guards:** Blocked (exit code `2`) if an active run is still executing for that project. Requires interactive confirmation unless `--confirm-delete` / `--confirm` is passed (**required** in `--json` mode).
+- **Syntax:**
+  ```text
+  asta project delete [PATH] [OPTIONS]
+  ```
+- **Arguments:**
+  - `PATH` *(optional, text)* — Registered project path. Prompts if omitted (unless `--json`, which requires `PATH`).
+- **Options:**
+  - `--confirm-delete`, `--confirm` *(flag)* — Skip the confirmation prompt and authorize deletion of ASTA workspace data (required with `--json`).
+  - `--json` *(flag)* — Emit structured JSON (`command: "project.delete"`, `status: "deleted"`).
+  - `-h`, `--help` — Show command help.
+- **Examples:**
+  ```powershell
+  asta project delete D:\repos\my-app
+  asta project delete D:\repos\my-app --confirm-delete --json
+  ```
+
+---
+
+## 7. Discovery, Configuration & Gap Analysis Commands
+
+### `asta inspect`
+
+**Purpose:** Inspect a local project directory deterministically **without registering it, executing project code, or importing project Python modules**.
+
+- **When to use:** Before adding/planning a project, to verify what languages, frameworks, dependency manifests, build commands, test commands, and unknown facts ASTA detects statically.
+- **Syntax:**
+  ```text
+  asta inspect [PATH] [OPTIONS]
+  ```
+- **Arguments:**
+  - `PATH` *(optional, text)* — Path to any existing local project folder (does **not** require `asta project add` first). Prompts interactively if omitted unless `--json` is enabled.
+- **Options:**
+  - `--json` *(flag)* — Emit structured JSON (`command: "inspect"`, `status: "ok"`).
+  - `-h`, `--help` — Show command help.
+- **Examples:**
+  ```powershell
+  asta inspect D:\repos\my-app
+  asta inspect . --json
+  ```
+
+---
+
+### `asta init`
+
+**Purpose:** Inspect a project directory and generate a starter configuration file (`asta.toml` by default, or legacy `asta.yaml` / `asta.json`).
+
+- **When to use:** When onboarding a repository to check in repeatable scope, timeout, worker, or API defaults into version control. Note that `init` creates `asta.toml` inside the target folder (or `--output`) and does not register the project in `.asta/` on its own.
+- **Syntax:**
+  ```text
+  asta init [PATH] [OPTIONS]
+  ```
+- **Arguments:**
+  - `PATH` *(optional, text, default: `.`)* — Target project root directory to inspect and initialize.
+- **Options:**
+  - `-o`, `--output PATH` — Custom output file path. Defaults to `<PATH>/asta.toml` (or `asta.yaml` / `asta.json` matching `--format`).
+  - `--format [toml|yaml|json]` *(default: `toml`)* — Output configuration format. When `toml` is chosen, ASTA generates and validates a schema-v1 `asta.toml`.
+  - `--json` *(flag)* — Emit structured JSON (`command: "init"`, `status: "created"`).
+  - `-h`, `--help` — Show command help.
+- **Examples:**
+  ```powershell
+  # Create schema-v1 asta.toml in the current directory
+  asta init
+
+  # Inspect another project and write custom path or legacy format
+  asta init D:\repos\my-app --output D:\repos\my-app\asta.toml
+  asta init D:\repos\my-app --format yaml
+  ```
+
+---
+
+### `asta suggest`
+
+**Purpose:** Run AI-free static gap analysis against a registered project to list detected stacks, existing test counts, missing test types/coverage gaps (classified by severity `high` / `medium` / `low`), and suggested test drafts.
+
+- **When to use:** After registering a repository (`asta project add`), when you want recommendations on which missing test layers (unit, integration, API, UI, etc.) to add next without writing any files yet.
+- **Syntax:**
+  ```text
+  asta suggest [PATH] [OPTIONS]
+  ```
+- **Arguments:**
+  - `PATH` *(optional, text)* — Registered project path. Prompts if omitted unless `--json` is set.
+- **Options:**
+  - `--json` *(flag)* — Emit structured JSON (`command: "suggest"`, `status: "completed"`).
+  - `-h`, `--help` — Show command help.
+- **Examples:**
+  ```powershell
+  asta suggest D:\repos\my-app
+  asta suggest D:\repos\my-app --json
+  ```
+
+---
+
+### `asta draft`
+
+**Purpose:** Run static gap analysis and write starter test draft files to disk for human review before you decide whether to copy/adapt them into your test suite.
+
+- **When to use:** After reviewing `asta suggest`, when you want concrete starter test templates materialized into `.asta/drafts/` (or a custom directory via `--output-dir`). Drafts are never automatically executed or injected into your source directories without your review.
+- **Syntax:**
+  ```text
+  asta draft [PATH] [OPTIONS]
+  ```
+- **Arguments:**
+  - `PATH` *(optional, text)* — Registered project path. Prompts if omitted unless `--json` is set.
+- **Options:**
+  - `-o`, `--output-dir PATH` — Output directory for generated drafts (default: `<resolved_project_path>/.asta/drafts`).
+  - `--json` *(flag)* — Emit structured JSON (`command: "draft"`, `status: "completed"`).
+  - `-h`, `--help` — Show command help.
+- **Examples:**
+  ```powershell
+  asta draft D:\repos\my-app
+  asta draft D:\repos\my-app -o D:\tmp\review-drafts --json
+  ```
+
+---
+
+## 8. Planning & Approval Commands
+
+### `asta plan`
+
+**Purpose:** Generate and persist a deterministic, versioned testing plan (`plan_revision`, `content_hash`) for a registered active project, resolving applicable adapters, selectors, commands, risk levels, resource limits, API targets, and sidecar configurations.
+
+- **When to use:**
+  - After `asta project add` (before `asta approve` and `asta run`).
+  - Whenever you change scope (`--types`), `asta.toml` configuration, `--risk-approval`, API target URL/OpenAPI spec, or sidecar flags.
+  - Material changes automatically increment `plan_revision` and invalidate stale prior approval bindings so unreviewed changes cannot execute.
+- **Syntax:**
+  ```text
+  asta plan [PATH] [OPTIONS]
+  ```
+- **Arguments:**
+  - `PATH` *(optional, text)* — Registered active project path. Prompts if omitted unless `--json` is enabled.
+- **Options:**
+  - `--risk-approval [low|medium|high|critical]` — Override configured risk approval ceiling for this plan revision.
+  - `--types TEXT` *(repeatable)* — Select or replace test scope (repeatable or comma-separated, e.g., `--types unit,integration,api`). Falls back to `[scope].types` in `asta.toml` or the saved project scope.
+  - `--target-url TEXT` — Explicitly authorize an HTTP(S) base URL (without credentials, query string, or fragment) for `api` checks.
+  - `--openapi-spec TEXT` — Path to a valid OpenAPI `3.0.x` / `3.1.x` `.json`, `.yaml`, or `.yml` file (max 2 MiB) resolved inside the project source tree.
+  - `--sidecar` *(flag)* — Start an application sidecar container alongside worker execution for local API/system tests (**requires `--start-cmd`**). Automatically sets `target_url` to `http://sidecar:<sidecar-port>/` if `--target-url` is not specified.
+  - `--start-cmd TEXT` — Command used to start the app sidecar service container.
+  - `--health-url TEXT` — Health check endpoint path/URL for sidecar readiness (defaults to `/health` when `--sidecar` is enabled).
+  - `--sidecar-port INTEGER` *(default: `8000`)* — Container TCP port (`1`–`65535`) exposed by the app sidecar service.
+  - `--service-sidecar TEXT` *(repeatable)* — Ephemeral infrastructure sidecar(s) to start for `integration` / `system` / API checks: `postgres`, `redis`, `mysql`, `kafka` (repeatable or comma-separated).
+  - `--json` *(flag)* — Emit structured JSON (`command: "plan"`, `status: "created"`).
+  - `-h`, `--help` — Show command help.
+- **Examples:**
+  ```powershell
+  # Standard unit + integration plan
+  asta plan D:\repos\my-app --types unit,integration
+
+  # API contract + sidecar + Postgres & Redis
+  asta plan D:\repos\api --types unit,integration,api --openapi-spec openapi.yaml --sidecar --start-cmd "uvicorn app:app --host 0.0.0.0 --port 8000" --health-url /health --service-sidecar postgres,redis
+  ```
+
+---
+
+### `asta approve`
+
+**Purpose:** Review the current plan revision and create a cryptographic-hash-bound approval record (`approval_binding`) required before `asta run` or `asta rerun` can start a worker. High-risk or out-of-policy checks await separate authorization.
+
+- **When to use:** After `asta plan` and before `asta run`, or whenever a plan revision changed and invalidated the previous approval.
+- **Syntax:**
+  ```text
+  asta approve [PATH] [OPTIONS]
+  ```
+- **Arguments:**
+  - `PATH` *(optional, text)* — Registered project path. Prompts if omitted unless non-interactive (`--json`).
+- **Options:**
+  - `--confirm-all` *(flag)* — Approve all eligible included checks without per-check interactive prompts.
+  - `--show-plan` *(flag)* — Display the plan checks, commands, limits, and network policies without prompting or recording an approval (preview-only).
+  - `--exclude TEXT` *(repeatable)* — Exclude a check ID or canonical check key (e.g., `--exclude playwright_ui`) from approval and execution.
+  - `--json` *(flag)* — Non-interactive JSON output (`command: "approve"`). Note: in `--json` mode, also pass `--confirm-all` (or `--show-plan`) because interactive prompting is disabled.
+  - `-h`, `--help` — Show command help.
+- **Examples:**
+  ```powershell
+  # Preview the plan before approving
+  asta approve D:\repos\my-app --show-plan
+
+  # Interactive check-by-check review
+  asta approve D:\repos\my-app
+
+  # Approve all included checks except one
+  asta approve D:\repos\my-app --confirm-all --exclude schemathesis_api
+  ```
+
+---
+
+## 9. Test Execution & Control Commands
+
+### `asta test`
+
+**Purpose:** All-in-one local developer test runner combining **auto-registration (if missing) → inspect → plan → approve (`--confirm-all`) → run → report generation** in a single command.
+
+- **When to use:** For rapid local development and inner-loop PR verification when you don't need separate manual `plan` and `approve` review steps.
+- **Syntax:**
+  ```text
+  asta test [PATH] [OPTIONS]
+  ```
+- **Arguments:**
+  - `PATH` *(optional, text)* — Path to target project directory (defaults to `.` when omitted). If not yet registered in the current workspace, `asta test` initializes it via `project add` semantics (requiring interactive confirmation or `--confirm-ownership`).
+- **Options:**
+  - `--types TEXT` *(repeatable)* — Test types to run (repeatable or comma-separated, e.g., `--types unit,integration`; defaults to `unit,integration` if neither `--types` nor `--level` is supplied).
+  - `--level [unit|integration|regression|system|api|ui|accessibility]` — Add/run a single named test level.
+  - `--changed-since TEXT` — Run tests affected by changes since a Git reference (e.g., `main`).
+  - `--sidecar / --no-sidecar` *(default: `--no-sidecar`)* — Start an application sidecar service for API/system tests (implicitly enabled if `--start-cmd` is provided; `--sidecar` requires `--start-cmd`).
+  - `--start-cmd TEXT` — Command to start the sidecar service.
+  - `--health-url TEXT` — Health check URL/path for sidecar readiness (defaults to `/health`).
+  - `--sidecar-port INTEGER` *(default: `8000`)* — Container TCP port exposed by the app sidecar service.
+  - `--service-sidecar TEXT` *(repeatable)* — Ephemeral infra service sidecar(s): `postgres`, `redis`, `mysql`, `kafka`.
+  - `--dry-run` *(flag)* — Inspect and persist the plan, display checks, and exit without approving or running Docker containers.
+  - `--fail-fast` *(flag)* — Stop executing remaining checks immediately after the first check failure.
+  - `--timeout INTEGER` — Override per-check timeout in seconds.
+  - `--keep-artifacts-on-fail` *(flag)* — Preserve worker artifacts on failed attempts for debugging.
+  - `--confirm-ownership` *(flag)* — Confirm ownership/authorization non-interactively if the folder is not registered yet (required when auto-initializing with `--json`).
+  - `-v`, `--verbose` *(flag)* — Print detected high-confidence inspection facts during Step 1.
+  - `--json` *(flag)* — Emit structured JSON (`command: "test"`, `status: "completed"` or `"plan_created"` in `--dry-run`).
+  - `-h`, `--help` — Show command help.
+- **Examples:**
+  ```powershell
+  # Run default unit + integration tests in current folder
+  asta test . --confirm-ownership -v
+
+  # Dry-run plan preview for specific level
+  asta test D:\repos\polycalc --level unit --dry-run --confirm-ownership
+
+  # Run unit + integration with fail-fast and ephemeral postgres
+  asta test D:\repos\my-app --types unit,integration --service-sidecar postgres --fail-fast --timeout 120
+  ```
+
+---
+
+### `asta run`
+
+**Purpose:** Validate preflight prerequisites (active project, config consistency, valid approval binding, Docker availability & required worker images, test selectors), execute approved checks inside hardened Docker workers, evaluate results deterministically, and automatically generate run reports.
+
+- **When to use:** After `asta plan` and `asta approve` in controlled local or CI/CD workflows. Does **not** create plans or approve checks on its own (blocks with exit code `2` if plan/approval is missing or stale).
+- **Syntax:**
+  ```text
+  asta run [PATH] [OPTIONS]
+  ```
+- **Arguments:**
+  - `PATH` *(optional, text)* — Registered active project path. Prompts if omitted unless `--json` is enabled.
+- **Options:**
+  - `--types TEXT` *(repeatable)* — Narrow execution to a subset of test types from the saved project scope (repeatable or comma-separated).
+  - `--fail-fast` *(flag)* — Stop execution on first failure.
+  - `--timeout INTEGER` — Override per-check timeout in seconds (bounded by adapter limit).
+  - `--keep-artifacts-on-fail` *(flag)* — Preserve container scratch/diagnostic artifacts on failure.
+  - `--ci-mode` *(flag)* — CI/CD mode: also generates `pr_summary.json` and `pr_summary.md` under `reports/<run_id>/`, plus `failure_bundle.json` / `.b64` whenever any check fails or errors.
+  - `--json` *(flag)* — Emit structured JSON summary (`command: "run"`).
+  - `-h`, `--help` — Show command help.
+- **Artifacts Generated Automatically:**
+  - Standard reports (Markdown + JSON, etc.) under `reports/<run_id>/` (when not skipped in plain JSON mode, or always when `--ci-mode` is set).
+  - On failed/errored checks: `failure_bundle.json` & `failure_bundle.json.b64` containing artifact IDs (`stdout`, `stderr`, `junit_xml`).
+  - With `--ci-mode`: `pr_summary.json` and `pr_summary.md`.
+- **Examples:**
+  ```powershell
+  asta run D:\repos\my-app
+  asta run D:\repos\my-app --types unit --fail-fast
+  asta run D:\repos\my-app --ci-mode --keep-artifacts-on-fail --json
+  ```
+
+---
+
+### `asta rerun`
+
+**Purpose:** Re-execute checks for a project that already has at least one prior run, preserving all prior runs, SQLite attempt rows, and immutable evidence while creating a linked rerun (or resuming a paused/flaky checkpoint).
+
+- **When to use:**
+  - To re-verify after fixes or transient infrastructure glitches while keeping a traceable `prior_run_id` link.
+  - With `--flake-check` to quarantine and rerun **only** checks marked `Flaky` in the prior run.
+  - Fails closed (exit code `2`) if no prior run exists (`asta plan` / `asta run` first) or if plan/approval is invalid/stale.
+- **Syntax:**
+  ```text
+  asta rerun [PATH] [OPTIONS]
+  ```
+- **Arguments:**
+  - `PATH` *(optional, text)* — Registered active project path. Prompts if omitted unless `--json` is set.
+- **Options:**
+  - `--types TEXT` *(repeatable)* — Select types from the saved project scope.
+  - `--flake-check` *(flag)* — Quarantine flaky tests: only rerun checks classified as `Flaky` in the prior run.
+  - `--json` *(flag)* — Emit structured JSON (`command: "rerun"`, includes `prior_run_id` and `flake_check`).
+  - `-h`, `--help` — Show command help.
+- **Examples:**
+  ```powershell
+  asta rerun D:\repos\my-app
+  asta rerun D:\repos\my-app --flake-check --json
+  ```
+
+---
+
+### `asta status`
+
+**Purpose:** Display the persisted run state, verdict, quality disposition, check counts, per-check status/attempts, and cleanup verification for the latest run in the workspace (or for a specific project).
+
+- **When to use:** During or after `run` / `rerun` / `test` / `cancel` (including on `archived` projects, which remain readable) to inspect state without launching a worker.
+- **Syntax:**
+  ```text
+  asta status [PATH] [OPTIONS]
+  ```
+- **Arguments:**
+  - `PATH` *(optional, text)* — Filter to a specific registered project. If omitted, inspects the latest persisted run across the current workspace (works with or without `--json`).
+- **Options:**
+  - `--json` *(flag)* — Emit structured JSON (`command: "status"`, `status: "ok"` or `"not_found"` with exit code `2` if no runs exist).
+  - `-h`, `--help` — Show command help.
+- **Examples:**
+  ```powershell
+  asta status
+  asta status D:\repos\my-app --json
+  ```
+
+---
+
+### `asta cancel`
+
+**Purpose:** Promptly cancel the currently active (non-terminal) run in the workspace or for a specific project, preserve completed attempt evidence, mark unstarted checks as `Skipped`, and verify Docker container/network cleanup.
+
+- **When to use:** From a second terminal (or script) while an `asta run` or `asta test` process is running and you want to abort cleanly without leaving orphaned containers or Docker networks.
+- **Behavior when idle:** If no active run exists (for example, latest run is already `completed`, `failed`, or `cancelled`), exits cleanly with code `2` and does not corrupt saved state.
+- **Syntax:**
+  ```text
+  asta cancel [PATH] [OPTIONS]
+  ```
+- **Arguments:**
+  - `PATH` *(optional, text)* — Target a specific registered project's active run. If omitted, cancels the latest active run in the workspace.
+- **Options:**
+  - `--json` *(flag)* — Emit structured JSON (`command: "cancel"`, `status: "cancelled"` or `"no_active_run"` / `"not_found"`).
+  - `-h`, `--help` — Show command help.
+- **Examples:**
+  ```powershell
+  asta cancel
+  asta cancel D:\repos\my-app --json
+  ```
+
+---
+
+## 10. Reporting & Comparison Commands
+
+### `asta report`
+
+**Purpose:** Generate deterministic, AI-free reports in one or more formats (`markdown`, `json`, `html`, `junit`, `sarif`, `csv`, `pdf`, or `all`) from a saved run without rerunning target code — or deterministically replay and integrity-verify a specific run's saved evidence (`--replay`).
+
+- **When to use:**
+  - To export SARIF for GitHub Code Scanning, JUnit XML for CI dashboards, HTML/PDF for stakeholders, CSV for spreadsheets, or Markdown/JSON summaries.
+  - With `--replay --run-id <id>` to re-verify SHA-256 evidence hashes from stored artifacts without ever starting a Docker worker.
+- **Syntax:**
+  ```text
+  asta report [PATH] [OPTIONS]
+  ```
+- **Arguments:**
+  - `PATH` *(optional, text)* — Registered project path (may be `archived` or `active`). If omitted, selects across all runs in the workspace (use `--run-id` to target a specific run).
+- **Options:**
+  - `--run-id TEXT` — Target a specific saved run ID (defaults to latest matching run; **required** when `--replay` is passed).
+  - `--format TEXT` *(default: `all`)* — Output format(s): `all`, `markdown`, `json`, `html`, `junit`, `sarif`, `csv`, `pdf` (comma-separated list allowed, e.g., `--format markdown,sarif,junit`).
+  - `--output-dir PATH` — Directory to write generated reports (defaults to `reports/<run_id>/` inside workspace).
+  - `--replay` *(flag)* — Rebuild reports from saved results and verify stored evidence integrity; never starts a worker (**requires `--run-id`**).
+  - `--json` *(flag)* — Emit structured JSON metadata including file paths, SHA-256 digests, and artifact IDs (`command: "report"`).
+  - `-h`, `--help` — Show command help.
+- **Examples:**
+  ```powershell
+  # Export SARIF and JUnit XML for latest run of a project
+  asta report D:\repos\my-app --format sarif,junit
+
+  # Deterministically replay and integrity-verify a specific run
+  asta report D:\repos\my-app --run-id run_b34e53c8d2c7 --replay --json
+
+  # Write HTML and PDF reports to a custom directory
+  asta report D:\repos\my-app --format html,pdf --output-dir .\exports
+  ```
+
+---
+
+### `asta diff`
+
+**Purpose:** Compare two saved runs (`RUN_A` baseline vs. `RUN_B` target) to report regressions (`Passed → Failed/Error`), fixes (`Failed/Error → Passed`), newly flaky or resolved-flaky checks, newly added or removed tests, and significant duration changes (`> 10%`).
+
+- **When to use:** After running tests on a PR or code change to verify no regressions were introduced compared to an earlier baseline run.
+- **Syntax:**
+  ```text
+  asta diff RUN_A RUN_B [OPTIONS]
+  ```
+- **Arguments:**
+  - `RUN_A` *(required, text)* — Baseline run ID (exact match or unique prefix, e.g., `run_12ab`).
+  - `RUN_B` *(required, text)* — Comparison run ID (exact match or unique prefix).
+- **Options:**
+  - `--project TEXT` — Optional project path to scope run lookup. If omitted, ASTA searches saved runs across all projects in the workspace starting from `RUN_A`.
+  - `--json` *(flag)* — Emit structured JSON comparison (`command: "diff"`, `status: "completed"`).
+  - `-h`, `--help` — Show command help.
+- **Examples:**
+  ```powershell
+  asta diff run_a1b2c3d4 run_e5f6g7h8
+  asta diff run_a1b2 run_e5f6 --project D:\repos\my-app --json
+  ```
+
+---
+
+## 11. Appendix A: `asta.toml` Configuration Reference
+
+Generate a starter file with `asta init`. Schema version `1` uses `[project]`, `[scope]`, `[execution]`, and optional `[api]`:
+
+```toml
+schema_version = 1
+
+[project]
+name = "my-project"
+source = "."
+
+[scope]
+types = ["unit", "integration"]
+risk_approval = "low"   # low | medium | high | critical
+
+[execution]
+timeout_seconds = 300   # must be > 0
+max_workers = 1         # must be > 0
+
+[api]
+# target_url = "https://staging.example.com/"
+# openapi_spec = "openapi.yaml"
+# allow_private_targets = false
+# allow_loopback_targets = false
+# max_operations = 20
+# credential_reference = "os-keyring:asta-api:my-project"
+# credential_header = "Authorization"
+# credential_prefix = "Bearer "
+# assertions = [{ id = "health", path = "/health", expected_status = 200 }]
+```
+
+> **Security rule:** Never place plaintext API keys or passwords inside `asta.toml`. Always use `credential_reference` pointing to an OS keyring entry, environment variable reference, or approved credential reference mechanism.
+
+---
+
+## 12. Appendix B: Supported Docker Worker Images & Sidecars
+
+Worker containers run as non-root `1000:1000` with read-only rootfs, `--cap-drop=ALL`, `no-new-privileges:true`, `/workspace/source:ro`, and deny-by-default networking (`--network none` unless scoped API/Playwright egress is explicitly planned).
+
+| Adapter | Supported Scope | Worker Image | Build Command (from ASTA repo root) |
+|---|---|---|---|
+| `pytest_adapter` | Python unit / integration / system / regression | `asta-worker:1.0` | `docker build -t asta-worker:1.0 -f asta/worker/Dockerfile .` |
+| `schemathesis_adapter` | OpenAPI contract testing | `asta-worker:1.0` | *(uses `asta-worker:1.0`)* |
+| `httpx_adapter` | HTTPX API assertion checks | `asta-worker:1.0` | *(uses `asta-worker:1.0`)* |
+| `jest_adapter` | JavaScript / TypeScript (Jest / Vitest) | `asta-worker-node:1.1` | `docker build -t asta-worker-node:1.1 -f asta/worker/Dockerfile.node .` |
+| `go_test_adapter` | Go (`go test -json ./...`) | `asta-worker-go:1.1` | `docker build -t asta-worker-go:1.1 -f asta/worker/Dockerfile.go .` |
+| `playwright_adapter` | Browser UI & axe-core accessibility | `asta-worker-playwright:1.1` | `docker build -t asta-worker-playwright:1.1 -f asta/worker/Dockerfile.playwright .` |
+| `junit_adapter` | Java (Maven / Gradle / JUnit) | `asta-worker-java:1.1` | `docker build -t asta-worker-java:1.1 -f asta/worker/Dockerfile.java .` |
+| `dotnet_test_adapter` | .NET (`dotnet test`) | `asta-worker-dotnet:1.1` | `docker build -t asta-worker-dotnet:1.1 -f asta/worker/Dockerfile.dotnet .` |
+
+**Supported `--service-sidecar` values (`plan` / `test`):** `postgres`, `redis`, `mysql`, `kafka`.
+
+---
+
+## 13. Appendix C: Troubleshooting
+
+- **`Project not found. Run 'asta project add' first.` (Exit code `2`)**  
+  Make sure you are in the **same working directory** where you originally ran `asta project add` (workspace metadata is stored in `./.asta/`), or run `asta project add <path> --confirm-ownership` (or use `asta test <path>`).
+- **`Docker worker unavailable ... image 'asta-worker...' missing` (Exit code `2`)**  
+  Ensure Docker Desktop is running with the **Linux containers (WSL2)** engine, and build the required worker image(s) listed in [Appendix B](#12-appendix-b-supported-docker-worker-images--sidecars).
+- **`Approval missing` / `Plan updated... invalidated` (Exit code `2`)**  
+  Your scope, `asta.toml`, or plan changed since your last approval. Re-run `asta plan <path>` (if config changed) and `asta approve <path> --confirm-all`.
+- **`Project '<name>' is archived and read-only` (Exit code `2`)**  
+  Archived projects block mutating operations. Run `asta project update <path> --status active` to re-enable planning and execution.
+- **`No active run to cancel` (Exit code `2`)**  
+  There is no running job; inspect the final state with `asta status <path>`.

@@ -17,13 +17,17 @@ Full isolation via Linux containers on WSL2/Docker Desktop:
 from __future__ import annotations
 
 import atexit
+import hashlib
+import json
 import logging
 import os
+import platform
 import shutil
 import stat
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -108,6 +112,7 @@ class DockerSandbox(BaseSandbox):
         extra_allowed_env_keys: set[str] | frozenset[str] | None = None,
         secret_canaries: tuple[str, ...] | None = None,
         cancel_check: Callable[[], bool] | None = None,
+        shared_network_name: str | None = None,
     ):
         super().__init__()
         self._image = image
@@ -122,6 +127,7 @@ class DockerSandbox(BaseSandbox):
         self._allowed_env_keys = set(DEFAULT_ALLOWLIST_ENV_KEYS) | set(extra_allowed_env_keys or ())
         self._secret_canaries = tuple(secret_canaries or ())
         self._cancel_check = cancel_check
+        self._shared_network_name = shared_network_name
 
         # Runtime state
         self._container: docker.models.containers.Container | None = None
@@ -135,6 +141,40 @@ class DockerSandbox(BaseSandbox):
         self._last_cleanup_report: dict[str, Any] = {}
 
         atexit.register(self.cleanup)
+
+    @staticmethod
+    def compute_env_cache_key(
+        source_root: Path,
+        lockfiles: list[str],
+        adapter_id: str,
+        image_id: str = "",
+    ) -> str:
+        """Compute deterministic content-addressed key for project dependency caches."""
+        hasher = hashlib.sha256()
+        hasher.update(adapter_id.encode("utf-8"))
+        hasher.update(b"\x00")
+        hasher.update((image_id or "").encode("utf-8"))
+        hasher.update(b"\x00")
+        hasher.update(platform.machine().encode("utf-8"))
+        for rel in sorted(lockfiles):
+            hasher.update(b"\x00")
+            hasher.update(rel.encode("utf-8"))
+            target = (source_root / rel).resolve()
+            if target.is_file():
+                hasher.update(hashlib.sha256(target.read_bytes()).digest())
+        return hasher.hexdigest()[:16]
+
+    @staticmethod
+    def is_env_cache_ready(cache_dir: Path, cache_key: str) -> bool:
+        """Check whether a verified host dependency cache exists for cache_key."""
+        manifest_path = cache_dir / "cache_manifest.json"
+        if not manifest_path.exists() or manifest_path.is_symlink():
+            return False
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            return data.get("cache_key") == cache_key and data.get("status") == "ready"
+        except (OSError, json.JSONDecodeError):
+            return False
 
     @property
     def _client(self) -> docker.DockerClient:
@@ -301,24 +341,43 @@ class DockerSandbox(BaseSandbox):
         request: ExecutionRequest,
         lockfiles: list[str] | None = None,
         progress: ProgressCallback | None = None,
-    ) -> None:
+        *,
+        cache_dir: Path | None = None,
+        cache_key: str | None = None,
+        adapter_id: str = "pytest_adapter",
+        package_dir: str = ".",
+    ) -> Path | None:
         """
-        Phase 1: Prepare environment by installing dependencies.
+        Phase 1: Prepare dependencies into a persistent project-scoped cache dir.
 
-        This runs a container with network access to install dependencies from lockfiles.
-        The container uses the same image but with network enabled for dependency resolution.
-
-        Args:
-            request: Execution request (used for image, mounts, etc.)
-            lockfiles: List of lockfile paths (requirements.txt, package-lock.json, pom.xml, etc.)
-            progress: Optional progress callback
+        When cache_dir/cache_key already has a valid cache_manifest.json, returns immediately
+        without starting a container. On a cache miss, runs dependency installation with
+        /workspace/source:ro and /workspace/env_cache:rw so subsequent Phase 2 runs can
+        mount /workspace/env_cache strictly :ro.
         """
         self._cancel_event.clear()
         self._last_cleanup_report = {}
+        resolved_lockfiles = list(lockfiles or [])
+
+        if cache_dir is not None and cache_key and self.is_env_cache_ready(cache_dir, cache_key):
+            if progress:
+                progress("preparing", f"Reusing warm dependency cache ({cache_key})...", 0.5)
+            return cache_dir
 
         try:
             self._validate_request(request)
-            self._validate_mounts(request.mounts)
+            install_mounts = list(request.mounts)
+            if cache_dir is not None:
+                cache_dir = Path(cache_dir).resolve()
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                install_mounts.append(
+                    MountSpec(
+                        source=str(cache_dir),
+                        target="/workspace/env_cache",
+                        read_only=False,
+                    )
+                )
+            self._validate_mounts(install_mounts)
 
             if not self.is_available:
                 raise RuntimeError(
@@ -328,49 +387,70 @@ class DockerSandbox(BaseSandbox):
             if progress:
                 progress("preparing", "Creating dependency installation environment...", 0.05)
 
-            # Create a network with internet access for dependency installation
             network_name = f"{self.DEFAULT_NETWORK_NAME_PREFIX}-{self.sandbox_id}-deps"
             try:
                 network = self._client.networks.create(
                     name=network_name,
                     driver="bridge",
-                    internal=False,  # Allow internet access for dependency resolution
+                    internal=False,
                     enable_ipv6=False,
                     attachable=False,
-                    labels={"asta.managed": "true", "asta.sandbox_id": self.sandbox_id, "asta.phase": "deps", **self._labels},
+                    labels={
+                        "asta.managed": "true",
+                        "asta.sandbox_id": self.sandbox_id,
+                        "asta.phase": "deps",
+                        **self._labels,
+                    },
                 )
                 self._network = network
                 self._network_name = network_name
             except APIError as exc:
-                raise RuntimeError(f"Failed to create Docker network for dependency installation: {exc}") from exc
+                raise RuntimeError(
+                    f"Failed to create Docker network for dependency installation: {exc}"
+                ) from exc
 
-            # Prepare mounts (same as execute phase)
-            self._docker_mounts = self._prepare_mounts(request.mounts)
-
-            # Build a command to install dependencies
-            install_cmd = self._build_install_command(request.command, lockfiles or [])
+            self._docker_mounts = self._prepare_mounts(install_mounts)
+            install_cmd = self._build_install_command(
+                request.command,
+                resolved_lockfiles,
+                adapter_id=adapter_id,
+                package_dir=package_dir,
+                has_env_cache=cache_dir is not None,
+            )
 
             if progress:
                 progress("preparing", "Installing dependencies...", 0.1)
 
-            # Create and run container for dependency installation
             host_config = self._build_host_config(request)
-            host_config["network_mode"] = network_name  # Use the network with internet
+            host_config["network_mode"] = network_name
 
-            # Allow more env vars for package managers
             install_env = self._build_allowlisted_env(
                 request.env,
                 allow_api_credential=False,
             )
-            # Add package manager specific env vars
-            install_env.update({
-                "PIP_CACHE_DIR": "/workspace/outputs/.pip_cache",
-                "NPM_CACHE_DIR": "/workspace/outputs/.npm_cache",
-                "GRADLE_USER_HOME": "/workspace/outputs/.gradle",
-                "M2_HOME": "/workspace/outputs/.m2",
-                "GOCACHE": "/workspace/outputs/.gocache",
-                "DOTNET_NUGET_CACHE_DIR": "/workspace/outputs/.nuget",
-            })
+            install_env.update(
+                {
+                    "PIP_CACHE_DIR": "/workspace/outputs/.pip_cache",
+                    "NPM_CONFIG_CACHE": "/workspace/outputs/.npm_cache",
+                    "GRADLE_USER_HOME": (
+                        "/workspace/env_cache/gradle" if cache_dir else "/workspace/outputs/.gradle"
+                    ),
+                    "MAVEN_OPTS": (
+                        "-Dmaven.repo.local=/workspace/env_cache/m2"
+                        if cache_dir
+                        else "-Dmaven.repo.local=/workspace/outputs/.m2"
+                    ),
+                    "GOMODCACHE": (
+                        "/workspace/env_cache/go/pkg/mod"
+                        if cache_dir
+                        else "/workspace/outputs/.gocache/mod"
+                    ),
+                    "GOCACHE": "/workspace/outputs/.gocache",
+                    "NUGET_PACKAGES": (
+                        "/workspace/env_cache/nuget" if cache_dir else "/workspace/outputs/.nuget"
+                    ),
+                }
+            )
 
             labels = {
                 "asta.managed": "true",
@@ -409,49 +489,99 @@ class DockerSandbox(BaseSandbox):
             if progress:
                 progress("preparing", f"Dependency container {container.short_id} started", 0.2)
 
-            # Wait for completion
-            self._wait_and_collect(container, request, progress, phase="deps")
+            install_result = self._wait_and_collect(container, request, progress, phase="deps")
+            if install_result.exit_code != 0:
+                raise RuntimeError(
+                    f"Dependency installation failed (exit={install_result.exit_code}): {install_result.stderr}"
+                )
+
+            if cache_dir is not None and cache_key:
+                manifest_payload = {
+                    "cache_key": cache_key,
+                    "adapter_id": adapter_id,
+                    "worker_image": self._image,
+                    "lockfiles": resolved_lockfiles,
+                    "status": "ready",
+                }
+                manifest_path = cache_dir / "cache_manifest.json"
+                tmp_manifest = cache_dir / f".cache_manifest.{uuid.uuid4().hex}.tmp"
+                tmp_manifest.write_text(
+                    json.dumps(manifest_payload, indent=2, sort_keys=True),
+                    encoding="utf-8",
+                )
+                os.replace(tmp_manifest, manifest_path)
 
             if progress:
                 progress("preparing", "Dependencies installed successfully", 0.5)
 
-            # Now set up for execution phase (Phase 2)
             self._prepared_request = request
             self._prepared = True
+            return cache_dir
 
         except Exception:
             self.cleanup()
             raise
 
-    def _build_install_command(self, base_command: list[str], lockfiles: list[str]) -> list[str]:
-        """Build a command to install dependencies based on detected lockfiles."""
-        install_cmd = []
+    def _build_install_command(
+        self,
+        base_command: list[str],
+        lockfiles: list[str],
+        *,
+        adapter_id: str = "pytest_adapter",
+        package_dir: str = ".",
+        has_env_cache: bool = False,
+    ) -> list[str]:
+        """Build container-safe dependency install command targeting /workspace/env_cache."""
+        norm_pkg = "." if package_dir in {"", "."} else package_dir.strip("/")
+        pkg_root = "/workspace/source" if norm_pkg == "." else f"/workspace/source/{norm_pkg}"
 
-        # Detect package managers from lockfiles
-        lockfile_set = set(lockfiles)
+        if adapter_id == "pytest_adapter" or any("requirements" in f or "pyproject.toml" in f for f in lockfiles):
+            req_candidates = [f for f in lockfiles if "requirements" in Path(f).name]
+            target_arg = "--target=/workspace/env_cache/py" if has_env_cache else "--user"
+            if req_candidates:
+                req_path = f"/workspace/source/{req_candidates[0]}"
+                return ["python", "-m", "pip", "install", "--no-cache-dir", target_arg, "-r", req_path]
+            py_script = (
+                "import pathlib,subprocess,sys,tomllib;"
+                f"p=pathlib.Path({pkg_root!r})/'pyproject.toml';"
+                "deps=tomllib.loads(p.read_text()).get('project',{}).get('dependencies',[]);"
+                "deps and subprocess.check_call([sys.executable,'-m','pip','install','--no-cache-dir',"
+                f"{target_arg!r},*deps])"
+            )
+            return ["python", "-c", py_script]
 
-        if any("requirements" in f or "pyproject.toml" in f for f in lockfile_set):
-            install_cmd = ["python", "-m", "pip", "install", "--no-cache-dir", "-r", "requirements.txt"]
-        elif any("package-lock.json" in f or "pnpm-lock.yaml" in f or "yarn.lock" in f for f in lockfile_set):
-            if any("pnpm-lock.yaml" in f for f in lockfile_set):
-                install_cmd = ["pnpm", "install", "--frozen-lockfile"]
-            elif any("yarn.lock" in f for f in lockfile_set):
-                install_cmd = ["yarn", "install", "--frozen-lockfile"]
+        if adapter_id in {"jest_adapter", "playwright_adapter"} or any(
+            name in f for f in lockfiles for name in ("package-lock.json", "pnpm-lock.yaml", "yarn.lock", "package.json")
+        ):
+            dest = "/workspace/env_cache/node" if has_env_cache else "/workspace/outputs/node_env"
+            pm = "npm"
+            if any("pnpm-lock.yaml" in f for f in lockfiles):
+                pm = "pnpm install --frozen-lockfile"
+            elif any("yarn.lock" in f for f in lockfiles):
+                pm = "yarn install --frozen-lockfile"
             else:
-                install_cmd = ["npm", "ci"]
-        elif any("pom.xml" in f for f in lockfile_set):
-            install_cmd = ["mvn", "dependency:go-offline", "-B"]
-        elif any("build.gradle" in f for f in lockfile_set):
-            install_cmd = ["gradle", "dependencies", "--no-daemon"]
-        elif any("go.mod" in f for f in lockfile_set):
-            install_cmd = ["go", "mod", "download"]
-        elif any(".csproj" in f or ".sln" in f for f in lockfile_set):
-            install_cmd = ["dotnet", "restore"]
-        else:
-            # No known lockfiles, just use base command
-            install_cmd = base_command
+                pm = "npm ci --ignore-scripts" if any("package-lock.json" in f for f in lockfiles) else "npm install --ignore-scripts"
+            script = (
+                f"mkdir -p {dest} && cp {pkg_root}/package*.json {dest}/ 2>/dev/null || true && "
+                f"cd {dest} && {pm}"
+            )
+            return ["sh", "-c", script]
 
-        return install_cmd
+        if adapter_id == "go_test_adapter" or any("go.mod" in f for f in lockfiles):
+            return ["sh", "-c", f"cd {pkg_root} && go mod download"]
+
+        if adapter_id == "junit_adapter" or any("pom.xml" in f or "build.gradle" in f for f in lockfiles):
+            if any("pom.xml" in f for f in lockfiles):
+                repo_flag = "-Dmaven.repo.local=/workspace/env_cache/m2" if has_env_cache else ""
+                return ["mvn", "dependency:go-offline", "-B", *([repo_flag] if repo_flag else [])]
+            return ["gradle", "dependencies", "--no-daemon"]
+
+        if adapter_id == "dotnet_test_adapter" or any(".csproj" in f or ".sln" in f for f in lockfiles):
+            if has_env_cache:
+                return ["dotnet", "restore", "--packages", "/workspace/env_cache/nuget"]
+            return ["dotnet", "restore"]
+
+        return base_command
 
     def execute(
         self,
@@ -668,7 +798,11 @@ class DockerSandbox(BaseSandbox):
         return env
 
     def _setup_network(self, policy: NetworkPolicy, command: list[str]) -> str:
-        """Default to Docker 'none' network; create internal-only network if requested."""
+        """Default to Docker 'none' network; attach shared internal bridge or check egress policy."""
+        if self._shared_network_name:
+            # Shared run-scoped sidecar/proxy network; never owned/removed by individual attempt cleanup.
+            return self._shared_network_name
+
         if not policy.enabled:
             return "none"
 
@@ -679,11 +813,14 @@ class DockerSandbox(BaseSandbox):
             "--input",
             "/workspace/outputs/api_input.json",
         ]
+        is_playwright_cmd = len(command) >= 3 and command[:3] == ["npx", "playwright", "test"]
         if policy.scoped_api_egress and (
-            command != api_worker_argv or not policy.allowed_hosts or not policy.allow_dns
+            (command != api_worker_argv and not is_playwright_cmd)
+            or not policy.allowed_hosts
+            or not policy.allow_dns
         ):
             raise ValueError(
-                "Scoped API egress is permitted only for the fixed API worker and a non-empty target allowlist"
+                "Scoped egress is permitted only for approved API/Playwright workers with an explicit target allowlist"
             )
 
         network_name = f"{self.DEFAULT_NETWORK_NAME_PREFIX}-{self.sandbox_id}"
@@ -691,7 +828,7 @@ class DockerSandbox(BaseSandbox):
             network = self._client.networks.create(
                 name=network_name,
                 driver="bridge",
-                internal=not policy.scoped_api_egress,
+                internal=(not policy.scoped_api_egress) or is_playwright_cmd,
                 enable_ipv6=False,
                 attachable=False,
                 labels={"asta.managed": "true", "asta.sandbox_id": self.sandbox_id, **self._labels},

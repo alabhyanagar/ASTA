@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -143,6 +144,7 @@ def compute_plan_content_hash(checks: list[PlanCheck], provenance: Any) -> str:
         "checks": [
             {
                 "key": c.key,
+                "capability_id": c.capability_id,
                 "title": c.title,
                 "state": c.state,
                 "risk_level": c.risk_level,
@@ -152,7 +154,7 @@ def compute_plan_content_hash(checks: list[PlanCheck], provenance: Any) -> str:
                 "tool_versions": c.tool_versions,
                 "execution_spec": c.execution_spec,
             }
-            for c in sorted(checks, key=lambda c: c.key)
+            for c in sorted(checks, key=lambda c: (c.key, c.capability_id))
         ],
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
@@ -368,9 +370,15 @@ class DeterministicPlanner:
 
             # Build canonical check ID
             canonical = self._build_canonical_check_id(capability)
+            check_key = (
+                str(canonical)
+                if capability.capability_id
+                in {"pytest_unit", "pytest_integration", "schemathesis_api", "httpx_api_assert"}
+                else f"Check(test_level={canonical.test_level.value}, capability={capability.capability_id})"
+            )
 
             check = PlanCheck(
-                key=str(canonical),
+                key=check_key,
                 title=capability.name,
                 description=capability.description,
                 capability_id=capability.capability_id,
@@ -467,14 +475,30 @@ class DeterministicPlanner:
         checks: list[PlanCheck],
         authorization_manifest: dict[str, Any] | None = None,
     ) -> list[PlanCheck]:
-        """Bind deterministic execution inputs to approved pytest and API checks."""
+        """Bind deterministic execution inputs to approved checks across all M2a adapters."""
+        from asta.adapters.dotnet_test_adapter import (
+            DOTNET_TEST_ADAPTER_MANIFEST,
+            DotNetTestAdapter,
+        )
+        from asta.adapters.go_test_adapter import GOTEST_ADAPTER_MANIFEST, GoTestAdapter
         from asta.adapters.httpx_adapter import HTTPX_ADAPTER_MANIFEST
+        from asta.adapters.jest_adapter import JEST_ADAPTER_MANIFEST, JestAdapter
+        from asta.adapters.junit_adapter import JUNIT_ADAPTER_MANIFEST, JUnitAdapter
         from asta.adapters.manifest import PYTEST_ADAPTER_MANIFEST
+        from asta.adapters.playwright_adapter import PLAYWRIGHT_ADAPTER_MANIFEST, PlaywrightAdapter
         from asta.adapters.pytest_adapter import PytestAdapter
         from asta.adapters.schemathesis_adapter import SCHEMATHESIS_ADAPTER_MANIFEST
 
         authorization_manifest = authorization_manifest or {}
         api = authorization_manifest.get("api_execution") or {}
+        sidecar_cfg = dict(api.get("sidecar") or {})
+        service_sidecars = sorted(
+            {
+                str(s).strip().lower()
+                for s in (authorization_manifest.get("service_sidecars") or [])
+                if str(s).strip()
+            }
+        )
         source_path = Path(project.source_path)
         resolved_source = str(source_path.resolve()) if project.source_path else ""
         adapter = PytestAdapter(PYTEST_ADAPTER_MANIFEST)
@@ -526,7 +550,7 @@ class DeterministicPlanner:
                 }
                 check.target = target_url
                 check.limits = dict(limits_dict)
-                check.execution_spec = {
+                spec_payload: dict[str, Any] = {
                     "schema_version": "1.0",
                     "adapter_id": manifest.adapter_id,
                     "adapter_version": manifest.adapter_version,
@@ -573,83 +597,398 @@ class DeterministicPlanner:
                     ),
                     "evidence_requirements": ["adapter_output", "request_response_evidence"],
                 }
+                if sidecar_cfg.get("enabled"):
+                    spec_payload["sidecar"] = sidecar_cfg
+                if service_sidecars:
+                    spec_payload["service_sidecars"] = service_sidecars
+                check.execution_spec = spec_payload
                 continue
-            if check.adapter_id != "pytest_adapter":
-                continue
-            if check.capability_id in selector_plan:
-                sel_info = selector_plan[check.capability_id]
-                if sel_info.get("unsupported_reason"):
-                    check.state = "unsupported"
-                    check.reason = sel_info["unsupported_reason"]
+
+            if check.adapter_id == "pytest_adapter":
+                if check.capability_id in selector_plan:
+                    sel_info = selector_plan[check.capability_id]
+                    if sel_info.get("unsupported_reason"):
+                        check.state = "unsupported"
+                        check.reason = sel_info["unsupported_reason"]
+                        continue
+                    selectors = list(sel_info["selectors"])
+                    ignore_paths = list(sel_info.get("ignore_paths", []))
+                else:
+                    selectors = (
+                        ["tests/integration"]
+                        if check.capability_id == "pytest_integration"
+                        else ["tests"]
+                    )
+                    ignore_paths = []
+
+                if check.state != "included":
                     continue
-                selectors = list(sel_info["selectors"])
-                ignore_paths = list(sel_info.get("ignore_paths", []))
-            else:
-                selectors = (
-                    ["tests/integration"]
-                    if check.capability_id == "pytest_integration"
-                    else ["tests"]
+
+                candidate_level = None
+                if check.capability_id == "pytest_unit":
+                    candidate_level = "unit"
+                elif check.capability_id == "pytest_integration":
+                    candidate_level = "integration"
+                elif check.capability_id == "pytest_regression":
+                    candidate_level = "regression"
+                elif check.capability_id == "pytest_system":
+                    candidate_level = "system"
+
+                test_level = (
+                    candidate_level
+                    if candidate_level and self._selectors_use_marker(source_path, selectors, candidate_level)
+                    else None
                 )
-                ignore_paths = []
+
+                limits_dict = {
+                    "timeout_seconds": timeout_ceiling,
+                    "cpu_cores": PYTEST_ADAPTER_MANIFEST.limits.cpu_cores,
+                    "memory_mb": PYTEST_ADAPTER_MANIFEST.limits.memory_mb,
+                    "disk_mb": PYTEST_ADAPTER_MANIFEST.limits.disk_mb,
+                    "max_processes": PYTEST_ADAPTER_MANIFEST.limits.max_processes,
+                    "output_mb": PYTEST_ADAPTER_MANIFEST.limits.output_mb,
+                }
+                command_argv = adapter.build_command(
+                    selectors=selectors,
+                    ignore_paths=ignore_paths,
+                    test_level=test_level,
+                )
+                check.limits = dict(limits_dict)
+                spec_payload = {
+                    "schema_version": "1.0",
+                    "adapter_id": PYTEST_ADAPTER_MANIFEST.adapter_id,
+                    "adapter_version": PYTEST_ADAPTER_MANIFEST.adapter_version,
+                    "tool_name": PYTEST_ADAPTER_MANIFEST.tool_name,
+                    "tool_versions": {
+                        "pytest": PYTEST_ADAPTER_MANIFEST.tool_version,
+                        "python": PYTEST_ADAPTER_MANIFEST.supported_runtime,
+                    },
+                    "command_argv": command_argv,
+                    "selectors": selectors,
+                    "ignore_paths": ignore_paths,
+                    "source_path": resolved_source,
+                    "target": check.target or "local",
+                    "network_policy": {
+                        "enabled": False,
+                        "allowed_hosts": [],
+                        "allow_dns": False,
+                    },
+                    "limits": limits_dict,
+                    "expectation_source": "existing_test",
+                    "evidence_requirements": [
+                        "exit_code",
+                        "stdout",
+                        "stderr",
+                        "junit_xml",
+                        "pytest_version",
+                    ],
+                }
+                if service_sidecars and check.capability_id in {"pytest_integration", "pytest_system"}:
+                    spec_payload["service_sidecars"] = service_sidecars
+                if sidecar_cfg.get("enabled") and check.capability_id == "pytest_system":
+                    spec_payload["sidecar"] = sidecar_cfg
+                check.execution_spec = spec_payload
+                continue
 
             if check.state != "included":
                 continue
 
-            # Determine test_level from capability
-            test_level = None
-            if check.capability_id == "pytest_unit":
-                test_level = "unit"
-            elif check.capability_id == "pytest_integration":
-                test_level = "integration"
-            elif check.capability_id == "pytest_regression":
-                test_level = "regression"
-            elif check.capability_id == "pytest_system":
-                test_level = "system"
+            if check.adapter_id == "jest_adapter":
+                pkg_rel, js_runner, js_selectors, js_ignores = self._resolve_js_selectors(
+                    source_path, integration=(check.capability_id == "jest_integration")
+                )
+                if not js_selectors:
+                    check.state = "unsupported"
+                    check.reason = "No non-overlapping Jest/Vitest selectors found."
+                    continue
+                js_adapter = JestAdapter(JEST_ADAPTER_MANIFEST)
+                limits_dict = {
+                    "timeout_seconds": min(timeout_ceiling, JEST_ADAPTER_MANIFEST.limits.timeout_seconds),
+                    "cpu_cores": JEST_ADAPTER_MANIFEST.limits.cpu_cores,
+                    "memory_mb": JEST_ADAPTER_MANIFEST.limits.memory_mb,
+                    "disk_mb": JEST_ADAPTER_MANIFEST.limits.disk_mb,
+                    "max_processes": JEST_ADAPTER_MANIFEST.limits.max_processes,
+                    "output_mb": JEST_ADAPTER_MANIFEST.limits.output_mb,
+                }
+                workdir = "/workspace/source" if pkg_rel in {"", "."} else f"/workspace/source/{pkg_rel}"
+                check.limits = dict(limits_dict)
+                spec_payload = {
+                    "schema_version": "1.0",
+                    "adapter_id": JEST_ADAPTER_MANIFEST.adapter_id,
+                    "adapter_version": JEST_ADAPTER_MANIFEST.adapter_version,
+                    "tool_name": js_runner,
+                    "runner": js_runner,
+                    "tool_versions": {js_runner: JEST_ADAPTER_MANIFEST.tool_version},
+                    "command_argv": js_adapter.build_command(
+                        selectors=js_selectors,
+                        ignore_paths=js_ignores,
+                        runner=js_runner,
+                    ),
+                    "selectors": js_selectors,
+                    "ignore_paths": js_ignores,
+                    "workdir": workdir,
+                    "package_dir": pkg_rel or ".",
+                    "source_path": resolved_source,
+                    "target": check.target or "local",
+                    "network_policy": {"enabled": False, "allowed_hosts": [], "allow_dns": False},
+                    "limits": limits_dict,
+                    "expectation_source": "existing_test",
+                    "evidence_requirements": ["exit_code", "stdout", "stderr", "junit_xml"],
+                }
+                if service_sidecars and check.capability_id == "jest_integration":
+                    spec_payload["service_sidecars"] = service_sidecars
+                check.execution_spec = spec_payload
+                continue
 
-            limits_dict = {
-                "timeout_seconds": timeout_ceiling,
-                "cpu_cores": PYTEST_ADAPTER_MANIFEST.limits.cpu_cores,
-                "memory_mb": PYTEST_ADAPTER_MANIFEST.limits.memory_mb,
-                "disk_mb": PYTEST_ADAPTER_MANIFEST.limits.disk_mb,
-                "max_processes": PYTEST_ADAPTER_MANIFEST.limits.max_processes,
-                "output_mb": PYTEST_ADAPTER_MANIFEST.limits.output_mb,
-            }
-            command_argv = adapter.build_command(
-                selectors=selectors,
-                ignore_paths=ignore_paths,
-                test_level=test_level,
-            )
-            check.limits = dict(limits_dict)
-            check.execution_spec = {
-                "schema_version": "1.0",
-                "adapter_id": PYTEST_ADAPTER_MANIFEST.adapter_id,
-                "adapter_version": PYTEST_ADAPTER_MANIFEST.adapter_version,
-                "tool_name": PYTEST_ADAPTER_MANIFEST.tool_name,
-                "tool_versions": {
-                    "pytest": PYTEST_ADAPTER_MANIFEST.tool_version,
-                    "python": PYTEST_ADAPTER_MANIFEST.supported_runtime,
-                },
-                "command_argv": command_argv,
-                "selectors": selectors,
-                "ignore_paths": ignore_paths,
-                "source_path": resolved_source,
-                "target": check.target or "local",
-                "network_policy": {
-                    "enabled": False,
-                    "allowed_hosts": [],
-                    "allow_dns": False,
-                },
-                "limits": limits_dict,
-                "expectation_source": "existing_test",
-                "evidence_requirements": [
-                    "exit_code",
-                    "stdout",
-                    "stderr",
-                    "junit_xml",
-                    "pytest_version",
-                ],
-            }
+            if check.adapter_id == "go_test_adapter":
+                go_rel = self._resolve_subproject_dir(source_path, ("go.mod",))
+                go_adapter = GoTestAdapter(GOTEST_ADAPTER_MANIFEST)
+                limits_dict = {
+                    "timeout_seconds": min(timeout_ceiling, GOTEST_ADAPTER_MANIFEST.limits.timeout_seconds),
+                    "cpu_cores": GOTEST_ADAPTER_MANIFEST.limits.cpu_cores,
+                    "memory_mb": GOTEST_ADAPTER_MANIFEST.limits.memory_mb,
+                    "disk_mb": GOTEST_ADAPTER_MANIFEST.limits.disk_mb,
+                    "max_processes": GOTEST_ADAPTER_MANIFEST.limits.max_processes,
+                    "output_mb": GOTEST_ADAPTER_MANIFEST.limits.output_mb,
+                }
+                workdir = "/workspace/source" if go_rel in {"", "."} else f"/workspace/source/{go_rel}"
+                check.limits = dict(limits_dict)
+                check.execution_spec = {
+                    "schema_version": "1.0",
+                    "adapter_id": GOTEST_ADAPTER_MANIFEST.adapter_id,
+                    "adapter_version": GOTEST_ADAPTER_MANIFEST.adapter_version,
+                    "tool_name": GOTEST_ADAPTER_MANIFEST.tool_name,
+                    "tool_versions": {"go": GOTEST_ADAPTER_MANIFEST.tool_version},
+                    "command_argv": go_adapter.build_command(selectors=["./..."]),
+                    "selectors": ["./..."],
+                    "ignore_paths": [],
+                    "workdir": workdir,
+                    "package_dir": go_rel or ".",
+                    "source_path": resolved_source,
+                    "target": check.target or "local",
+                    "network_policy": {"enabled": False, "allowed_hosts": [], "allow_dns": False},
+                    "limits": limits_dict,
+                    "expectation_source": "existing_test",
+                    "evidence_requirements": ["exit_code", "stdout", "stderr"],
+                }
+                continue
+
+            if check.adapter_id == "junit_adapter":
+                java_rel = self._resolve_subproject_dir(
+                    source_path, ("pom.xml", "build.gradle", "build.gradle.kts")
+                )
+                java_adapter = JUnitAdapter(JUNIT_ADAPTER_MANIFEST)
+                limits_dict = {
+                    "timeout_seconds": min(timeout_ceiling, JUNIT_ADAPTER_MANIFEST.limits.timeout_seconds),
+                    "cpu_cores": JUNIT_ADAPTER_MANIFEST.limits.cpu_cores,
+                    "memory_mb": JUNIT_ADAPTER_MANIFEST.limits.memory_mb,
+                    "disk_mb": JUNIT_ADAPTER_MANIFEST.limits.disk_mb,
+                    "max_processes": JUNIT_ADAPTER_MANIFEST.limits.max_processes,
+                    "output_mb": JUNIT_ADAPTER_MANIFEST.limits.output_mb,
+                }
+                workdir = "/workspace/source" if java_rel in {"", "."} else f"/workspace/source/{java_rel}"
+                check.limits = dict(limits_dict)
+                check.execution_spec = {
+                    "schema_version": "1.0",
+                    "adapter_id": JUNIT_ADAPTER_MANIFEST.adapter_id,
+                    "adapter_version": JUNIT_ADAPTER_MANIFEST.adapter_version,
+                    "tool_name": JUNIT_ADAPTER_MANIFEST.tool_name,
+                    "tool_versions": {"junit": JUNIT_ADAPTER_MANIFEST.tool_version},
+                    "command_argv": java_adapter.build_command(selectors=["."]),
+                    "selectors": ["."],
+                    "ignore_paths": [],
+                    "workdir": workdir,
+                    "package_dir": java_rel or ".",
+                    "source_path": resolved_source,
+                    "target": check.target or "local",
+                    "network_policy": {"enabled": False, "allowed_hosts": [], "allow_dns": False},
+                    "limits": limits_dict,
+                    "expectation_source": "existing_test",
+                    "evidence_requirements": ["exit_code", "stdout", "stderr", "junit_xml"],
+                }
+                continue
+
+            if check.adapter_id == "dotnet_test_adapter":
+                dotnet_rel = self._resolve_subproject_dir(source_path, ("*.sln", "*.csproj"))
+                dotnet_adapter = DotNetTestAdapter(DOTNET_TEST_ADAPTER_MANIFEST)
+                limits_dict = {
+                    "timeout_seconds": min(timeout_ceiling, DOTNET_TEST_ADAPTER_MANIFEST.limits.timeout_seconds),
+                    "cpu_cores": DOTNET_TEST_ADAPTER_MANIFEST.limits.cpu_cores,
+                    "memory_mb": DOTNET_TEST_ADAPTER_MANIFEST.limits.memory_mb,
+                    "disk_mb": DOTNET_TEST_ADAPTER_MANIFEST.limits.disk_mb,
+                    "max_processes": DOTNET_TEST_ADAPTER_MANIFEST.limits.max_processes,
+                    "output_mb": DOTNET_TEST_ADAPTER_MANIFEST.limits.output_mb,
+                }
+                workdir = "/workspace/source" if dotnet_rel in {"", "."} else f"/workspace/source/{dotnet_rel}"
+                check.limits = dict(limits_dict)
+                check.execution_spec = {
+                    "schema_version": "1.0",
+                    "adapter_id": DOTNET_TEST_ADAPTER_MANIFEST.adapter_id,
+                    "adapter_version": DOTNET_TEST_ADAPTER_MANIFEST.adapter_version,
+                    "tool_name": DOTNET_TEST_ADAPTER_MANIFEST.tool_name,
+                    "tool_versions": {"dotnet": DOTNET_TEST_ADAPTER_MANIFEST.tool_version},
+                    "command_argv": dotnet_adapter.build_command(selectors=["."]),
+                    "selectors": ["."],
+                    "ignore_paths": [],
+                    "workdir": workdir,
+                    "package_dir": dotnet_rel or ".",
+                    "source_path": resolved_source,
+                    "target": check.target or "local",
+                    "network_policy": {"enabled": False, "allowed_hosts": [], "allow_dns": False},
+                    "limits": limits_dict,
+                    "expectation_source": "existing_test",
+                    "evidence_requirements": ["exit_code", "stdout", "stderr", "trx"],
+                }
+                continue
+
+            if check.adapter_id == "playwright_adapter":
+                target_url = api.get("target_url")
+                allowed_targets = list(api.get("allowed_targets") or [])
+                if not target_url or not allowed_targets:
+                    check.state = "blocked"
+                    check.reason = "Blocked: Playwright checks require --target-url or --sidecar target authorization."
+                    continue
+                pw_rel = self._resolve_subproject_dir(
+                    source_path, ("playwright.config.ts", "playwright.config.js", "playwright.config.mjs")
+                )
+                pw_adapter = PlaywrightAdapter(PLAYWRIGHT_ADAPTER_MANIFEST)
+                limits_dict = {
+                    "timeout_seconds": min(timeout_ceiling, PLAYWRIGHT_ADAPTER_MANIFEST.limits.timeout_seconds),
+                    "cpu_cores": PLAYWRIGHT_ADAPTER_MANIFEST.limits.cpu_cores,
+                    "memory_mb": PLAYWRIGHT_ADAPTER_MANIFEST.limits.memory_mb,
+                    "disk_mb": PLAYWRIGHT_ADAPTER_MANIFEST.limits.disk_mb,
+                    "max_processes": PLAYWRIGHT_ADAPTER_MANIFEST.limits.max_processes,
+                    "output_mb": PLAYWRIGHT_ADAPTER_MANIFEST.limits.output_mb,
+                }
+                workdir = "/workspace/source" if pw_rel in {"", "."} else f"/workspace/source/{pw_rel}"
+                check.target = target_url
+                check.limits = dict(limits_dict)
+                spec_payload = {
+                    "schema_version": "1.0",
+                    "adapter_id": PLAYWRIGHT_ADAPTER_MANIFEST.adapter_id,
+                    "adapter_version": PLAYWRIGHT_ADAPTER_MANIFEST.adapter_version,
+                    "tool_name": "playwright",
+                    "tool_versions": {"playwright": PLAYWRIGHT_ADAPTER_MANIFEST.tool_version},
+                    "command_argv": pw_adapter.build_command(
+                        selectors=["."],
+                        accessibility=(check.capability_id == "playwright_accessibility"),
+                    ),
+                    "selectors": ["."],
+                    "ignore_paths": [],
+                    "workdir": workdir,
+                    "package_dir": pw_rel or ".",
+                    "source_path": resolved_source,
+                    "target": target_url,
+                    "target_url": target_url,
+                    "network_policy": {
+                        "enabled": True,
+                        "allowed_targets": allowed_targets,
+                        "allowed_hosts": list(api.get("allowed_hosts") or []),
+                        "allow_dns": True,
+                        "allow_private_targets": bool(api.get("allow_private_targets", False)),
+                        "allow_loopback_targets": bool(api.get("allow_loopback_targets", False)),
+                    },
+                    "limits": limits_dict,
+                    "expectation_source": "existing_test",
+                    "evidence_requirements": ["exit_code", "stdout", "stderr", "junit_xml"],
+                }
+                if sidecar_cfg.get("enabled"):
+                    spec_payload["sidecar"] = sidecar_cfg
+                if service_sidecars:
+                    spec_payload["service_sidecars"] = service_sidecars
+                check.execution_spec = spec_payload
+                continue
+
         return checks
+
+    @staticmethod
+    def _resolve_subproject_dir(source_path: Path, filenames: tuple[str, ...]) -> str:
+        """Return safe relative subproject directory containing the first matching manifest."""
+        if not source_path.exists() or not source_path.is_dir():
+            return "."
+        ignore_dirs = {".git", ".venv", "venv", "node_modules", ".asta", "dist", "build"}
+        for pattern in filenames:
+            matches = sorted(
+                m
+                for m in source_path.rglob(pattern)
+                if m.is_file()
+                and not any(part in ignore_dirs for part in m.relative_to(source_path).parts)
+            )
+            if matches:
+                rel_dir = matches[0].parent.relative_to(source_path).as_posix()
+                return "." if rel_dir in {"", "."} else rel_dir
+        return "."
+
+    @staticmethod
+    def _selectors_use_marker(source_path: Path, selectors: list[str], marker: str) -> bool:
+        """Return True when selected test files actually reference `@pytest.mark.<marker>`."""
+        if not source_path.exists() or not source_path.is_dir():
+            return False
+        pattern = re.compile(rf"\bmark\.{re.escape(marker)}\b")
+        ignore_dirs = {".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".ruff_cache", ".asta", "node_modules"}
+        for sel in selectors:
+            rel_sel = sel.split("::", 1)[0]
+            target = source_path if rel_sel in {"", "."} else (source_path / rel_sel)
+            if target.is_file():
+                candidates = [target]
+            elif target.is_dir():
+                candidates = [p for p in target.rglob("*.py") if not any(part in ignore_dirs for part in p.parts)]
+            else:
+                candidates = []
+            for file_path in candidates:
+                try:
+                    if pattern.search(file_path.read_text(encoding="utf-8", errors="ignore")):
+                        return True
+                except OSError:
+                    continue
+        return False
+
+    @staticmethod
+    def _resolve_js_selectors(
+        source_path: Path, *, integration: bool = False
+    ) -> tuple[str, str, list[str], list[str]]:
+        """Resolve workdir, runner (vitest/jest), and non-overlapping JS/TS test selectors."""
+        if not source_path.exists() or not source_path.is_dir():
+            return ".", "jest", [], []
+        ignore_dirs = {".git", ".venv", "venv", "node_modules", ".asta", "dist", "build"}
+        pkg_dirs: list[Path] = []
+        for pattern in ("vitest.config.ts", "vitest.config.js", "vitest.config.mts", "jest.config.js", "jest.config.ts"):
+            for m in sorted(source_path.rglob(pattern)):
+                if m.is_file() and not any(part in ignore_dirs for part in m.relative_to(source_path).parts):
+                    if m.parent not in pkg_dirs:
+                        pkg_dirs.append(m.parent)
+        pkg_root = pkg_dirs[0] if pkg_dirs else source_path
+        rel_pkg = pkg_root.relative_to(source_path).as_posix()
+        rel_pkg = "." if rel_pkg in {"", "."} else rel_pkg
+
+        is_vitest = any(
+            (pkg_root / cfg).exists()
+            for cfg in ("vitest.config.ts", "vitest.config.js", "vitest.config.mts", "vitest.config.mjs")
+        )
+        runner = "vitest" if is_vitest else "jest"
+
+        patterns = ("*.test.js", "*.test.jsx", "*.test.ts", "*.test.tsx", "*.spec.js", "*.spec.ts")
+        test_files = sorted(
+            {
+                p
+                for pat in patterns
+                for p in pkg_root.rglob(pat)
+                if p.is_file() and not any(part in ignore_dirs for part in p.relative_to(pkg_root).parts)
+            }
+        )
+        int_files = [
+            p
+            for p in test_files
+            if any(part.lower() in {"integration", "integrations"} for part in p.relative_to(pkg_root).parts[:-1])
+            or "integration" in p.stem.lower()
+        ]
+        unit_files = [p for p in test_files if p not in int_files]
+
+        selected = int_files if integration else unit_files
+        if not selected and not integration and test_files:
+            selected = test_files
+        selectors = sorted(p.relative_to(pkg_root).as_posix() for p in selected)
+        return rel_pkg, runner, selectors, []
 
     @staticmethod
     def _resolve_pytest_selectors(

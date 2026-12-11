@@ -41,6 +41,8 @@ class TestLevel(StrEnum):
     VOLUME = "volume"
     SECURITY = "security"
     COMPLIANCE = "compliance"
+    UI = "ui"
+    ACCESSIBILITY = "accessibility"
 
 
 class Domain(StrEnum):
@@ -311,6 +313,8 @@ class AliasRegistry:
             "security": [TestLevel.SECURITY],
             "security_test": [TestLevel.SECURITY],
             "compliance": [TestLevel.COMPLIANCE],
+            "ui": [TestLevel.UI],
+            "accessibility": [TestLevel.ACCESSIBILITY],
         }
 
         # Domain aliases
@@ -393,7 +397,11 @@ class AliasRegistry:
                 else (
                     TestLevel.REGRESSION
                     if alias == "regression"
-                    else (TestLevel.PERFORMANCE if alias == "performance" else TestLevel.UNIT)
+                    else (
+                        TestLevel.PERFORMANCE
+                        if alias == "performance"
+                        else (TestLevel.ACCESSIBILITY if alias == "accessibility" else TestLevel.UNIT)
+                    )
                 )
             )
             registry._add_alias(alias, CanonicalCheckID(test_level=level, validation_intent=intent))

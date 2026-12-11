@@ -369,6 +369,272 @@ class CapabilityRegistry:
             )
         )
 
+        # ================================================================
+        # M2a: JavaScript / TypeScript Testing (Jest / Vitest)
+        # ================================================================
+        for cap_id, cap_name, cap_desc, test_type, file_sig, file_desc in (
+            (
+                "jest_unit",
+                "JavaScript/TypeScript Unit Testing (Jest/Vitest)",
+                "Execute Jest or Vitest unit tests in isolated Node worker",
+                "unit",
+                "js_test_files",
+                "JS/TS test files detected (*.test.*, *.spec.*)",
+            ),
+            (
+                "jest_integration",
+                "JavaScript/TypeScript Integration Testing (Jest/Vitest)",
+                "Execute Jest or Vitest integration tests in isolated Node worker",
+                "integration",
+                "js_integration_test_files",
+                "JS/TS integration test files detected",
+            ),
+        ):
+            self.register(
+                Capability(
+                    capability_id=cap_id,
+                    name=cap_name,
+                    description=cap_desc,
+                    adapter_id="jest_adapter",
+                    test_types=[test_type],
+                    risk_level="low",
+                    signals=[
+                        CapabilitySignal(
+                            name="js_manifest",
+                            category="manifest",
+                            required=True,
+                            description="Node.js manifest (package.json)",
+                        ),
+                        CapabilitySignal(
+                            name="jest_config",
+                            category="tool",
+                            required=True,
+                            description="Jest or Vitest configuration file",
+                        ),
+                        CapabilitySignal(
+                            name=file_sig,
+                            category="test_file",
+                            required=True,
+                            description=file_desc,
+                        ),
+                    ],
+                    prerequisites=["node>=18.0.0", "npm>=9.0.0"],
+                    supported_os=["linux"],
+                    supported_python=">=3.12",
+                    version="1.1.0",
+                    license="MIT",
+                    tool_versions={"node": "20", "vitest": ">=1.0.0", "jest": ">=29.0.0"},
+                    evidence_mapping={"exit_code_0": "Passed", "exit_code_1": "Failed"},
+                    limits={
+                        "timeout_seconds": 300,
+                        "memory_mb": 2048,
+                        "cpu_cores": 2.0,
+                        "process_limit": 50,
+                        "output_mb": 5,
+                    },
+                    unsupported_conditions=[
+                        "No JS/TS project manifest found",
+                        "No Jest/Vitest configuration found",
+                        f"No {file_desc.lower()}",
+                    ],
+                )
+            )
+
+        # ================================================================
+        # M2a: Go Testing (go test)
+        # ================================================================
+        self.register(
+            Capability(
+                capability_id="go_unit",
+                name="Go Unit Testing (go test)",
+                description="Execute Go unit tests in isolated Go worker",
+                adapter_id="go_test_adapter",
+                test_types=["unit"],
+                risk_level="low",
+                signals=[
+                    CapabilitySignal(
+                        name="go_manifest",
+                        category="manifest",
+                        required=True,
+                        description="Go module manifest (go.mod)",
+                    ),
+                    CapabilitySignal(
+                        name="go_test_files",
+                        category="test_file",
+                        required=True,
+                        description="Go test files detected (*_test.go)",
+                    ),
+                ],
+                prerequisites=["go>=1.21.0"],
+                supported_os=["linux"],
+                supported_python=">=3.12",
+                version="1.1.0",
+                license="MIT",
+                tool_versions={"go": ">=1.21.0"},
+                evidence_mapping={"exit_code_0": "Passed", "exit_code_1": "Failed"},
+                limits={
+                    "timeout_seconds": 300,
+                    "memory_mb": 2048,
+                    "cpu_cores": 2.0,
+                    "process_limit": 50,
+                    "output_mb": 5,
+                },
+                unsupported_conditions=["No go.mod found", "No Go test files found"],
+            )
+        )
+
+        # ================================================================
+        # M2a: Java Testing (JUnit via Maven/Gradle)
+        # ================================================================
+        self.register(
+            Capability(
+                capability_id="junit_unit",
+                name="Java Unit Testing (JUnit)",
+                description="Execute JUnit tests in isolated Java worker",
+                adapter_id="junit_adapter",
+                test_types=["unit"],
+                risk_level="low",
+                signals=[
+                    CapabilitySignal(
+                        name="java_manifest",
+                        category="manifest",
+                        required=True,
+                        description="Maven or Gradle build file (pom.xml, build.gradle*)",
+                    ),
+                    CapabilitySignal(
+                        name="java_test_files",
+                        category="test_file",
+                        required=True,
+                        description="Java test files (*Test.java, *TestCase.java)",
+                    ),
+                ],
+                prerequisites=["java>=17", "maven>=3.8 or gradle>=8.0"],
+                supported_os=["linux"],
+                supported_python=">=3.12",
+                version="1.1.0",
+                license="MIT",
+                tool_versions={"junit": ">=5.10.0"},
+                evidence_mapping={"exit_code_0": "Passed", "exit_code_1": "Failed"},
+                limits={
+                    "timeout_seconds": 600,
+                    "memory_mb": 4096,
+                    "cpu_cores": 2.0,
+                    "process_limit": 80,
+                    "output_mb": 10,
+                },
+                unsupported_conditions=["No Java project manifest found", "No Java test files found"],
+            )
+        )
+
+        # ================================================================
+        # M2a: .NET Testing (dotnet test)
+        # ================================================================
+        self.register(
+            Capability(
+                capability_id="dotnet_unit",
+                name=".NET Unit Testing (dotnet test)",
+                description="Execute .NET unit tests in isolated .NET worker",
+                adapter_id="dotnet_test_adapter",
+                test_types=["unit"],
+                risk_level="low",
+                signals=[
+                    CapabilitySignal(
+                        name="dotnet_manifest",
+                        category="manifest",
+                        required=True,
+                        description=".NET project/solution file (*.csproj, *.sln)",
+                    ),
+                    CapabilitySignal(
+                        name="dotnet_test_files",
+                        category="test_file",
+                        required=True,
+                        description=".NET test files (*Tests.cs, *Test.cs)",
+                    ),
+                ],
+                prerequisites=["dotnet>=8.0"],
+                supported_os=["linux"],
+                supported_python=">=3.12",
+                version="1.1.0",
+                license="MIT",
+                tool_versions={"dotnet": ">=8.0"},
+                evidence_mapping={"exit_code_0": "Passed", "exit_code_1": "Failed"},
+                limits={
+                    "timeout_seconds": 600,
+                    "memory_mb": 4096,
+                    "cpu_cores": 2.0,
+                    "process_limit": 80,
+                    "output_mb": 10,
+                },
+                unsupported_conditions=["No .NET project manifest found", "No .NET test files found"],
+            )
+        )
+
+        # ================================================================
+        # M2a: Playwright Browser UI & Accessibility Testing
+        # ================================================================
+        for cap_id, cap_name, cap_desc, test_type in (
+            (
+                "playwright_ui",
+                "Browser UI Testing (Playwright)",
+                "Execute Playwright browser tests against authorized/sidecar targets",
+                "ui",
+            ),
+            (
+                "playwright_accessibility",
+                "Accessibility Testing (Playwright + axe-core)",
+                "Execute Playwright accessibility checks against authorized/sidecar targets",
+                "accessibility",
+            ),
+        ):
+            self.register(
+                Capability(
+                    capability_id=cap_id,
+                    name=cap_name,
+                    description=cap_desc,
+                    adapter_id="playwright_adapter",
+                    test_types=[test_type],
+                    risk_level="low",
+                    signals=[
+                        CapabilitySignal(
+                            name="playwright_config",
+                            category="tool",
+                            required=True,
+                            description="Playwright configuration (playwright.config.*)",
+                        ),
+                        CapabilitySignal(
+                            name="ui_test_files",
+                            category="test_file",
+                            required=True,
+                            description="Playwright spec files (*.spec.ts, *.spec.js)",
+                        ),
+                        CapabilitySignal(
+                            name="ui_target_authorized",
+                            category="authorization",
+                            required=True,
+                            description="UI target URL or sidecar explicitly authorized",
+                        ),
+                    ],
+                    prerequisites=["node>=18.0.0", "playwright>=1.40.0"],
+                    supported_os=["linux"],
+                    supported_python=">=3.12",
+                    version="1.1.0",
+                    license="MIT",
+                    tool_versions={"playwright": ">=1.40.0"},
+                    evidence_mapping={"exit_code_0": "Passed", "exit_code_1": "Failed"},
+                    limits={
+                        "timeout_seconds": 600,
+                        "memory_mb": 4096,
+                        "cpu_cores": 2.0,
+                        "process_limit": 50,
+                        "output_mb": 50,
+                    },
+                    unsupported_conditions=[
+                        "No Playwright configuration found",
+                        "No Playwright test files found",
+                    ],
+                )
+            )
+
     def register(self, capability: Capability) -> None:
         """Register a capability in the registry."""
         self.capabilities[capability.capability_id] = capability
@@ -567,6 +833,85 @@ class ApplicabilityEvaluator:
             assertions = authorization_manifest.get("api_assertions", [])
             return isinstance(assertions, list) and len(assertions) > 0
 
+        elif signal.name == "js_manifest":
+            return any(f.get("name") == "package.json" for f in facts_by_category.get("manifest", []))
+
+        elif signal.name == "jest_config":
+            for cat in ("tool", "framework", "dependency", "manifest"):
+                for fact in facts_by_category.get(cat, []):
+                    name = str(fact.get("name", "")).lower()
+                    if "jest.config" in name or "vitest.config" in name or name in {"jest", "vitest"}:
+                        return True
+            return False
+
+        elif signal.name == "js_test_files":
+            return any(
+                str(f.get("name", "")).lower() == "javascript test files"
+                for f in facts_by_category.get("test_file", [])
+            )
+
+        elif signal.name == "js_integration_test_files":
+            return any(
+                str(f.get("name", "")).lower() == "javascript integration test files"
+                for f in facts_by_category.get("test_file", [])
+            )
+
+        elif signal.name == "go_manifest":
+            return any(f.get("name") == "go.mod" for f in facts_by_category.get("manifest", []))
+
+        elif signal.name == "go_test_files":
+            return any(
+                "go" in str(f.get("name", "")).lower()
+                for f in facts_by_category.get("test_file", [])
+            )
+
+        elif signal.name == "java_manifest":
+            return any(
+                f.get("name") in {"pom.xml", "build.gradle", "build.gradle.kts"}
+                for f in facts_by_category.get("manifest", [])
+            )
+
+        elif signal.name == "java_test_files":
+            return any(
+                "java" in str(f.get("name", "")).lower()
+                and "javascript" not in str(f.get("name", "")).lower()
+                for f in facts_by_category.get("test_file", [])
+            )
+
+        elif signal.name == "dotnet_manifest":
+            return any(
+                f.get("name") in {"*.csproj", "*.sln"}
+                for f in facts_by_category.get("manifest", [])
+            )
+
+        elif signal.name == "dotnet_test_files":
+            return any(
+                "csharp" in str(f.get("name", "")).lower()
+                for f in facts_by_category.get("test_file", [])
+            )
+
+        elif signal.name == "playwright_config":
+            for cat in ("tool", "framework", "dependency", "manifest"):
+                for fact in facts_by_category.get(cat, []):
+                    name = str(fact.get("name", "")).lower()
+                    if "playwright.config" in name or name == "playwright":
+                        return True
+            return False
+
+        elif signal.name == "ui_test_files":
+            for fact in facts_by_category.get("test_file", []):
+                if str(fact.get("name", "")).lower() == "javascript test files":
+                    evidence_blob = " ".join(str(e).lower() for e in fact.get("evidence", []))
+                    if ".spec." in evidence_blob or "e2e" in evidence_blob or "playwright" in evidence_blob:
+                        return True
+            return False
+
+        elif signal.name == "ui_target_authorized":
+            api_exec = authorization_manifest.get("api_execution") or {}
+            return bool(authorization_manifest.get("allowed_targets")) or bool(
+                (api_exec.get("sidecar") or {}).get("enabled")
+            )
+
         return False
 
     def _check_unsupported_condition(
@@ -598,6 +943,69 @@ class ApplicabilityEvaluator:
             for cat in ["manifest", "config", "tool"]:
                 for fact in facts_by_category.get(cat, []):
                     if "pytest" in fact.get("name", "").lower():
+                        return False
+            return True
+
+        if "no js/ts project manifest" in condition_lower:
+            return not any(
+                f.get("name") == "package.json" for f in facts_by_category.get("manifest", [])
+            )
+
+        if "no jest/vitest configuration" in condition_lower:
+            for cat in ("tool", "framework", "dependency", "manifest"):
+                for fact in facts_by_category.get(cat, []):
+                    name = str(fact.get("name", "")).lower()
+                    if "jest.config" in name or "vitest.config" in name or name in {"jest", "vitest"}:
+                        return False
+            return True
+
+        if "no go.mod" in condition_lower:
+            return not any(f.get("name") == "go.mod" for f in facts_by_category.get("manifest", []))
+
+        if "no go test files" in condition_lower:
+            return not any(
+                "go" in str(f.get("name", "")).lower()
+                for f in facts_by_category.get("test_file", [])
+            )
+
+        if "no java project manifest" in condition_lower:
+            return not any(
+                f.get("name") in {"pom.xml", "build.gradle", "build.gradle.kts"}
+                for f in facts_by_category.get("manifest", [])
+            )
+
+        if "no java test files" in condition_lower:
+            return not any(
+                "java" in str(f.get("name", "")).lower()
+                and "javascript" not in str(f.get("name", "")).lower()
+                for f in facts_by_category.get("test_file", [])
+            )
+
+        if "no .net project manifest" in condition_lower:
+            return not any(
+                f.get("name") in {"*.csproj", "*.sln"}
+                for f in facts_by_category.get("manifest", [])
+            )
+
+        if "no .net test files" in condition_lower:
+            return not any(
+                "csharp" in str(f.get("name", "")).lower()
+                for f in facts_by_category.get("test_file", [])
+            )
+
+        if "no playwright configuration" in condition_lower:
+            for cat in ("tool", "framework", "dependency", "manifest"):
+                for fact in facts_by_category.get(cat, []):
+                    name = str(fact.get("name", "")).lower()
+                    if "playwright.config" in name or name == "playwright":
+                        return False
+            return True
+
+        if "no playwright test files" in condition_lower:
+            for fact in facts_by_category.get("test_file", []):
+                if str(fact.get("name", "")).lower() == "javascript test files":
+                    evidence_blob = " ".join(str(e).lower() for e in fact.get("evidence", []))
+                    if ".spec." in evidence_blob or "e2e" in evidence_blob or "playwright" in evidence_blob:
                         return False
             return True
 

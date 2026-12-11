@@ -757,16 +757,121 @@ class StaticInspector:
             },
         }
 
-        for _lang, config in test_patterns.items():
+        test_patterns = {
+            "python": ["test_*.py", "*_test.py"],
+            "javascript": [
+                "jest.config.js",
+                "jest.config.ts",
+                "jest.config.mjs",
+                "jest.config.cjs",
+                "vitest.config.ts",
+                "vitest.config.js",
+                "vitest.config.mts",
+                "vitest.config.mjs",
+                "playwright.config.ts",
+                "playwright.config.js",
+                "playwright.config.mjs",
+            ],
+            "go": ["go.mod", "Makefile", "makefile"],
+        }
+
+        ignore_dirs = {
+            ".git",
+            ".venv",
+            "venv",
+            "node_modules",
+            ".pytest_cache",
+            "__pycache__",
+            ".asta",
+            "dist",
+            "build",
+        }
+        config_files = [
+            "pytest.ini",
+            "jest.config.js",
+            "jest.config.ts",
+            "jest.config.mjs",
+            "jest.config.cjs",
+            "vitest.config.ts",
+            "vitest.config.js",
+            "vitest.config.mts",
+            "vitest.config.mjs",
+            "playwright.config.ts",
+            "playwright.config.js",
+            "playwright.config.mjs",
+        ]
+        for cfg in config_files:
+            matches = [
+                m
+                for m in self.project_path.rglob(cfg)
+                if m.is_file()
+                and not any(part in ignore_dirs for part in m.relative_to(self.project_path).parts)
+            ]
+            for match in sorted(matches):
+                rel_path = match.relative_to(self.project_path).as_posix()
+                self.result.facts.append(
+                    InspectionFact(
+                        category="tool",
+                        name=cfg,
+                        value=rel_path,
+                        confidence=FactConfidence.HIGH,
+                        evidence=[f"Found test config: {rel_path}"],
+                        source="static",
+                    )
+                )
+
+        # Fallback per-root command detection
+        _ = test_patterns
+        command_patterns = {
+            "python": {
+                "files": [
+                    "pytest.ini",
+                    "pyproject.toml",
+                    "setup.cfg",
+                    "tox.ini",
+                    "Makefile",
+                    "makefile",
+                ],
+                "commands": ["pytest", "pytest -v", "pytest --cov", "tox", "python -m pytest"],
+            },
+            "javascript": {
+                "files": [
+                    "package.json",
+                    "jest.config.js",
+                    "jest.config.ts",
+                    "vitest.config.ts",
+                    "vitest.config.js",
+                    "Makefile",
+                ],
+                "commands": ["npm test", "yarn test", "pnpm test", "jest", "vitest", "mocha"],
+            },
+            "go": {
+                "files": ["go.mod", "Makefile", "makefile"],
+                "commands": ["go test ./...", "go test -v ./...", "go test -race ./..."],
+            },
+            "rust": {
+                "files": ["Cargo.toml", "Makefile", "makefile"],
+                "commands": ["cargo test", "cargo test --all"],
+            },
+            "java": {
+                "files": ["pom.xml", "build.gradle", "build.gradle.kts"],
+                "commands": ["mvn test", "./gradlew test"],
+            },
+        }
+
+        for _lang, config in command_patterns.items():
             for pattern_file in config["files"]:
                 if pattern_file in ["Makefile", "makefile"]:
                     matches = list(self.project_path.glob(pattern_file))
                 else:
-                    matches = (
-                        [self.project_path / pattern_file]
-                        if (self.project_path / pattern_file).exists()
-                        else []
-                    )
+                    matches = [
+                        m
+                        for m in self.project_path.rglob(pattern_file)
+                        if m.is_file()
+                        and not any(
+                            part in ignore_dirs for part in m.relative_to(self.project_path).parts
+                        )
+                    ]
 
                 if matches:
                     for cmd in config["commands"]:
@@ -775,7 +880,9 @@ class StaticInspector:
                                 category="test_command",
                                 name=cmd,
                                 confidence=FactConfidence.MEDIUM,
-                                evidence=[f"Inferred from {matches[0].name}"],
+                                evidence=[
+                                    f"Inferred from {matches[0].relative_to(self.project_path).as_posix()}"
+                                ],
                                 source="heuristic",
                             )
                         )
@@ -1065,20 +1172,37 @@ class StaticInspector:
                     pass
 
     def _detect_test_files(self):
-        """Detect test files and classify Python integration tests by evidence."""
+        """Detect test files and classify unit/integration tests by evidence."""
+        ignore_dirs = {
+            ".git",
+            ".venv",
+            "venv",
+            "node_modules",
+            ".pytest_cache",
+            "__pycache__",
+            ".asta",
+            "dist",
+            "build",
+        }
         test_patterns = {
             "python": ["test_*.py", "*_test.py"],
             "javascript": [
                 "*.test.js",
+                "*.test.jsx",
                 "*.test.ts",
+                "*.test.tsx",
                 "*.spec.js",
+                "*.spec.jsx",
                 "*.spec.ts",
+                "*.spec.tsx",
                 "__tests__/*.js",
+                "__tests__/*.jsx",
                 "__tests__/*.ts",
+                "__tests__/*.tsx",
             ],
             "go": ["*_test.go"],
             "rust": ["*.rs"],
-            "java": ["*Test.java", "*TestCase.java"],
+            "java": ["*Test.java", "*Tests.java", "*TestCase.java"],
             "csharp": ["*Tests.cs", "*Test.cs"],
         }
 
@@ -1089,6 +1213,9 @@ class StaticInspector:
                 for pattern in patterns
                 for path in self.project_path.rglob(pattern)
                 if path.is_file()
+                and not any(
+                    part in ignore_dirs for part in path.relative_to(self.project_path).parts
+                )
             }
             if not matches:
                 continue
@@ -1109,7 +1236,7 @@ class StaticInspector:
                 )
             )
 
-            if lang == "python":
+            if lang in {"python", "javascript"}:
                 integration_matches = [
                     path
                     for path in ordered_matches
@@ -1127,7 +1254,7 @@ class StaticInspector:
                     self.result.facts.append(
                         InspectionFact(
                             category="test_file",
-                            name="python integration test files",
+                            name=f"{lang} integration test files",
                             value=str(len(integration_matches)),
                             confidence=FactConfidence.HIGH,
                             evidence=[

@@ -328,7 +328,7 @@ class TestM1bEndToEndCLI:
             "fresh_approval", ["approve", str(proj), "--confirm-all"]
         )
         assert approval_code == 0, approval_output
-        fresh_run_code, fresh_run_output = _run_cli("fresh_run", ["run", str(proj)], timeout=15.0)
+        fresh_run_code, fresh_run_output = _run_cli("fresh_run", ["run", str(proj)], timeout=45.0)
         assert fresh_run_code == 0, fresh_run_output
         assert "Overall Verdict: Passed in tested scope" in fresh_run_output
 

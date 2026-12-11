@@ -10,7 +10,7 @@ from typing import Any
 import docker
 from docker.errors import APIError, DockerException
 
-from asta.worker.docker_sandbox import DockerSandbox
+from asta.worker.docker_sandbox import resolve_docker_base_url
 from asta.worker.sandbox import MountSpec
 
 
@@ -143,13 +143,16 @@ class SidecarManager:
         docker_client: docker.DockerClient | None = None,
         network_name: str | None = None,
         docker_socket: str | None = None,
+        run_id: str | None = None,
     ):
         self._docker_client = docker_client
-        self._docker_socket = docker_socket or DockerSandbox.resolve_docker_base_url()
+        self._docker_socket = docker_socket or resolve_docker_base_url()
         self._network_name = network_name
         self._network = None
+        self._run_id = run_id or ""
         self._containers: dict[str, docker.models.containers.Container] = {}
         self._sidecar_specs: dict[str, SidecarSpec] = {}
+        self._sidecar_envs: dict[str, dict[str, str]] = {}
 
     @property
     def _client(self) -> docker.DockerClient:
@@ -157,24 +160,38 @@ class SidecarManager:
             self._docker_client = docker.DockerClient(base_url=self._docker_socket)
         return self._docker_client
 
-    def create_network(self, network_name: str | None = None) -> str:
-        """Create a shared Docker network for sidecars and workers."""
+    def create_network(self, network_name: str | None = None, *, internal: bool = True) -> str:
+        """Create an isolated Docker bridge network for sidecars and workers."""
         if network_name is None:
             network_name = f"asta-sidecar-{uuid.uuid4().hex[:8]}"
 
         self._network_name = network_name
+        labels = {"asta.managed": "true", "asta.type": "sidecar-network"}
+        if self._run_id:
+            labels["asta.run_id"] = self._run_id
         try:
             network = self._client.networks.create(
                 name=network_name,
                 driver="bridge",
-                internal=False,  # Allow internet for pulling images
+                internal=internal,
                 enable_ipv6=False,
-                labels={"asta.managed": "true", "asta.type": "sidecar-network"},
+                attachable=False,
+                labels=labels,
             )
             self._network = network
             return network_name
         except APIError as exc:
             raise RuntimeError(f"Failed to create sidecar network: {exc}") from exc
+
+    def _ensure_image(self, image: str) -> None:
+        """Pull sidecar image on host if absent so internal=True network needs no internet."""
+        try:
+            self._client.images.get(image)
+        except Exception:
+            try:
+                self._client.images.pull(image)
+            except (APIError, DockerException) as exc:
+                raise RuntimeError(f"Failed to pull sidecar image {image}: {exc}") from exc
 
     def start_sidecar(
         self,
@@ -182,20 +199,17 @@ class SidecarManager:
         spec: SidecarSpec | None = None,
         seed: str | None = None,
     ) -> docker.models.containers.Container:
-        """Start a sidecar container."""
+        """Start a sidecar container without overriding its image entrypoint."""
         if spec is None:
             spec = SIDECAR_REGISTRY.get(name)
             if spec is None:
                 raise ValueError(f"Unknown sidecar: {name}. Available: {list(SIDECAR_REGISTRY.keys())}")
 
-        # Use provided seed or spec default
         actual_seed = seed or spec.seed or f"{name}-{uuid.uuid4().hex[:8]}"
-
-        # Prepare environment with seed
         env = dict(spec.env)
         env["ASTA_SIDECAR_SEED"] = actual_seed
+        self._sidecar_envs[name] = env
 
-        # Configure health check
         health_config = spec.health_check or {}
         healthcheck = None
         if health_config:
@@ -207,11 +221,9 @@ class SidecarManager:
                 "start_period": health_config.get("start_period", 10_000_000_000),
             }
 
-        # Configure mounts
         mounts = []
         for vol in spec.volumes:
             if vol.startswith("/"):
-                # Host bind mount
                 parts = vol.split(":")
                 host_path = Path(parts[0]).resolve()
                 container_path = parts[1] if len(parts) > 1 else parts[0]
@@ -221,7 +233,6 @@ class SidecarManager:
                     read_only=False,
                 ))
             else:
-                # Named volume
                 mounts.append(MountSpec(
                     source=vol,
                     target=vol,
@@ -229,58 +240,67 @@ class SidecarManager:
                     mount_type="volume",
                 ))
 
-        # Run init script if provided
-        command = None
-        if spec.init_script:
-            # Write init script to a temp file and execute
-            command = ["sh", "-c", spec.init_script]
+        self._ensure_image(spec.image)
 
-        # Create container
         if self._network_name is None:
-            self.create_network()
+            self.create_network(internal=True)
+
+        labels = {
+            "asta.managed": "true",
+            "asta.type": "sidecar",
+            "asta.sidecar": name,
+            "asta.seed": actual_seed,
+        }
+        if self._run_id:
+            labels["asta.run_id"] = self._run_id
 
         host_config = self._client.api.create_host_config(
             network_mode=self._network_name,
-            healthcheck=healthcheck,
-            environment=env,
-            mounts=[{"Source": m.source, "Target": m.target, "ReadOnly": m.read_only, "Type": m.mount_type} for m in mounts],
+            mounts=[
+                {"Source": m.source, "Target": m.target, "ReadOnly": m.read_only, "Type": m.mount_type}
+                for m in mounts
+            ],
             port_bindings={f"{spec.port}/tcp": None} if spec.port else None,
-            labels={"asta.managed": "true", "asta.type": "sidecar", "asta.sidecar": name, "asta.seed": actual_seed},
-            tmpfs={"/tmp": "size=100m,noexec,nosuid,nodev"},
+            tmpfs={
+                "/tmp": "size=128m,nosuid,nodev",
+                "/var/lib/postgresql/data": "size=256m",
+                "/var/run/postgresql": "size=16m,mode=1777",
+                "/data": "size=128m",
+                "/var/lib/mysql": "size=256m",
+            },
             ulimits=[
                 docker.types.Ulimit(name="nofile", soft=1024, hard=1024),
             ],
             cap_drop=["ALL"],
+            cap_add=["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID"],
             security_opt=["no-new-privileges:true"],
         )
 
+        create_kwargs: dict[str, Any] = {
+            "image": spec.image,
+            "environment": env,
+            "host_config": host_config,
+            "stdin_open": False,
+            "labels": labels,
+        }
+        if healthcheck is not None:
+            create_kwargs["healthcheck"] = healthcheck
+
         try:
-            created = self._client.api.create_container(
-                image=spec.image,
-                command=command,
-                working_dir="/",
-                environment=env,
-                host_config=host_config,
-                user="root",  # Need root for some init scripts
-                stdin_open=False,
-                detach=True,
-                labels={"asta.managed": "true", "asta.type": "sidecar", "asta.sidecar": name, "asta.seed": actual_seed},
-            )
+            created = self._client.api.create_container(**create_kwargs)
             container = self._client.containers.get(created["Id"])
         except (APIError, DockerException) as exc:
             raise RuntimeError(f"Failed to create sidecar container for {name}: {exc}") from exc
 
-        # Connect to network
-        if self._network:
+        if self._network is not None:
             try:
                 self._network.connect(container, aliases=[name])
             except APIError:
-                pass  # May already be connected
+                pass
 
         self._containers[name] = container
         self._sidecar_specs[name] = spec
 
-        # Start container
         try:
             container.start()
         except (APIError, DockerException) as exc:
@@ -320,10 +340,41 @@ class SidecarManager:
 
         try:
             # Execute reset command
-            exec_result = container.exec_run(spec.reset_cmd, user="root")
+            exec_result = container.exec_run(spec.reset_cmd)
             return exec_result.exit_code == 0
         except Exception:
             return False
+
+    def run_init_script(self, name: str) -> bool:
+        """Execute spec.init_script against a healthy sidecar database if supported."""
+        container = self._containers.get(name)
+        spec = self._sidecar_specs.get(name)
+        if not container or not spec or not spec.init_script:
+            return True
+        if name == "postgres":
+            exec_result = container.exec_run(["psql", "-U", "test", "-d", "testdb", "-c", spec.init_script])
+            return exec_result.exit_code == 0
+        if name == "mysql":
+            exec_result = container.exec_run(["mysql", "-u", "test", "-ptest", "testdb", "-e", spec.init_script])
+            return exec_result.exit_code == 0
+        return True
+
+    def build_connection_env(self) -> dict[str, str]:
+        """Return safe container-internal connection env vars using sidecar DNS aliases."""
+        env: dict[str, str] = {}
+        if "postgres" in self._containers:
+            url = "postgresql://test:test@postgres:5432/testdb"
+            env["DATABASE_URL"] = url
+            env["POSTGRES_URL"] = url
+        elif "mysql" in self._containers:
+            url = "mysql://test:test@mysql:3306/testdb"
+            env["DATABASE_URL"] = url
+            env["MYSQL_URL"] = url
+        if "redis" in self._containers:
+            env["REDIS_URL"] = "redis://redis:6379/0"
+        if "kafka" in self._containers:
+            env["KAFKA_BOOTSTRAP_SERVERS"] = "kafka:9092"
+        return env
 
     def get_connection_info(self, name: str) -> dict[str, Any]:
         """Get connection information for a sidecar."""

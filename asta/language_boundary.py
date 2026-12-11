@@ -183,11 +183,31 @@ LANGUAGE_COMPATIBILITY_MATRIX: dict[TestLanguage, LanguageCompatibility] = {
     ),
 }
 
-# M1 Supported Test Languages
+# M1 Supported Test Languages (preserved for M1 regression compatibility)
 M1_SUPPORTED_TEST_LANGUAGES = [TestLanguage.PYTHON]
 
-# M1 Supported Target Languages
+# M1 Supported Target Languages (preserved for M1 regression compatibility)
 M1_SUPPORTED_TARGET_LANGUAGES = [TestLanguage.PYTHON]
+
+# M2a+ Supported Test Languages
+M2_SUPPORTED_TEST_LANGUAGES = [
+    TestLanguage.PYTHON,
+    TestLanguage.JAVASCRIPT,
+    TestLanguage.TYPESCRIPT,
+    TestLanguage.GO,
+    TestLanguage.JAVA,
+    TestLanguage.CSHARP,
+]
+
+# M2a+ Supported Target Languages
+M2_SUPPORTED_TARGET_LANGUAGES = [
+    TestLanguage.PYTHON,
+    TestLanguage.JAVASCRIPT,
+    TestLanguage.TYPESCRIPT,
+    TestLanguage.GO,
+    TestLanguage.JAVA,
+    TestLanguage.CSHARP,
+]
 
 # ==============================================================================
 # Language Binding Engine
@@ -197,9 +217,23 @@ M1_SUPPORTED_TARGET_LANGUAGES = [TestLanguage.PYTHON]
 class LanguageBoundaryEngine:
     """Engine for determining and enforcing language boundaries per check."""
 
-    def __init__(self):
+    def __init__(
+        self,
+        supported_test_languages: list[TestLanguage] | None = None,
+        supported_target_languages: list[TestLanguage] | None = None,
+    ):
         self.bindings: dict[str, LanguageBinding] = {}
         self.declarations: dict[str, dict] = {}  # check_key -> declaration
+        self.supported_test_languages = list(
+            supported_test_languages
+            if supported_test_languages is not None
+            else M2_SUPPORTED_TEST_LANGUAGES
+        )
+        self.supported_target_languages = list(
+            supported_target_languages
+            if supported_target_languages is not None
+            else M2_SUPPORTED_TARGET_LANGUAGES
+        )
 
     def determine_binding(
         self,
@@ -229,9 +263,13 @@ class LanguageBoundaryEngine:
         # Determine boundary from capability
         boundary = self._determine_boundary(capability)
 
-        # For M1, only Python is supported
-        test_language = TestLanguage.PYTHON
-        target_language = TestLanguage.PYTHON  # M1 only supports Python targets
+        # Infer test language & target language for supported M2a adapters
+        adapter_id = getattr(capability, "adapter_id", "")
+        test_language = self._determine_test_language(adapter_id, project_profile)
+        if boundary == LanguageBoundary.WHITE_BOX:
+            target_language = test_language
+        else:
+            target_language = self._get_target_language(project_profile)
 
         # Determine target type
         target_type = self._determine_target_type(capability, boundary)
@@ -248,7 +286,7 @@ class LanguageBoundaryEngine:
             target_type=target_type,
             boundary=boundary,
             requires_same_runtime=(boundary == LanguageBoundary.WHITE_BOX),
-            runtime_ecosystem=self._get_runtime_ecosystem(capability),
+            runtime_ecosystem=self._get_runtime_ecosystem(capability, project_profile),
             binding_declared=binding_declared,
             declaration_source=declaration_source,
         )
@@ -256,13 +294,29 @@ class LanguageBoundaryEngine:
         self.bindings[capability_id] = binding
         return binding
 
+    def _determine_test_language(self, adapter_id: str, project_profile: dict) -> TestLanguage:
+        """Determine the test runner language for a capability adapter."""
+        languages = [str(lang).lower() for lang in (project_profile.get("languages") or [])]
+        primary = str(project_profile.get("language", "")).lower()
+        if adapter_id in {"jest_adapter", "playwright_adapter"}:
+            if primary == "typescript" or "typescript" in languages:
+                return TestLanguage.TYPESCRIPT
+            return TestLanguage.JAVASCRIPT
+        if adapter_id == "go_test_adapter":
+            return TestLanguage.GO
+        if adapter_id == "junit_adapter":
+            return TestLanguage.JAVA
+        if adapter_id == "dotnet_test_adapter":
+            return TestLanguage.CSHARP
+        return TestLanguage.PYTHON
+
     def _get_target_language(self, project_profile: dict) -> TestLanguage:
         """Get target language from project profile."""
         detected = project_profile.get("language", "unknown")
         try:
             return TestLanguage(detected)
         except ValueError:
-            return TestLanguage.PYTHON  # Default for M1
+            return TestLanguage.PYTHON
 
     def _determine_boundary(self, capability: Any) -> LanguageBoundary:
         """Determine language boundary from capability."""
@@ -279,9 +333,15 @@ class LanguageBoundaryEngine:
             return LanguageBoundary(boundary_val)
 
         adapter_id = _get(capability, "adapter_id")
-        if adapter_id in ["pytest_adapter"]:
+        if adapter_id in {
+            "pytest_adapter",
+            "jest_adapter",
+            "go_test_adapter",
+            "junit_adapter",
+            "dotnet_test_adapter",
+        }:
             return LanguageBoundary.WHITE_BOX
-        elif adapter_id in ["schemathesis_adapter", "httpx_adapter"]:
+        elif adapter_id in {"schemathesis_adapter", "httpx_adapter", "playwright_adapter"}:
             return LanguageBoundary.BLACK_BOX
 
         # Default
@@ -326,7 +386,9 @@ class LanguageBoundaryEngine:
             return "plan"
         return "capability"
 
-    def _get_runtime_ecosystem(self, capability: Any) -> str | None:
+    def _get_runtime_ecosystem(
+        self, capability: Any, project_profile: dict | None = None
+    ) -> str | None:
         """Get required runtime ecosystem."""
 
         def _get(obj, key, default=None):
@@ -337,9 +399,22 @@ class LanguageBoundaryEngine:
         adapter_id = _get(capability, "adapter_id")
         if adapter_id == "pytest_adapter":
             return "pytest"
-        elif adapter_id == "schemathesis_adapter":
+        if adapter_id == "jest_adapter":
+            frameworks = [
+                str(fw).lower() for fw in ((project_profile or {}).get("frameworks") or [])
+            ]
+            return "vitest" if "vitest" in frameworks else "jest"
+        if adapter_id == "go_test_adapter":
+            return "go test"
+        if adapter_id == "junit_adapter":
+            return "junit"
+        if adapter_id == "dotnet_test_adapter":
+            return "dotnet test"
+        if adapter_id == "playwright_adapter":
+            return "playwright"
+        if adapter_id == "schemathesis_adapter":
             return "schemathesis"
-        elif adapter_id == "httpx_adapter":
+        if adapter_id == "httpx_adapter":
             return "httpx"
         return None
 
@@ -347,11 +422,11 @@ class LanguageBoundaryEngine:
         """Validate a language binding against project profile."""
 
         # Check test language is supported
-        if binding.test_language not in M1_SUPPORTED_TEST_LANGUAGES:
-            return False, f"Test language {binding.test_language.value} not supported in M1"
+        if binding.test_language not in self.supported_test_languages:
+            return False, f"Test language {binding.test_language.value} not supported"
 
         # Check target language is supported
-        if binding.target_language not in M1_SUPPORTED_TARGET_LANGUAGES:
+        if binding.target_language not in self.supported_target_languages:
             if (
                 binding.boundary == LanguageBoundary.WHITE_BOX
                 and binding.test_language != binding.target_language
@@ -360,7 +435,7 @@ class LanguageBoundaryEngine:
                     False,
                     f"White-box requires test language ({binding.test_language.value}) to match target language ({binding.target_language.value})",
                 )
-            return False, f"Target language {binding.target_language.value} not supported in M1"
+            return False, f"Target language {binding.target_language.value} not supported"
 
         # White-box: test language must match target language
         if binding.boundary == LanguageBoundary.WHITE_BOX:
@@ -381,9 +456,9 @@ class LanguageBoundaryEngine:
 
         # Black-box: test language can differ but both must be supported
         if binding.boundary == LanguageBoundary.BLACK_BOX:
-            if binding.test_language not in M1_SUPPORTED_TEST_LANGUAGES:
+            if binding.test_language not in self.supported_test_languages:
                 return False, f"Test language {binding.test_language.value} not supported"
-            if binding.target_language not in M1_SUPPORTED_TARGET_LANGUAGES:
+            if binding.target_language not in self.supported_target_languages:
                 return False, f"Target language {binding.target_language.value} not supported"
 
         # Component/integration must have explicit declaration
@@ -436,8 +511,22 @@ class BoundaryDeclaration:
 class BoundaryDeclarationManager:
     """Manages explicit boundary declarations."""
 
-    def __init__(self):
+    def __init__(
+        self,
+        supported_test_languages: list[TestLanguage] | None = None,
+        supported_target_languages: list[TestLanguage] | None = None,
+    ):
         self.declarations: dict[str, BoundaryDeclaration] = {}
+        self.supported_test_languages = list(
+            supported_test_languages
+            if supported_test_languages is not None
+            else M2_SUPPORTED_TEST_LANGUAGES
+        )
+        self.supported_target_languages = list(
+            supported_target_languages
+            if supported_target_languages is not None
+            else M2_SUPPORTED_TARGET_LANGUAGES
+        )
 
     def declare(self, declaration: BoundaryDeclaration) -> None:
         """Record a boundary declaration."""
@@ -454,11 +543,11 @@ class BoundaryDeclarationManager:
     ) -> tuple[bool, str]:
         """Validate a boundary declaration."""
         # Check test language is supported
-        if declaration.test_language not in M1_SUPPORTED_TEST_LANGUAGES:
+        if declaration.test_language not in self.supported_test_languages:
             return False, f"Test language {declaration.test_language.value} not supported"
 
         # Check target language is supported
-        if declaration.target_language not in M1_SUPPORTED_TARGET_LANGUAGES:
+        if declaration.target_language not in self.supported_target_languages:
             if (
                 declaration.boundary == LanguageBoundary.WHITE_BOX
                 and declaration.test_language != declaration.target_language

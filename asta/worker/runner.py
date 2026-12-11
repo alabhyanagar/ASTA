@@ -154,17 +154,17 @@ class RunExecutionSummary:
 
 
 def _serialize_adapter_output(
-    adapter_output: PytestExecutionOutput | dict[str, Any] | None,
+    adapter_output: Any,
 ) -> dict[str, Any] | None:
-    """Serialize the two supported adapter result contracts for persisted attempts."""
+    """Serialize supported adapter result contracts for persisted attempts."""
     if adapter_output is None:
         return None
-    if isinstance(adapter_output, PytestExecutionOutput):
+    if hasattr(adapter_output, "to_dict"):
         return adapter_output.to_dict()
     if isinstance(adapter_output, dict):
         return dict(adapter_output)
     raise TypeError(
-        "Adapter output must be PytestExecutionOutput, a validated API result dictionary, or None; "
+        "Adapter output must implement to_dict(), be a validated result dictionary, or None; "
         f"got {type(adapter_output).__name__}"
     )
 
@@ -288,10 +288,22 @@ def validate_approval_and_execution_bindings(
         manifest = adapter_registry.get(check.adapter_id)
         if manifest is None:
             raise PreflightError(f"Adapter '{check.adapter_id}' is not registered.")
-        if check.adapter_id == "pytest_adapter":
+        if check.adapter_id in {
+            "pytest_adapter",
+            "jest_adapter",
+            "go_test_adapter",
+            "junit_adapter",
+            "dotnet_test_adapter",
+        }:
             if net_policy.get("enabled", False):
                 raise PreflightError(
-                    f"Pytest check '{check.capability_id}' must enforce network disabled (network_policy.enabled=False)."
+                    f"Check '{check.capability_id}' ({check.adapter_id}) must enforce network disabled (network_policy.enabled=False)."
+                )
+            validate_command_args(manifest, list(spec.get("command_argv", [])))
+        elif check.adapter_id == "playwright_adapter":
+            if net_policy.get("enabled") is not True or not net_policy.get("allowed_targets"):
+                raise PreflightError(
+                    f"Playwright check '{check.capability_id}' lacks an explicit target-scoped network policy."
                 )
             validate_command_args(manifest, list(spec.get("command_argv", [])))
         elif check.adapter_id in {"httpx_adapter", "schemathesis_adapter"}:
@@ -366,9 +378,11 @@ def validate_approval_and_execution_bindings(
                         "OpenAPI specification SHA-256 binding is missing or malformed."
                     )
         else:
-            raise PreflightError(f"Adapter '{check.adapter_id}' is not permitted for M1 execution.")
+            raise PreflightError(
+                f"Adapter '{check.adapter_id}' is not permitted for sandboxed execution."
+            )
 
-        if check.adapter_id != "pytest_adapter":
+        if check.adapter_id in {"httpx_adapter", "schemathesis_adapter"}:
             continue
 
         lang_binding = boundary_engine.determine_binding(
@@ -448,6 +462,47 @@ class WorkerRunner:
         self._sidecar_network = None
         self._sidecar_health_url = None
         self._sidecar_started = False
+        self._sidecar_port = 8000
+        self._service_sidecar_manager = None
+
+    ADAPTER_WORKER_IMAGES: dict[str, str] = {
+        "pytest_adapter": DockerSandbox.DEFAULT_IMAGE,
+        "httpx_adapter": DockerSandbox.DEFAULT_IMAGE,
+        "schemathesis_adapter": DockerSandbox.DEFAULT_IMAGE,
+        "jest_adapter": "asta-worker-node:1.1",
+        "go_test_adapter": "asta-worker-go:1.1",
+        "playwright_adapter": "asta-worker-playwright:1.1",
+        "junit_adapter": "asta-worker-java:1.1",
+        "dotnet_test_adapter": "asta-worker-dotnet:1.1",
+    }
+
+    def _image_for_adapter(self, adapter_id: str) -> str:
+        """Resolve hardened Docker worker image for an execution adapter."""
+        if adapter_id in {"pytest_adapter", "httpx_adapter", "schemathesis_adapter"}:
+            return self.worker_image
+        return self.ADAPTER_WORKER_IMAGES.get(adapter_id, self.worker_image)
+
+    def _create_sandbox(
+        self,
+        *,
+        run_id: str,
+        cancel_check: Callable[[], bool] | None = None,
+        image: str | None = None,
+        shared_network_name: str | None = None,
+        extra_allowed_env_keys: set[str] | frozenset[str] | None = None,
+    ) -> DockerSandbox:
+        """Instantiate a sandbox via custom test factories or default DockerSandbox kwargs."""
+        if self._sandbox_factory != self._default_sandbox_factory:
+            return self._sandbox_factory(run_id=run_id, cancel_check=cancel_check)
+        return DockerSandbox(
+            image=image or self.worker_image,
+            artifact_dir=self.persistence.artifacts_dir / "worker_scratch",
+            pull_policy="never",
+            labels={"asta.run_id": run_id},
+            extra_allowed_env_keys=extra_allowed_env_keys,
+            shared_network_name=shared_network_name,
+            cancel_check=cancel_check,
+        )
 
     def _default_sandbox_factory(
         self,
@@ -464,7 +519,7 @@ class WorkerRunner:
         )
 
     def _check_docker_worker_ready(self, run_id: str) -> tuple[bool, str, dict[str, Any]]:
-        probe = self._sandbox_factory(run_id=run_id)
+        probe = self._create_sandbox(run_id=run_id, image=self.worker_image)
         try:
             if not isinstance(probe, DockerSandbox):
                 return False, "Non-Docker sandbox rejected; Docker worker is required.", {}
@@ -479,6 +534,28 @@ class WorkerRunner:
         finally:
             probe.cleanup()
 
+    def _check_extra_adapter_images_ready(
+        self, run_id: str, checks: list[PlanCheck]
+    ) -> tuple[bool, str]:
+        """Verify availability of any non-default language worker images needed by checks."""
+        checked: set[str] = {self.worker_image}
+        for check in checks:
+            img = self._image_for_adapter(check.adapter_id)
+            if img in checked:
+                continue
+            checked.add(img)
+            probe = self._create_sandbox(run_id=run_id, image=img)
+            try:
+                if not isinstance(probe, DockerSandbox) or not probe.is_available:
+                    return (
+                        False,
+                        f"Docker worker unavailable (Linux Docker daemon unreachable or image '{img}' missing). "
+                        "Start Docker Desktop (WSL2 backend) and build the worker image.",
+                    )
+            finally:
+                probe.cleanup()
+        return True, "Extra adapter worker images ready"
+
     def _check_target_prerequisites(self, project: Project, checks: list[PlanCheck]) -> str | None:
         source_root = Path(project.source_path).resolve()
         if not source_root.exists() or not source_root.is_dir():
@@ -488,9 +565,17 @@ class WorkerRunner:
             if check.state == "blocked":
                 return check.reason or f"Check '{check.capability_id}' is blocked"
             spec = check.execution_spec or {}
+            pkg_dir = str(spec.get("package_dir") or ".").strip("/") or "."
+            check_root = source_root if pkg_dir == "." else (source_root / pkg_dir)
             for sel in spec.get("selectors", []):
                 sel_path = sel.split("::", 1)[0]
-                if not (source_root / sel_path).exists():
+                if sel_path == "./...":
+                    if not check_root.exists() or not check_root.is_dir():
+                        return (
+                            f"Configured package directory '{pkg_dir}' does not exist in target project"
+                        )
+                    continue
+                if not (check_root / sel_path).exists():
                     return f"Configured test selector '{sel}' does not exist in target project"
         return None
 
@@ -500,78 +585,84 @@ class WorkerRunner:
         checks: list[PlanCheck],
         source_path: Path,
         progress_cb: Callable[[str], None] | None = None,
-    ) -> None:
+    ) -> dict[str, tuple[Path, dict[str, str]]]:
         """
-        Phase 1: Prepare test environments by installing dependencies.
+        Phase 1: Prepare dependencies into persistent project-scoped .asta/env_cache/.
 
-        Groups checks by adapter and runs dependency installation once per adapter type.
+        Returns mapping adapter_id -> (cache_dir, runtime_env_overrides) for read-only
+        mounting during Phase 2 execution.
         """
-        # Collect unique adapters and their lockfiles
-        adapter_lockfiles: dict[str, list[str]] = {}
-
-        for check in checks:
-            if check.state != "included":
-                continue
-
-            adapter_id = check.adapter_id
-            spec = check.execution_spec or {}
-            lockfiles = spec.get("lockfiles", [])
-
-            if adapter_id not in adapter_lockfiles:
-                adapter_lockfiles[adapter_id] = []
-
-            # Add lockfiles if not already present
-            for lf in lockfiles:
-                if lf not in adapter_lockfiles[adapter_id]:
-                    adapter_lockfiles[adapter_id].append(lf)
-
-        # Map adapter IDs to common lockfile patterns
         lockfile_patterns = {
             "pytest_adapter": ["requirements.txt", "requirements-dev.txt", "pyproject.toml", "Pipfile", "poetry.lock"],
             "junit_adapter": ["pom.xml", "build.gradle", "build.gradle.kts"],
-            "jest_adapter": ["package-lock.json", "pnpm-lock.yaml", "yarn.lock"],
+            "jest_adapter": ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "package.json"],
             "go_test_adapter": ["go.mod", "go.sum"],
             "dotnet_test_adapter": ["*.csproj", "*.sln"],
-            "playwright_adapter": ["package-lock.json", "pnpm-lock.yaml", "yarn.lock"],
+            "playwright_adapter": ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "package.json"],
         }
 
+        adapter_lockfiles: dict[str, list[str]] = {}
+        adapter_pkg_dirs: dict[str, str] = {}
         for check in checks:
-            if check.state != "included":
+            if check.state != "included" or check.adapter_id in {"httpx_adapter", "schemathesis_adapter"}:
                 continue
-
             adapter_id = check.adapter_id
+            spec = check.execution_spec or {}
+            pkg_dir = str(spec.get("package_dir") or ".").strip("/") or "."
+            adapter_pkg_dirs.setdefault(adapter_id, pkg_dir)
+            bucket = adapter_lockfiles.setdefault(adapter_id, [])
+            for lf in spec.get("lockfiles", []):
+                if lf not in bucket:
+                    bucket.append(lf)
+
             patterns = lockfile_patterns.get(adapter_id, [])
-
-            if adapter_id not in adapter_lockfiles:
-                adapter_lockfiles[adapter_id] = []
-
+            search_root = source_path if pkg_dir == "." else (source_path / pkg_dir)
+            skip_parts = set(IGNORED_HASH_DIRS) | {"dist", "build"}
             for pattern in patterns:
                 if pattern.startswith("*"):
-                    # Glob pattern
                     import glob
-                    matches = glob.glob(str(source_path / "**" / pattern), recursive=True)
-                    for match in matches:
-                        rel = Path(match).relative_to(source_path).as_posix()
-                        if rel not in adapter_lockfiles[adapter_id]:
-                            adapter_lockfiles[adapter_id].append(rel)
-                else:
-                    # Direct file
-                    if (source_path / pattern).exists():
-                        if pattern not in adapter_lockfiles[adapter_id]:
-                            adapter_lockfiles[adapter_id].append(pattern)
 
-        # Run dependency installation for each adapter
+                    for match in glob.glob(str(search_root / "**" / pattern), recursive=True):
+                        rel_path = Path(match).relative_to(source_path)
+                        if any(part in skip_parts for part in rel_path.parts):
+                            continue
+                        rel = rel_path.as_posix()
+                        if rel not in bucket:
+                            bucket.append(rel)
+                else:
+                    candidate = search_root / pattern
+                    if candidate.exists():
+                        rel = candidate.relative_to(source_path).as_posix()
+                        if rel not in bucket:
+                            bucket.append(rel)
+                    elif search_root != source_path and (source_path / pattern).exists():
+                        if pattern not in bucket:
+                            bucket.append(pattern)
+                    else:
+                        for match in sorted(search_root.rglob(pattern)):
+                            if not match.is_file():
+                                continue
+                            rel_path = match.relative_to(source_path)
+                            if any(part in skip_parts for part in rel_path.parts):
+                                continue
+                            rel = rel_path.as_posix()
+                            if rel not in bucket:
+                                bucket.append(rel)
+
+        prepared_caches: dict[str, tuple[Path, dict[str, str]]] = {}
         for adapter_id, lockfiles in adapter_lockfiles.items():
             if not lockfiles:
                 continue
 
-            if progress_cb:
-                progress_cb(f"Preparing {adapter_id} environment ({', '.join(lockfiles)})...")
-
-            # Find a check for this adapter to get the spec
-            adapter_check = next((c for c in checks if c.adapter_id == adapter_id and c.state == "included"), None)
+            adapter_check = next(
+                (c for c in checks if c.adapter_id == adapter_id and c.state == "included"),
+                None,
+            )
             if not adapter_check:
                 continue
+
+            if progress_cb:
+                progress_cb(f"Preparing {adapter_id} environment ({', '.join(lockfiles)})...")
 
             spec = adapter_check.execution_spec or {}
             limits_cfg = spec.get("limits", {})
@@ -583,10 +674,9 @@ class WorkerRunner:
                 wall_clock_seconds=int(limits_cfg.get("timeout_seconds", 300)),
                 output_mb=int(limits_cfg.get("output_mb", 5)),
             )
-
             req = ExecutionRequest(
-                command=spec.get("command_argv", ["python", "-m", "pytest"]),  # Placeholder
-                workdir="/workspace/source",
+                command=spec.get("command_argv", ["python", "-m", "pytest"]),
+                workdir=spec.get("workdir", "/workspace/source"),
                 env={},
                 resource_limits=limits,
                 network_policy=NetworkPolicy(enabled=False, allowed_hosts=[], allow_dns=False),
@@ -594,14 +684,50 @@ class WorkerRunner:
                 timeout_seconds=int(limits_cfg.get("timeout_seconds", 300)),
             )
 
-            sandbox = self._sandbox_factory(run_id=f"prep-{uuid.uuid4().hex[:8]}", cancel_check=lambda: False)
+            img_name = self._image_for_adapter(adapter_id)
+            pkg_dir = adapter_pkg_dirs.get(adapter_id, ".")
+            sandbox = self._create_sandbox(run_id=f"prep-{uuid.uuid4().hex[:8]}", image=img_name)
             try:
-                sandbox.prepare_env(req, lockfiles=lockfiles)
+                prov = sandbox.get_image_provenance() if hasattr(sandbox, "get_image_provenance") else {}
+                img_id = str(prov.get("image_id") or img_name)
+                cache_key = DockerSandbox.compute_env_cache_key(source_path, lockfiles, adapter_id, img_id)
+                cache_dir = (self.workspace_path / ".asta" / "env_cache" / project.id / cache_key).resolve()
+                try:
+                    sandbox.prepare_env(
+                        req,
+                        lockfiles=lockfiles,
+                        cache_dir=cache_dir,
+                        cache_key=cache_key,
+                        adapter_id=adapter_id,
+                        package_dir=pkg_dir,
+                    )
+                except TypeError:
+                    sandbox.prepare_env(req, lockfiles=lockfiles)
+
+                if DockerSandbox.is_env_cache_ready(cache_dir, cache_key):
+                    env_overrides: dict[str, str] = {}
+                    if adapter_id == "pytest_adapter":
+                        env_overrides["PYTHONPATH"] = "/workspace/env_cache/py:/workspace/source"
+                        env_overrides["PATH"] = "/workspace/env_cache/py/bin:/usr/local/bin:/usr/bin:/bin"
+                    elif adapter_id in {"jest_adapter", "playwright_adapter"}:
+                        env_overrides["NODE_PATH"] = "/workspace/env_cache/node/node_modules"
+                        env_overrides["PATH"] = "/workspace/env_cache/node/node_modules/.bin:/usr/local/bin:/usr/bin:/bin"
+                    elif adapter_id == "go_test_adapter":
+                        env_overrides["GOMODCACHE"] = "/workspace/env_cache/go/pkg/mod"
+                        env_overrides["GOPATH"] = "/workspace/env_cache/go"
+                        env_overrides["GOCACHE"] = "/workspace/outputs/.gocache"
+                    elif adapter_id == "junit_adapter":
+                        env_overrides["MAVEN_OPTS"] = "-Dmaven.repo.local=/workspace/env_cache/m2"
+                        env_overrides["GRADLE_USER_HOME"] = "/workspace/env_cache/gradle"
+                    elif adapter_id == "dotnet_test_adapter":
+                        env_overrides["NUGET_PACKAGES"] = "/workspace/env_cache/nuget"
+                    prepared_caches[adapter_id] = (cache_dir, env_overrides)
             except Exception as exc:
-                logger.warning(f"Dependency installation for {adapter_id} failed: {exc}")
-                # Non-fatal - execution phase will fail if deps missing
+                logger.warning("Dependency installation for %s failed: %s", adapter_id, exc)
             finally:
                 sandbox.cleanup()
+
+        return prepared_caches
 
     def _start_sidecar(
         self,
@@ -611,26 +737,21 @@ class WorkerRunner:
         sidecar_config: dict[str, Any],
         progress_cb: Callable[[str], None] | None = None,
     ) -> tuple:
-        """
-        Start a sidecar container for local API/system testing.
-
-        Creates an internal Docker bridge network, starts the sidecar container,
-        and returns the container, network name, and health check URL.
-        """
-
+        """Start an isolated app sidecar container reachable at alias 'sidecar' on an internal bridge."""
         start_cmd = sidecar_config.get("start_cmd")
         health_url = sidecar_config.get("health_url", "/health")
+        sidecar_port = int(sidecar_config.get("port", 8000) or 8000)
 
         if not start_cmd:
             raise ValueError("Sidecar start_cmd is required")
 
-        # Create internal bridge network for worker + sidecar communication
         network_name = f"asta-sidecar-{run_id}"
+        sandbox = self._create_sandbox(run_id=run_id)
         try:
-            network = self._sandbox_factory(run_id=run_id)._client.networks.create(
+            network = sandbox._client.networks.create(
                 name=network_name,
                 driver="bridge",
-                internal=True,  # No external internet access
+                internal=True,
                 enable_ipv6=False,
                 attachable=False,
                 labels={"asta.managed": "true", "asta.run_id": run_id, "asta.type": "sidecar"},
@@ -638,11 +759,9 @@ class WorkerRunner:
         except Exception as exc:
             raise RuntimeError(f"Failed to create sidecar network: {exc}") from exc
 
-        # Start sidecar container
-        # We'll use a temporary sandbox to start the sidecar
-        sandbox = self._sandbox_factory(run_id=run_id, cancel_check=lambda: False)
         try:
-            # Build sidecar execution request
+            import shlex
+
             limits = ResourceLimits(
                 cpu_cores=2.0,
                 memory_mb=1024,
@@ -651,11 +770,7 @@ class WorkerRunner:
                 wall_clock_seconds=300,
                 output_mb=10,
             )
-
-            # Parse start command into argv
-            import shlex
             start_argv = shlex.split(start_cmd)
-
             req = ExecutionRequest(
                 command=start_argv,
                 workdir="/workspace/source",
@@ -671,13 +786,11 @@ class WorkerRunner:
                 timeout_seconds=300,
             )
 
-            # Prepare with internal network
             sandbox._network_name = network_name
             sandbox._network = network
             sandbox._docker_mounts = sandbox._prepare_mounts(req.mounts)
             sandbox._prepared = True
 
-            # Start sidecar
             host_config = sandbox._build_host_config(req)
             host_config["network_mode"] = network_name
 
@@ -692,16 +805,17 @@ class WorkerRunner:
                 labels={"asta.managed": "true", "asta.run_id": run_id, "asta.type": "sidecar"},
             )
             sidecar_container = sandbox._client.containers.get(container["Id"])
+            try:
+                network.connect(sidecar_container, aliases=["sidecar"])
+            except Exception:
+                pass
             sidecar_container.start()
 
-            # Get health check URL (container name + health path)
-            # In internal network, containers can reach each other by name
-            sidecar_health_url = f"http://{sidecar_container.name}{health_url}"
-
+            health_path = health_url if str(health_url).startswith("/") else f"/{health_url}"
+            self._sidecar_port = sidecar_port
+            sidecar_health_url = f"http://127.0.0.1:{sidecar_port}{health_path}"
             return sidecar_container, network_name, sidecar_health_url
-
         except Exception as exc:
-            # Cleanup on failure
             try:
                 network.remove()
             except Exception:
@@ -714,22 +828,38 @@ class WorkerRunner:
         timeout: int = 60,
         interval: float = 2.0,
     ) -> None:
-        """Poll sidecar health endpoint until ready or timeout."""
+        """Poll app sidecar readiness from inside the container network (internal=True safe)."""
         import time
 
-        import requests
-
+        container = getattr(self, "_sidecar_container", None)
+        probe_script = (
+            "import sys, urllib.request; "
+            f"r = urllib.request.urlopen({health_url!r}, timeout=3); "
+            "sys.exit(0 if 200 <= r.status < 400 else 1)"
+        )
         start_time = time.time()
         last_error = None
 
         while time.time() - start_time < timeout:
-            try:
-                response = requests.get(health_url, timeout=5)
-                if response.status_code == 200:
-                    return
-                last_error = f"Health check returned {response.status_code}"
-            except requests.exceptions.RequestException as exc:
-                last_error = str(exc)
+            if container is not None and hasattr(container, "exec_run"):
+                try:
+                    res = container.exec_run(["python", "-c", probe_script])
+                    if res.exit_code == 0:
+                        return
+                    output = res.output.decode("utf-8", errors="replace") if isinstance(res.output, bytes) else str(res.output)
+                    last_error = f"exec_run exit {res.exit_code}: {output.strip()}"
+                except Exception as exc:
+                    last_error = str(exc)
+            else:
+                import requests
+
+                try:
+                    response = requests.get(health_url, timeout=5)
+                    if response.status_code == 200:
+                        return
+                    last_error = f"Health check returned {response.status_code}"
+                except requests.exceptions.RequestException as exc:
+                    last_error = str(exc)
 
             time.sleep(interval)
 
@@ -1002,21 +1132,24 @@ class WorkerRunner:
         self._sidecar_network = None
         self._sidecar_health_url = None
         self._sidecar_started = False
+        self._service_sidecar_manager = None
 
-        # Check for sidecar configuration in any check's execution_spec
+        requested_services: list[str] = []
         for check in included_checks:
             spec = check.execution_spec or {}
-            api_exec = spec.get("api_execution", {})
-            if api_exec.get("sidecar", {}).get("enabled"):
-                self._sidecar_config = api_exec["sidecar"]
-                break
+            sidecar_block = spec.get("sidecar") or spec.get("api_execution", {}).get("sidecar") or {}
+            if sidecar_block.get("enabled") and self._sidecar_config is None:
+                self._sidecar_config = sidecar_block
+            for svc in spec.get("service_sidecars") or []:
+                svc_name = str(svc).strip().lower()
+                if svc_name and svc_name not in requested_services:
+                    requested_services.append(svc_name)
+        if "kafka" in requested_services and "zookeeper" not in requested_services:
+            requested_services.insert(0, "zookeeper")
 
-        # Preflight prerequisites & worker isolation check BEFORE starting any worker.
+        # Preflight prerequisites & worker isolation check BEFORE starting any worker/sidecar.
         prereq_blocker = self._check_target_prerequisites(project, included_checks)
         if prereq_blocker:
-            # Cleanup sidecar if it was started (shouldn't happen at this point, but defensive)
-            if self._sidecar_started:
-                self._cleanup_sidecar(self._sidecar_container, self._sidecar_network)
             summary = self._record_blocked_run(
                 run_id=run_id,
                 project=project,
@@ -1029,35 +1162,12 @@ class WorkerRunner:
             )
             raise BlockedExecutionError(prereq_blocker, run_id=summary.run_id, exit_code=2)
 
-        # Phase 1: Prepare environment (install dependencies) for each adapter
-        if progress_cb:
-            progress_cb("Preparing test environments (installing dependencies)...")
-
-        self._prepare_environments(project, included_checks, source_path, progress_cb)
-
-        # Phase 1.5: Start sidecar if configured
-        if self._sidecar_config:
-            if progress_cb:
-                progress_cb(f"Starting sidecar: {self._sidecar_config.get('start_cmd', 'unknown')}...")
-            self._sidecar_container, self._sidecar_network, self._sidecar_health_url = self._start_sidecar(
-                run_id=run_id,
-                worker_id=worker_id,
-                source_path=source_path,
-                sidecar_config=self._sidecar_config,
-                progress_cb=progress_cb,
-            )
-            self._sidecar_started = True
-
-            # Wait for sidecar health check
-            if progress_cb:
-                progress_cb(f"Waiting for sidecar health check at {self._sidecar_health_url}...")
-            self._wait_for_sidecar_health(self._sidecar_health_url, timeout=60)
-
         worker_ok, worker_reason, image_prov = self._check_docker_worker_ready(run_id)
+        if worker_ok:
+            extra_ok, extra_reason = self._check_extra_adapter_images_ready(run_id, included_checks)
+            if not extra_ok:
+                worker_ok, worker_reason = False, extra_reason
         if not worker_ok:
-            # Cleanup sidecar if worker not ready
-            if self._sidecar_started:
-                self._cleanup_sidecar(self._sidecar_container, self._sidecar_network)
             summary = self._record_blocked_run(
                 run_id=run_id,
                 project=project,
@@ -1069,6 +1179,71 @@ class WorkerRunner:
                 source_hash=source_hash_before,
             )
             raise BlockedExecutionError(worker_reason, run_id=summary.run_id, exit_code=2)
+
+        # Phase 1: Prepare environment caches (read-write install -> read-only execution)
+        if progress_cb:
+            progress_cb("Preparing test environments (installing dependencies)...")
+
+        prepared_caches = self._prepare_environments(
+            project, included_checks, source_path, progress_cb
+        )
+
+        # Phase 1.5: Start app sidecar and infrastructure service sidecars if configured
+        service_connection_env: dict[str, str] = {}
+        try:
+            if self._sidecar_config:
+                if progress_cb:
+                    progress_cb(
+                        f"Starting sidecar: {self._sidecar_config.get('start_cmd', 'unknown')}..."
+                    )
+                self._sidecar_container, self._sidecar_network, self._sidecar_health_url = (
+                    self._start_sidecar(
+                        run_id=run_id,
+                        worker_id=worker_id,
+                        source_path=source_path,
+                        sidecar_config=self._sidecar_config,
+                        progress_cb=progress_cb,
+                    )
+                )
+                self._sidecar_started = True
+                if progress_cb:
+                    progress_cb(
+                        f"Waiting for sidecar health check at {self._sidecar_health_url}..."
+                    )
+                self._wait_for_sidecar_health(self._sidecar_health_url, timeout=60)
+
+            if requested_services:
+                from asta.worker.sidecars import SidecarManager
+
+                svc_mgr = SidecarManager(network_name=self._sidecar_network, run_id=run_id)
+                if not self._sidecar_network:
+                    self._sidecar_network = svc_mgr.create_network(
+                        f"asta-sidecar-{run_id}", internal=True
+                    )
+                else:
+                    try:
+                        svc_mgr._network = svc_mgr._client.networks.get(self._sidecar_network)
+                    except Exception:
+                        pass
+                self._service_sidecar_manager = svc_mgr
+                for svc_name in requested_services:
+                    if progress_cb:
+                        progress_cb(f"Starting service sidecar '{svc_name}'...")
+                    svc_mgr.start_sidecar(svc_name)
+                    if not svc_mgr.wait_for_healthy(svc_name, timeout=60):
+                        raise RuntimeError(
+                            f"Service sidecar '{svc_name}' failed to become healthy within 60s"
+                        )
+                    svc_mgr.run_init_script(svc_name)
+                service_connection_env = svc_mgr.build_connection_env()
+        except Exception:
+            if self._service_sidecar_manager is not None:
+                self._service_sidecar_manager.cleanup_all()
+                self._service_sidecar_manager = None
+            if self._sidecar_started:
+                self._cleanup_sidecar(self._sidecar_container, self._sidecar_network)
+                self._sidecar_started = False
+            raise
 
         started_at = utc_now_iso()
         sm_checks = [
@@ -1194,6 +1369,11 @@ class WorkerRunner:
                         )
                         c_report = {}
                     else:
+                        cache_entry = prepared_caches.get(plan_check.adapter_id)
+                        check_uses_sidecars = bool(
+                            (plan_check.execution_spec or {}).get("sidecar", {}).get("enabled")
+                            or (plan_check.execution_spec or {}).get("service_sidecars")
+                        )
                         attempt_eval, attempt_rec, c_report = self._execute_single_attempt(
                             run_id=run_id,
                             worker_id=worker_id,
@@ -1207,10 +1387,19 @@ class WorkerRunner:
                             credential=credential,
                             timeout_override=timeout_override,
                             keep_artifacts_on_fail=keep_artifacts_on_fail,
+                            env_cache_dir=cache_entry[0] if cache_entry else None,
+                            env_cache_vars=cache_entry[1] if cache_entry else None,
+                            service_env=service_connection_env if check_uses_sidecars else None,
+                            shared_network_name=(
+                                self._sidecar_network if check_uses_sidecars else None
+                            ),
                         )
                 finally:
                     self.credential_manager.cleanup_injections(run_id=run_id, check_id=check_id)
                     credential = None
+                    if self._service_sidecar_manager is not None:
+                        for svc_name in (plan_check.execution_spec or {}).get("service_sidecars") or []:
+                            self._service_sidecar_manager.reset_sidecar(svc_name)
                 cleanup_reports.append(c_report)
                 attempt_evals.append(attempt_eval)
                 attempt_records.append(attempt_rec)
@@ -1573,6 +1762,11 @@ class WorkerRunner:
             except Exception:
                 pass
         finally:
+            if self._service_sidecar_manager is not None:
+                if progress_cb:
+                    progress_cb("Cleaning up service sidecars...")
+                self._service_sidecar_manager.cleanup_all()
+                self._service_sidecar_manager = None
             # Cleanup sidecar if it was started
             if self._sidecar_started:
                 if progress_cb:
@@ -1893,6 +2087,199 @@ class WorkerRunner:
             logger.warning("Failed to preserve failed scratch for %s: %s", attempt_id, exc)
             return None
 
+    def _parse_non_api_adapter_output(
+        self,
+        *,
+        plan_check: PlanCheck,
+        exit_code: int,
+        duration_seconds: float,
+        stdout: str,
+        stderr: str,
+        junit_xml_bytes: bytes | None,
+        timed_out: bool,
+        killed: bool,
+        cancelled: bool,
+        worker_meta_bytes: bytes | None,
+        artifact_refs: dict[str, Any],
+    ) -> Any:
+        """Dispatch raw execution evidence to the approved non-API language adapter."""
+        adapter_id = plan_check.adapter_id
+        spec = plan_check.execution_spec or {}
+        if adapter_id == "jest_adapter":
+            from asta.adapters.jest_adapter import JestAdapter
+
+            return JestAdapter().parse_output(
+                exit_code=exit_code,
+                duration_seconds=duration_seconds,
+                stdout=stdout,
+                stderr=stderr,
+                junit_xml_bytes=junit_xml_bytes,
+                timed_out=timed_out,
+                killed=killed,
+                cancelled=cancelled,
+                worker_meta_bytes=worker_meta_bytes,
+                artifact_refs=artifact_refs,
+                runner=spec.get("runner"),
+            )
+        if adapter_id == "go_test_adapter":
+            from asta.adapters.go_test_adapter import GoTestAdapter
+
+            return GoTestAdapter().parse_output(
+                exit_code=exit_code,
+                duration_seconds=duration_seconds,
+                stdout=stdout,
+                stderr=stderr,
+                output_json_bytes=stdout.encode("utf-8") if stdout.strip() else None,
+                timed_out=timed_out,
+                killed=killed,
+                cancelled=cancelled,
+                worker_meta_bytes=worker_meta_bytes,
+                artifact_refs=artifact_refs,
+            )
+        if adapter_id == "junit_adapter":
+            from asta.adapters.junit_adapter import JUnitAdapter
+
+            return JUnitAdapter().parse_output(
+                exit_code=exit_code,
+                duration_seconds=duration_seconds,
+                stdout=stdout,
+                stderr=stderr,
+                junit_xml_bytes=junit_xml_bytes,
+                timed_out=timed_out,
+                killed=killed,
+                cancelled=cancelled,
+                worker_meta_bytes=worker_meta_bytes,
+                artifact_refs=artifact_refs,
+            )
+        if adapter_id == "dotnet_test_adapter":
+            from asta.adapters.dotnet_test_adapter import DotNetTestAdapter
+
+            return DotNetTestAdapter().parse_output(
+                exit_code=exit_code,
+                duration_seconds=duration_seconds,
+                stdout=stdout,
+                stderr=stderr,
+                junit_xml_bytes=junit_xml_bytes,
+                timed_out=timed_out,
+                killed=killed,
+                cancelled=cancelled,
+                worker_meta_bytes=worker_meta_bytes,
+                artifact_refs=artifact_refs,
+            )
+        if adapter_id == "playwright_adapter":
+            from asta.adapters.playwright_adapter import PlaywrightAdapter
+
+            return PlaywrightAdapter().parse_output(
+                exit_code=exit_code,
+                duration_seconds=duration_seconds,
+                stdout=stdout,
+                stderr=stderr,
+                junit_xml_bytes=junit_xml_bytes,
+                timed_out=timed_out,
+                killed=killed,
+                cancelled=cancelled,
+                worker_meta_bytes=worker_meta_bytes,
+                artifact_refs=artifact_refs,
+            )
+        return self.pytest_adapter.parse_output(
+            exit_code=exit_code,
+            duration_seconds=duration_seconds,
+            stdout=stdout,
+            stderr=stderr,
+            junit_xml_bytes=junit_xml_bytes,
+            timed_out=timed_out,
+            killed=killed,
+            cancelled=cancelled,
+            worker_meta_bytes=worker_meta_bytes,
+            artifact_refs=artifact_refs,
+        )
+
+    def _start_playwright_egress_proxy(
+        self,
+        *,
+        run_id: str,
+        attempt_id: str,
+        network_cfg: dict[str, Any],
+    ) -> tuple[Any, str, Any, Any, str]:
+        """Start an allowlisted HTTP/CONNECT proxy bridging an internal browser network."""
+        proxy_sandbox = self._create_sandbox(run_id=run_id, image=self.worker_image)
+        client = proxy_sandbox._client
+        internal_net_name = f"asta-pw-{attempt_id}"
+        egress_net_name = f"asta-pw-egress-{attempt_id}"
+        internal_net = None
+        egress_net = None
+        proxy_container = None
+        try:
+            internal_net = client.networks.create(
+                name=internal_net_name,
+                driver="bridge",
+                internal=True,
+                enable_ipv6=False,
+                attachable=False,
+                labels={"asta.managed": "true", "asta.run_id": run_id, "asta.type": "playwright-net"},
+            )
+            egress_net = client.networks.create(
+                name=egress_net_name,
+                driver="bridge",
+                internal=False,
+                enable_ipv6=False,
+                attachable=False,
+                labels={"asta.managed": "true", "asta.run_id": run_id, "asta.type": "playwright-egress"},
+            )
+            req = ExecutionRequest(
+                command=[
+                    "python",
+                    "-m",
+                    "asta.worker.egress",
+                    "--proxy-config",
+                    "/workspace/outputs/proxy_policy.json",
+                ],
+                workdir="/workspace/outputs",
+                env={},
+                resource_limits=ResourceLimits(cpu_cores=0.5, memory_mb=256, disk_mb=64, max_processes=32),
+                network_policy=NetworkPolicy(enabled=True),
+                mounts=[],
+                timeout_seconds=300,
+            )
+            proxy_sandbox._network_name = egress_net_name
+            proxy_sandbox._docker_mounts = proxy_sandbox._prepare_mounts([])
+            assert proxy_sandbox.scratch_dir is not None
+            (proxy_sandbox.scratch_dir / "proxy_policy.json").write_text(
+                json.dumps(
+                    {
+                        "allowed_targets": list(network_cfg.get("allowed_targets") or []),
+                        "allow_private_targets": bool(network_cfg.get("allow_private_targets", False)),
+                        "allow_loopback_targets": bool(network_cfg.get("allow_loopback_targets", False)),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            host_cfg = proxy_sandbox._build_host_config(req)
+            created = client.api.create_container(
+                image=self.worker_image,
+                command=req.command,
+                working_dir=req.workdir,
+                environment=proxy_sandbox._build_allowlisted_env({}),
+                host_config=host_cfg,
+                user="1000:1000",
+                stdin_open=False,
+                labels={"asta.managed": "true", "asta.run_id": run_id, "asta.type": "egress-proxy"},
+            )
+            proxy_container = client.containers.get(created["Id"])
+            internal_net.connect(proxy_container, aliases=["egress-proxy"])
+            proxy_container.start()
+            return proxy_container, internal_net_name, internal_net, egress_net, "http://egress-proxy:8888", proxy_sandbox
+        except Exception:
+            for obj in (proxy_container, internal_net, egress_net):
+                if obj is not None:
+                    try:
+                        if hasattr(obj, "remove"):
+                            obj.remove(force=True) if hasattr(obj, "kill") else obj.remove()
+                    except Exception:
+                        pass
+            proxy_sandbox.cleanup()
+            raise
+
     def _execute_single_attempt(
         self,
         *,
@@ -1909,6 +2296,10 @@ class WorkerRunner:
         reuse_attempt_id: str | None = None,
         timeout_override: int | None = None,
         keep_artifacts_on_fail: bool = False,
+        env_cache_dir: Path | None = None,
+        env_cache_vars: dict[str, str] | None = None,
+        service_env: dict[str, str] | None = None,
+        shared_network_name: str | None = None,
     ) -> tuple[AttemptEvaluation, dict[str, Any], dict[str, Any]]:
         if reuse_attempt_id:
             attempt_id = reuse_attempt_id
@@ -1938,11 +2329,33 @@ class WorkerRunner:
             output_mb=int(limits_cfg.get("output_mb", 5)),
         )
         is_api_check = plan_check.adapter_id in {"httpx_adapter", "schemathesis_adapter"}
+        is_playwright = plan_check.adapter_id == "playwright_adapter"
         network_cfg = spec.get("network_policy", {})
+
+        mounts = [MountSpec(source=str(source_path), target="/workspace/source", read_only=True)]
+        if env_cache_dir is not None and env_cache_dir.exists():
+            mounts.append(
+                MountSpec(source=str(env_cache_dir), target="/workspace/env_cache", read_only=True)
+            )
+
+        req_env: dict[str, str] = {}
+        if credential:
+            req_env["ASTA_API_CREDENTIAL"] = credential
+        if env_cache_vars:
+            req_env.update(env_cache_vars)
+        if service_env:
+            req_env.update(service_env)
+        if is_playwright:
+            req_env["PLAYWRIGHT_JUNIT_OUTPUT_NAME"] = "/workspace/outputs/junit.xml"
+
+        workdir = str(spec.get("workdir") or "/workspace/source")
+        if not workdir.startswith("/workspace/source") or ".." in Path(workdir).parts:
+            workdir = "/workspace/source"
+
         req = ExecutionRequest(
             command=list(spec["command_argv"]),
-            workdir="/workspace/source",
-            env={"ASTA_API_CREDENTIAL": credential} if credential else {},
+            workdir=workdir,
+            env=req_env,
             resource_limits=limits,
             network_policy=(
                 NetworkPolicy(
@@ -1951,20 +2364,46 @@ class WorkerRunner:
                     allow_dns=True,
                     scoped_api_egress=True,
                 )
-                if is_api_check
+                if (is_api_check or is_playwright)
                 else NetworkPolicy(enabled=False, allowed_hosts=[], allow_dns=False)
             ),
-            mounts=[MountSpec(source=str(source_path), target="/workspace/source", read_only=True)],
+            mounts=mounts,
             timeout_seconds=effective_timeout,
             output_format="json" if is_api_check else None,
         )
 
-        sandbox = self._sandbox_factory(run_id=run_id, cancel_check=cancel_check)
+        sandbox_error: str | None = None
+        proxy_state = None
+        effective_shared_net = shared_network_name
+        if (
+            is_playwright
+            and not effective_shared_net
+            and self._sandbox_factory == self._default_sandbox_factory
+        ):
+            try:
+                proxy_state = self._start_playwright_egress_proxy(
+                    run_id=run_id, attempt_id=attempt_id, network_cfg=network_cfg
+                )
+                effective_shared_net = proxy_state[1]
+                proxy_url = proxy_state[4]
+                req_env["HTTP_PROXY"] = proxy_url
+                req_env["HTTPS_PROXY"] = proxy_url
+                req_env["NO_PROXY"] = "localhost,127.0.0.1"
+            except Exception as exc:
+                sandbox_error = f"Playwright egress proxy setup failed: {exc}"
+
+        extra_keys = set(req_env.keys()) - {"ASTA_API_CREDENTIAL"}
+        sandbox = self._create_sandbox(
+            run_id=run_id,
+            cancel_check=cancel_check,
+            image=self._image_for_adapter(plan_check.adapter_id),
+            shared_network_name=effective_shared_net,
+            extra_allowed_env_keys=extra_keys or None,
+        )
         junit_bytes: bytes | None = None
         worker_meta_bytes: bytes | None = None
         exec_result = None
         cleanup_report: dict[str, Any] = {}
-        sandbox_error: str | None = None
 
         try:
             sandbox.prepare(req)
@@ -1982,9 +2421,18 @@ class WorkerRunner:
                 except OSError:
                     pass
             exec_result = sandbox.execute(req)
-            if not is_api_check:
+            if not is_api_check and plan_check.adapter_id != "go_test_adapter":
                 try:
-                    junit_bytes = sandbox.read_output_file("junit.xml", max_bytes=5 * 1024 * 1024)
+                    if plan_check.adapter_id == "dotnet_test_adapter":
+                        trx_name = next(
+                            (a for a in (exec_result.artifacts or []) if a.endswith(".trx")),
+                            "test_results.trx",
+                        )
+                        junit_bytes = sandbox.read_output_file(trx_name, max_bytes=10 * 1024 * 1024)
+                    else:
+                        junit_bytes = sandbox.read_output_file(
+                            "junit.xml", max_bytes=10 * 1024 * 1024
+                        )
                 except ValueError as exc:
                     sandbox_error = str(exc)
             try:
@@ -2007,6 +2455,19 @@ class WorkerRunner:
                 if failed_exec and scratch_dir is not None and scratch_dir.exists():
                     self._preserve_failed_scratch(scratch_dir, run_id=run_id, attempt_id=attempt_id)
             sandbox.cleanup()
+            if proxy_state is not None:
+                proxy_container, _, internal_net, egress_net, _, proxy_sandbox = proxy_state
+                for fn in (
+                    lambda: proxy_container.kill(signal="SIGTERM"),
+                    lambda: proxy_container.remove(v=True, force=True),
+                    lambda: internal_net.remove(),
+                    lambda: egress_net.remove(),
+                    proxy_sandbox.cleanup,
+                ):
+                    try:
+                        fn()
+                    except Exception:
+                        pass
             # Drop the duplicate environment reference as soon as the container is gone.
             # The manager also wipes its per-check credential record in the outer finally.
             req.env.clear()
@@ -2145,7 +2606,8 @@ class WorkerRunner:
                     artifact_refs=artifact_refs,
                 )
             else:
-                adapter_output = self.pytest_adapter.parse_output(
+                adapter_output = self._parse_non_api_adapter_output(
+                    plan_check=plan_check,
                     exit_code=exec_result.exit_code,
                     duration_seconds=exec_result.duration_seconds,
                     stdout=redacted_stdout,

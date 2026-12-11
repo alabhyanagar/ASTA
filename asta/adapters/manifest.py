@@ -157,6 +157,8 @@ def validate_relative_selector(selector: str) -> str:
     else:
         path_part = raw
 
+    if path_part.strip() == "./..." and "::" not in raw:
+        return "./..."
     normalized = posixpath.normpath(path_part.replace("\\", "/"))
     if normalized in ("..", "") or normalized.startswith("../") or normalized.startswith("/"):
         raise ManifestValidationError(f"Path traversal disallowed in selector: {raw!r}")
@@ -187,16 +189,31 @@ def validate_command_args(manifest: Any, argv: list[str]) -> list[str]:
     tmpl_allowed = tmpl.allowed_flags if hasattr(tmpl, "allowed_flags") else tmpl.get("allowed_flags", [])
 
     expected_prefix = [executable, *base_args]
-    if argv[: len(expected_prefix)] != expected_prefix:
+    valid_prefixes = [expected_prefix]
+    if getattr(manifest, "adapter_id", None) == "jest_adapter":
+        valid_prefixes.append(["npx", "vitest", "run"])
+
+    matched_prefix = next((p for p in valid_prefixes if argv[: len(p)] == p), None)
+    if matched_prefix is None:
         raise ManifestValidationError(
             f"Command must start with allowlisted template {expected_prefix}, got {argv[:len(expected_prefix)]}"
         )
 
-    allowed_flags = set(tmpl_allowed)
-    idx = len(expected_prefix)
+    exact_flags = {flag for flag in tmpl_allowed if not flag.endswith(("=", ":"))}
+    prefix_flags = tuple(flag for flag in tmpl_allowed if flag.endswith(("=", ":")))
+    output_path_prefixes = (
+        "--outputFile=",
+        "--output=",
+        "--output-file=",
+        "--results-directory=",
+        "--coverageDirectory=",
+        "--trace-dir=",
+        "-coverprofile=",
+    )
+    idx = len(matched_prefix)
     while idx < len(argv):
         arg = argv[idx]
-        if arg in allowed_flags:
+        if arg in exact_flags:
             idx += 1
             continue
         if arg in (
@@ -230,6 +247,18 @@ def validate_command_args(manifest: Any, argv: list[str]) -> list[str]:
             val = arg[len("--maxfail=") :]
             if not val.isdigit() or int(val) < 1:
                 raise ValueError(f"Invalid --maxfail value: {arg!r}")
+            idx += 1
+            continue
+        if any(arg.startswith(prefix) for prefix in prefix_flags):
+            if any(arg.startswith(out_prefix) for out_prefix in output_path_prefixes):
+                _, val = arg.split("=", 1)
+                norm_val = posixpath.normpath(val.replace("\\", "/"))
+                if norm_val != "/workspace/outputs" and not norm_val.startswith(
+                    "/workspace/outputs/"
+                ):
+                    raise ManifestValidationError(
+                        f"Output flag path must stay inside /workspace/outputs: {arg!r}"
+                    )
             idx += 1
             continue
         if arg.startswith("-"):

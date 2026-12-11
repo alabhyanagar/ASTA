@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -88,6 +88,9 @@ class JestExecutionOutput:
     failure_reason: str | None = None
     cases: list[dict[str, Any]] = field(default_factory=list)
     artifact_refs: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 def _parse_non_negative_int(raw: str | None, field_name: str) -> int:
@@ -275,10 +278,24 @@ JEST_ADAPTER_MANIFEST = validate_manifest(
             "executable": "npx",
             "base_args": ["jest"],
             "allowed_flags": [
-                "--json", "--outputFile=", "--testPathPattern=", "--testNamePattern=",
-                "--coverage", "--coverageDirectory=", "--testPathPattern=", "--testPathIgnorePatterns=",
-                "--testNamePattern=", "--maxWorkers=", "--forceExit", "--detectOpenHandles",
-                "--no-cache", "--passWithNoTests", "--bail", "--verbose"
+                "run",
+                "--json",
+                "--reporter=",
+                "--outputFile=",
+                "--testPathPattern=",
+                "--testNamePattern=",
+                "--coverage",
+                "--coverageDirectory=",
+                "--testPathIgnorePatterns=",
+                "--exclude=",
+                "--maxWorkers=",
+                "--forceExit",
+                "--detectOpenHandles",
+                "--no-cache",
+                "--passWithNoTests",
+                "--bail",
+                "--verbose",
+                "--no-file-parallelism",
             ],
             "allow_shell": False,
         },
@@ -290,6 +307,7 @@ JEST_ADAPTER_MANIFEST = validate_manifest(
                 "ignore_paths": {"type": "array", "items": {"type": "string"}},
                 "marker": {"type": ["string", "null"]},
                 "flags": {"type": "array", "items": {"type": "string"}},
+                "runner": {"type": "string", "enum": ["jest", "vitest"]},
                 "output_path": {"type": "string", "const": "/workspace/outputs/junit.xml"},
             },
             "additionalProperties": False,
@@ -305,7 +323,7 @@ JEST_ADAPTER_MANIFEST = validate_manifest(
             "properties": {
                 "adapter_id": {"type": "string", "const": "jest_adapter"},
                 "adapter_version": {"type": "string"},
-                "tool_name": {"type": "string", "const": "jest"},
+                "tool_name": {"type": "string", "enum": ["jest", "vitest"]},
                 "tool_version": {"type": "string"},
                 "exit_code": {"type": "integer"},
                 "duration_seconds": {"type": "number", "minimum": 0},
@@ -388,6 +406,7 @@ class JestAdapter(BaseAdapter):
         ignore_paths: list[str] | None = None,
         marker: str | None = None,
         flags: list[str] | None = None,
+        runner: str = "jest",
     ) -> dict[str, Any]:
         """Validate and normalize structured adapter inputs."""
         if not selectors:
@@ -396,12 +415,14 @@ class JestAdapter(BaseAdapter):
         checked_ignores = [validate_relative_selector(p) for p in (ignore_paths or [])]
         checked_marker = validate_marker_expression(marker) if marker else None
         checked_flags = list(flags) if flags is not None else []
+        runner_mode = runner.strip().lower() if runner else "jest"
 
         payload: dict[str, Any] = {
             "selectors": checked_selectors,
             "ignore_paths": checked_ignores,
             "marker": checked_marker,
             "flags": checked_flags,
+            "runner": runner_mode,
             "output_path": "/workspace/outputs/junit.xml",
         }
         try:
@@ -416,6 +437,7 @@ class JestAdapter(BaseAdapter):
         ignore_paths: list[str] | None = None,
         marker: str | None = None,
         flags: list[str] | None = None,
+        runner: str = "jest",
     ) -> list[str]:
         """Build an allowlisted argv command (never shell strings)."""
         validated = self.build_input(
@@ -423,18 +445,33 @@ class JestAdapter(BaseAdapter):
             ignore_paths=ignore_paths,
             marker=marker,
             flags=flags,
+            runner=runner,
         )
-        argv = [
-            self.manifest.command_template.executable,
-            *self.manifest.command_template.base_args,
-            *validated["flags"],
-            "--outputFile", validated["output_path"],
-            "--json",
-        ]
-        for rel in validated["ignore_paths"]:
-            argv.append(f"--testPathIgnorePatterns={rel}")
-        if validated["marker"]:
-            argv.append(f"--testNamePattern={validated['marker']}")
+        if validated["runner"] == "vitest":
+            argv = [
+                self.manifest.command_template.executable,
+                "vitest",
+                "run",
+                *validated["flags"],
+                "--reporter=junit",
+                f"--outputFile={validated['output_path']}",
+            ]
+            for rel in validated["ignore_paths"]:
+                argv.append(f"--exclude={rel}")
+            if validated["marker"]:
+                argv.append(f"--testNamePattern={validated['marker']}")
+        else:
+            argv = [
+                self.manifest.command_template.executable,
+                *self.manifest.command_template.base_args,
+                *validated["flags"],
+                f"--outputFile={validated['output_path']}",
+                "--json",
+            ]
+            for rel in validated["ignore_paths"]:
+                argv.append(f"--testPathIgnorePatterns={rel}")
+            if validated["marker"]:
+                argv.append(f"--testNamePattern={validated['marker']}")
         argv.extend(validated["selectors"])
         return validate_command_args(self.manifest, argv)
 
@@ -473,16 +510,22 @@ class JestAdapter(BaseAdapter):
         worker_meta_bytes: bytes | None = None,
         artifact_refs: dict[str, Any] | None = None,
         extra_canaries: tuple = (),
+        runner: str | None = None,
     ) -> JestExecutionOutput:
         """Validate execution evidence and map deterministically to JestExecutionOutput."""
         tool_version = self.extract_tool_version(stdout, worker_meta_bytes)
+        detected_tool = (
+            runner
+            if runner in {"jest", "vitest"}
+            else ("vitest" if "vitest" in stdout.lower() else "jest")
+        )
         refs = dict(artifact_refs or {})
 
         if cancelled:
             return JestExecutionOutput(
                 adapter_id=self.manifest.adapter_id,
                 adapter_version=self.manifest.adapter_version,
-                tool_name=self.manifest.tool_name,
+                tool_name=detected_tool,
                 tool_version=tool_version,
                 exit_code=exit_code,
                 duration_seconds=max(0.0, float(duration_seconds)),
@@ -503,7 +546,7 @@ class JestAdapter(BaseAdapter):
             return JestExecutionOutput(
                 adapter_id=self.manifest.adapter_id,
                 adapter_version=self.manifest.adapter_version,
-                tool_name=self.manifest.tool_name,
+                tool_name=detected_tool,
                 tool_version=tool_version,
                 exit_code=exit_code,
                 duration_seconds=max(0.0, float(duration_seconds)),
@@ -524,7 +567,7 @@ class JestAdapter(BaseAdapter):
             return JestExecutionOutput(
                 adapter_id=self.manifest.adapter_id,
                 adapter_version=self.manifest.adapter_version,
-                tool_name=self.manifest.tool_name,
+                tool_name=detected_tool,
                 tool_version=tool_version,
                 exit_code=exit_code,
                 duration_seconds=max(0.0, float(duration_seconds)),
@@ -545,7 +588,7 @@ class JestAdapter(BaseAdapter):
             return JestExecutionOutput(
                 adapter_id=self.manifest.adapter_id,
                 adapter_version=self.manifest.adapter_version,
-                tool_name=self.manifest.tool_name,
+                tool_name=detected_tool,
                 tool_version=tool_version,
                 exit_code=exit_code,
                 duration_seconds=max(0.0, float(duration_seconds)),
@@ -572,7 +615,7 @@ class JestAdapter(BaseAdapter):
             return JestExecutionOutput(
                 adapter_id=self.manifest.adapter_id,
                 adapter_version=self.manifest.adapter_version,
-                tool_name=self.manifest.tool_name,
+                tool_name=detected_tool,
                 tool_version=tool_version,
                 exit_code=exit_code,
                 duration_seconds=max(0.0, float(duration_seconds)),
@@ -622,7 +665,7 @@ class JestAdapter(BaseAdapter):
         return JestExecutionOutput(
             adapter_id=self.manifest.adapter_id,
             adapter_version=self.manifest.adapter_version,
-            tool_name=self.manifest.tool_name,
+            tool_name=detected_tool,
             tool_version=tool_version,
             exit_code=exit_code,
             duration_seconds=max(0.0, float(duration_seconds)),

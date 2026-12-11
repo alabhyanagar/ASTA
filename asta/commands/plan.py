@@ -25,6 +25,24 @@ from asta.planner import create_plan
 from asta.scope import normalize_scope_types
 
 MAX_OPENAPI_BYTES = 2 * 1024 * 1024
+ALLOWED_SERVICE_SIDECARS = ("postgres", "redis", "mysql", "kafka")
+
+
+def normalize_service_sidecars(values: tuple[str, ...] | list[str]) -> list[str]:
+    """Validate and deterministically order requested service sidecar names."""
+    resolved: list[str] = []
+    for raw in values or ():
+        for part in str(raw).split(","):
+            name = part.strip().lower()
+            if not name:
+                continue
+            if name not in ALLOWED_SERVICE_SIDECARS:
+                raise click.ClickException(
+                    f"Unsupported service sidecar {name!r}. Choose from: {', '.join(ALLOWED_SERVICE_SIDECARS)}"
+                )
+            if name not in resolved:
+                resolved.append(name)
+    return sorted(resolved)
 
 
 def _resolve_api_plan_inputs(
@@ -156,6 +174,19 @@ def _resolve_api_plan_inputs(
 @click.option(
     "--health-url", default=None, help="Health check URL for sidecar readiness (e.g., /health)."
 )
+@click.option(
+    "--sidecar-port",
+    type=int,
+    default=8000,
+    show_default=True,
+    help="Container TCP port exposed by the app sidecar service.",
+)
+@click.option(
+    "--service-sidecar",
+    "service_sidecars",
+    multiple=True,
+    help="Ephemeral infra service sidecar(s): postgres, redis, mysql, kafka.",
+)
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON.")
 def sta_plan(
     path: str | None,
@@ -166,6 +197,8 @@ def sta_plan(
     sidecar: bool,
     start_cmd: str | None,
     health_url: str | None,
+    sidecar_port: int,
+    service_sidecars: tuple[str, ...],
     json_mode: bool,
 ) -> None:
     """Create and persist a versioned plan from the explicit project scope."""
@@ -218,7 +251,8 @@ def sta_plan(
         Path(project.source_path), config_data.get("api", {}), target_url, openapi_spec
     )
 
-    # Add sidecar configuration to api_execution
+    # Add sidecar and service-sidecar configuration
+    resolved_service_sidecars = normalize_service_sidecars(service_sidecars)
     if sidecar:
         if not start_cmd:
             raise AstaCliError(
@@ -228,11 +262,26 @@ def sta_plan(
                 error_code="missing_start_cmd",
                 command="plan",
             )
+        if sidecar_port < 1 or sidecar_port > 65535:
+            raise AstaCliError(
+                "--sidecar-port must be between 1 and 65535",
+                exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="invalid_usage",
+                error_code="invalid_sidecar_port",
+                command="plan",
+            )
         api_execution["sidecar"] = {
             "enabled": True,
             "start_cmd": start_cmd,
             "health_url": health_url or "/health",
+            "port": int(sidecar_port),
         }
+        if not api_execution.get("target_url"):
+            origin = "http://sidecar" if int(sidecar_port) == 80 else f"http://sidecar:{int(sidecar_port)}"
+            api_execution["target_url"] = f"{origin}/"
+            api_execution["allowed_targets"] = [origin]
+            api_execution["allowed_hosts"] = [origin]
+            api_execution["allow_private_targets"] = True
 
     inspection_facts = list(facts.to_dict()["facts"]) + api_facts
     previous_plan = project.get_current_plan(workspace_path)
@@ -246,6 +295,7 @@ def sta_plan(
             "authorized_risks": [],
             "api_assertions": api_execution["assertions"],
             "api_execution": api_execution,
+            "service_sidecars": resolved_service_sidecars,
         },
         plan_revision=plan_revision,
         previous_plan_hash=previous_plan.content_hash if previous_plan else None,

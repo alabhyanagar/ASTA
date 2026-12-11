@@ -51,16 +51,23 @@ class TestCapabilityRegistry:
         registry = CapabilityRegistry()
 
         unit_caps = registry.list_by_test_type("unit")
-        assert len(unit_caps) == 1
-        assert unit_caps[0].capability_id == "pytest_unit"
+        assert {c.capability_id for c in unit_caps} >= {
+            "pytest_unit",
+            "jest_unit",
+            "go_unit",
+            "junit_unit",
+            "dotnet_unit",
+        }
 
         api_caps = registry.list_by_test_type("api")
         assert len(api_caps) == 2
         assert {c.capability_id for c in api_caps} == {"schemathesis_api", "httpx_api_assert"}
 
         integration_caps = registry.list_by_test_type("integration")
-        assert len(integration_caps) == 1
-        assert integration_caps[0].capability_id == "pytest_integration"
+        assert {c.capability_id for c in integration_caps} >= {
+            "pytest_integration",
+            "jest_integration",
+        }
 
     def test_list_by_adapter(self):
         """List capabilities by adapter."""

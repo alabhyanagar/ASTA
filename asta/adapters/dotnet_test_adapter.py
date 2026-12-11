@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -87,6 +87,9 @@ class DotNetTestExecutionOutput:
     failure_reason: str | None = None
     cases: list[dict[str, Any]] = field(default_factory=list)
     artifact_refs: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 def _parse_non_negative_int(raw: str | None, field_name: str) -> int:
@@ -421,8 +424,8 @@ class DotNetTestAdapter(BaseAdapter):
             self.manifest.command_template.executable,
             *self.manifest.command_template.base_args,
             *validated["flags"],
-            "--logger", "trx",
-            "--results-directory", "/workspace/outputs",
+            "--logger=trx",
+            "--results-directory=/workspace/outputs",
         ]
         for rel in validated["ignore_paths"]:
             argv.append(f"--filter=FullyQualifiedName!~{rel}")

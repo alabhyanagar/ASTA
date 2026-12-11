@@ -1,0 +1,25 @@
+FROM mcr.microsoft.com/playwright:v1.50.0-noble
+
+LABEL org.opencontainers.image.title="asta-worker-playwright" \
+      org.opencontainers.image.version="1.1.0" \
+      org.opencontainers.image.description="Isolated ASTA Playwright UI and accessibility execution worker"
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -sf /usr/bin/python3 /usr/local/bin/python \
+    && groupadd -o -g 1000 asta \
+    && useradd -o -u 1000 -g 1000 -m -d /home/asta -s /bin/sh asta \
+    && mkdir -p /workspace /workspace/source /workspace/outputs /workspace/env_cache \
+    && chown -R 1000:1000 /workspace /home/asta
+
+COPY --chown=1000:1000 asta/worker/entrypoint.py /usr/local/bin/asta-worker-entrypoint
+RUN chmod 0755 /usr/local/bin/asta-worker-entrypoint
+
+WORKDIR /workspace/source
+USER 1000:1000
+
+ENTRYPOINT ["python", "/usr/local/bin/asta-worker-entrypoint"]

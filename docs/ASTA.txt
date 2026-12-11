@@ -1,0 +1,244 @@
+# Technical Breakdown: ASTA (`asta v1.0.0`)
+
+**Codebase Location:** `D:/Alabhya/ASTA`
+
+## 1. Tech Stack & Dependencies
+
+* **Programming Language:** Python >=3.12 (`pyproject.toml:10`).
+* **CLI Framework:** `click>=8.1.0` (`pyproject.toml:13`, `requirements.txt:2`) using custom `AstaGroup(click.Group)` subclasses in `asta/commands/common.py:26-54` and `asta/commands/common.py:289-400`. (`rich>=13.7.0` is listed in `requirements.txt:13`, though unused in `asta/`.)
+* **Validation, Schemas & Serialization:** `pydantic>=2.7.0`, `jsonschema>=4.22.0` (Draft-07 and Draft 2020-12), `PyYAML>=6.0.1`, `tomli>=2.0.1` / stdlib `tomllib`.
+* **Containerization, Networking & Credentials:** `docker>=7.0.0`, `httpx>=0.27.0`, `requests>=2.32.3`, `keyring>=25.2.0`.
+* **Persistence & Audit:** Stdlib `sqlite3` with custom migrations (`MigrationManager`) and SHA-256 content-addressed file storage (`ArtifactManager`) in `asta/persistence.py`.
+* **Optional / Conditional Libraries:** `reportlab` (PDF rendering in `asta/reporting.py:1533-1625`), `psutil` & stdlib `resource` (fallback monitoring in `asta/worker/subprocess_sandbox.py:24-37`).
+* **LLM SDKs / Orchestrators:** Not implemented. No LLM SDKs (OpenAI, Anthropic, Google GenAI, LangChain, LiteLLM, etc.) exist in `pyproject.toml`, `requirements.txt`, or `asta/`. Core modules explicitly enforce deterministic, AI-free execution (`ai_off = True` in `asta/planner.py:173`, `asta/evaluator.py:3`, `asta/reporting.py:1`, `asta/worker/runner.py:3`, and `asta/ai/gap_analysis.py:1`). Only audit-log schema placeholders exist (`AuditEventType.AI_MODEL_INVOKED`, `AuditFacade.ai_model_invoked` in `asta/audit.py:89-95`).
+* **External Testing Tools Supported:**
+* **Actively wired for planning & execution** (registered in `CapabilityRegistry` in `asta/capability.py:132-368` and permitted by `validate_approval_and_execution_bindings()` in `asta/worker/runner.py:291-369`):
+* `pytest>=8.2.0` (`PytestAdapter` / `PYTEST_ADAPTER_MANIFEST` in `asta/adapters/pytest_adapter.py`, `asta/adapters/manifest.py:391-529`)
+* `schemathesis>=4.0.0` (`SchemathesisAdapter` / `SCHEMATHESIS_ADAPTER_MANIFEST` in `asta/adapters/schemathesis_adapter.py`)
+* `httpx>=0.27.0` (`HttpxAdapter` / `HTTPX_ADAPTER_MANIFEST` in `asta/adapters/httpx_adapter.py`)
+
+
+* **Implemented as adapter classes & registered in `AdapterRegistry**` (`asta/adapters/manifest.py:276-299`), **but not yet wired into `CapabilityRegistry` or `WorkerRunner`:**
+* `JestAdapter` / `JEST_ADAPTER_MANIFEST` (`npx jest` for Jest/Vitest in `asta/adapters/jest_adapter.py`)
+* `GoTestAdapter` / `GOTEST_ADAPTER_MANIFEST` (`go test -json` in `asta/adapters/go_test_adapter.py`)
+* `JUnitAdapter` / `JUNIT_ADAPTER_MANIFEST` (`mvn test` in `asta/adapters/junit_adapter.py`)
+* `DotNetTestAdapter` / `DOTNET_TEST_ADAPTER_MANIFEST` (`dotnet test --logger trx` in `asta/adapters/dotnet_test_adapter.py`)
+* `PlaywrightAdapter` / `PLAYWRIGHT_ADAPTER_MANIFEST` (`npx playwright test` in `asta/adapters/playwright_adapter.py`)
+
+
+
+
+
+## 2. Directory Structure & Entry Points
+
+```text
+D:/Alabhya/ASTA/
+├── pyproject.toml                  # Package metadata & console scripts (`asta`, `sta`)
+├── requirements.txt                # Pinned/core dependencies
+├── apps/
+│   ├── cli/main.py                 # Wrapper invoking asta.cli:main
+│   ├── api/app.py                  # Placeholder for Phase 3 FastAPI backend
+│   ├── mcp/server.py               # Placeholder for Phase 2 MCP server
+│   └── web/package.json            # Placeholder for Phase 3 Vite web UI
+├── asta/
+│   ├── __init__.py                 # Lightweight lazy exports
+│   ├── cli.py                      # Main Click root group & command wiring
+│   ├── models.py                   # Project, ProjectScope, Workspace, intake validation
+│   ├── configuration.py            # Project-local asta.toml loader
+│   ├── schema.py                   # ASTA_TOML_SCHEMA Draft-07 validation
+│   ├── toml_validator.py           # TOMLValidator compatibility wrapper
+│   ├── inspection.py               # StaticInspector static codebase analyzer
+│   ├── taxonomy.py                 # 5-dimension taxonomy & AliasRegistry
+│   ├── scope.py                    # Multi-channel scope normalization
+│   ├── capability.py               # CapabilityRegistry & ApplicabilityEvaluator
+│   ├── language_boundary.py        # LanguageBoundaryEngine (white-box vs black-box)
+│   ├── planner.py                  # DeterministicPlanner, Plan, PlanChangeDetector
+│   ├── recommendation.py           # RecommendationManager, ApprovalBindingManager, approve_command
+│   ├── evaluator.py                # DeterministicEvaluator, RetryPolicy, AST assertion analyzer
+│   ├── reporting.py                # ReportComposer (JSON, MD, HTML, JUnit, SARIF, CSV, PDF)
+│   ├── persistence.py              # PersistenceManager, SQLite migrations, ArtifactManager, BackupManager
+│   ├── state_machine.py            # StateMachineEngine, RunStateMachine, single-worker lock
+│   ├── credentials.py            # CredentialReferenceStore, CredentialResolver, CredentialInjectionManager
+│   ├── audit.py                    # AuditLogger, AuditFacade, SecretRedactor
+│   ├── ai/
+│   │   └── gap_analysis.py         # AI-free gap analysis & boilerplate draft generator
+│   ├── commands/                   # Click command handlers
+│   │   ├── common.py               # AstaGroup, AstaCliError, JSON envelope & exit codes
+│   │   ├── project_add.py          # `asta project add`
+│   │   ├── project_lifecycle.py    # `asta project update|archive|delete`
+│   │   ├── inspect.py              # `asta inspect`
+│   │   ├── plan.py                 # `asta plan`
+│   │   ├── approve.py              # `asta approve`
+│   │   ├── run.py                  # `asta run`
+│   │   ├── test.py                 # `asta test` & `asta init`
+│   │   ├── status.py               # `asta status`
+│   │   ├── cancel.py               # `asta cancel`
+│   │   ├── rerun.py                # `asta rerun`
+│   │   ├── report.py               # `asta report`
+│   │   ├── suggest.py              # `asta suggest`
+│   │   ├── draft.py                # `asta draft`
+│   │   └── diff.py                 # `asta diff`
+│   ├── adapters/                   # Adapter manifests & SPI implementations
+│   │   ├── base.py, manifest.py
+│   │   ├── pytest_adapter.py, httpx_adapter.py, schemathesis_adapter.py
+│   │   └── jest_adapter.py, go_test_adapter.py, junit_adapter.py, dotnet_test_adapter.py, playwright_adapter.py
+│   └── worker/                     # Sandboxed execution & egress control
+│       ├── Dockerfile, entrypoint.py
+│       ├── runner.py               # WorkerRunner orchestration
+│       ├── sandbox.py              # BaseSandbox, SandboxFactory, ResourceLimits, NetworkPolicy
+│       ├── docker_sandbox.py       # DockerSandbox (production isolation)
+│       ├── subprocess_sandbox.py   # SubprocessSandbox (unused fallback)
+│       ├── api_worker.py           # Fixed worker entrypoint for HTTPX/Schemathesis
+│       ├── egress.py               # EgressPolicyValidator & IP-pinned HTTP(S) connections
+│       └── sidecars.py             # SidecarManager & SIDECAR_REGISTRY (Postgres, Redis, MySQL, Kafka)
+├── polycalc/                       # Sample multi-language demo application
+├── reports/                        # Generated run report directories
+└── tests/                          # Pytest test suite
+
+```
+
+### Execution Flow from Main CLI Entry Point
+
+1. **CLI Invocation:** `asta` / `sta` invokes `asta.cli:cli` (`pyproject.toml:40-42`, `asta/cli.py:29-68`).
+2. **Gated Pipeline:**
+* `asta project add <path>` (`project_add`): Validates local directory intake (`validate_project_intake()`), optionally reads `asta.toml` (`load_project_configuration()`), confirms ownership (`--confirm-ownership` or prompt), and persists `.asta/projects/<proj_id>/project.json` + SQLite row.
+* `asta inspect <path>` (`sta_inspect`): Runs `inspect_project()` without executing target code.
+* `asta plan <path>` (`sta_plan`): Runs `inspect_project()`, resolves `--target-url` / `--openapi-spec` / `--sidecar`, calls `create_plan()` (`DeterministicPlanner.create_plan()`), and writes `.asta/projects/<proj_id>/runs/plan_<rev>.json`.
+* `asta approve <path>` (`sta_approve`): Runs `approve_command_impl()`, optionally removes `--exclude` checks, and persists an `ApprovalBinding` in `.asta/recommendations/approval_bindings.json`.
+* `asta run <path>` (`sta_run`): Instantiates `WorkerRunner(workspace_path).execute_run()` to validate `ApprovalBinding` and `execution_spec` (`validate_approval_and_execution_bindings()`), hash the source tree (`compute_source_tree_hash()`), run checks in `DockerSandbox`, evaluate outputs via `DeterministicEvaluator`, persist state/artifacts to `.asta/asta.db` and `run_<n>.json`, and generate reports via `ReportComposer.generate()`.
+
+
+3. **All-in-One Shortcut:** `asta test <path>` (`sta_test` in `asta/commands/test.py:36-258`) automates `inspect_project()` -> `create_plan()` -> `approve_command(confirm_all=True, non_interactive=True)` -> `WorkerRunner.execute_run()` -> `ReportComposer.generate()`.
+
+## 3. Codebase Ingestion & Context Strategy
+
+ASTA reads target codebases strictly via static filesystem inspection and regex/manifest parsing—never importing or executing target modules during analysis (`asta/inspection.py:1-8`):
+
+* **`StaticInspector` (`asta/inspection.py:82-1165`):**
+* **Language & Stack Detection (`_detect_language`, `_detect_stacks`):** Uses `Path.rglob()` to locate indicator files (`*.py`, `pyproject.toml`, `package.json`, `tsconfig.json`, `go.mod`, `pom.xml`, `Cargo.toml`, `*.csproj`, `Gemfile`, `composer.json`) and samples up to 10 `*.py` files for keyword substrings (`import `, `def `, etc.), ranking stacks (`python-backend`, `javascript-frontend`, `go-backend`, etc.).
+* **Directory Filtering (`_detect_manifests`):** Filters out `ignore_dirs = {".git", ".venv", "venv", "node_modules", ".pytest_cache", "__pycache__", ".asta", "dist", "build"}`.
+* **Framework & Dependency Parsing (`_detect_frameworks`, `_detect_dependencies`):** Scans manifests in root and hardcoded subdirs (`frontend/`, `backend/`, `client/`, `server/`, `app/`, `calculator/`) for framework strings; parses `requirements*.txt` (`re.split(r"[=<>!~]", ...)`), `Pipfile.lock`, `poetry.lock`, `package-lock.json`, `yarn.lock`, `go.sum`, `Cargo.lock`, and `composer.lock`.
+* **Route & OpenAPI Ingestion (`_detect_routes`, `_detect_api_specs`):** Regex-scans up to 50 `*.py`, 50 `*.js`, and 50 `*.ts` files for `@app.(get|post|...)`, `@router.*`, `app.(get|...)`, `router.(get|...)`, and `Route(...)`. Reads root OpenAPI/Swagger JSON/YAML files; `sta_plan`'s `_resolve_api_plan_inputs()` (`asta/commands/plan.py:30-128`) verifies containment inside `source_root`, enforces `MAX_OPENAPI_BYTES = 2 * 1024 * 1024`, validates OpenAPI `3.0.`/`3.1.`, and records SHA-256 digests.
+* **Test File & Infra Discovery (`_detect_test_files`, `_detect_docker_config`, `_detect_ci_cd_config`):** Uses `rglob` for language test file patterns (`test_*.py`, `*_test.py`, `*.test.js/ts`, `*.spec.js/ts`, `*_test.go`, `*Test.java`, `*Tests.cs`) and parses `Dockerfile` directives and `docker-compose.yml` services.
+
+
+* **Post-Execution Python AST Inspection:** `analyze_executed_pytest_assertions()` (`asta/evaluator.py:425-526`) uses stdlib `ast.parse()` on executed pytest files to inspect test function bodies (up to helper depth 4) for `ast.Assert`, `pytest.raises`/`warns`, or `self.assert*`.
+* **Source Integrity Hashing:** `compute_source_tree_hash()` (`asta/worker/runner.py:87-112`) hashes all files in the target tree (excluding `IGNORED_HASH_DIRS`) before and after runs.
+* **Missing Ingestion Strategies:** Tree-sitter parsing, ripgrep, vector embeddings/RAG, and git diff analysis are not implemented (`--changed-since` is declared on `asta test` in `asta/commands/test.py:26` as `changed_since`, but is never read in `sta_test`).
+
+## 4. Test Planning & Prompting Logic
+
+* **Planning Phase:** Implemented deterministically via `DeterministicPlanner` (`asta/planner.py:256-803`) and `asta plan` (`asta/commands/plan.py:131-389`). Identical inputs produce identical `Plan` objects (`ai_off=True`) with SHA-256 `content_hash` computed by `compute_plan_content_hash()`.
+* **Test Type Selection & Scoping:**
+* **3-Channel Scope Normalization:** `normalize_scope_types()` (`asta/scope.py:24-55`) and `TAXONOMY_REGISTRY.parse_scope_input()` (`asta/taxonomy.py:456-548`) normalize CLI `--types` / `--level`, `asta.toml` `[scope].types`, and natural-language keywords through `AliasRegistry` across 5 dimensions (`TestLevel`, `Domain`, `Protocol`, `Technique`, `ValidationIntent`) into `CanonicalCheckID` instances.
+* **Capability Applicability:** `ApplicabilityEvaluator.evaluate_all_capabilities()` (`asta/capability.py:661-671`) evaluates `pytest_unit`, `pytest_integration`, `schemathesis_api`, and `httpx_api_assert` against inspection facts, prerequisites, risk level (`low`/`medium`/`high`/`critical`), and `authorization_manifest`, mapping outcomes to `PlanCheck.state` (`included`, `not_applicable`, `unsupported`, `blocked`, `awaiting_authorization`).
+* **Scope Filtering & Non-Overlapping Selectors:** `_apply_scope_filter()` marks out-of-scope checks as `excluded`. `_bind_execution_specs()` + `_resolve_pytest_selectors()` (`asta/planner.py:464-798`) partition unit and integration files into non-overlapping selectors and `ignore_paths` (marking `pytest_integration` `unsupported` if non-overlapping separation fails), and block API checks lacking `target_url`, `allowed_targets`, or `openapi_spec`.
+* **Language Boundary Enforcement:** `LanguageBoundaryEngine` (`asta/language_boundary.py:195-395`) classifies checks as `white_box` vs. `black_box` (`M1_SUPPORTED_TEST_LANGUAGES` and `M1_SUPPORTED_TARGET_LANGUAGES` are currently restricted to `[TestLanguage.PYTHON]`).
+* **Change Detection:** `PlanChangeDetector` (`asta/planner.py:810-880`) invalidates existing `ApprovalBindings` on material plan changes.
+
+
+* **Prompting Logic:** Not implemented. No LLM prompts or prompt builders exist. `analyze_test_gaps()` in `asta/ai/gap_analysis.py:44-246` (invoked by `asta suggest`) uses static rules to detect missing unit/integration/API tests, mutation testing, CI/CD, and test runner configs.
+
+## 5. Test Generation & File Management
+
+* **LLM-Based Test Generation:** Not implemented.
+* **Template Drafting & In-Memory Contract Cases:**
+* **Static Draft Templates (`asta draft`):** `analyze_and_draft()` / `generate_test_drafts()` (`asta/ai/gap_analysis.py:249-406`) generate static starter templates (`_suggest_python_unit_tests`, `_suggest_python_integration_tests`, `_suggest_python_api_tests`, `_suggest_js_unit_tests`) and write them to `.asta/drafts/` (or `--output-dir` via `asta/commands/draft.py:22`). Target source directories are never modified automatically.
+* **Runtime OpenAPI Fuzz/Contract Cases:** `SchemathesisAdapter.execute()` (`asta/adapters/schemathesis_adapter.py:143-165`) loads the OpenAPI dict via `schemathesis.openapi.from_dict(schema)` and generates one representative request per operation in memory (`operation.as_strategy().example()`, capped at `max_operations <= 20`) without writing test files.
+
+
+* **Framework & Naming Convention Detection:**
+* Detected by `StaticInspector._detect_frameworks()` and `_detect_test_files()` (`asta/inspection.py:430-541`, `asta/inspection.py:1068-1142`), `_scan_existing_tests()` (`asta/ai/gap_analysis.py:87-106`), and adapter `detect()` methods (`PytestAdapter.detect()`, `JestAdapter.detect()`, `GoTestAdapter.detect()`, `JUnitAdapter.detect()`, `DotNetTestAdapter.detect()`, `PlaywrightAdapter.detect()`).
+* `asta init` (`asta/commands/test.py:273-383`) writes an `asta.yaml` (or JSON with `--json`) mapping detected languages to adapter defaults (`pytest_adapter`, `jest_adapter`, `go_test_adapter`, `junit_adapter`, `dotnet_test_adapter`), though runtime config loading uses `asta.toml` (`load_project_configuration()` in `asta/configuration.py`).
+
+
+
+## 6. Execution Environment & Sandboxing
+
+* **Docker-Only Production Runner:**
+* `WorkerRunner` (`asta/worker/runner.py:419-490`) executes checks exclusively through `DockerSandbox` (`asta/worker/docker_sandbox.py:92-1064`) using image `asta-worker:1.0` (`asta/worker/Dockerfile`, built on `python:3.12-slim` with `pytest==8.4.2`, `httpx==0.28.1`, `schemathesis==4.34.2`, `requests==2.34.2`, `PyYAML==6.0.2`, `jsonschema==4.26.0`, `pydantic==2.14.4`, `fastapi==0.115.6`, `uvicorn==0.34.0`). `WorkerRunner._check_docker_worker_ready()` blocks execution if Docker is unreachable or the image is missing and never falls back to `SubprocessSandbox` (though `SubprocessSandbox` in `asta/worker/subprocess_sandbox.py` and `SandboxFactory` in `asta/worker/sandbox.py:275-366` exist).
+
+
+* **Container Hardening & Resource Ceilings (`DockerSandbox`):**
+* Root filesystem `read_only=True`, `cap_drop=["ALL"]`, `security_opt=["no-new-privileges:true"]`, `privileged=False`, non-root `user="1000:1000"`, `ENTRYPOINT ["python", "/usr/local/bin/asta-worker-entrypoint"]` (`asta/worker/entrypoint.py`).
+* Target code mounted read-only (`/workspace/source:ro`); disposable scratch dir mounted `/workspace/outputs:rw`; `/tmp` mounted as `tmpfs` (`size=16..64m,mode=1777,nosuid,nodev`). `_validate_mounts()` rejects host home dirs and sensitive paths (`docker.sock`, `.ssh`, `.aws`, `.docker`, `.gnupg`, `.kube`).
+* **`ResourceLimits`:** CPU quota (`cpu_cores`, default `2.0`), memory & swap hard cap (`mem_limit == memswap_limit`, default `2048m`), `pids_limit` (default `50`), wall-clock timeout watchdog (default `300s`, configurable via `asta run --timeout`), stdout/stderr byte cap (`output_mb`, default `5 MB`), and host-polling scratch disk watchdog (`_scratch_disk_bytes()` vs `disk_mb`).
+
+
+* **Environment Scrubbing & Credential Injection:** `_build_allowlisted_env()` forwards only `DEFAULT_ALLOWLIST_ENV_KEYS` (never host `os.environ`). API credentials (`ASTA_API_CREDENTIAL`) are resolved per check via `CredentialInjectionManager` (`os-keyring` or `env` ref in `asta/credentials.py`) only when running `asta.worker.api_worker` with `scoped_api_egress=True`, and wiped in `finally` blocks.
+* **Network & Egress Sandboxing:**
+* `pytest` checks run with `network_mode="none"`.
+* API checks (`httpx_adapter`, `schemathesis_adapter`) execute `python -m asta.worker.api_worker --input /workspace/outputs/api_input.json` (`asta/worker/api_worker.py`) on a Docker bridge network governed by `EgressPolicyValidator` (`asta/worker/egress.py`): origin allowlisting, DNS resolution + pre-connect revalidation against DNS rebinding, pinned-IP connections (`_PinnedHTTPConnection`, `_PinnedHTTPSConnection`), blocking loopback/private/CGNAT/link-local/metadata IPs (`169.254.169.254`, etc.) unless authorized, and cross-origin redirect blocking (`max_redirects=3`).
+
+
+* **Dependency Setup, Dev Servers & Ephemeral Databases:**
+* **Dependency Setup:** `WorkerRunner._prepare_environments()` (`asta/worker/runner.py:492-604`) scans lockfiles and calls `DockerSandbox.prepare_env()` (`asta/worker/docker_sandbox.py:299-454`), running an internet-enabled (`internal=False`) container with `_build_install_command()` (`pip install`, `npm ci`, `pnpm install`, `yarn install`, `mvn dependency:go-offline`, `gradle dependencies`, `go mod download`, `dotnet restore`). Because each `DockerSandbox` allocates a fresh `/workspace/outputs` scratch directory and cleans up after `prepare_env()`, downloaded packages do not carry over into the execution container unless pre-installed in `asta-worker:1.0`.
+* **App Sidecars / Dev Servers:** `asta plan --sidecar --start-cmd <cmd> --health-url <url>` and `asta test --sidecar` configure an app container managed by `WorkerRunner._start_sidecar()`, `_wait_for_sidecar_health()`, and `_cleanup_sidecar()` (`asta/worker/runner.py:605-753`) on an internal Docker bridge network (`asta-sidecar-<run_id>`, `internal=True`). *(Note: `WorkerRunner.execute_run()` looks for `spec.get("api_execution", {}).get("sidecar")`, whereas `DeterministicPlanner._bind_execution_specs()` does not currently copy `"sidecar"` into `PlanCheck.execution_spec`.)*
+* **Ephemeral Databases / Infra Sidecars:** `SidecarManager` and `SIDECAR_REGISTRY` in `asta/worker/sidecars.py` define `postgres:16-alpine`, `redis:7-alpine`, `mysql:8.0`, `confluentinc/cp-kafka:7.5.0`, and `confluentinc/cp-zookeeper:7.5.0` with health checks, seeds, and `reset_cmd`, but `SidecarManager` is not yet invoked by `WorkerRunner` or CLI commands.
+
+
+
+## 7. Self-Healing, Retries & Guardrails
+
+* **LLM Error-Recovery / Self-Healing Loop:** Not implemented. ASTA never reads `stderr` to rewrite or patch tests; target source files are mounted read-only and verified unchanged via SHA-256.
+* **Retries & Flake Quarantine:**
+* `RetryPolicy` (`asta/evaluator.py:99-108`) defaults to `max_retries = 0` in `WorkerRunner.__init__()`. When `max_retries > 0`, `WorkerRunner.execute_run()` (`asta/worker/runner.py:1165-1218`) retries only when `attempt_eval.status == AttemptStatus.FAILED` (breaking on cancelled or any non-`FAILED` status).
+* `DeterministicEvaluator.evaluate_check_attempts()` (`asta/evaluator.py:736-751`) marks any check with `AttemptStatus.FAILED` followed by `AttemptStatus.PASSED` across attempts as `AttemptStatus.FLAKY` (yielding `OverallVerdict.UNRELIABLE_RESULTS`).
+* `asta rerun --flake-check` (`asta/commands/rerun.py:26`, `WorkerRunner.rerun_project()` / `_filter_flaky_checks()`) reruns only previously `Flaky` checks while preserving prior attempt history. Interrupted runs whose worker PID died are recovered into `PAUSED` state by `StateMachineEngine.recover_interrupted_workers()` (`asta/state_machine.py:881-953`) and resumed via `_resume_paused_run()`.
+* `asta run --fail-fast` (`asta/commands/run.py:30`) stops after the first `Failed` or `Error` check and marks remaining checks `Skipped`.
+
+
+* **Guardrails:**
+* **Token/LLM Loop Guardrails:** Not implemented (no LLM calls exist).
+* **Anti-Fake-Pass Guardrails (`asta/evaluator.py`, `asta/adapters/pytest_adapter.py`):**
+* **Authoritative oracle enforcement:** `ExpectationSource.AI_INFERRED` and `NONE` are rejected from assigning `Passed`/`Failed` and yield `AttemptStatus.INCONCLUSIVE`.
+* **Empty/skipped suite rejection:** pytest exit code `5`, `tests_total == 0`, or `tests_executed == 0` map to `Skipped` or `Inconclusive`.
+* **Strict JUnit XML validation (`parse_junit_xml()`):** Rejects missing XML, payloads greater than 5 MiB, `DOCTYPE`/`ENTITY` (XXE), and exit-code vs. JUnit count mismatches (`malformed_output` -> `Error`).
+* **Static AST assertion audit (`analyze_executed_pytest_assertions()`):** Parses executed pytest files and downgrades `QualityDisposition` from `Accepted` to `Needs review` if any executed test is `assertion_free` or `uncertain`.
+
+
+* **Security & Resource Guardrails:**
+* Allowlisted `argv` construction without shell (`validate_command_args`, `validate_relative_selector`, `validate_marker_expression` in `asta/adapters/manifest.py:142-241`).
+* Strict preflight binding check (`validate_approval_and_execution_bindings` in `asta/worker/runner.py:172-388`) blocking execution on plan/hash/scope/spec mismatch.
+* Source immutability check (`SecurityIntegrityError` if `source_hash_before != source_hash_after`).
+* Single-active-worker SQLite lock (`active_worker` table), wall-clock/CPU/memory/PID/disk/output caps, and inline/JSON secret redaction (`SecretRedactor`).
+
+
+
+
+
+## 8. Reporting & Output Artifacts
+
+* **Terminal Output & Exit Codes:**
+* Human-readable summaries via `click.echo()`, or single-object JSON envelopes (`schema_version="1.0.0"`, `command`, `status`, `exit_code`, `data`, `error`) with `--json` (`asta/commands/common.py:78-148`).
+* Exit codes: `0` (`EXIT_SUCCESS`), `1` (`EXIT_FAILED`), `2` (`EXIT_BLOCKED_OR_INVALID`), `3` (`EXIT_CANCELLED`), `4` (`EXIT_INTERNAL_ERROR`). `asta run --ci-mode` maps thresholds to `0`/`1`/`2`/`3` and generates PR summaries.
+
+
+* **Generated Reports (`ReportComposer` in `asta/reporting.py`):**
+* Produced automatically by `asta run` / `asta test`, or on-demand via `asta report [path] --run-id <id> --format <fmt> --output-dir <dir> --replay` (`asta/commands/report.py`). Written to `reports/<run_id>/` (default) and persisted as `run_artifacts` in SQLite:
+* `report.json` (`report_json`): Validated against Draft 2020-12 `REPORT_JSON_SCHEMA` (`schema_version="1.0.0"`).
+* `report_<domain>.md` & `report_consolidated.md`: Per-domain and consolidated Markdown reports.
+* `report.html`: Self-contained interactive HTML report with JS search, status filter, and check-detail modal.
+* `junit.xml`: Consolidated JUnit XML for CI/CD.
+* `report.sarif`: SARIF v2.1.0 JSON for GitHub Code Scanning / GitLab Security.
+* `report.csv`: CSV traceability matrix.
+* `report.pdf`: Base64-encoded PDF executive summary via `reportlab` (or fallback note if `reportlab` is missing).
+
+
+
+
+* **Additional Run Bundles (`asta/commands/run.py:152-249`):**
+* `failure_bundle.json` & `failure_bundle.json.b64` (written when `failed_count > 0` or `error_count > 0`).
+* `pr_summary.json` & `pr_summary.md` (written when `--ci-mode` is set).
+
+
+* **Run Comparison (`asta diff <run_a> <run_b>` in `asta/commands/diff.py`):** Outputs regressions (`Passed` -> `Failed`/`Error`), fixes, new/resolved flaky checks, added/removed checks, and greater than or equal to 10% duration deltas.
+* **Persisted Workspace Artifacts (`.asta/`):**
+* `.asta/asta.db`: SQLite tables (`projects`, `runs`, `checks`, `attempts`, `artifacts`, `run_artifacts`, `approvals`, `audit_events`, `snapshots`, `credential_refs`, `credential_references`, `credential_injections`, `run_state_machine`, `check_state_machine`, `attempt_state_machine`, `state_transitions`, `active_worker`, `run_snapshots`).
+* `.asta/artifacts/by_hash/<2hex>/<2hex>/<sha256>`: Content-addressed attempt artifacts (`stdout`, `stderr`, `junit_xml`, `worker_meta`, `credential_blocked`) and run artifacts (`report_*`, `failure_bundle`), SHA-256 verified during `asta report --replay`.
+* `.asta/projects/<project_id>/project.json`, `runs/plan_<rev>.json`, `runs/run_<n>.json`; `.asta/recommendations/approval_bindings.json` & `recommendations.json`; `.asta/drafts/`; `.asta/backups/` (`BackupManager`).
+
+
+* **Missing Reporting Capabilities:**
+* **Coverage diffs / code coverage & mutation scores:** Not implemented—explicitly hardcoded as `"not measured"` in `RunEvaluation.unmeasured` (`asta/evaluator.py:165-170`) and enforced as `const: "not measured"` in `REPORT_JSON_SCHEMA` (`asta/reporting.py:198`). (`DeterministicEvaluator.evaluate_quality_gates()` exists as an unused helper requiring external coverage/mutation dicts.)
+* **Browser screenshots / Playwright traces:** Not implemented in the active runner pipeline (`PLAYWRIGHT_ADAPTER_MANIFEST` defines `--screenshot=` and `--trace=` in `allowed_flags`, but `PlaywrightAdapter` is not wired into `WorkerRunner`).

@@ -117,14 +117,17 @@ class TestDeterministicPlanner:
 
         plan = planner.create_plan(project, facts, scope, auth)
 
-        # Should have 4 checks (one per capability)
-        assert len(plan.checks) == 4
+        # Should evaluate every registered capability in the registry
+        assert len(plan.checks) == len(registry.capabilities)
 
         capability_ids = {c.capability_id for c in plan.checks}
         assert "pytest_unit" in capability_ids
         assert "pytest_integration" in capability_ids
         assert "schemathesis_api" in capability_ids
         assert "httpx_api_assert" in capability_ids
+        assert "jest_unit" in capability_ids
+        assert "go_unit" in capability_ids
+        assert "playwright_ui" in capability_ids
 
     def test_plan_states_classified(self):
         """Checks are properly classified by state."""

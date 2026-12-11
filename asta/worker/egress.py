@@ -576,3 +576,114 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
     def connect(self) -> None:
         raw = socket.create_connection((self._pinned_ip, self.port), self.timeout)
         self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+
+
+def run_allowlisted_proxy_server(policy: TargetPolicy, host: str = "0.0.0.0", port: int = 8888) -> None:
+    """Serve an internal-network HTTP/CONNECT proxy enforcing TargetPolicy host allowlists."""
+    import http.server
+    import select
+    import socketserver
+
+    controller = EgressPolicyValidator(policy=policy)
+
+    class _AllowlistProxyHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _deny(self, status: int, reason: str) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(reason.encode("utf-8", errors="replace"))
+
+        def do_CONNECT(self) -> None:  # noqa: N802
+            target = f"https://{self.path}"
+            decision = controller.validate_url(target)
+            if not decision.allowed or not decision.resolved_ips or not decision.parsed:
+                self._deny(403, decision.reason or "CONNECT target denied by egress policy")
+                return
+            try:
+                upstream = socket.create_connection(
+                    (decision.resolved_ips[0], decision.parsed.port), timeout=15
+                )
+            except OSError as exc:
+                self._deny(502, f"Upstream connection failed: {exc}")
+                return
+            self.send_response(200, "Connection Established")
+            self.end_headers()
+            sockets = [self.connection, upstream]
+            try:
+                while True:
+                    readable, _, _ = select.select(sockets, [], [], 30)
+                    if not readable:
+                        break
+                    for sock in readable:
+                        data = sock.recv(65536)
+                        if not data:
+                            return
+                        peer = upstream if sock is self.connection else self.connection
+                        peer.sendall(data)
+            finally:
+                upstream.close()
+
+        def _forward_http(self) -> None:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            body = self.rfile.read(length) if length > 0 else None
+            headers = {k: v for k, v in self.headers.items() if k.lower() != "proxy-connection"}
+            try:
+                resp = controller.request_http_checked(
+                    self.path, method=self.command, headers=headers, body=body, timeout=15.0
+                )
+            except PermissionError as exc:
+                self._deny(403, str(exc))
+                return
+            except Exception as exc:
+                self._deny(502, str(exc))
+                return
+            self.send_response(resp.status_code)
+            for key, value in resp.headers.items():
+                if key.lower() not in {"transfer-encoding", "connection"}:
+                    self.send_header(key, value)
+            self.end_headers()
+            self.wfile.write(resp.body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._forward_http()
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            self._forward_http()
+
+        def do_POST(self) -> None:  # noqa: N802
+            self._forward_http()
+
+    class _ThreadedProxyServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+
+    server = _ThreadedProxyServer((host, port), _AllowlistProxyHandler)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    import argparse
+    import json
+    from pathlib import Path
+
+    parser = argparse.ArgumentParser(description="ASTA allowlisted internal egress proxy")
+    parser.add_argument("--proxy-config", required=True, help="JSON policy file path")
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=8888)
+    args = parser.parse_args()
+    cfg = json.loads(Path(args.proxy_config).read_text(encoding="utf-8"))
+    run_allowlisted_proxy_server(
+        TargetPolicy(
+            network_enabled=True,
+            allowed_targets=tuple(cfg.get("allowed_targets") or ()),
+            allow_private_targets=bool(cfg.get("allow_private_targets", False)),
+            allow_loopback_targets=bool(cfg.get("allow_loopback_targets", False)),
+        ),
+        host=args.host,
+        port=args.port,
+    )

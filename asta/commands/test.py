@@ -27,6 +27,13 @@ from asta.scope import normalize_scope_types
 @click.option("--sidecar/--no-sidecar", default=False, help="Start a sidecar service for API/system tests")
 @click.option("--start-cmd", help="Command to start sidecar service")
 @click.option("--health-url", help="Health check URL for sidecar readiness")
+@click.option("--sidecar-port", type=int, default=8000, show_default=True, help="Container TCP port exposed by the app sidecar service")
+@click.option(
+    "--service-sidecar",
+    "service_sidecars",
+    multiple=True,
+    help="Ephemeral infra service sidecar(s): postgres, redis, mysql, kafka",
+)
 @click.option("--dry-run", is_flag=True, help="Show plan without executing")
 @click.option("--fail-fast", is_flag=True, help="Stop on first failure")
 @click.option("--timeout", type=int, help="Override timeout in seconds")
@@ -46,6 +53,8 @@ def sta_test(
     sidecar: bool,
     start_cmd: str | None,
     health_url: str | None,
+    sidecar_port: int,
+    service_sidecars: tuple[str, ...],
     dry_run: bool,
     fail_fast: bool,
     timeout: int | None,
@@ -131,25 +140,40 @@ def sta_test(
         risk_approval=project.scope.risk_approval,
     )
 
+    from asta.commands.plan import normalize_service_sidecars
+
+    resolved_service_sidecars = normalize_service_sidecars(service_sidecars)
     api_execution: dict[str, object] = {}
     if sidecar:
+        origin = "http://sidecar" if int(sidecar_port) == 80 else f"http://sidecar:{int(sidecar_port)}"
         api_execution["sidecar"] = {
             "enabled": True,
             "start_cmd": start_cmd,
             "health_url": health_url or "/health",
+            "port": int(sidecar_port),
         }
+        api_execution["target_url"] = f"{origin}/"
+        api_execution["allowed_targets"] = [origin]
+        api_execution["allowed_hosts"] = [origin]
+        api_execution["allow_private_targets"] = True
 
     # Create authorization manifest
     authorization_manifest = {
-        "allowed_targets": [],
+        "allowed_targets": list(api_execution.get("allowed_targets") or []),
         "api_execution": api_execution,
+        "service_sidecars": resolved_service_sidecars,
     }
 
     # Check if there's an existing plan that matches the current project scope
     existing_plan = project.get_current_plan(workspace_path)
 
     # Check if we need to create a new plan or can reuse existing
-    if not sidecar and existing_plan and set(existing_plan.scope_types) == set(test_types):
+    if (
+        not sidecar
+        and not resolved_service_sidecars
+        and existing_plan
+        and set(existing_plan.scope_types) == set(test_types)
+    ):
         # Reuse existing plan
         plan = existing_plan
         plan_revision = plan.plan_revision

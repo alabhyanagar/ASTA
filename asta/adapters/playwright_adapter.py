@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -88,6 +88,9 @@ class PlaywrightExecutionOutput:
     failure_reason: str | None = None
     cases: list[dict[str, Any]] = field(default_factory=list)
     artifact_refs: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 def _parse_non_negative_int(raw: str | None, field_name: str) -> int:
@@ -380,7 +383,9 @@ class PlaywrightAdapter(BaseAdapter):
             (project_path / "playwright.config.ts").exists()
             or (project_path / "playwright.config.js").exists()
             or (project_path / "playwright.config.mjs").exists()
-        ) and any(project_path.rglob("*.spec.ts")) or any(project_path.rglob("*.spec.js"))
+        ) and (
+            any(project_path.rglob("*.spec.ts")) or any(project_path.rglob("*.spec.js"))
+        )
 
     def build_input(
         self,
@@ -436,8 +441,8 @@ class PlaywrightAdapter(BaseAdapter):
             self.manifest.command_template.executable,
             *self.manifest.command_template.base_args,
             *validated["flags"],
-            "--reporter", "junit,line",
-            "--output", validated["output_path"],
+            "--reporter=junit",
+            "--output=/workspace/outputs/pw_artifacts",
         ]
         for rel in validated["ignore_paths"]:
             argv.append(f"--ignore={rel}")

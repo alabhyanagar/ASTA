@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -83,6 +83,9 @@ class GoTestExecutionOutput:
     cases: list[dict[str, Any]] = field(default_factory=list)
     artifact_refs: dict[str, Any] = field(default_factory=dict)
 
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
 
 MAX_CASE_TEXT_CHARS = 2000
 
@@ -115,7 +118,7 @@ def parse_go_test_json(output: str, extra_canaries: tuple = ()) -> GoTestSummary
             action = event.get("Action", "")
             test = event.get("Test", "")
 
-            if action == "pass":
+            if action == "pass" and test:
                 results["passed_count"] += 1
                 results["tests_total"] += 1
                 results["tests_executed"] += 1
@@ -129,7 +132,7 @@ def parse_go_test_json(output: str, extra_canaries: tuple = ()) -> GoTestSummary
                         details="",
                     )
                 )
-            elif action == "fail":
+            elif action == "fail" and test:
                 results["failures_count"] += 1
                 results["tests_total"] += 1
                 results["tests_executed"] += 1
@@ -531,7 +534,7 @@ class GoTestAdapter(BaseAdapter):
             failed_count=summary.failures_count,
             error_count=summary.errors_count,
             skipped_count=summary.skipped_count,
-            junit_valid=False,  # Go test doesn't produce JUnit XML by default
+            junit_valid=raw_outcome in {"passed", "failed", "all_skipped"},
             failure_reason=failure_reason,
             cases=[case.to_dict() for case in summary.cases],
             artifact_refs=refs,
