@@ -1,6 +1,6 @@
 # ASTA CLI User Guide & Command Manual
 
-**Latest ASTA Version:** `v1.1.0` *(Package metadata: `asta 1.1.0` · Milestone baseline: `M1 + M2a-Pre + M2a`)*  
+**Latest ASTA Version:** `v1.2.0` *(Package metadata: `asta 1.2.0` · Milestone baseline: `M1 + M2a-Pre + M2a + M2b`)*  
 **CLI Entrypoints:** `asta` (alias: `sta`)  
 **Required Runtime:** Python `>= 3.12`, Docker Desktop / Linux Docker Engine (for isolated test execution)
 
@@ -752,9 +752,32 @@ max_workers = 1         # must be > 0
 # credential_header = "Authorization"
 # credential_prefix = "Bearer "
 # assertions = [{ id = "health", path = "/health", expected_status = 200 }]
+
+[quality_gates]   # optional, M2b (ASTA-210)
+# coverage_threshold = 80.0            # minimum measured line coverage %
+# branch_coverage_threshold = 70.0     # minimum measured branch coverage %
+# fail_on_gate_breach = true           # true: gate breach rejects the run (exit 1)
+
+[security]        # optional, M2b (ASTA-213)
+# tools = ["semgrep", "bandit", "gitleaks", "pip-audit", "osv-scanner"]
+# fail_on_severity = "high"            # critical | high | medium | low
+
+[auth]            # optional, M2b (ASTA-214) — credential references only
+# mode = "header_token"                # header_token | token_exchange | storage_state
+# credential_reference = "env:MY_TOKEN"
+# login_path = "/auth/login"           # token_exchange only (same-origin)
+# token_field = "access_token"         # token_exchange only
+# storage_state_ref = "env:ASTA_STORAGE_STATE_JSON"  # storage_state only
 ```
 
 > **Security rule:** Never place plaintext API keys or passwords inside `asta.toml`. Always use `credential_reference` pointing to an OS keyring entry, environment variable reference, or approved credential reference mechanism.
+
+**M2b notes:**
+
+- **Coverage (ASTA-210):** pytest (pytest-cov), Jest/Vitest, and Go runs measure real line/branch coverage into `report.json` (`coverage` object) and `asta diff` deltas. Unmeasured coverage is still reported as `not measured` — never estimated. A `[quality_gates]` breach sets quality disposition `Rejected` and exit code `1` unless `fail_on_gate_breach = false`.
+- **Security scans (ASTA-213):** `asta test --types security` runs opt-in offline scanners (`semgrep`, `bandit`, `gitleaks`, `pip-audit`, `osv-scanner`) in `asta-worker-security:1.1` (`--network none`; vulnerability DBs sync during dependency preparation). Critical/high findings fail the check and appear as `security_finding` entries in JSON/SARIF reports.
+- **Auth sessions (ASTA-214):** `header_token` reuses the static credential; `token_exchange` posts `{"credential": <resolved secret>}` to the same-origin `login_path` inside the API worker and uses the returned `token_field` value; `storage_state` writes the referenced Playwright storageState JSON to an ephemeral `0o600` scratch file and exposes its path via `ASTA_STORAGE_STATE` (wire `use: { storageState: process.env.ASTA_STORAGE_STATE }` in your `playwright.config.*`). Session secrets are never persisted to the database, artifacts, or reports.
+- **Regression scoping (ASTA-212):** `asta plan|test --changed-since <git-ref>` (e.g. `HEAD~1`) narrows selectors to impacted tests via a static import graph + naming conventions, falls back to the full suite when mapping is uncertain, and records provenance in the plan. `--full-suite` overrides scoping.
 
 ---
 
@@ -772,6 +795,7 @@ Worker containers run as non-root `1000:1000` with read-only rootfs, `--cap-drop
 | `playwright_adapter` | Browser UI & axe-core accessibility | `asta-worker-playwright:1.1` | `docker build -t asta-worker-playwright:1.1 -f asta/worker/Dockerfile.playwright .` |
 | `junit_adapter` | Java (Maven / Gradle / JUnit) | `asta-worker-java:1.1` | `docker build -t asta-worker-java:1.1 -f asta/worker/Dockerfile.java .` |
 | `dotnet_test_adapter` | .NET (`dotnet test`) | `asta-worker-dotnet:1.1` | `docker build -t asta-worker-dotnet:1.1 -f asta/worker/Dockerfile.dotnet .` |
+| `security_adapter` | Offline SAST / secrets / dependency vulnerabilities (M2b) | `asta-worker-security:1.1` | `docker build -t asta-worker-security:1.1 -f asta/worker/Dockerfile.security .` |
 
 **Supported `--service-sidecar` values (`plan` / `test`):** `postgres`, `redis`, `mysql`, `kafka`.
 

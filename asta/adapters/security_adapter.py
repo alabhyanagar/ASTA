@@ -61,6 +61,12 @@ def parse_semgrep_report(data: Any, *, extra_canaries: tuple = ()) -> list[dict[
         extra = item.get("extra") if isinstance(item.get("extra"), dict) else {}
         start = item.get("start") if isinstance(item.get("start"), dict) else {}
         rule_id = str(item.get("check_id") or "semgrep.unknown")
+        if rule_id.startswith("opt."):
+            # Local --config files namespace ids as opt.<config-dir>.<rule-id>;
+            # strip both segments back to the authored rule id.
+            parts = rule_id.split(".", 2)
+            if len(parts) == 3:
+                rule_id = parts[2]
         lines = extra.get("lines") if isinstance(extra.get("lines"), dict) else {}
         findings.append(
             {
@@ -414,6 +420,7 @@ class SecurityAdapter(BaseAdapter):
                 f"--output={output}",
                 "--cache-dir=/workspace/env_cache/vuln_db/pip-audit",
                 "--disable-pip",
+                "--no-deps",
                 f"--requirement={requirement_path}",
             ]
         else:  # osv-scanner

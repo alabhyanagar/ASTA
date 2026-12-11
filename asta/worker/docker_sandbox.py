@@ -541,9 +541,14 @@ class DockerSandbox(BaseSandbox):
             return [
                 "sh",
                 "-c",
+                "if [ -f /workspace/source/requirements.txt ]; then "
+                "pip-audit -r /workspace/source/requirements.txt --disable-pip --no-deps "
+                "--cache-dir /workspace/env_cache/vuln_db/pip-audit "
+                "--format json --output /workspace/env_cache/vuln_db/pip_audit_sync.json || true; "
+                "else "
                 "pip-audit --cache-dir /workspace/env_cache/vuln_db/pip-audit "
-                "--format json --output /workspace/env_cache/vuln_db/pip_audit_sync.json "
-                "--disable-pip || true; "
+                "--format json --output /workspace/env_cache/vuln_db/pip_audit_sync.json || true; "
+                "fi; "
                 "osv-scanner --format json "
                 "--output /workspace/env_cache/vuln_db/osv_sync.json "
                 "--db-dir=/workspace/env_cache/vuln_db/osv "

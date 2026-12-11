@@ -1,0 +1,124 @@
+"""Live Docker E2E verification for M2b (skipped if Docker or images absent).
+
+Proves, against real containers:
+- measured pytest coverage lands in the run summary and report (ASTA-210), and
+- the offline security worker finds blocking semgrep/pip-audit findings and
+  leaves coverage honestly "not measured" on a security-only run (ASTA-213).
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from asta.cli import cli
+from asta.worker.docker_sandbox import DockerSandbox
+
+PASSING_FIXTURE = (
+    Path(__file__).resolve().parent.parent
+    / "ASTA_Smoke_Fixtures"
+    / "projects"
+    / "passing_python"
+)
+
+
+def _require_docker_and_images(*images: str) -> None:
+    for image in images:
+        probe = DockerSandbox(image=image, pull_policy="never")
+        try:
+            if not probe.is_available:
+                pytest.skip(f"Docker daemon unreachable or image '{image}' not built locally")
+        finally:
+            probe.cleanup()
+
+
+def _latest_run_json(ws: Path) -> dict:
+    runs = sorted(ws.rglob("run_*.json"), key=lambda p: p.stat().st_mtime)
+    assert runs, "no run summary persisted"
+    return json.loads(runs[-1].read_text(encoding="utf-8"))
+
+
+def test_coverage_measured_docker_e2e(tmp_path: Path, monkeypatch) -> None:
+    _require_docker_and_images("asta-worker:1.0")
+    if not PASSING_FIXTURE.exists():
+        pytest.skip("passing_python smoke fixture not found")
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.chdir(ws)
+    runner = CliRunner()
+
+    result = runner.invoke(
+        cli,
+        ["test", str(PASSING_FIXTURE), "--confirm-ownership", "--types", "unit", "--json"],
+    )
+    assert result.exit_code == 0, result.output
+    run = _latest_run_json(ws)
+    assert run["coverage"] is not None
+    assert run["coverage"]["tool"] == "pytest-cov"
+    assert 0.0 < run["coverage"]["line_rate"] <= 1.0
+    assert "coverage" not in run["unmeasured"]
+
+    report_files = list(ws.rglob("report.json"))
+    assert report_files, "expected generated report.json"
+    report = json.loads(report_files[-1].read_text(encoding="utf-8"))
+    assert report["coverage"]["line_rate"] == pytest.approx(run["coverage"]["line_rate"])
+    assert "coverage" not in report["unmeasured_metrics"]
+
+
+def test_security_worker_docker_e2e(tmp_path: Path, monkeypatch) -> None:
+    _require_docker_and_images("asta-worker:1.0", "asta-worker-security:1.1")
+
+    proj = tmp_path / "proj"
+    (proj / "src").mkdir(parents=True)
+    (proj / "src" / "bad.py").write_text(
+        "def run(expr):\n    return eval(expr)\n", encoding="utf-8"
+    )
+    (proj / "requirements.txt").write_text("requests==2.19.0\n", encoding="utf-8")
+    (proj / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8"
+    )
+    (proj / "tests").mkdir()
+    (proj / "tests" / "test_bad.py").write_text(
+        "def test_bad():\n    assert True\n", encoding="utf-8"
+    )
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.chdir(ws)
+    runner = CliRunner()
+
+    result = runner.invoke(
+        cli,
+        ["test", str(proj), "--confirm-ownership", "--types", "security", "--json"],
+    )
+    # sta_test reports the run outcome in JSON; failures are expected here.
+    assert result.exit_code in (0, 1), result.output
+    run = _latest_run_json(ws)
+
+    by_cap = {c["capability_id"]: c for c in run["checks"]}
+    assert by_cap["security_sast"]["status"] == "Failed"
+    assert by_cap["security_sca"]["status"] == "Failed"
+
+    findings = run.get("security_findings") or []
+    rule_ids = {f.get("rule_id") for f in findings}
+    advisory_ids = {f.get("advisory_id") for f in findings}
+    assert "asta.python.eval-call" in rule_ids
+    assert "PYSEC-2018-28" in advisory_ids
+
+    # Security-only run honestly has no coverage measurement.
+    assert run.get("coverage") is None
+    assert run["unmeasured"].get("coverage") == "not measured"
+
+    # Scan report stored as attempt evidence.
+    sast_attempt = by_cap["security_sast"]["attempts"][0]
+    assert "scan_report" in sast_attempt["artifacts"]
+
+    reports = list(ws.rglob("report.json"))
+    assert reports
+    report = json.loads(reports[-1].read_text(encoding="utf-8"))
+    kinds = {f["kind"] for f in report["findings"]}
+    assert "security_finding" in kinds

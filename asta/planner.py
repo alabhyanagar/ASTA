@@ -930,10 +930,10 @@ class DeterministicPlanner:
                     continue
                 jest_scoping_spec = None
                 if scoping_active and not scoping_uncertain:
-                    def _to_pkg_rel(rel: str) -> str | None:
-                        if pkg_rel in {"", "."}:
+                    def _to_pkg_rel(rel: str, _pkg_rel: str = pkg_rel) -> str | None:
+                        if _pkg_rel in {"", "."}:
                             return rel
-                        prefix = f"{pkg_rel}/"
+                        prefix = f"{_pkg_rel}/"
                         return rel[len(prefix) :] if rel.startswith(prefix) else None
 
                     impacted_js = sorted(
@@ -1163,10 +1163,10 @@ class DeterministicPlanner:
                 pw_selectors = ["."]
                 pw_scoping_spec = None
                 if scoping_active and not scoping_uncertain:
-                    def _to_pw_rel(rel: str) -> str | None:
-                        if pw_rel in {"", "."}:
+                    def _to_pw_rel(rel: str, _pw_rel: str = pw_rel) -> str | None:
+                        if _pw_rel in {"", "."}:
                             return rel
-                        prefix = f"{pw_rel}/"
+                        prefix = f"{_pw_rel}/"
                         return rel[len(prefix) :] if rel.startswith(prefix) else None
 
                     impacted_pw = sorted(

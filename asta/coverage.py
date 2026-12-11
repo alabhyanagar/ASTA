@@ -255,7 +255,6 @@ def merge_coverage_reports(reports: list[CoverageReport]) -> CoverageReport | No
     for report in same:
         for item in report.per_file:
             total = item.total_lines or 0
-            covered = item.covered_lines or 0
             existing = files.get(item.path)
             if existing is None:
                 files[item.path] = item

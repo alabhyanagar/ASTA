@@ -60,10 +60,12 @@ class TestPlaywrightCommand:
         assert "--shard=1/4" in argv
 
     def test_invalid_shard_rejected(self) -> None:
+        from asta.adapters.manifest import ManifestValidationError
+
         adapter = PlaywrightAdapter()
-        with pytest.raises(Exception):
+        with pytest.raises(ManifestValidationError):
             adapter.build_command(selectors=["."], shard="x/y")
-        with pytest.raises(Exception):
+        with pytest.raises(ManifestValidationError):
             adapter.build_command(selectors=["."], shard="5/4")
 
     def test_shard_in_manifest_allowlist(self) -> None:

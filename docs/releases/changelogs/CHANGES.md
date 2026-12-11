@@ -1,6 +1,19 @@
 # ASTA Project - Recent Changes Log
 
-## Last Updated: 2026-12-03
+## Last Updated: 2026-12-11
+
+---
+
+## v1.2.0 - 2026-12-11 - M2b: Coverage, E2E Media, Diff Scoping, Security Scanners, Auth Sessions
+
+**Release Highlights:**
+- **ASTA-210 Coverage & quality gates:** real line/branch coverage (pytest-cov, Jest/Vitest, `go cover`), canonical `coverage` object in report JSON 1.0.0 (additive), `coverage_metrics` SQLite migration (1.5.0), `[quality_gates]` config with reject-on-breach (exit 1, overridable), coverage deltas in `asta diff`. Unmeasured stays `not measured`.
+- **ASTA-211 Playwright evidence:** failure screenshots/traces/videos and axe-core results collected into content-addressed artifacts, accessibility violations fail the check deterministically, `--shard=` batching allowlisted, media refs in `failure_bundle.json`/reports.
+- **ASTA-212 `--changed-since`:** sanitized read-only git diff + static import-graph/naming mapper in `asta plan|test`, uncertain-change full-suite fallback, provenance recorded in plan + approval-bound `execution_spec`. `--full-suite` overrides.
+- **ASTA-213 Security scanners:** dedicated offline `asta-worker-security:1.1` image (semgrep rules baked in, bandit, gitleaks, pip-audit, osv-scanner); Phase-1 vulnerability-DB sync into env cache, Phase-2 `--network none` scans, redacted normalized findings (`security_finding`) in JSON/SARIF, `[security]` config, critical/high blocks.
+- **ASTA-214 Auth sessions:** `[auth]` modes `header_token` / `token_exchange` (in-worker, scoped egress, dynamic token scrubbed) / `storage_state` (ephemeral `0o600` scratch file + `ASTA_STORAGE_STATE` path env, individual canary registration, guaranteed wipe; never persisted).
+
+**Verification:** five new suites (`test_m2b_coverage_and_gates`, `test_m2b_playwright_artifacts`, `test_m2b_changed_since`, `test_m2b_security_scanners`, `test_m2b_auth_session`) plus live Docker E2E (`test_m2b_docker_e2e`: measured coverage + offline semgrep/pip-audit findings). Worker images rebuilt: `asta-worker:1.0` (pytest-cov 6.0.0) and new `asta-worker-security:1.1`.
 
 ---
 

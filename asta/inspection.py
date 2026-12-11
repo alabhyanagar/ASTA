@@ -1593,7 +1593,6 @@ def map_changed_files_to_tests(source_root: Path, changed: ChangedFilesResult) -
         lowered = stem.lower()
         matches: list[str] = []
         for candidate in test_files:
-            cname = Path(candidate).name
             cstem = Path(candidate).stem.lower()
             if lowered and (
                 cstem == f"test_{lowered}"

@@ -146,7 +146,12 @@ def _make_plan(root: Path, mapping, changed) -> dict:
     project = Project.load(str(root.resolve()), root.parent)  # may be None; fall through
     facts = inspect_project(str(root)).to_dict()["facts"]
     if project is None:
-        from asta.models import ProjectConfig, ProjectCredentials, ProjectDependencies, ProjectProfile
+        from asta.models import (
+            ProjectConfig,
+            ProjectCredentials,
+            ProjectDependencies,
+            ProjectProfile,
+        )
 
         project = Project(
             id="proj_test",
