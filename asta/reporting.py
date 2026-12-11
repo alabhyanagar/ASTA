@@ -197,6 +197,7 @@ REPORT_JSON_SCHEMA: dict[str, Any] = {
         },
         "unmeasured_metrics": {"type": "object", "additionalProperties": {"const": "not measured"}},
         "coverage": {"$ref": "#/$defs/coverage"},
+        "quality_gates": {"$ref": "#/$defs/quality_gates_result"},
         "checks": {"type": "array", "items": {"$ref": "#/$defs/check"}},
         "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}},
         "evidence": {"type": "array", "items": {"$ref": "#/$defs/evidence"}},
@@ -206,6 +207,30 @@ REPORT_JSON_SCHEMA: dict[str, Any] = {
         "scope_notice": {"type": "string", "minLength": 1},
     },
     "$defs": {
+        "quality_gates_result": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["passed", "exit_code", "details"],
+            "properties": {
+                "passed": {"type": "boolean"},
+                "exit_code": {"type": "integer"},
+                "details": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["gate", "passed"],
+                        "properties": {
+                            "gate": {"type": "string"},
+                            "threshold": {"type": ["number", "null"]},
+                            "actual": {"type": ["number", "null"]},
+                            "status": {"type": "string"},
+                            "passed": {"type": "boolean"},
+                        },
+                    },
+                },
+            },
+        },
         "coverage": {
             "type": "object",
             "additionalProperties": False,
@@ -878,12 +903,21 @@ class ReportComposer:
             if severity not in ("critical", "high", "medium", "low", "info", "unknown"):
                 severity = "unknown"
             tool = str(sec.get("tool") or "security")
+            sec_line = sec.get("line")
+            if isinstance(sec_line, bool) or not isinstance(sec_line, int) or sec_line < 1:
+                sec_line = None
+            # Status follows the adapter's blocking verdict (bound
+            # fail_on_severity), falling back to severity for legacy summaries.
+            if isinstance(sec.get("blocking"), bool):
+                finding_status = "Failed" if sec["blocking"] else "Passed"
+            else:
+                finding_status = "Failed" if severity in ("critical", "high") else "Passed"
             finding_obj: dict[str, Any] = {
                 "check_id": None,
                 "title": f"{tool}: {sec['rule_id']}",
                 "kind": "security_finding",
                 "severity": severity,
-                "status": "Failed" if severity in ("critical", "high") else "Passed",
+                "status": finding_status,
                 "expected": None,
                 "actual": str(sec.get("title") or sec.get("snippet") or sec["rule_id"]),
                 "reproduction_command": "asta test --types security",
@@ -891,7 +925,7 @@ class ReportComposer:
                 "evidence": [],
                 "rule_id": str(sec["rule_id"]),
                 "file_path": str(sec.get("file_path") or ""),
-                "line": sec.get("line") if isinstance(sec.get("line"), int) else None,
+                "line": sec_line,
             }
             if sec.get("advisory_id"):
                 finding_obj["advisory_id"] = str(sec["advisory_id"])
@@ -921,6 +955,37 @@ class ReportComposer:
             integrity_issues.append(
                 "Stored mutation_score metric was not included because report v1.0.0 has no verified metric contract."
             )
+        # Bound quality-gate outcome (ASTA-210): sanitized passthrough so an
+        # advisory breach (fail_on_gate_breach=false) is visible in reports.
+        measured_quality_gates: dict[str, Any] | None = None
+        raw_gates = summary.get("quality_gates")
+        if isinstance(raw_gates, dict) and isinstance(raw_gates.get("passed"), bool):
+            gate_details: list[dict[str, Any]] = []
+            for detail in raw_gates.get("details") or []:
+                if not isinstance(detail, dict) or not isinstance(detail.get("gate"), str):
+                    continue
+                if not isinstance(detail.get("passed"), bool):
+                    continue
+                clean_detail: dict[str, Any] = {
+                    "gate": detail["gate"],
+                    "passed": detail["passed"],
+                }
+                for num_key in ("threshold", "actual"):
+                    val = detail.get(num_key)
+                    clean_detail[num_key] = (
+                        float(val)
+                        if isinstance(val, (int, float)) and not isinstance(val, bool)
+                        else None
+                    )
+                if isinstance(detail.get("status"), str):
+                    clean_detail["status"] = detail["status"]
+                gate_details.append(clean_detail)
+            exit_code_val = raw_gates.get("exit_code")
+            measured_quality_gates = {
+                "passed": raw_gates["passed"],
+                "exit_code": int(exit_code_val) if isinstance(exit_code_val, int) else 0,
+                "details": gate_details,
+            }
 
         limitations = []
         if summary_excluded:
@@ -1026,6 +1091,11 @@ class ReportComposer:
             "dispositions": dispositions,
             "unmeasured_metrics": unmeasured_metrics,
             **({"coverage": measured_coverage} if measured_coverage is not None else {}),
+            **(
+                {"quality_gates": measured_quality_gates}
+                if measured_quality_gates is not None
+                else {}
+            ),
             "checks": checks,
             "findings": findings,
             "evidence": sorted(evidence_by_id.values(), key=lambda item: item["artifact_id"]),
@@ -1276,6 +1346,21 @@ class ReportComposer:
                 "",
             ]
         )
+        gates_obj = report.get("quality_gates")
+        if isinstance(gates_obj, dict):
+            if gates_obj.get("passed"):
+                lines.append("- Quality gates: passed")
+            else:
+                breached = [
+                    str(d.get("gate"))
+                    for d in gates_obj.get("details", [])
+                    if isinstance(d, dict) and d.get("passed") is False
+                ]
+                lines.append(
+                    "- Quality gates: FAILED"
+                    + (f" ({', '.join(breached)} below threshold)" if breached else "")
+                )
+            lines.append("")
         lines.extend(["## Limitations", ""])
         lines.extend(f"- {md(item)}" for item in report["limitations"])
         if not report["limitations"]:
@@ -1587,7 +1672,7 @@ class ReportComposer:
                     "id": rule_id,
                     "name": finding["title"],
                     "shortDescription": {"text": finding["title"]},
-                    "fullDescription": {"text": finding.get("actual", "")},
+                    "fullDescription": {"text": finding.get("actual") or finding["title"]},
                     "defaultConfiguration": {"level": level},
                 }
                 sarif["runs"][0]["tool"]["driver"].setdefault("rules", []).append(rule_map[rule_id])
@@ -1608,7 +1693,7 @@ class ReportComposer:
             sarif["runs"][0]["results"].append({
                 "ruleId": rule_id,
                 "level": level,
-                "message": {"text": finding.get("actual", finding["title"])},
+                "message": {"text": finding.get("actual") or finding["title"]},
                 "locations": [{"physicalLocation": physical}],
             })
 

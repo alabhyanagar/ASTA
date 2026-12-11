@@ -226,6 +226,11 @@ def _resolve_api_plan_inputs(
     default=False,
     help="Override --changed-since scoping and plan the full selected suite.",
 )
+@click.option(
+    "--shard",
+    default=None,
+    help="Playwright shard for batched suites, form current/total (e.g. 1/4).",
+)
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON.")
 def sta_plan(
     path: str | None,
@@ -240,6 +245,7 @@ def sta_plan(
     service_sidecars: tuple[str, ...],
     changed_since: str | None,
     full_suite: bool,
+    shard: str | None,
     json_mode: bool,
 ) -> None:
     """Create and persist a versioned plan from the explicit project scope."""
@@ -356,6 +362,7 @@ def sta_plan(
                 config_data.get("auth") or {}, config_data.get("api") or {}
             ),
             "quality_gates": config_data.get("quality_gates") or {},
+            "playwright_shard": shard,
         },
         plan_revision=plan_revision,
         previous_plan_hash=previous_plan.content_hash if previous_plan else None,

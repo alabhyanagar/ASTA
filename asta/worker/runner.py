@@ -76,19 +76,78 @@ STORAGE_STATE_CONTAINER_PATH = "/workspace/outputs/storageState.json"
 
 def _is_ephemeral_auth_file(path: Path) -> bool:
     """Ephemeral auth material must never be preserved or collected as evidence."""
-    return path.name == STORAGE_STATE_FILENAME
+    return path.name.lower() == STORAGE_STATE_FILENAME.lower()
+
+
+def _write_private_file(path: Path, content: str) -> None:
+    """Write a secret-bearing scratch file atomically private (0o600 from creation)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, content.encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+def _iso_week_cache_suffix(moment: Any) -> str:
+    """Weekly cache rotation key using the ISO year (not calendar year)."""
+    iso_year, iso_week, _ = moment.isocalendar()
+    return f"w{iso_year}-{iso_week}"
+
+
+def _canary_variants(canary: str) -> list[bytes]:
+    raw = canary.encode("utf-8", errors="ignore")
+    if not raw:
+        return []
+    import base64
+
+    return [
+        raw,
+        base64.b64encode(raw),
+        base64.urlsafe_b64encode(raw),
+        raw.hex().encode("ascii"),
+        raw.hex().upper().encode("ascii"),
+        canary.encode("utf-16-le", errors="ignore"),
+    ]
 
 
 def _contains_any_canary(content: bytes, canaries: tuple[str, ...] | list[str]) -> bool:
     """Byte-level canary scan for binary evidence (traces/screenshots/video).
 
     Binary media cannot be text-redacted without corruption; when a known
-    session secret appears verbatim in the bytes the file is quarantined
-    (never stored, never preserved) instead of persisted with the secret.
+    session secret appears in the bytes the file is quarantined (never
+    stored, never preserved) instead of persisted with the secret. Playwright
+    traces are DEFLATED zips whose headers would never match a raw substring
+    scan, so zip entries are decompressed and scanned too, plus common
+    encodings (base64/hex/UTF-16) an authenticated page or test could emit.
     """
-    for canary in canaries or ():
-        if canary and canary.encode("utf-8", errors="ignore") in content:
-            return True
+    if not canaries:
+        return False
+    haystacks: list[bytes] = [content]
+    try:
+        import io
+        import zipfile
+
+        if zipfile.is_zipfile(io.BytesIO(content)):
+            with zipfile.ZipFile(io.BytesIO(content)) as archive:
+                total = 0
+                for info in archive.infolist():
+                    if info.file_size > 32 * 1024 * 1024:
+                        continue
+                    total += info.file_size
+                    if total > 64 * 1024 * 1024:
+                        break
+                    try:
+                        haystacks.append(archive.read(info))
+                    except (OSError, RuntimeError, zipfile.BadZipFile):
+                        continue
+    except (OSError, zipfile.BadZipFile):
+        pass
+    for canary in canaries:
+        if not canary:
+            continue
+        for variant in _canary_variants(canary):
+            if any(variant in haystack for haystack in haystacks):
+                return True
     return False
 
 
@@ -350,6 +409,15 @@ def validate_approval_and_execution_bindings(
             raise PreflightError(
                 f"Source identity mismatch in plan check '{check.capability_id}'. Regenerate and re-approve."
             )
+        if spec.get("auth_session") and check.adapter_id not in {
+            "httpx_adapter",
+            "schemathesis_adapter",
+            "playwright_adapter",
+        }:
+            raise PreflightError(
+                f"Check '{check.capability_id}' ({check.adapter_id}) carries an auth_session "
+                "binding this adapter cannot honor; refusing silent unauthenticated execution."
+            )
         net_policy = spec.get("network_policy", {})
         manifest = adapter_registry.get(check.adapter_id)
         if manifest is None:
@@ -372,17 +440,30 @@ def validate_approval_and_execution_bindings(
                     f"Security check '{check.capability_id}' must enforce network disabled "
                     "(Phase-2 scans run --network none; vuln DBs sync in Phase 1)."
                 )
-            from asta.adapters.security_adapter import SECURITY_TOOLS, SecurityAdapter
+            from asta.adapters.security_adapter import (
+                SECURITY_TOOLS,
+                TOOL_CAPABILITY,
+                SecurityAdapter,
+            )
 
             tool = spec.get("tool")
             if tool not in SECURITY_TOOLS:
                 raise PreflightError(f"Security check '{check.capability_id}' has no bound tool.")
+            # Tool must be the one bound to this capability, and the argv is
+            # pinned to the planner's canonical requirement path — neither is
+            # taken from the (attacker-influenceable) spec fields themselves.
+            if TOOL_CAPABILITY.get(str(tool)) != check.capability_id:
+                raise PreflightError(
+                    f"Security check '{check.capability_id}' tool '{tool}' does not match its capability."
+                )
+            if spec.get("fail_on_severity") not in (None, "critical", "high", "medium", "low"):
+                raise PreflightError(
+                    f"Security check '{check.capability_id}' has an invalid fail_on_severity."
+                )
             sec_adapter = SecurityAdapter()
             expected_argv = sec_adapter.build_command(
                 tool=tool,
-                requirement_path=str(
-                    spec.get("requirement_path") or "/workspace/source/requirements.txt"
-                ),
+                requirement_path="/workspace/source/requirements.txt",
             )
             if list(spec.get("command_argv", [])) != expected_argv:
                 raise PreflightError(
@@ -625,7 +706,19 @@ class WorkerRunner:
     ) -> DockerSandbox:
         """Instantiate a sandbox via custom test factories or default DockerSandbox kwargs."""
         if self._sandbox_factory != self._default_sandbox_factory:
-            return self._sandbox_factory(run_id=run_id, cancel_check=cancel_check)
+            try:
+                return self._sandbox_factory(
+                    run_id=run_id,
+                    cancel_check=cancel_check,
+                    image=image or self.worker_image,
+                    shared_network_name=shared_network_name,
+                    extra_allowed_env_keys=extra_allowed_env_keys,
+                )
+            except TypeError:
+                # Legacy two-arg test factories: fall back explicitly so a
+                # factory that cannot accept the new kwargs fails loudly in
+                # tests rather than silently dropping env/network wiring.
+                return self._sandbox_factory(run_id=run_id, cancel_check=cancel_check)
         return DockerSandbox(
             image=image or self.worker_image,
             artifact_dir=self.persistence.artifacts_dir / "worker_scratch",
@@ -831,8 +924,7 @@ class WorkerRunner:
                     # Vulnerability DBs must refresh even when lockfiles are
                     # unchanged (I6): rotate the security cache weekly so
                     # Phase-1 sync re-runs and Phase-2 stays current.
-                    _now = datetime.now(UTC)
-                    cache_key = f"{cache_key}-w{_now.year}-{_now.isocalendar()[1]}"
+                    cache_key = f"{cache_key}-{_iso_week_cache_suffix(datetime.now(UTC))}"
                 cache_dir = (self.workspace_path / ".asta" / "env_cache" / project.id / cache_key).resolve()
                 try:
                     sandbox.prepare_env(
@@ -2441,6 +2533,7 @@ class WorkerRunner:
                 worker_meta_bytes=worker_meta_bytes,
                 artifact_refs=artifact_refs,
                 axe_json_bytes=axe_json_bytes,
+                axe_required=plan_check.capability_id == "playwright_accessibility",
             )
         if adapter_id == "security_adapter":
             from asta.adapters.security_adapter import SecurityAdapter
@@ -2714,11 +2807,10 @@ class WorkerRunner:
                 scratch_root = getattr(sandbox, "scratch_dir", None)
                 if scratch_root is not None:
                     storage_state_scratch = Path(scratch_root) / STORAGE_STATE_FILENAME
-                    storage_state_scratch.write_text(
-                        auth_material.storage_state_text(), encoding="utf-8"
-                    )
                     try:
-                        os.chmod(storage_state_scratch, 0o600)
+                        _write_private_file(
+                            storage_state_scratch, auth_material.storage_state_text()
+                        )
                     except OSError:
                         pass
             if is_api_check:
@@ -2951,14 +3043,35 @@ class WorkerRunner:
                     junit_art["content_hash"],
                     junit_art["size_bytes"],
                 )
+            def _redact_json_bytes(raw: bytes) -> bytes:
+                # worker_meta/coverage are target-writable scratch files:
+                # redact structurally before storage, never persist verbatim.
+                try:
+                    text = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    redacted, _ = SecretRedactor.redact_bytes(
+                        raw, extra_canaries=secret_canaries
+                    )
+                    return redacted
+                redacted_text, _ = SecretRedactor.redact_json_text(
+                    text, extra_canaries=secret_canaries
+                )
+                return redacted_text.encode("utf-8")
+
             if worker_meta_bytes is not None:
                 meta_art = self.persistence.artifact_manager.store_artifact(
-                    attempt_id, "worker_meta", worker_meta_bytes, redaction_state="checked_clean"
+                    attempt_id,
+                    "worker_meta",
+                    _redact_json_bytes(worker_meta_bytes),
+                    redaction_state="redacted",
                 )
                 artifact_refs["worker_meta"] = meta_art
             if coverage_bytes is not None and measured_coverage is not None:
                 cov_art = self.persistence.artifact_manager.store_artifact(
-                    attempt_id, "coverage", coverage_bytes, redaction_state="checked_clean"
+                    attempt_id,
+                    "coverage",
+                    _redact_json_bytes(coverage_bytes),
+                    redaction_state="redacted",
                 )
                 artifact_refs["coverage"] = cov_art
                 self.audit.artifact_created(

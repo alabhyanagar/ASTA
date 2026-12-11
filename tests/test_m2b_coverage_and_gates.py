@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from asta.adapters.jest_adapter import JestAdapter
 from asta.coverage import (
     CoverageReport,
     normalize_coverage_dict,
@@ -33,25 +34,41 @@ def _passed_check() -> CheckEvaluation:
     )
 
 
+# Real coverage.py JSON shape (7.x): percent_covered is the *combined*
+# line+branch rate; percent_statements_covered is the line metric.
 PYTEST_COV_JSON = {
     "totals": {
         "covered_lines": 80,
         "num_statements": 100,
-        "percent_covered": 80.0,
+        "percent_covered": 81.66666666666667,
         "covered_branches": 18,
         "num_branches": 20,
-        "percent_covered_branches": 90.0,
+        "percent_statements_covered": 80.0,
+        "percent_branches_covered": 90.0,
     },
     "files": {
         "pkg/a.py": {
             "executed_lines": [1, 2, 3, 4],
             "missing_lines": [5],
-            "summary": {"covered_lines": 4, "num_statements": 5, "percent_covered": 80.0},
+            "summary": {
+                "covered_lines": 4,
+                "num_statements": 5,
+                "percent_covered": 70.0,
+                "covered_branches": 3,
+                "num_branches": 5,
+                "percent_statements_covered": 80.0,
+                "percent_branches_covered": 60.0,
+            },
         },
         "pkg/b.py": {
             "executed_lines": [1],
             "missing_lines": [],
-            "summary": {"covered_lines": 1, "num_statements": 1, "percent_covered": 100.0},
+            "summary": {
+                "covered_lines": 1,
+                "num_statements": 1,
+                "percent_covered": 100.0,
+                "percent_statements_covered": 100.0,
+            },
         },
     },
 }
@@ -83,13 +100,63 @@ class TestCoverageParsers:
         assert report.line_percent == pytest.approx(80.0)
         by_path = {f.path: f for f in report.per_file}
         assert by_path["pkg/a.py"].line_rate == pytest.approx(0.80)
+        assert by_path["pkg/a.py"].branch_rate == pytest.approx(0.60)
         assert by_path["pkg/a.py"].covered_lines == 4
         assert by_path["pkg/a.py"].total_lines == 5
+        assert by_path["pkg/b.py"].branch_rate is None
+
+    def test_pytest_line_rate_is_not_combined_with_branches(self) -> None:
+        data = {
+            "totals": {
+                "covered_lines": 5,
+                "num_statements": 10,
+                "covered_branches": 1,
+                "num_branches": 10,
+                "percent_covered": 30.0,
+                "percent_statements_covered": 50.0,
+                "percent_branches_covered": 10.0,
+            },
+            "files": {},
+        }
+        report = parse_pytest_cov_json(data)
+        # 30.0 is the combined line+branch rate; line coverage is 50%.
+        assert report.line_rate == pytest.approx(0.50)
+        assert report.branch_rate == pytest.approx(0.10)
+
+    def test_pytest_rates_derived_from_counts_when_percent_missing(self) -> None:
+        data = {
+            "totals": {
+                "covered_lines": 3,
+                "num_statements": 4,
+                "covered_branches": 1,
+                "num_branches": 2,
+            },
+            "files": {},
+        }
+        report = parse_pytest_cov_json(data)
+        assert report.line_rate == pytest.approx(0.75)
+        assert report.branch_rate == pytest.approx(0.50)
 
     def test_parse_pytest_cov_json_never_invents_branch(self) -> None:
         data = {"totals": {"percent_covered": 50.0}, "files": {}}
         report = parse_pytest_cov_json(data)
         assert report.line_rate == pytest.approx(0.50)
+        assert report.branch_rate is None
+
+    def test_pytest_zero_branches_is_not_a_branch_measurement(self) -> None:
+        data = {
+            "totals": {
+                "covered_lines": 5,
+                "num_statements": 5,
+                "num_branches": 0,
+                "covered_branches": 0,
+                "percent_statements_covered": 100.0,
+                "percent_branches_covered": 100.0,
+            },
+            "files": {},
+        }
+        report = parse_pytest_cov_json(data)
+        assert report.line_rate == pytest.approx(1.0)
         assert report.branch_rate is None
 
     def test_parse_jest_summary(self) -> None:
@@ -161,7 +228,8 @@ class TestEvaluatorGates:
             quality_gates={"coverage_threshold": 80.0, "fail_on_gate_breach": False},
         )
         assert result.quality_gates["passed"] is False
-        assert result.quality_disposition.value != "Rejected"
+        assert result.quality_gates["exit_code"] == 0
+        assert result.quality_disposition.value == "Accepted"
 
     def test_gate_pass_keeps_accepted(self) -> None:
         ev = DeterministicEvaluator()
@@ -181,6 +249,29 @@ class TestEvaluatorGates:
         assert gates["passed"] is False
         detail = gates["details"][0]
         assert detail["actual"] == pytest.approx(42.0)
+
+
+class TestJsCoverageCommand:
+    """The runner expects coverage/coverage-summary.json, but neither Jest
+    nor Vitest emits it by default (json reporter writes coverage-final.json).
+    """
+
+    def test_jest_requests_json_summary_reporter(self) -> None:
+        argv = JestAdapter().build_command(["tests"], runner="jest", coverage=True)
+        assert "--coverageReporters=json-summary" in argv
+        assert "--coverageDirectory=/workspace/outputs/coverage" in argv
+
+    def test_vitest_requests_json_summary_reporter(self) -> None:
+        argv = JestAdapter().build_command(["tests"], runner="vitest", coverage=True)
+        assert "--coverage.reporter=json-summary" in argv
+        assert "--coverage.reportsDirectory=/workspace/outputs/coverage" in argv
+        # --coverageDirectory is a Jest option; Vitest ignores/rejects it.
+        assert not any(arg.startswith("--coverageDirectory=") for arg in argv)
+
+    def test_no_coverage_flags_when_coverage_disabled(self) -> None:
+        argv = JestAdapter().build_command(["tests"], runner="jest", coverage=False)
+        assert "--coverage" not in argv
+        assert not any("coverageReporters" in arg for arg in argv)
 
 
 class TestCoverageMergeUnion:
@@ -212,6 +303,73 @@ class TestCoverageMergeUnion:
         assert result.quality_gates is not None
         assert result.quality_gates["passed"] is False  # never silently pass
         assert result.quality_disposition.value == "Rejected"
+
+
+class TestFinalReviewCoverageFixes:
+    def test_mixed_tools_union_not_first_tool_only(self) -> None:
+        from asta.coverage import PerFileCoverage, merge_coverage_reports
+
+        py = CoverageReport(
+            line_rate=0.5, branch_rate=None,
+            per_file=(PerFileCoverage("a.py", 0.5, None, 5, 10),), tool="pytest-cov",
+        )
+        js = CoverageReport(
+            line_rate=1.0, branch_rate=None,
+            per_file=(PerFileCoverage("b.ts", 1.0, None, 10, 10),), tool="jest",
+        )
+        merged = merge_coverage_reports([py, js])
+        assert merged is not None
+        # Statement-weighted union: (5 + 10) / (10 + 10) = 0.75, both tools kept.
+        assert merged.line_rate == pytest.approx(0.75)
+        assert {f.path for f in merged.per_file} == {"a.py", "b.ts"}
+        assert "pytest-cov" in merged.tool and "jest" in merged.tool
+
+    def test_malformed_per_file_entries_dropped(self) -> None:
+        from asta.coverage import normalize_coverage_dict
+
+        raw = {
+            "line_rate": 0.5,
+            "tool": "pytest-cov",
+            "per_file": [
+                {"path": "good.py", "line_rate": 0.5, "covered_lines": 5, "total_lines": 10},
+                {"path": "bad.py", "line_rate": 2.0, "branch_rate": "high",
+                 "covered_lines": -5, "total_lines": "x"},
+            ],
+        }
+        normalized = normalize_coverage_dict(raw)
+        assert normalized is not None
+        assert [f["path"] for f in normalized["per_file"]] == ["good.py"]
+
+    def test_zero_thresholds_pass(self) -> None:
+        ev = DeterministicEvaluator()
+        cov = CoverageReport(line_rate=0.5, branch_rate=None, per_file=(), tool="pytest-cov")
+        result = ev.evaluate_run(
+            [_passed_check()], ["unit"], coverage=cov,
+            quality_gates={
+                "coverage_threshold": 0.0,
+                "branch_coverage_threshold": 0.0,
+                "mutation_threshold": 0.0,
+            },
+        )
+        assert result.quality_gates["passed"] is True
+        assert result.quality_disposition.value == "Accepted"
+
+    def test_quality_gates_visible_in_report(self, tmp_path) -> None:
+        from asta.reporting import ReportComposer
+        from tests.test_reporting_m1c import _summary
+
+        summary = _summary()
+        summary["quality_gates"] = {
+            "passed": False,
+            "exit_code": 1,
+            "details": [{"gate": "coverage", "threshold": 80.0, "actual": 50.0,
+                         "status": "failed", "passed": False}],
+        }
+        composer = ReportComposer(tmp_path)
+        report = composer.build_report(summary, {"name": "demo", "source_path": "/tmp/demo"})
+        assert report["quality_gates"]["passed"] is False
+        markdown = composer.render_markdown(report)
+        assert "Quality gates: FAILED" in markdown
 
 
 class TestQualityGateConfigSchema:
@@ -272,6 +430,39 @@ def _summary_with_coverage(coverage: dict | None) -> tuple[dict, dict]:
         summary["coverage"] = coverage
     project = {"name": "demo", "source_path": "/tmp/demo"}
     return summary, project
+
+
+class TestMigrationUpgradeAndDelete:
+    def test_upgrade_from_1_4_preserves_data(self, tmp_path) -> None:
+        import sqlite3
+
+        from asta.persistence import PersistenceManager
+
+        # Build a 1.5.0-era DB, then rewind it to look like 1.4.0 with data.
+        manager = PersistenceManager(tmp_path)
+        cov = CoverageReport(line_rate=0.5, branch_rate=None, per_file=(), tool="jest").to_dict()
+        manager.store_coverage_metrics("run-upgrade", cov)
+        db = tmp_path / ".asta" / "asta.db"
+        with sqlite3.connect(db) as conn:
+            conn.execute("DELETE FROM schema_migrations WHERE version = '1.5.0'")
+            conn.execute("DROP TABLE coverage_metrics")
+            conn.commit()
+        reopened = PersistenceManager(tmp_path)
+        assert "1.5.0" in reopened.migration_manager.get_applied_migrations()
+        # Table recreated empty; re-storing works (idempotent reopen).
+        reopened.store_coverage_metrics("run-upgrade", cov)
+        assert reopened.get_coverage_metrics("run-upgrade")["line_rate"] == pytest.approx(0.5)
+
+    def test_delete_project_data_removes_coverage_rows(self, tmp_path) -> None:
+        from asta.persistence import PersistenceManager
+
+        manager = PersistenceManager(tmp_path)
+        cov = CoverageReport(line_rate=0.5, branch_rate=None, per_file=(), tool="jest").to_dict()
+        manager.store_coverage_metrics("run-del", cov)
+        manager.store_coverage_metrics("run-keep", cov)
+        manager.delete_project_data("proj-missing", extra_run_ids=["run-del"])
+        assert manager.get_coverage_metrics("run-del") is None
+        assert manager.get_coverage_metrics("run-keep") is not None
 
 
 class TestReportingCoverage:

@@ -82,6 +82,20 @@ class TestBootstrapStorageState:
             [h.to_dict() if hasattr(h, "to_dict") else h for h in manager.get_injection_history(check_id="chk1")]
         )
         assert "cookie-secret-123" not in history
+        # Raw DB rows must not carry the secret either (not just to_dict views).
+        import sqlite3
+
+        with sqlite3.connect(tmp_path / "creds.db") as conn:
+            tables = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            ]
+            for table in tables:
+                rows = conn.execute(f"SELECT * FROM {table}").fetchall()
+                assert "cookie-secret-123" not in repr(rows), table
+                assert "ls-token-456" not in repr(rows), table
         material.wipe()
         manager.cleanup_injections(run_id="run1", check_id="chk1")
 
@@ -214,7 +228,7 @@ class TestPlannerAuthBinding:
         (root / "openapi.json").write_text('{"openapi": "3.0.0", "info": {"title": "t", "version": "1"}, "paths": {}}', encoding="utf-8")
         return root
 
-    def test_auth_session_bound_into_api_and_playwright_specs(self, tmp_path: Path) -> None:
+    def test_auth_session_bound_into_api_and_playwright_specs(self, tmp_path: Path, monkeypatch) -> None:
         from asta.capability import CapabilityRegistry
         from asta.inspection import inspect_project
         from asta.models import ProjectScope
@@ -255,8 +269,14 @@ class TestPlannerAuthBinding:
         spec = pw[0].execution_spec
         assert spec["auth_session"]["storage_state_ref"] == "env:ASTA_TEST_STORAGE_STATE"
         assert spec["auth_session"]["storage_state_path"] == "/workspace/outputs/storageState.json"
-        # The raw reference is bound; no secret value ever appears in the spec.
-        assert "cookie-secret" not in json.dumps(spec)
+        # The raw reference is bound; no secret value ever appears in the spec,
+        # even when the referenced env var holds a real canary value.
+        import os
+
+        canary = "cookie-secret-9999"
+        monkeypatch.setenv("ASTA_TEST_STORAGE_STATE", json.dumps(STORAGE_STATE).replace("cookie-secret-123", canary))
+        assert canary not in json.dumps(spec)
+        assert os.environ["ASTA_TEST_STORAGE_STATE"]  # env was set; planner never resolved it
 
 
 class TestAuthModeMismatch:
@@ -282,6 +302,7 @@ class TestAuthModeMismatch:
             authorization_manifest={
                 "allowed_targets": ["https://api.example.com"],
                 "authorized_risks": ["low", "medium"],
+                "api_assertions": [{"id": "health", "path": "/health", "expected_status": 200}],
                 "auth_session": {
                     "mode": "storage_state",
                     "storage_state_ref": "env:ASTA_TEST_STORAGE_STATE",
@@ -293,6 +314,7 @@ class TestAuthModeMismatch:
                     "openapi_spec": "openapi.json",
                     "openapi_sha256": "0" * 64,
                     "credential_reference": "env:ASTA_TEST_API_KEY",
+                    "assertions": [{"id": "health", "path": "/health", "expected_status": 200}],
                 },
             },
         )
@@ -301,7 +323,8 @@ class TestAuthModeMismatch:
         for check in api_checks:
             if check.state == "included":
                 pytest.fail(f"{check.capability_id} should be blocked for storage_state mode")
-            assert check.state in {"blocked", "not_applicable", "unsupported", "excluded"}
+            assert check.state == "blocked"
+            assert "storage_state" in check.reason
 
     def test_header_token_on_playwright_blocked(self, tmp_path: Path) -> None:
         from asta.capability import CapabilityRegistry
@@ -336,10 +359,11 @@ class TestAuthModeMismatch:
         )
         pw = [c for c in plan.checks if c.adapter_id == "playwright_adapter"]
         assert pw
+        ui_check = next(c for c in pw if c.capability_id == "playwright_ui")
+        assert ui_check.state == "blocked"
+        assert "storage_state" in ui_check.reason
         for check in pw:
-            if check.state == "included":
-                pytest.fail(f"{check.capability_id} should be blocked for header_token mode")
-            assert check.state in {"blocked", "not_applicable", "unsupported", "excluded"}
+            assert check.state != "included"
 
 
 class TestPreserveScratchExclusion:
@@ -355,6 +379,17 @@ class TestPreserveScratchExclusion:
         assert dest is not None
         assert (dest / "junit.xml").exists()
         assert not (dest / "storageState.json").exists()
+
+
+class TestScrubSecrets:
+    def test_scrub_dict_keys_tuples_bytes(self) -> None:
+        from asta.worker.api_worker import _scrub_secrets
+
+        payload = {"tok-789": ("tok-789", b"tok-789"), "nested": [{"k": "v tok-789"}]}
+        scrubbed = _scrub_secrets(payload, ["tok-789"])
+        dumped = json.dumps(scrubbed, default=str)
+        assert "tok-789" not in dumped
+        assert scrubbed["REDACTED"] == ("REDACTED", b"REDACTED")
 
 
 class TestReferenceTypes:

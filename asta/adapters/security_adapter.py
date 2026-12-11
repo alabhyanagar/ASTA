@@ -56,6 +56,36 @@ def _redact_snippet(text: Any, extra_canaries: tuple) -> str | None:
     return redacted[:500]
 
 
+def _safe_line(value: Any) -> int | None:
+    """Normalize a scanner line number: ints >= 1 only, everything else None."""
+    if isinstance(value, bool):
+        return None
+    try:
+        line = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return line if line >= 1 else None
+
+
+def _strip_source_prefix(path: Any) -> str:
+    """SARIF/report paths must be repo-relative, never container-absolute."""
+    text = str(path or "")
+    prefix = "/workspace/source/"
+    if text.startswith(prefix):
+        return text[len(prefix) :]
+    return text
+
+
+def _semgrep_snippet(lines: Any) -> Any:
+    # semgrep 1.x emits extra.lines as a plain string in JSON output;
+    # older shapes use an object carrying a snippet key.
+    if isinstance(lines, str):
+        return lines
+    if isinstance(lines, dict):
+        return lines.get("snippet")
+    return None
+
+
 def parse_semgrep_report(data: Any, *, extra_canaries: tuple = ()) -> list[dict[str, Any]]:
     if not isinstance(data, dict) or not isinstance(data.get("results"), list):
         raise ValueError("semgrep report missing 'results' array")
@@ -73,16 +103,15 @@ def parse_semgrep_report(data: Any, *, extra_canaries: tuple = ()) -> list[dict[
             parts = rule_id.split(".", 2)
             if len(parts) == 3:
                 rule_id = parts[2]
-        lines = extra.get("lines") if isinstance(extra.get("lines"), dict) else {}
         findings.append(
             {
                 "tool": "semgrep",
                 "rule_id": rule_id,
                 "severity": severity_map.get(str(extra.get("severity", "")).upper(), "info"),
                 "title": str(extra.get("message") or rule_id),
-                "file_path": str(item.get("path") or ""),
-                "line": int(start.get("line") or 0) or None,
-                "snippet": _redact_snippet(lines.get("snippet"), extra_canaries),
+                "file_path": _strip_source_prefix(item.get("path")),
+                "line": _safe_line(start.get("line")),
+                "snippet": _redact_snippet(_semgrep_snippet(extra.get("lines")), extra_canaries),
             }
         )
     return findings
@@ -102,8 +131,8 @@ def parse_bandit_report(data: Any, *, extra_canaries: tuple = ()) -> list[dict[s
                 "rule_id": rule_id,
                 "severity": str(item.get("issue_severity") or "info").lower(),
                 "title": str(item.get("issue_text") or rule_id),
-                "file_path": str(item.get("filename") or ""),
-                "line": int(item.get("line_number") or 0) or None,
+                "file_path": _strip_source_prefix(item.get("filename")),
+                "line": _safe_line(item.get("line_number")),
                 "snippet": _redact_snippet(item.get("code"), extra_canaries),
             }
         )
@@ -113,6 +142,8 @@ def parse_bandit_report(data: Any, *, extra_canaries: tuple = ()) -> list[dict[s
 def parse_gitleaks_report(data: Any, *, extra_canaries: tuple = ()) -> list[dict[str, Any]]:
     # Gitleaks findings carry the secret itself; it is never copied into a
     # normalized finding (the scanner also runs with --redact=100).
+    if data is None:
+        return []  # Go nil-slice marshaling on a clean scan
     if not isinstance(data, list):
         raise ValueError("gitleaks report must be a JSON array")
     findings: list[dict[str, Any]] = []
@@ -126,8 +157,8 @@ def parse_gitleaks_report(data: Any, *, extra_canaries: tuple = ()) -> list[dict
                 "rule_id": rule_id,
                 "severity": "high",
                 "title": str(item.get("Description") or rule_id),
-                "file_path": str(item.get("File") or ""),
-                "line": int(item.get("StartLine") or 0) or None,
+                "file_path": _strip_source_prefix(item.get("File")),
+                "line": _safe_line(item.get("StartLine")),
             }
         )
     return findings
@@ -140,7 +171,10 @@ def parse_pip_audit_report(data: Any, *, extra_canaries: tuple = ()) -> list[dic
     for dep in data["dependencies"]:
         if not isinstance(dep, dict):
             continue
-        for vuln in dep.get("vulns") or []:
+        vulns = dep.get("vulns") or []
+        if not isinstance(vulns, list):
+            raise ValueError("pip-audit report 'vulns' must be an array")
+        for vuln in vulns:
             if not isinstance(vuln, dict):
                 continue
             advisory = str(vuln.get("id") or "pip-audit.unknown")
@@ -163,17 +197,29 @@ def parse_pip_audit_report(data: Any, *, extra_canaries: tuple = ()) -> list[dic
 def parse_osv_report(data: Any, *, extra_canaries: tuple = ()) -> list[dict[str, Any]]:
     if not isinstance(data, dict) or not isinstance(data.get("results"), list):
         raise ValueError("osv-scanner report missing 'results' array")
-    severity_map = {"CRITICAL": "critical", "HIGH": "high", "MODERATE": "medium", "LOW": "low"}
+    severity_map = {
+        "CRITICAL": "critical",
+        "HIGH": "high",
+        "MODERATE": "medium",
+        "MEDIUM": "medium",
+        "LOW": "low",
+    }
     findings: list[dict[str, Any]] = []
     for result in data["results"]:
         if not isinstance(result, dict):
             continue
-        for pkg_entry in result.get("packages") or []:
+        packages = result.get("packages") or []
+        if not isinstance(packages, list):
+            raise ValueError("osv-scanner report 'packages' must be an array")
+        for pkg_entry in packages:
             if not isinstance(pkg_entry, dict):
                 continue
             package = pkg_entry.get("package") if isinstance(pkg_entry.get("package"), dict) else {}
             source = pkg_entry.get("source") if isinstance(pkg_entry.get("source"), dict) else {}
-            for vuln in pkg_entry.get("vulnerabilities") or []:
+            vulnerabilities = pkg_entry.get("vulnerabilities") or []
+            if not isinstance(vulnerabilities, list):
+                raise ValueError("osv-scanner report 'vulnerabilities' must be an array")
+            for vuln in vulnerabilities:
                 if not isinstance(vuln, dict):
                     continue
                 advisory = str(vuln.get("id") or "osv.unknown")
@@ -191,7 +237,7 @@ def parse_osv_report(data: Any, *, extra_canaries: tuple = ()) -> list[dict[str,
                         "rule_id": advisory,
                         "severity": severity,
                         "title": str(vuln.get("summary") or advisory),
-                        "file_path": str(source.get("path") or ""),
+                        "file_path": _strip_source_prefix(source.get("path")),
                         "line": None,
                         "advisory_id": advisory,
                         "package_name": str(package.get("name") or ""),
@@ -516,7 +562,7 @@ class SecurityAdapter(BaseAdapter):
         try:
             payload = json.loads(scan_json_bytes.decode("utf-8"))
             findings = PARSERS[tool](payload, extra_canaries=extra_canaries)
-        except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except (ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             return self._base_output(
                 tool,
                 exit_code=exit_code,
@@ -526,9 +572,37 @@ class SecurityAdapter(BaseAdapter):
                 artifact_refs=refs,
             )
         threshold = _SEVERITY_RANK.get(str(fail_on_severity).lower(), 3)
-        blocking = [
-            f for f in findings if _SEVERITY_RANK.get(str(f.get("severity", "info")), 0) >= threshold
-        ]
+        blocking_ids = {
+            id(f)
+            for f in findings
+            if _SEVERITY_RANK.get(str(f.get("severity", "info")), 0) >= threshold
+        }
+        for finding in findings:
+            finding["blocking"] = id(finding) in blocking_ids
+        blocking = [f for f in findings if f.get("blocking")]
+        # Fatal scanner exits never pass, even with a clean-looking report:
+        # exit >= 2 is a tool failure for every scanner here, and exit 1
+        # with zero findings contradicts gitleaks/semgrep/pip-audit/osv
+        # exit-code semantics (bandit exit 1 means findings were emitted).
+        fatal = exit_code >= 2 or (exit_code == 1 and not findings)
+        if fatal:
+            return self._base_output(
+                tool,
+                exit_code=exit_code,
+                duration_seconds=duration,
+                raw_outcome="malformed_output",
+                tests_total=len(findings),
+                tests_executed=1,
+                junit_valid=False,
+                failure_reason=(
+                    f"{tool} failed to run cleanly (exit_code={exit_code}); "
+                    "report evidence is not trusted"
+                ),
+                cases=findings,
+                artifact_refs=refs,
+                findings=findings,
+                blocking_count=len(blocking),
+            )
         if blocking:
             raw_outcome = "failed"
             failure_reason = (

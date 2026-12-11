@@ -121,7 +121,11 @@ def _exchange_token(
 
 
 def _scrub_secrets(value: Any, secrets_values: list[str]) -> Any:
-    """Replace dynamic session secrets anywhere in worker output strings."""
+    """Replace dynamic session secrets anywhere in worker output.
+
+    Covers dict keys as well as values, tuples, and byte strings — target
+    responses are attacker-controlled in every container shape.
+    """
     needles = [s for s in secrets_values if s]
     if not needles:
         return value
@@ -130,10 +134,19 @@ def _scrub_secrets(value: Any, secrets_values: list[str]) -> Any:
         for needle in needles:
             scrubbed = scrubbed.replace(needle, "REDACTED")
         return scrubbed
+    if isinstance(value, bytes):
+        scrubbed_b = value
+        for needle in needles:
+            scrubbed_b = scrubbed_b.replace(needle.encode("utf-8", errors="ignore"), b"REDACTED")
+        return scrubbed_b
     if isinstance(value, dict):
-        return {k: _scrub_secrets(v, needles) for k, v in value.items()}
+        return {
+            _scrub_secrets(k, needles): _scrub_secrets(v, needles) for k, v in value.items()
+        }
     if isinstance(value, list):
         return [_scrub_secrets(item, needles) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_scrub_secrets(item, needles) for item in value)
     return value
 
 
@@ -201,30 +214,36 @@ def run_payload(payload: dict[str, Any], credential: str | None = None) -> dict[
         )
         session_secrets.append(effective_credential)
 
-    if adapter_id == "httpx_adapter":
-        output = HttpxAdapter().execute(
-            target_url=target,
-            assertions=spec.get("assertions") or [],
-            request_fn=request_fn,
-            timeout_seconds=timeout,
-            credential=effective_credential,
-            credential_header=credential_header,
-            credential_prefix=credential_prefix,
-        )
-    elif adapter_id == "schemathesis_adapter":
-        schema = _load_spec(spec.get("openapi_spec", ""), spec.get("openapi_sha256", ""))
-        output = SchemathesisAdapter().execute(
-            target_url=target,
-            schema=schema,
-            request_fn=request_fn,
-            timeout_seconds=timeout,
-            max_operations=int(spec.get("max_operations", 20)),
-            credential=effective_credential,
-            credential_header=credential_header,
-            credential_prefix=credential_prefix,
-        )
-    else:
-        raise ValueError(f"Unsupported API adapter '{adapter_id}'")
+    try:
+        if adapter_id == "httpx_adapter":
+            output = HttpxAdapter().execute(
+                target_url=target,
+                assertions=spec.get("assertions") or [],
+                request_fn=request_fn,
+                timeout_seconds=timeout,
+                credential=effective_credential,
+                credential_header=credential_header,
+                credential_prefix=credential_prefix,
+            )
+        elif adapter_id == "schemathesis_adapter":
+            schema = _load_spec(spec.get("openapi_spec", ""), spec.get("openapi_sha256", ""))
+            output = SchemathesisAdapter().execute(
+                target_url=target,
+                schema=schema,
+                request_fn=request_fn,
+                timeout_seconds=timeout,
+                max_operations=int(spec.get("max_operations", 20)),
+                credential=effective_credential,
+                credential_header=credential_header,
+                credential_prefix=credential_prefix,
+            )
+        else:
+            raise ValueError(f"Unsupported API adapter '{adapter_id}'")
+    except Exception as exc:
+        # Exception text reaches stdout via main()'s JSON envelope: scrub any
+        # dynamic token (and the static credential) before it can leak.
+        scrubbed = _scrub_secrets(str(exc), session_secrets + ([credential] if credential else []))
+        raise ValueError(f"{type(exc).__name__}: {scrubbed}") from None
     # Dynamic tokens are registered nowhere host-side; scrub them here so
     # they cannot leak into stdout evidence even if the target echoes them.
     return _scrub_secrets(output, session_secrets)

@@ -546,18 +546,21 @@ class PlaywrightAdapter(BaseAdapter):
         artifact_refs: dict[str, Any] | None = None,
         extra_canaries: tuple = (),
         axe_json_bytes: bytes | None = None,
+        axe_required: bool = False,
     ) -> PlaywrightExecutionOutput:
         """Validate execution evidence and map deterministically to PlaywrightExecutionOutput."""
         tool_version = self.extract_tool_version(stdout, worker_meta_bytes)
         refs = dict(artifact_refs or {})
         axe_violations: list[dict[str, Any]] = []
+        axe_parse_failed = False
         if axe_json_bytes:
             try:
                 axe_violations = parse_axe_results(
                     json.loads(axe_json_bytes.decode("utf-8"))
                 )
-            except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
-                axe_violations = []  # malformed axe evidence never changes the JUnit verdict
+            except (ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError):
+                axe_violations = []
+                axe_parse_failed = True  # malformed axe evidence never changes the JUnit verdict (unless required)
 
         if cancelled:
             return PlaywrightExecutionOutput(
@@ -707,6 +710,11 @@ class PlaywrightAdapter(BaseAdapter):
             failure_reason = (
                 f"Accessibility violations ({len(axe_violations)} rule(s)): {rule_ids}"
             )
+        elif axe_required and raw_outcome == "passed" and (axe_parse_failed or not axe_json_bytes):
+            # Fail closed: an accessibility check with missing/malformed axe
+            # evidence (oversize, truncated, never emitted) must not pass.
+            raw_outcome = "malformed_output"
+            failure_reason = "Required axe accessibility evidence is missing or malformed"
 
         return PlaywrightExecutionOutput(
             adapter_id=self.manifest.adapter_id,

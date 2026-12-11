@@ -192,6 +192,7 @@ class TestOutcomes:
             stdout="",
             stderr="",
             scan_json_bytes=json.dumps(payload).encode(),
+            fail_on_severity=kw.get("fail_on_severity", "high"),
         )
 
     def test_blocking_severity_fails(self) -> None:
@@ -207,7 +208,7 @@ class TestOutcomes:
         assert len(out.findings) == 1
 
     def test_clean_passes(self) -> None:
-        out = self._parse("semgrep", {"results": []})
+        out = self._parse("semgrep", {"results": []}, exit_code=0)
         assert out.raw_outcome == "passed"
         assert out.findings == []
 
@@ -228,6 +229,92 @@ class TestOutcomes:
             fail_on_severity="medium",
         )
         assert out.raw_outcome == "failed"
+
+    def test_fatal_exit_code_never_passes(self) -> None:
+        # semgrep: >=2 means it failed to run; a clean-looking partial report
+        # must never be evaluated as Passed.
+        out = self._parse("semgrep", {"results": []}, exit_code=2)
+        assert out.raw_outcome == "malformed_output"
+        assert "2" in (out.failure_reason or "")
+
+    def test_fatal_exit_code_keeps_findings_for_evidence(self) -> None:
+        out = self._parse("semgrep", SEMGREP, exit_code=2)
+        assert out.raw_outcome == "malformed_output"
+        assert len(out.findings) == 2
+
+    def test_exit_one_with_empty_report_is_not_passed(self) -> None:
+        # gitleaks/pip-audit use exit 1 for operational errors too; an empty
+        # report contradicts a findings exit code and must not be green.
+        out = self._parse("gitleaks", [], exit_code=1)
+        assert out.raw_outcome == "malformed_output"
+
+    def test_nonblocking_findings_with_exit_one_still_pass(self) -> None:
+        out = self._parse("bandit", BANDIT, exit_code=1, fail_on_severity="high")
+        assert out.raw_outcome == "passed"
+        assert out.findings
+
+
+class TestParserRobustness:
+    """Final-review hardening: malformed scanner output must fail closed."""
+
+    def _parse_raw(self, tool: str, payload: object, exit_code: int = 0):
+        adapter = SecurityAdapter()
+        return adapter.parse_output(
+            tool=tool,
+            exit_code=exit_code,
+            duration_seconds=1.0,
+            stdout="",
+            stderr="",
+            scan_json_bytes=json.dumps(payload).encode(),
+        )
+
+    def test_semgrep_bad_line_type_malformed_not_crash(self) -> None:
+        bad = {"results": [{"check_id": "x", "path": "a.py", "start": {"line": [1]},
+                            "extra": {"severity": "ERROR", "message": "m"}}]}
+        out = self._parse_raw("semgrep", bad)
+        assert out.raw_outcome == "failed"  # ERROR finding blocks; bad line coerced to None
+        assert out.findings[0]["line"] is None
+
+    def test_bandit_negative_line_normalized(self) -> None:
+        findings = parse_bandit_report(
+            {"results": [{"test_id": "B1", "issue_severity": "LOW", "issue_text": "t",
+                          "filename": "a.py", "line_number": -3, "code": "x"}]},
+            extra_canaries=(),
+        )
+        assert findings[0]["line"] is None
+
+    def test_pip_audit_dict_vulns_malformed(self) -> None:
+        out = self._parse_raw("pip-audit", {"dependencies": [{"name": "x", "vulns": {"id": "CVE-1"}}]})
+        assert out.raw_outcome == "malformed_output"
+
+    def test_osv_dict_packages_malformed(self) -> None:
+        out = self._parse_raw("osv-scanner", {"results": [{"packages": {"a": 1}}]})
+        assert out.raw_outcome == "malformed_output"
+
+    def test_gitleaks_null_report_is_clean(self) -> None:
+        out = self._parse_raw("gitleaks", None)
+        assert out.raw_outcome == "passed"
+        assert out.findings == []
+
+    def test_semgrep_string_lines_snippet(self) -> None:
+        findings = parse_semgrep_report(
+            {"results": [{"check_id": "r", "path": "/workspace/source/a.py",
+                          "start": {"line": 2},
+                          "extra": {"severity": "ERROR", "message": "m", "lines": "eval(x)"}}]},
+            extra_canaries=(),
+        )
+        assert findings[0]["snippet"] == "eval(x)"
+        assert findings[0]["file_path"] == "a.py"
+
+    def test_osv_medium_severity_mapped(self) -> None:
+        findings = parse_osv_report(
+            {"results": [{"packages": [{"package": {"name": "p", "version": "1"},
+                                        "source": {"path": "f.lock"},
+                                        "vulnerabilities": [{"id": "V1", "summary": "s",
+                                                             "database_specific": {"severity": "MEDIUM"}}]}]}]},
+            extra_canaries=(),
+        )
+        assert findings[0]["severity"] == "medium"
 
 
 class TestRegistration:
@@ -255,7 +342,7 @@ class TestRegistration:
         assert WorkerRunner.ADAPTER_WORKER_IMAGES["security_adapter"] == "asta-worker-security:1.1"
 
     def test_dockerfile_security(self) -> None:
-        path = Path("asta/worker/Dockerfile.security")
+        path = Path(__file__).resolve().parent.parent / "asta" / "worker" / "Dockerfile.security"
         assert path.exists()
         text = path.read_text(encoding="utf-8")
         for tool in ("semgrep", "bandit", "gitleaks", "pip-audit", "osv-scanner"):
@@ -304,6 +391,16 @@ class TestPlannerBinding:
         assert sca.execution_spec["tool"] == "pip-audit"
         assert sca.execution_spec["network_policy"]["enabled"] is False
         assert sca.execution_spec["command_argv"][0] == "pip-audit"
+        # Every included security check binds tool/output/severity/network.
+        for check in sec:
+            if check.state != "included":
+                continue
+            spec = check.execution_spec
+            assert spec["tool"] in SECURITY_TOOLS
+            assert spec["output_path"].startswith("/workspace/outputs/scan_")
+            assert spec["fail_on_severity"] == "high"
+            assert spec["network_policy"]["enabled"] is False
+            assert spec["command_argv"][0] == spec["tool"]
 
     def test_security_tools_config_excludes(self, tmp_path: Path) -> None:
         from asta.capability import CapabilityRegistry
@@ -329,7 +426,7 @@ class TestPlannerBinding:
         )
         sec = [c for c in plan.checks if c.adapter_id == "security_adapter" and c.state == "included"]
         tools = {c.execution_spec.get("tool") for c in sec}
-        assert tools <= {"semgrep"}
+        assert tools == {"semgrep"}
 
 
 class TestReportingSecurity:
@@ -368,6 +465,11 @@ class TestReportingSecurity:
         assert sec_results[0]["level"] == "error"  # high severity -> error level
         region = sec_results[0]["locations"][0]["physicalLocation"]["region"]
         assert region["startLine"] == 12
+        # Referenced rules must be declared; levels map per severity.
+        rule_ids = {r["id"] for r in doc["runs"][0]["tool"]["driver"].get("rules", [])}
+        assert {r["ruleId"] for r in results} <= rule_ids
+        for result in results:
+            assert isinstance(result["message"]["text"], str) and result["message"]["text"]
 
 
 class TestSecurityConfig:

@@ -26,6 +26,7 @@ from asta.scope import normalize_scope_types
 @click.option("--level", type=click.Choice(["unit", "integration", "regression", "system", "api", "ui", "accessibility"]), help="Single test level to run")
 @click.option("--changed-since", help="Run tests affected by changes since git ref (e.g., main)")
 @click.option("--full-suite", is_flag=True, default=False, help="Override --changed-since scoping and run the full selected suite")
+@click.option("--shard", default=None, help="Playwright shard for batched suites, form current/total (e.g. 1/4)")
 @click.option("--sidecar/--no-sidecar", default=False, help="Start a sidecar service for API/system tests")
 @click.option("--start-cmd", help="Command to start sidecar service")
 @click.option("--health-url", help="Health check URL for sidecar readiness")
@@ -53,6 +54,7 @@ def sta_test(
     level: str | None,
     changed_since: str | None,
     full_suite: bool,
+    shard: str | None,
     sidecar: bool,
     start_cmd: str | None,
     health_url: str | None,
@@ -182,6 +184,7 @@ def sta_test(
             _project_config.get("auth") or {}, _project_config.get("api") or {}
         ),
         "quality_gates": _project_config.get("quality_gates") or {},
+        "playwright_shard": shard,
     }
 
     # Resolve --changed-since scoping before planning (full-suite overrides).

@@ -225,7 +225,7 @@ class TestM1bEndToEndCLI:
         workspace.mkdir()
         proj = _create_temp_python_project(
             tmp_path / "proj_cancel",
-            unit_body="import time\ndef test_slow():\n    time.sleep(3)\n    assert True\n",
+            unit_body="import time\ndef test_slow():\n    time.sleep(20)\n    assert True\n",
             integration_body="def test_fast():\n    assert True\n",
         )
         monkeypatch.chdir(workspace)

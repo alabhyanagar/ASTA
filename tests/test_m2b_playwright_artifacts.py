@@ -184,6 +184,53 @@ class TestFinalReviewFixes:
         assert not _contains_any_canary(b"clean bytes", ("cookie-secret-123",))
         assert not _contains_any_canary(b"anything", ())
 
+    def test_contains_any_canary_deflated_zip(self) -> None:
+        import io
+        import zipfile
+
+        from asta.worker.runner import _contains_any_canary
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("trace.trace", '{"headers": {"Cookie": "session=cookie-secret-123"}}')
+        payload = buf.getvalue()
+        assert b"cookie-secret-123" not in payload  # compressed: raw scan would miss
+        assert _contains_any_canary(payload, ("cookie-secret-123",))
+
+    def test_contains_any_canary_base64_variant(self) -> None:
+        import base64
+
+        from asta.worker.runner import _contains_any_canary
+
+        encoded = base64.b64encode(b"cookie-secret-123")
+        assert _contains_any_canary(b"data:" + encoded + b";", ("cookie-secret-123",))
+
+    def test_axe_required_malformed_fails_closed(self) -> None:
+        adapter = PlaywrightAdapter()
+        out = adapter.parse_output(
+            exit_code=0,
+            duration_seconds=1.0,
+            stdout="",
+            stderr="",
+            junit_xml_bytes=PASSING_JUNIT,
+            axe_json_bytes=b"not json",
+            axe_required=True,
+        )
+        assert out.raw_outcome == "malformed_output"
+
+    def test_axe_required_missing_fails_closed(self) -> None:
+        adapter = PlaywrightAdapter()
+        out = adapter.parse_output(
+            exit_code=0,
+            duration_seconds=1.0,
+            stdout="",
+            stderr="",
+            junit_xml_bytes=PASSING_JUNIT,
+            axe_json_bytes=None,
+            axe_required=True,
+        )
+        assert out.raw_outcome == "malformed_output"
+
 
 class TestFailureBundleMedia:
     def test_bundle_includes_media_refs(self) -> None:

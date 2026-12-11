@@ -25,9 +25,11 @@ PASSING_FIXTURE = (
 )
 
 
-def _require_docker_and_images(*images: str) -> None:
+def _require_docker_and_images(tmp_path: Path, *images: str) -> None:
     for image in images:
-        probe = DockerSandbox(image=image, pull_policy="never")
+        probe = DockerSandbox(
+            image=image, pull_policy="never", artifact_dir=tmp_path / "probe-scratch"
+        )
         try:
             if not probe.is_available:
                 pytest.skip(f"Docker daemon unreachable or image '{image}' not built locally")
@@ -36,15 +38,20 @@ def _require_docker_and_images(*images: str) -> None:
 
 
 def _latest_run_json(ws: Path) -> dict:
-    runs = sorted(ws.rglob("run_*.json"), key=lambda p: p.stat().st_mtime)
+    runs = sorted(ws.rglob("run_*.json"), key=lambda p: (p.stat().st_mtime, p.name))
     assert runs, "no run summary persisted"
     return json.loads(runs[-1].read_text(encoding="utf-8"))
 
 
 def test_coverage_measured_docker_e2e(tmp_path: Path, monkeypatch) -> None:
-    _require_docker_and_images("asta-worker:1.0")
+    _require_docker_and_images(tmp_path, "asta-worker:1.0")
     if not PASSING_FIXTURE.exists():
         pytest.skip("passing_python smoke fixture not found")
+
+    import shutil
+
+    fixture_copy = tmp_path / "passing_python"
+    shutil.copytree(PASSING_FIXTURE, fixture_copy)
 
     ws = tmp_path / "ws"
     ws.mkdir()
@@ -53,7 +60,7 @@ def test_coverage_measured_docker_e2e(tmp_path: Path, monkeypatch) -> None:
 
     result = runner.invoke(
         cli,
-        ["test", str(PASSING_FIXTURE), "--confirm-ownership", "--types", "unit", "--json"],
+        ["test", str(fixture_copy), "--confirm-ownership", "--types", "unit", "--json"],
     )
     assert result.exit_code == 0, result.output
     run = _latest_run_json(ws)
@@ -62,7 +69,7 @@ def test_coverage_measured_docker_e2e(tmp_path: Path, monkeypatch) -> None:
     assert 0.0 < run["coverage"]["line_rate"] <= 1.0
     assert "coverage" not in run["unmeasured"]
 
-    report_files = list(ws.rglob("report.json"))
+    report_files = sorted(ws.rglob("report.json"), key=lambda p: (p.stat().st_mtime, str(p)))
     assert report_files, "expected generated report.json"
     report = json.loads(report_files[-1].read_text(encoding="utf-8"))
     assert report["coverage"]["line_rate"] == pytest.approx(run["coverage"]["line_rate"])
@@ -70,7 +77,7 @@ def test_coverage_measured_docker_e2e(tmp_path: Path, monkeypatch) -> None:
 
 
 def test_security_worker_docker_e2e(tmp_path: Path, monkeypatch) -> None:
-    _require_docker_and_images("asta-worker:1.0", "asta-worker-security:1.1")
+    _require_docker_and_images(tmp_path, "asta-worker:1.0", "asta-worker-security:1.1")
 
     proj = tmp_path / "proj"
     (proj / "src").mkdir(parents=True)
@@ -147,8 +154,44 @@ def test_security_worker_docker_e2e(tmp_path: Path, monkeypatch) -> None:
     sast_attempt = by_cap["security_sast"]["attempts"][0]
     assert "scan_report" in sast_attempt["artifacts"]
 
-    reports = list(ws.rglob("report.json"))
+    reports = sorted(ws.rglob("report.json"), key=lambda p: (p.stat().st_mtime, str(p)))
     assert reports
     report = json.loads(reports[-1].read_text(encoding="utf-8"))
     kinds = {f["kind"] for f in report["findings"]}
     assert "security_finding" in kinds
+
+
+def test_quality_gate_breach_exits_1_docker_e2e(tmp_path: Path, monkeypatch) -> None:
+    """Gate breach must reach the CLI exit code (test-reviewer #2)."""
+    _require_docker_and_images(tmp_path, "asta-worker:1.0")
+    if not PASSING_FIXTURE.exists():
+        pytest.skip("passing_python smoke fixture not found")
+
+    import shutil
+
+    proj = tmp_path / "passing_python"
+    shutil.copytree(PASSING_FIXTURE, proj)
+    (proj / "asta.toml").write_text(
+        'schema_version = 1\n'
+        f'[project]\nname = "passing_python"\nsource = "{proj.as_posix()}"\n'
+        '[scope]\ntypes = ["unit"]\nrisk_approval = "low"\n'
+        '[execution]\ntimeout_seconds = 300\nmax_workers = 1\n'
+        '[quality_gates]\ncoverage_threshold = 99.9\n',
+        encoding="utf-8",
+    )
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.chdir(ws)
+    runner = CliRunner()
+    assert runner.invoke(
+        cli, ["project", "add", str(proj), "--types", "unit"], input="y\n"
+    ).exit_code == 0
+    assert runner.invoke(cli, ["inspect", str(proj)]).exit_code == 0
+    assert runner.invoke(cli, ["plan", str(proj)]).exit_code == 0
+    assert runner.invoke(cli, ["approve", str(proj), "--confirm-all"]).exit_code == 0
+    run_res = runner.invoke(cli, ["run", str(proj)])
+    assert run_res.exit_code == 1, run_res.output
+    run = _latest_run_json(ws)
+    assert run["quality_disposition"] == "Rejected"
+    assert run["quality_gates"]["passed"] is False

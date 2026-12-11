@@ -13,7 +13,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 # Python scanners; vulnerability DBs are synced during Phase-1 prepare_env
 # into the project env cache, so Phase-2 scans run strictly offline.
-RUN pip install --no-cache-dir semgrep bandit pip-audit
+RUN pip install --no-cache-dir semgrep==1.189.0 bandit==1.9.4 pip-audit==2.10.1
 
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates git \
     && curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \

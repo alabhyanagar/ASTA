@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import platform
+import shlex
 import shutil
 import stat
 import sys
@@ -302,6 +303,18 @@ class DockerSandbox(BaseSandbox):
             raise ValueError(f"Path traversal output artifact rejected: {relative_path!r}")
         if not resolved.is_file():
             return None
+        # Enforce the cap from metadata BEFORE reading: a disk-limit-sized
+        # artifact must never be loaded into host RAM just to be rejected.
+        try:
+            declared_size = resolved.stat().st_size
+        except OSError as exc:
+            raise ValueError(
+                f"Symlink/unreadable output artifact rejected: {relative_path!r}"
+            ) from exc
+        if declared_size > max_bytes:
+            raise ValueError(
+                f"Output artifact '{relative_path}' exceeds size limit ({declared_size} > {max_bytes} bytes)"
+            )
         data = resolved.read_bytes()
         if len(data) > max_bytes:
             raise ValueError(
@@ -538,6 +551,7 @@ class DockerSandbox(BaseSandbox):
         if adapter_id == "security_adapter":
             # Phase 1 (networked) syncs vulnerability DBs into the project
             # env cache; Phase-2 scans mount it read-only and run offline.
+            quoted_pkg = shlex.quote(pkg_root)
             return [
                 "sh",
                 "-c",
@@ -552,9 +566,9 @@ class DockerSandbox(BaseSandbox):
                 "pip-audit --cache-dir /workspace/env_cache/vuln_db/pip-audit "
                 "--format json --output /workspace/env_cache/vuln_db/pip_audit_sync.json || true; "
                 "fi; "
-                f"HOME=/workspace/env_cache/osv-home osv-scanner scan --experimental-offline --experimental-download-offline-databases --recursive {pkg_root} || true; "
+                f"HOME=/workspace/env_cache/osv-home osv-scanner scan --experimental-offline --experimental-download-offline-databases --recursive {quoted_pkg} && touch /workspace/env_cache/vuln_db/osv_sync_ok || true; "
                 "test -f /workspace/env_cache/vuln_db/pip_audit_sync.json "
-                "|| test -d /workspace/env_cache/osv-home/.cache/osv-scanner",
+                "|| test -f /workspace/env_cache/vuln_db/osv_sync_ok",
             ]
 
         if adapter_id == "pytest_adapter" or any("requirements" in f or "pyproject.toml" in f for f in lockfiles):
@@ -584,13 +598,13 @@ class DockerSandbox(BaseSandbox):
             else:
                 pm = "npm ci --ignore-scripts" if any("package-lock.json" in f for f in lockfiles) else "npm install --ignore-scripts"
             script = (
-                f"mkdir -p {dest} && cp {pkg_root}/package*.json {dest}/ 2>/dev/null || true && "
-                f"cd {dest} && {pm}"
+                f"mkdir -p {shlex.quote(dest)} && cp {shlex.quote(pkg_root)}/package*.json {shlex.quote(dest)}/ 2>/dev/null || true && "
+                f"cd {shlex.quote(dest)} && {pm}"
             )
             return ["sh", "-c", script]
 
         if adapter_id == "go_test_adapter" or any("go.mod" in f for f in lockfiles):
-            return ["sh", "-c", f"cd {pkg_root} && go mod download"]
+            return ["sh", "-c", f"cd {shlex.quote(pkg_root)} && go mod download"]
 
         if adapter_id == "junit_adapter" or any("pom.xml" in f or "build.gradle" in f for f in lockfiles):
             if any("pom.xml" in f for f in lockfiles):
@@ -1213,7 +1227,7 @@ class DockerSandbox(BaseSandbox):
                 resolved = artifact.resolve()
                 if base not in resolved.parents:
                     continue
-                if resolved.name == "storageState.json":
+                if resolved.name.lower() == "storagestate.json":
                     continue  # ephemeral auth material is never run evidence (ASTA-214)
                 rel = resolved.relative_to(base).as_posix()
                 artifacts.append(rel)

@@ -286,6 +286,10 @@ JEST_ADAPTER_MANIFEST = validate_manifest(
                 "--testNamePattern=",
                 "--coverage",
                 "--coverageDirectory=",
+                "--coverageReporters=",
+                "--coverage.reporter=",
+                "--coverage.reportsDirectory=",
+                "--coverage.enabled",
                 "--testPathIgnorePatterns=",
                 "--exclude=",
                 "--maxWorkers=",
@@ -448,10 +452,16 @@ class JestAdapter(BaseAdapter):
             flags=flags,
             runner=runner,
         )
-        coverage_flags = (
-            ["--coverage", "--coverageDirectory=/workspace/outputs/coverage"] if coverage else []
-        )
         if validated["runner"] == "vitest":
+            coverage_flags = (
+                [
+                    "--coverage.enabled",
+                    "--coverage.reporter=json-summary",
+                    "--coverage.reportsDirectory=/workspace/outputs/coverage",
+                ]
+                if coverage
+                else []
+            )
             argv = [
                 self.manifest.command_template.executable,
                 "vitest",
@@ -466,6 +476,15 @@ class JestAdapter(BaseAdapter):
             if validated["marker"]:
                 argv.append(f"--testNamePattern={validated['marker']}")
         else:
+            coverage_flags = (
+                [
+                    "--coverage",
+                    "--coverageReporters=json-summary",
+                    "--coverageDirectory=/workspace/outputs/coverage",
+                ]
+                if coverage
+                else []
+            )
             argv = [
                 self.manifest.command_template.executable,
                 *self.manifest.command_template.base_args,

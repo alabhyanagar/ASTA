@@ -654,16 +654,16 @@ class DeterministicPlanner:
                     check.state = "blocked"
                     check.reason = "Blocked: Schemathesis requires an OpenAPI specification inside the project source."
                     continue
-                if check.adapter_id == "httpx_adapter" and not api.get("assertions"):
-                    check.state = "not_applicable"
-                    check.reason = "Not applicable: no HTTPX API assertions are configured."
-                    continue
                 if (authorization_manifest.get("auth_session") or {}).get("mode") == "storage_state":
                     check.state = "blocked"
                     check.reason = (
                         "Blocked: storage_state auth sessions apply to Playwright checks; "
                         "API checks require header_token or token_exchange."
                     )
+                    continue
+                if check.adapter_id == "httpx_adapter" and not api.get("assertions"):
+                    check.state = "not_applicable"
+                    check.reason = "Not applicable: no HTTPX API assertions are configured."
                     continue
 
                 limits_dict = {
@@ -867,7 +867,8 @@ class DeterministicPlanner:
                     check.reason = f"No security tool bound for capability '{check.capability_id}'."
                     continue
                 enabled_tools = authorization_manifest.get("security_tools")
-                if enabled_tools and tool not in enabled_tools:
+                # None = unset (all tools); [] = explicitly none enabled.
+                if enabled_tools is not None and tool not in enabled_tools:
                     check.state = "excluded"
                     check.reason = (
                         f"Security tool '{tool}' not enabled in [security].tools configuration."
@@ -1204,7 +1205,11 @@ class DeterministicPlanner:
                     impacted_pw = sorted(
                         r
                         for r in (_to_pw_rel(f) for f in changed_mapping.impacted_files)
-                        if r is not None and (".spec." in r or ".test." in r)
+                        if r is not None
+                        and (".spec." in r or ".test." in r)
+                        and (
+                            source_path / pw_rel / r
+                        ).exists()
                     )
                     if not impacted_pw:
                         _exclude_unimpacted(check, _changed_since_spec("impacted", impacted_pw))
@@ -1220,6 +1225,16 @@ class DeterministicPlanner:
                         "full_suite", list(getattr(changed_mapping, "impacted_files", []) or [])
                     )
                 pw_adapter = PlaywrightAdapter(PLAYWRIGHT_ADAPTER_MANIFEST)
+                _pw_shard = authorization_manifest.get("playwright_shard")
+                if _pw_shard is not None:
+                    from asta.adapters.manifest import ManifestValidationError
+
+                    try:
+                        pw_adapter.build_command(selectors=["."], shard=str(_pw_shard))
+                    except ManifestValidationError as _shard_exc:
+                        check.state = "blocked"
+                        check.reason = f"Blocked: invalid Playwright shard '{_pw_shard}': {_shard_exc}"
+                        continue
                 limits_dict = {
                     "timeout_seconds": min(timeout_ceiling, PLAYWRIGHT_ADAPTER_MANIFEST.limits.timeout_seconds),
                     "cpu_cores": PLAYWRIGHT_ADAPTER_MANIFEST.limits.cpu_cores,
@@ -1240,6 +1255,7 @@ class DeterministicPlanner:
                     "command_argv": pw_adapter.build_command(
                         selectors=pw_selectors,
                         accessibility=(check.capability_id == "playwright_accessibility"),
+                        shard=(str(_pw_shard) if _pw_shard is not None else None),
                     ),
                     "selectors": pw_selectors,
                     **({"changed_since": pw_scoping_spec} if pw_scoping_spec else {}),

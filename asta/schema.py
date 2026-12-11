@@ -101,7 +101,7 @@ ASTA_TOML_SCHEMA = {
                 },
                 "header": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9-]{0,63}$"},
                 "prefix": {"type": "string", "maxLength": 64},
-                "login_path": {"type": "string", "pattern": "^/(?!/)"},
+                "login_path": {"type": "string", "pattern": "^/(?!/)\\S*$", "maxLength": 512},
                 "token_field": {"type": "string", "minLength": 1, "maxLength": 120},
                 "storage_state_ref": {"type": "string", "minLength": 1, "maxLength": 2048},
             },
@@ -245,6 +245,41 @@ def load_toml(config_path: Path) -> tuple[dict[str, Any] | None, list[str]]:
         return None, [
             "Invalid asta.toml auth.storage_state_ref: use env:NAME or os-keyring:SERVICE:ACCOUNT holding storageState JSON; do not put session contents in configuration."
         ]
+    auth_cfg = config.get("auth") or {}
+    if auth_cfg:
+        # Per-mode requirements: a mode without its inputs must fail at
+        # config time, not silently run unauthenticated or block at runtime.
+        mode_errors: list[str] = []
+        auth_mode = auth_cfg.get("mode")
+        if auth_mode == "header_token" and not (
+            auth_cfg.get("credential_reference") or config.get("api", {}).get("credential_reference")
+        ):
+            mode_errors.append(
+                "Invalid asta.toml auth: header_token mode requires credential_reference (in [auth] or [api])."
+            )
+        elif auth_mode == "token_exchange":
+            if not auth_cfg.get("login_path"):
+                mode_errors.append(
+                    "Invalid asta.toml auth: token_exchange mode requires login_path."
+                )
+            if not auth_cfg.get("token_field"):
+                mode_errors.append(
+                    "Invalid asta.toml auth: token_exchange mode requires token_field."
+                )
+            if not (
+                auth_cfg.get("credential_reference")
+                or config.get("api", {}).get("credential_reference")
+            ):
+                mode_errors.append(
+                    "Invalid asta.toml auth: token_exchange mode requires credential_reference (in [auth] or [api])."
+                )
+        elif auth_mode == "storage_state":
+            if not auth_cfg.get("storage_state_ref"):
+                mode_errors.append(
+                    "Invalid asta.toml auth: storage_state mode requires storage_state_ref."
+                )
+        if mode_errors:
+            return None, mode_errors
     for index, assertion in enumerate(config.get("api", {}).get("assertions", [])):
         if any(
             name.lower() in {"authorization", "proxy-authorization", "cookie", "set-cookie"}

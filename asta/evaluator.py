@@ -878,6 +878,18 @@ class DeterministicEvaluator:
         passed = True
         exit_code = 0
         line_threshold = gates.get("coverage_threshold")
+        if line_threshold is not None and float(line_threshold) == 0.0:
+            # A zero threshold requires nothing: it passes measured or not.
+            details.append(
+                {
+                    "gate": "coverage",
+                    "threshold": 0.0,
+                    "actual": round(coverage.line_percent, 4) if coverage else None,
+                    "status": "passed",
+                    "passed": True,
+                }
+            )
+            line_threshold = None
         if line_threshold is not None:
             if coverage is None:
                 details.append(
@@ -907,6 +919,21 @@ class DeterministicEvaluator:
                 if not ok:
                     exit_code = 1
         branch_threshold = gates.get("branch_coverage_threshold")
+        if branch_threshold is not None and float(branch_threshold) == 0.0:
+            details.append(
+                {
+                    "gate": "branch_coverage",
+                    "threshold": 0.0,
+                    "actual": (
+                        round(coverage.branch_percent, 4)
+                        if coverage is not None and coverage.branch_rate is not None
+                        else None
+                    ),
+                    "status": "passed",
+                    "passed": True,
+                }
+            )
+            branch_threshold = None
         if branch_threshold is not None:
             if coverage is None or coverage.branch_rate is None:
                 details.append(
@@ -936,9 +963,20 @@ class DeterministicEvaluator:
                 if not ok:
                     exit_code = 1
         mutation_threshold = gates.get("mutation_threshold")
+        if mutation_threshold is not None and float(mutation_threshold) == 0.0:
+            details.append(
+                {
+                    "gate": "mutation",
+                    "threshold": 0.0,
+                    "actual": None,
+                    "status": "passed",
+                    "passed": True,
+                }
+            )
+            mutation_threshold = None
         if mutation_threshold is not None:
             # Mutation scoring is not measured until M5b; a configured
-            # threshold must fail closed, never silently pass (FR-EVAL-010).
+            # nonzero threshold must fail closed, never silently pass.
             details.append(
                 {
                     "gate": "mutation",

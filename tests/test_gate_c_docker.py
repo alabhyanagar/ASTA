@@ -479,10 +479,30 @@ for i in range(20):
         )
         try:
             sb_cancel.prepare(req_cancel)
-            timer = threading.Timer(0.6, sb_cancel.cancel)
-            timer.start()
+
+            def _cancel_when_running() -> None:
+                import time
+
+                # Event-driven cancellation: fixed timers race container
+                # startup under full-suite load (cancel during create/start
+                # is classified killed, not cancelled). Wait for "running".
+                deadline = time.monotonic() + 20.0
+                while time.monotonic() < deadline:
+                    container = getattr(sb_cancel, "_container", None)
+                    if container is not None:
+                        try:
+                            container.reload()
+                            if container.status == "running":
+                                break
+                        except Exception:
+                            pass
+                    time.sleep(0.05)
+                sb_cancel.cancel()
+
+            watcher = threading.Thread(target=_cancel_when_running, daemon=True)
+            watcher.start()
             res = sb_cancel.execute(req_cancel)
-            timer.join(timeout=2.0)
+            watcher.join(timeout=2.0)
             assert res.cancelled is True
             assert res.duration_seconds < 6.0
         finally:

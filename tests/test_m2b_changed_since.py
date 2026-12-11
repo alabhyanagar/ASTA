@@ -18,7 +18,21 @@ from asta.inspection import (
 
 
 def _git(cwd: Path, *args: str) -> None:
-    subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True)
+    import os
+
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"}
+    }
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    cmd = ["git", "-C", str(cwd)]
+    if args and args[0] == "commit":
+        cmd += ["-c", "commit.gpgsign=false", "-c", "core.hooksPath="]
+    subprocess.run(
+        [*cmd, *args], check=True, capture_output=True, text=True, timeout=30, env=env
+    )
 
 
 def _write(root: Path, rel: str, content: str) -> Path:
@@ -68,6 +82,10 @@ class TestRefSanitization:
 
     @pytest.mark.parametrize("ref", ["HEAD", "HEAD~1", "HEAD^", "HEAD^^2", "main", "v1.0.0", "feature/x-1.2"])
     def test_good_refs_accepted(self, ref: str) -> None:
+        assert validate_git_ref(ref) == ref
+
+    @pytest.mark.parametrize("ref", ["HEAD^^^", "main~1", "origin/main~2", "main^2"])
+    def test_revspec_suffixes_accepted(self, ref: str) -> None:
         assert validate_git_ref(ref) == ref
 
 
@@ -136,6 +154,38 @@ class TestMapper:
         )
         mapping = map_changed_files_to_tests(git_project, changed)
         assert "tests/conftest.py" in mapping.uncertain_files
+
+
+class TestImportGraphCompleteness:
+    """Final-review explore#3: `from pkg import mod` must edge to pkg/mod.py."""
+
+    def test_from_pkg_import_mod_impacts_importer(self, git_project: Path) -> None:
+        _write(git_project, "tests/test_other_mod.py", "from pkg import mod\n\n\ndef test_other():\n    assert mod.add(1, 2) == 3\n")
+        _git(git_project, "add", "-A")
+        _git(git_project, "commit", "-qm", "other importer base")
+        _commit_change(git_project, "src/pkg/mod.py", "def add(a, b):\n    return a + b + 0\n")
+        changed = inspect_git_diff(git_project, "HEAD~1")
+        mapping = map_changed_files_to_tests(git_project, changed)
+        assert "tests/test_other_mod.py" in mapping.impacted_files
+        assert "tests/test_mod.py" in mapping.impacted_files
+
+    def test_deleted_test_file_not_impacted_selector(self, git_project: Path) -> None:
+        _git(git_project, "rm", "-q", "tests/test_unrelated.py")
+        _git(git_project, "commit", "-qm", "delete unrelated test")
+        changed = inspect_git_diff(git_project, "HEAD~1")
+        assert "tests/test_unrelated.py" in changed.changed_files
+        mapping = map_changed_files_to_tests(git_project, changed)
+        assert "tests/test_unrelated.py" not in mapping.impacted_files
+
+    def test_uncertain_forces_planner_full_fallback(self, git_project: Path) -> None:
+        _commit_change(git_project, "pyproject.toml", '[project]\nname = "demo2"\nversion = "0.2.0"\n[tool.pytest.ini_options]\n')
+        changed = inspect_git_diff(git_project, "HEAD~1")
+        mapping = map_changed_files_to_tests(git_project, changed)
+        plan = _make_plan(git_project, mapping, changed)
+        unit = next(c for c in plan["checks"] if c["capability_id"] == "pytest_unit")
+        assert unit["state"] == "included"
+        assert unit["execution_spec"]["changed_since"]["mode"] == "uncertain_fallback"
+        assert unit["execution_spec"]["selectors"] == ["tests"]
 
 
 class TestMapperConservatism:

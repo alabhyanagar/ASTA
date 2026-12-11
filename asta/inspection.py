@@ -1314,7 +1314,7 @@ def inspect_project_to_json(project_path: str) -> str:
 # ==============================================================================
 
 _GIT_REF_RE = re.compile(
-    r"^(HEAD(?:[~^]\d*){0,2}|[A-Za-z0-9][A-Za-z0-9._/-]{0,127})$"
+    r"^([A-Za-z0-9][A-Za-z0-9._/-]{0,127}|HEAD|@)(([~^]\d*){0,3})$"
 )
 _GIT_IGNORE_DIRS = frozenset(
     {".git", ".venv", "venv", "node_modules", ".asta", "__pycache__", "dist", "build", ".pytest_cache"}
@@ -1453,9 +1453,11 @@ def inspect_git_diff(source_root: Path, base_ref: str) -> ChangedFilesResult:
             old_path, new_path = tokens[idx], tokens[idx + 1]
             idx += 2
             changed.update({old_path, new_path})
-            deleted.add(old_path)
             added.add(new_path)
-            renamed.append((old_path, new_path))
+            if status[0] == "R":
+                deleted.add(old_path)
+                renamed.append((old_path, new_path))
+            # C (copy): the source path still exists — not a deletion/rename.
         else:
             if idx >= len(tokens):
                 break
@@ -1514,7 +1516,10 @@ def _inventory_source_files(source_root: Path) -> list[str]:
     if not root.is_dir():
         return found
     for path in root.rglob("*"):
-        if not path.is_file() or path.is_symlink():
+        # Symlinked FILES are included (their content is statically readable);
+        # excluding them hid real importers from the graph. Broken links and
+        # directories simply fail is_file().
+        if not path.is_file():
             continue
         rel = path.relative_to(root)
         if any(part in _GIT_IGNORE_DIRS for part in rel.parts):
@@ -1556,19 +1561,31 @@ def _python_import_edges(source_root: Path, files: list[str]) -> dict[str, set[s
             if isinstance(node, ast.Import):
                 imported_names.extend(alias.name for alias in node.names)
             elif isinstance(node, ast.ImportFrom):
-                if node.level and node.module:
+                # `from pkg import mod` imports BOTH pkg and pkg.mod: the
+                # submodule edge is the one that matters for impact, and
+                # missing it silently drops the real importer (false narrow).
+                if node.level:
                     base_parts = package.split(".") if package else []
                     keep = max(len(base_parts) - (node.level - 1), 0)
-                    imported_names.append(".".join(base_parts[:keep] + [node.module]))
+                    base = ".".join(base_parts[:keep])
+                    if node.module:
+                        imported_names.append(".".join([base, node.module]) if base else node.module)
+                        imported_names.extend(
+                            ".".join([base, node.module, a.name]) if base else f"{node.module}.{a.name}"
+                            for a in node.names
+                        )
+                    else:
+                        imported_names.append(base)
+                        imported_names.extend(
+                            ".".join([base, a.name]) if base else a.name for a in node.names
+                        )
                 elif node.module:
                     imported_names.append(node.module)
-                elif node.level:
-                    base_parts = package.split(".") if package else []
-                    keep = max(len(base_parts) - (node.level - 1), 0)
-                    imported_names.append(".".join(base_parts[:keep]))
+                    imported_names.extend(f"{node.module}.{a.name}" for a in node.names)
         for name in imported_names:
+            if not name:
+                continue
             target = resolve(name)
-            # `from pkg import mod` resolves pkg/__init__; also try pkg.mod.
             if target is None and "." in name:
                 target = resolve(name.rsplit(".", 1)[0])
             if target and target != rel:
@@ -1626,8 +1643,10 @@ def map_changed_files_to_tests(source_root: Path, changed: ChangedFilesResult) -
             ignored.add(rel)
             continue
         if _is_test_file(rel):
-            if rel in test_files or rel.endswith(".py") or suffix in _CODE_EXTENSIONS:
+            if rel in test_files or (root / rel).exists():
                 impacted.add(rel)
+            else:
+                ignored.add(rel)  # deleted test file: nothing live to select
             continue
         if suffix not in _CODE_EXTENSIONS:
             # Unknown/data extensions (fixtures, templates, schemas) can affect
