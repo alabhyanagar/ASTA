@@ -7,8 +7,10 @@ Every fact has evidence; unknown remains unknown.
 Deterministic rules only; no AI inference in M1.
 """
 
+import ast
 import json
 import re
+import subprocess
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -1305,6 +1307,355 @@ def inspect_project_to_json(project_path: str) -> str:
     """Inspect project and return JSON result."""
     result = inspect_project(project_path)
     return json.dumps(result.to_dict(), indent=2)
+
+
+# ==============================================================================
+# Git change inspection (ASTA-212, FR-INS-007) — read-only, argv-list only
+# ==============================================================================
+
+_GIT_REF_RE = re.compile(
+    r"^(HEAD(?:[~^]\d*){0,2}|[A-Za-z0-9][A-Za-z0-9._/-]{0,127})$"
+)
+_GIT_IGNORE_DIRS = frozenset(
+    {".git", ".venv", "venv", "node_modules", ".asta", "__pycache__", "dist", "build", ".pytest_cache"}
+)
+_CODE_EXTENSIONS = frozenset(
+    {".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".go", ".java", ".cs", ".rb", ".php"}
+)
+_IGNORED_EXTENSIONS = frozenset({".md", ".rst", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico"})
+_UNCERTAIN_BASENAMES = frozenset(
+    {
+        "conftest.py",
+        "__init__.py",
+        "pyproject.toml",
+        "setup.py",
+        "setup.cfg",
+        "package.json",
+        "package-lock.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "go.mod",
+        "go.sum",
+        "requirements.txt",
+        "Cargo.toml",
+        "Cargo.lock",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+    }
+)
+
+
+@dataclass
+class ChangedFilesResult:
+    """Read-only git diff result for regression scoping (ASTA-212)."""
+
+    base_ref: str
+    resolved_ref: str
+    changed_files: list[str] = field(default_factory=list)
+    added_files: list[str] = field(default_factory=list)
+    deleted_files: list[str] = field(default_factory=list)
+    renamed_files: list[tuple[str, str]] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return {
+            "base_ref": self.base_ref,
+            "resolved_ref": self.resolved_ref,
+            "changed_files": list(self.changed_files),
+            "added_files": list(self.added_files),
+            "deleted_files": list(self.deleted_files),
+            "renamed_files": [list(pair) for pair in self.renamed_files],
+        }
+
+
+@dataclass
+class ChangedMapping:
+    """Changed files mapped to impacted tests with explicit uncertainty."""
+
+    impacted_files: list[str] = field(default_factory=list)
+    uncertain_files: list[str] = field(default_factory=list)
+    ignored_files: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return {
+            "impacted_files": list(self.impacted_files),
+            "uncertain_files": list(self.uncertain_files),
+            "ignored_files": list(self.ignored_files),
+        }
+
+
+def validate_git_ref(base_ref: str) -> str:
+    """Strictly sanitize a git ref before it reaches argv (FR-INS-007)."""
+    if not isinstance(base_ref, str) or not base_ref or base_ref.strip() != base_ref:
+        raise ValueError(f"Invalid git ref: {base_ref!r}")
+    if ".." in base_ref or base_ref.startswith("-") or "@{" in base_ref:
+        raise ValueError(f"Invalid git ref: {base_ref!r}")
+    if base_ref.endswith(("/", ".")) or "//" in base_ref:
+        raise ValueError(f"Invalid git ref: {base_ref!r}")
+    if not _GIT_REF_RE.match(base_ref):
+        raise ValueError(f"Invalid git ref: {base_ref!r}")
+    return base_ref
+
+
+def _run_git(source_root: Path, args: list[str]) -> subprocess.CompletedProcess[bytes]:
+    try:
+        return subprocess.run(
+            ["git", "-C", str(source_root), *args],
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise ValueError("git executable not found; --changed-since requires git") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("git command timed out") from exc
+
+
+def inspect_git_diff(source_root: Path, base_ref: str) -> ChangedFilesResult:
+    """Read-only diff of ``base_ref`` against the working tree (ASTA-212).
+
+    The ref is sanitized, then resolved to a commit SHA before diffing so the
+    recorded provenance cannot be retargeted between resolution and diff.
+    """
+    ref = validate_git_ref(base_ref)
+    root = Path(source_root).resolve()
+    top = _run_git(root, ["rev-parse", "--show-toplevel"])
+    if top.returncode != 0:
+        raise ValueError(f"'{root}' is not inside a git repository")
+    toplevel = top.stdout.decode("utf-8", errors="replace").strip()
+    if Path(toplevel).resolve() != root:
+        raise ValueError(
+            "git repository root differs from the project root; "
+            "--changed-since must run at the repository root"
+        )
+    resolved = _run_git(root, ["rev-parse", "--verify", f"{ref}^{{commit}}"])
+    if resolved.returncode != 0:
+        raise ValueError(f"Unknown git ref: {ref!r}")
+    sha = resolved.stdout.decode("utf-8", errors="replace").strip()
+
+    diff = _run_git(root, ["diff", "--name-status", "-z", sha, "--"])
+    if diff.returncode != 0:
+        raise ValueError(f"git diff failed: {diff.stderr.decode('utf-8', errors='replace').strip()}")
+    tokens = diff.stdout.decode("utf-8", errors="surrogateescape").split("\0")
+    changed: set[str] = set()
+    added: set[str] = set()
+    deleted: set[str] = set()
+    renamed: list[tuple[str, str]] = []
+    idx = 0
+    while idx < len(tokens):
+        status = tokens[idx].strip()
+        idx += 1
+        if not status:
+            continue
+        if status[0] in ("R", "C"):
+            if idx + 1 >= len(tokens):
+                break
+            old_path, new_path = tokens[idx], tokens[idx + 1]
+            idx += 2
+            changed.update({old_path, new_path})
+            deleted.add(old_path)
+            added.add(new_path)
+            renamed.append((old_path, new_path))
+        else:
+            if idx >= len(tokens):
+                break
+            path = tokens[idx]
+            idx += 1
+            changed.add(path)
+            if status[0] == "A":
+                added.add(path)
+            elif status[0] == "D":
+                deleted.add(path)
+
+    untracked = _run_git(root, ["ls-files", "--others", "--exclude-standard", "-z"])
+    if untracked.returncode == 0:
+        for path in untracked.stdout.decode("utf-8", errors="surrogateescape").split("\0"):
+            if path:
+                changed.add(path)
+                added.add(path)
+
+    return ChangedFilesResult(
+        base_ref=ref,
+        resolved_ref=sha,
+        changed_files=sorted(changed),
+        added_files=sorted(added),
+        deleted_files=sorted(deleted),
+        renamed_files=sorted(renamed),
+    )
+
+
+def _is_test_file(rel_posix: str) -> bool:
+    name = Path(rel_posix).name
+    lower = name.lower()
+    if lower.endswith(".py"):
+        return name.startswith("test_") or name.endswith("_test.py")
+    if lower.endswith("_test.go"):
+        return True
+    if ".test." in lower or ".spec." in lower:
+        return True
+    if lower.endswith("test.java") or lower.endswith("tests.java"):
+        return True
+    if lower.endswith("tests.cs") or lower.endswith("test.cs"):
+        return True
+    return False
+
+
+def _python_module_of(rel_posix: str) -> str:
+    stem = rel_posix[:-3] if rel_posix.endswith(".py") else rel_posix
+    parts = [p for p in stem.split("/") if p and p != "."]
+    if parts and parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(parts)
+
+
+def _inventory_source_files(source_root: Path) -> list[str]:
+    root = Path(source_root).resolve()
+    found: list[str] = []
+    if not root.is_dir():
+        return found
+    for path in root.rglob("*"):
+        if not path.is_file() or path.is_symlink():
+            continue
+        rel = path.relative_to(root)
+        if any(part in _GIT_IGNORE_DIRS for part in rel.parts):
+            continue
+        found.append(rel.as_posix())
+    return sorted(found)
+
+
+def _python_import_edges(source_root: Path, files: list[str]) -> dict[str, set[str]]:
+    """Map imported file -> importing files via static ast parsing (no exec)."""
+    module_to_file: dict[str, str] = {}
+    for rel in files:
+        if rel.endswith(".py"):
+            module_to_file.setdefault(_python_module_of(rel), rel)
+
+    def resolve(name: str) -> str | None:
+        if name in module_to_file:
+            return module_to_file[name]
+        suffix_matches = [
+            path for module, path in module_to_file.items() if module.endswith("." + name)
+        ]
+        return sorted(suffix_matches)[0] if suffix_matches else None
+
+    edges: dict[str, set[str]] = {}
+    for rel in files:
+        if not rel.endswith(".py"):
+            continue
+        try:
+            tree = ast.parse(
+                (source_root / rel).read_text(encoding="utf-8", errors="ignore"), rel
+            )
+        except (OSError, SyntaxError, ValueError):
+            continue
+        imported_names: list[str] = []
+        package = _python_module_of(rel)
+        if not rel.endswith("__init__.py"):
+            package = package.rsplit(".", 1)[0] if "." in package else ""
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported_names.extend(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level and node.module:
+                    base_parts = package.split(".") if package else []
+                    keep = max(len(base_parts) - (node.level - 1), 0)
+                    imported_names.append(".".join(base_parts[:keep] + [node.module]))
+                elif node.module:
+                    imported_names.append(node.module)
+                elif node.level:
+                    base_parts = package.split(".") if package else []
+                    keep = max(len(base_parts) - (node.level - 1), 0)
+                    imported_names.append(".".join(base_parts[:keep]))
+        for name in imported_names:
+            target = resolve(name)
+            # `from pkg import mod` resolves pkg/__init__; also try pkg.mod.
+            if target is None and "." in name:
+                target = resolve(name.rsplit(".", 1)[0])
+            if target and target != rel:
+                edges.setdefault(target, set()).add(rel)
+    return edges
+
+
+def map_changed_files_to_tests(source_root: Path, changed: ChangedFilesResult) -> ChangedMapping:
+    """Map changed files to impacted test files (ASTA-212).
+
+    Python impact uses a static import graph; other languages use naming
+    conventions. Anything that cannot be mapped confidently is reported as
+    uncertain so callers fall back to the full suite (FR-INS-007).
+    """
+    root = Path(source_root).resolve()
+    files = _inventory_source_files(root)
+    test_files = [f for f in files if _is_test_file(f)]
+    edges = _python_import_edges(root, [f for f in files if f.endswith(".py")])
+
+    def naming_matches(changed_rel: str) -> list[str]:
+        stem = Path(changed_rel).stem
+        lowered = stem.lower()
+        matches: list[str] = []
+        for candidate in test_files:
+            cname = Path(candidate).name
+            cstem = Path(candidate).stem.lower()
+            if lowered and (
+                cstem == f"test_{lowered}"
+                or cstem == f"{lowered}_test"
+                or cstem.startswith(f"{lowered}.test")
+                or cstem.startswith(f"{lowered}.spec")
+                or cstem == f"{lowered}_test"
+            ):
+                matches.append(candidate)
+        return matches
+
+    impacted: set[str] = set()
+    uncertain: set[str] = set()
+    ignored: set[str] = set()
+
+    if len(changed.changed_files) > 25:
+        uncertain.update(changed.changed_files)
+        return ChangedMapping(
+            impacted_files=sorted(impacted),
+            uncertain_files=sorted(uncertain),
+            ignored_files=sorted(ignored),
+        )
+
+    for rel in changed.changed_files:
+        name = Path(rel).name
+        suffix = Path(rel).suffix.lower()
+        if name in _UNCERTAIN_BASENAMES or ".github/" in f"/{rel}" or name == "Jenkinsfile":
+            uncertain.add(rel)
+            continue
+        if suffix in _IGNORED_EXTENSIONS:
+            ignored.add(rel)
+            continue
+        if _is_test_file(rel):
+            if rel in test_files or rel.endswith(".py") or suffix in _CODE_EXTENSIONS:
+                impacted.add(rel)
+            continue
+        if suffix not in _CODE_EXTENSIONS:
+            ignored.add(rel)
+            continue
+        # Code file: import-graph impact (Python) + naming fallback.
+        found: set[str] = set()
+        if rel.endswith(".py"):
+            queue = [rel]
+            seen = {rel}
+            while queue:
+                current = queue.pop()
+                for importer in sorted(edges.get(current, set())):
+                    if importer not in seen:
+                        seen.add(importer)
+                        queue.append(importer)
+            found.update(f for f in seen if f != rel and _is_test_file(f))
+        found.update(naming_matches(rel))
+        if found:
+            impacted.update(found)
+        else:
+            uncertain.add(rel)
+
+    return ChangedMapping(
+        impacted_files=sorted(impacted),
+        uncertain_files=sorted(uncertain - impacted),
+        ignored_files=sorted(ignored),
+    )
 
 
 # ==============================================================================

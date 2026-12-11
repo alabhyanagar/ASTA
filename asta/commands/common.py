@@ -229,6 +229,35 @@ def prepare_run_scope(
     return selected_types
 
 
+def resolve_changed_since(
+    source_path: Path,
+    changed_since: str | None,
+    *,
+    command: str,
+) -> tuple[Any, Any]:
+    """Resolve --changed-since into (ChangedMapping, ChangedFilesResult).
+
+    Returns (None, None) when no scoping was requested. Invalid refs and
+    non-repository roots are usage errors (exit 2), never silent full runs.
+    """
+    if not changed_since:
+        return None, None
+    from asta.inspection import inspect_git_diff, map_changed_files_to_tests
+
+    try:
+        result = inspect_git_diff(Path(source_path), changed_since)
+        mapping = map_changed_files_to_tests(Path(source_path), result)
+    except ValueError as exc:
+        raise AstaCliError(
+            str(exc),
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="invalid_usage",
+            error_code="invalid_changed_since",
+            command=command,
+        ) from exc
+    return mapping, result
+
+
 def run_summary_outcome(summary: Any) -> tuple[str, int, str | None, str | None]:
     """Map RunExecutionSummary to canonical CLI (status, exit_code, error_message, error_code)."""
     status = str(summary.status)

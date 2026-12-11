@@ -15,6 +15,7 @@ from asta.commands.common import (
     AstaCliError,
     ensure_project_mutable,
     finish_command,
+    resolve_changed_since,
     resolve_project_for_cli,
 )
 from asta.configuration import load_project_configuration
@@ -187,6 +188,17 @@ def _resolve_api_plan_inputs(
     multiple=True,
     help="Ephemeral infra service sidecar(s): postgres, redis, mysql, kafka.",
 )
+@click.option(
+    "--changed-since",
+    default=None,
+    help="Scope plan to tests impacted by changes since <git-ref> (e.g. HEAD~1, main).",
+)
+@click.option(
+    "--full-suite",
+    is_flag=True,
+    default=False,
+    help="Override --changed-since scoping and plan the full selected suite.",
+)
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON.")
 def sta_plan(
     path: str | None,
@@ -199,6 +211,8 @@ def sta_plan(
     health_url: str | None,
     sidecar_port: int,
     service_sidecars: tuple[str, ...],
+    changed_since: str | None,
+    full_suite: bool,
     json_mode: bool,
 ) -> None:
     """Create and persist a versioned plan from the explicit project scope."""
@@ -284,6 +298,17 @@ def sta_plan(
             api_execution["allow_private_targets"] = True
 
     inspection_facts = list(facts.to_dict()["facts"]) + api_facts
+    # --full-suite takes precedence over --changed-since when both are given.
+    changed_mapping, changed_result = (None, None)
+    if changed_since and not full_suite:
+        changed_mapping, changed_result = resolve_changed_since(
+            Path(project.source_path), changed_since, command="plan"
+        )
+    elif changed_since and full_suite:
+        # Still resolve (validates the ref and records provenance) but do not narrow.
+        changed_mapping, changed_result = resolve_changed_since(
+            Path(project.source_path), changed_since, command="plan"
+        )
     previous_plan = project.get_current_plan(workspace_path)
     plan_revision = previous_plan.plan_revision + 1 if previous_plan else 1
     plan = create_plan(
@@ -299,6 +324,9 @@ def sta_plan(
         },
         plan_revision=plan_revision,
         previous_plan_hash=previous_plan.content_hash if previous_plan else None,
+        changed_mapping=changed_mapping,
+        changed_result=changed_result,
+        full_suite=full_suite,
     )
 
     # Persist selected scope and the exact plan that will be reviewed.

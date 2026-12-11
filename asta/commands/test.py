@@ -12,6 +12,7 @@ from asta.commands.common import (
     EXIT_SUCCESS,
     AstaCliError,
     finish_command,
+    resolve_changed_since,
     resolve_project_for_cli,
 )
 from asta.inspection import inspect_project
@@ -24,6 +25,7 @@ from asta.scope import normalize_scope_types
 @click.option("--types", multiple=True, help="Test types to run (unit, integration, api, system, ui, regression)")
 @click.option("--level", type=click.Choice(["unit", "integration", "regression", "system", "api", "ui", "accessibility"]), help="Single test level to run")
 @click.option("--changed-since", help="Run tests affected by changes since git ref (e.g., main)")
+@click.option("--full-suite", is_flag=True, default=False, help="Override --changed-since scoping and run the full selected suite")
 @click.option("--sidecar/--no-sidecar", default=False, help="Start a sidecar service for API/system tests")
 @click.option("--start-cmd", help="Command to start sidecar service")
 @click.option("--health-url", help="Health check URL for sidecar readiness")
@@ -50,6 +52,7 @@ def sta_test(
     types: tuple[str, ...],
     level: str | None,
     changed_since: str | None,
+    full_suite: bool,
     sidecar: bool,
     start_cmd: str | None,
     health_url: str | None,
@@ -164,13 +167,30 @@ def sta_test(
         "service_sidecars": resolved_service_sidecars,
     }
 
+    # Resolve --changed-since scoping before planning (full-suite overrides).
+    changed_mapping, changed_result = (None, None)
+    if changed_since:
+        changed_mapping, changed_result = resolve_changed_since(
+            Path(project.source_path), changed_since, command="test"
+        )
+        if not json_mode:
+            click.echo(
+                f"Changed-since {changed_since}: "
+                f"{len(changed_result.changed_files)} changed file(s), "
+                f"{len(changed_mapping.impacted_files)} impacted test(s)"
+                + (" (full suite override)" if full_suite else "")
+            )
+
     # Check if there's an existing plan that matches the current project scope
     existing_plan = project.get_current_plan(workspace_path)
 
-    # Check if we need to create a new plan or can reuse existing
+    # Check if we need to create a new plan or can reuse existing.
+    # Scoping flags must never be silently ignored by plan reuse.
     if (
         not sidecar
         and not resolved_service_sidecars
+        and not changed_since
+        and not full_suite
         and existing_plan
         and set(existing_plan.scope_types) == set(test_types)
     ):
@@ -187,6 +207,9 @@ def sta_test(
             project_scope=project_scope,
             authorization_manifest=authorization_manifest,
             plan_revision=plan_revision,
+            changed_mapping=changed_mapping,
+            changed_result=changed_result,
+            full_suite=full_suite,
         )
 
     # Save project scope and plan

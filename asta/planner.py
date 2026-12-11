@@ -111,6 +111,11 @@ class PlanProvenance:
         default_factory=list
     )  # e.g., ["inspection", "capability_registry"]
     policy_version: str = "1.0"
+    changed_since_ref: str | None = None
+    changed_since_resolved: str | None = None
+    changed_files: list[str] = field(default_factory=list)
+    uncertain_files: list[str] = field(default_factory=list)
+    scoping_mode: str = "full"
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -137,10 +142,18 @@ def compute_plan_content_hash(checks: list[PlanCheck], provenance: Any) -> str:
         if hasattr(provenance, "policy_version")
         else provenance.get("policy_version", "1.0")
     )
+    def _prov(key: str, default: Any = None) -> Any:
+        return provenance.get(key, default) if isinstance(provenance, dict) else getattr(provenance, key, default)
+
     payload = {
         "plan_revision": rev,
         "scope_types": list(scopes),
         "policy_version": policy_ver,
+        "changed_since_ref": _prov("changed_since_ref"),
+        "changed_since_resolved": _prov("changed_since_resolved"),
+        "changed_files": sorted(_prov("changed_files", []) or []),
+        "uncertain_files": sorted(_prov("uncertain_files", []) or []),
+        "scoping_mode": _prov("scoping_mode", "full"),
         "checks": [
             {
                 "key": c.key,
@@ -276,6 +289,9 @@ class DeterministicPlanner:
         authorization_manifest: dict,
         plan_revision: int = 1,
         previous_plan_hash: str = None,
+        changed_mapping: Any = None,
+        changed_result: Any = None,
+        full_suite: bool = False,
     ) -> Plan:
         """
         Create a deterministic testing plan.
@@ -305,7 +321,14 @@ class DeterministicPlanner:
         checks = self._apply_scope_filter(checks, project_scope)
 
         # Resolve non-overlapping pytest selectors and bind execution details
-        checks = self._bind_execution_specs(project, checks, authorization_manifest)
+        checks = self._bind_execution_specs(
+            project,
+            checks,
+            authorization_manifest,
+            changed_mapping=changed_mapping,
+            changed_result=changed_result,
+            full_suite=full_suite,
+        )
 
         # Generate provenance
         provenance = self._generate_provenance(
@@ -315,6 +338,9 @@ class DeterministicPlanner:
             risk_approval=project_scope.risk_approval,
             inspection_facts=inspection_facts,
             previous_plan_hash=previous_plan_hash,
+            changed_mapping=changed_mapping,
+            changed_result=changed_result,
+            full_suite=full_suite,
         )
 
         # Compute content hash
@@ -457,16 +483,45 @@ class DeterministicPlanner:
         risk_approval: str,
         inspection_facts: list[dict],
         previous_plan_hash: str = None,
+        changed_mapping: Any = None,
+        changed_result: Any = None,
+        full_suite: bool = False,
     ) -> PlanProvenance:
         """Generate provenance information."""
+        evidence_sources = ["inspection", "capability_registry"]
+        scoping_mode = "full"
+        changed_ref = None
+        changed_resolved = None
+        changed_files: list[str] = []
+        uncertain_files: list[str] = []
+        if changed_result is not None:
+            evidence_sources.append("git_diff")
+            changed_ref = changed_result.base_ref
+            changed_resolved = changed_result.resolved_ref
+            changed_files = list(changed_result.changed_files)
+            if changed_mapping is not None:
+                uncertain_files = list(changed_mapping.uncertain_files)
+            if full_suite:
+                scoping_mode = "full_suite"
+            elif uncertain_files:
+                scoping_mode = "uncertain_fallback"
+            else:
+                scoping_mode = "impacted"
+        elif full_suite:
+            scoping_mode = "full_suite"
         return PlanProvenance(
             generated_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
             generated_by="asta-planner",
             scope_types=scope_types,
             plan_revision=plan_revision,
-            evidence_sources=["inspection", "capability_registry"],
+            evidence_sources=evidence_sources,
             policy_version="1.0",
             ai_off=True,
+            changed_since_ref=changed_ref,
+            changed_since_resolved=changed_resolved,
+            changed_files=changed_files,
+            uncertain_files=uncertain_files,
+            scoping_mode=scoping_mode,
         )
 
     def _bind_execution_specs(
@@ -474,6 +529,9 @@ class DeterministicPlanner:
         project: Project,
         checks: list[PlanCheck],
         authorization_manifest: dict[str, Any] | None = None,
+        changed_mapping: Any = None,
+        changed_result: Any = None,
+        full_suite: bool = False,
     ) -> list[PlanCheck]:
         """Bind deterministic execution inputs to approved checks across all M2a adapters."""
         from asta.adapters.dotnet_test_adapter import (
@@ -510,6 +568,54 @@ class DeterministicPlanner:
         }
 
         selector_plan = self._resolve_pytest_selectors(source_path, set(included_pytest.keys()))
+
+        # ASTA-212 --changed-since scoping helpers. Narrowing is finalized here
+        # (inside execution_spec) so it is content-hash and approval bound.
+        scoping_active = (
+            changed_mapping is not None and changed_result is not None and not full_suite
+        )
+        scoping_uncertain = bool(
+            scoping_active and getattr(changed_mapping, "uncertain_files", None)
+        )
+
+        def _changed_since_spec(mode: str, impacted_for_check: list[str]) -> dict[str, Any] | None:
+            if changed_result is None:
+                return None
+            return {
+                "base_ref": changed_result.base_ref,
+                "resolved_ref": changed_result.resolved_ref,
+                "changed_files": list(changed_result.changed_files),
+                "impacted_files": sorted(impacted_for_check),
+                "uncertain_files": list(getattr(changed_mapping, "uncertain_files", []) or []),
+                "mode": mode,
+            }
+
+        def _exclude_unimpacted(check_obj: PlanCheck, spec: dict[str, Any] | None) -> None:
+            check_obj.state = "excluded"
+            check_obj.reason = (
+                f"No impacted tests for changes since {changed_result.base_ref}."
+            )
+            check_obj.execution_spec = {"changed_since": spec} if spec else {}
+
+        def _expand_pytest_selectors(sels: list[str], ignores: list[str]) -> set[str]:
+            expanded: set[str] = set()
+            for sel in sels:
+                target = source_path / sel
+                if target.is_dir():
+                    for candidate in sorted(target.rglob("*.py")):
+                        if candidate.is_file():
+                            expanded.add(candidate.relative_to(source_path).as_posix())
+                elif target.is_file():
+                    expanded.add(Path(sel).as_posix())
+            for ignore in ignores:
+                target = source_path / ignore
+                if target.is_dir():
+                    for candidate in sorted(target.rglob("*.py")):
+                        if candidate.is_file():
+                            expanded.discard(candidate.relative_to(source_path).as_posix())
+                else:
+                    expanded.discard(Path(ignore).as_posix())
+            return expanded
 
         timeout_ceiling = min(
             int(getattr(project.config, "timeout_seconds", 300) or 300),
@@ -624,6 +730,32 @@ class DeterministicPlanner:
                 if check.state != "included":
                     continue
 
+                pytest_scoping_spec = None
+                if scoping_active:
+                    if scoping_uncertain:
+                        pytest_scoping_spec = _changed_since_spec(
+                            "uncertain_fallback", list(changed_mapping.impacted_files)
+                        )
+                    else:
+                        expanded = _expand_pytest_selectors(selectors, ignore_paths)
+                        impacted_py = sorted(
+                            f
+                            for f in changed_mapping.impacted_files
+                            if f.endswith(".py") and f in expanded
+                        )
+                        if not impacted_py:
+                            _exclude_unimpacted(
+                                check, _changed_since_spec("impacted", impacted_py)
+                            )
+                            continue
+                        selectors = impacted_py
+                        ignore_paths = []
+                        pytest_scoping_spec = _changed_since_spec("impacted", impacted_py)
+                elif changed_result is not None and full_suite:
+                    pytest_scoping_spec = _changed_since_spec(
+                        "full_suite", list(getattr(changed_mapping, "impacted_files", []) or [])
+                    )
+
                 candidate_level = None
                 if check.capability_id == "pytest_unit":
                     candidate_level = "unit"
@@ -687,6 +819,8 @@ class DeterministicPlanner:
                     spec_payload["service_sidecars"] = service_sidecars
                 if sidecar_cfg.get("enabled") and check.capability_id == "pytest_system":
                     spec_payload["sidecar"] = sidecar_cfg
+                if pytest_scoping_spec is not None:
+                    spec_payload["changed_since"] = pytest_scoping_spec
                 check.execution_spec = spec_payload
                 continue
 
@@ -701,6 +835,34 @@ class DeterministicPlanner:
                     check.state = "unsupported"
                     check.reason = "No non-overlapping Jest/Vitest selectors found."
                     continue
+                jest_scoping_spec = None
+                if scoping_active and not scoping_uncertain:
+                    def _to_pkg_rel(rel: str) -> str | None:
+                        if pkg_rel in {"", "."}:
+                            return rel
+                        prefix = f"{pkg_rel}/"
+                        return rel[len(prefix) :] if rel.startswith(prefix) else None
+
+                    impacted_js = sorted(
+                        r
+                        for r in (
+                            _to_pkg_rel(f) for f in changed_mapping.impacted_files
+                        )
+                        if r is not None and r in js_selectors
+                    )
+                    if not impacted_js:
+                        _exclude_unimpacted(check, _changed_since_spec("impacted", impacted_js))
+                        continue
+                    js_selectors = impacted_js
+                    jest_scoping_spec = _changed_since_spec("impacted", impacted_js)
+                elif scoping_active and scoping_uncertain:
+                    jest_scoping_spec = _changed_since_spec(
+                        "uncertain_fallback", list(changed_mapping.impacted_files)
+                    )
+                elif changed_result is not None and full_suite:
+                    jest_scoping_spec = _changed_since_spec(
+                        "full_suite", list(getattr(changed_mapping, "impacted_files", []) or [])
+                    )
                 js_adapter = JestAdapter(JEST_ADAPTER_MANIFEST)
                 limits_dict = {
                     "timeout_seconds": min(timeout_ceiling, JEST_ADAPTER_MANIFEST.limits.timeout_seconds),
@@ -737,11 +899,44 @@ class DeterministicPlanner:
                 }
                 if service_sidecars and check.capability_id == "jest_integration":
                     spec_payload["service_sidecars"] = service_sidecars
+                if jest_scoping_spec is not None:
+                    spec_payload["changed_since"] = jest_scoping_spec
                 check.execution_spec = spec_payload
                 continue
 
             if check.adapter_id == "go_test_adapter":
                 go_rel = self._resolve_subproject_dir(source_path, ("go.mod",))
+                go_selectors = ["./..."]
+                go_scoping_spec = None
+                if scoping_active and not scoping_uncertain:
+                    go_dirs = sorted(
+                        {
+                            str(Path(f).parent.as_posix())
+                            for f in changed_mapping.impacted_files
+                            if f.endswith("_test.go")
+                        }
+                    )
+                    rel_dirs = []
+                    for d in go_dirs:
+                        if go_rel in {"", "."}:
+                            rel_dirs.append(d)
+                        elif d == go_rel or d.startswith(f"{go_rel}/"):
+                            rel_dirs.append(d[len(go_rel) + 1 :] if d != go_rel else ".")
+                    go_selectors = sorted(
+                        {"./..." if d in {".", ""} else f"./{d}/..." for d in rel_dirs}
+                    )
+                    if not go_selectors:
+                        _exclude_unimpacted(check, _changed_since_spec("impacted", []))
+                        continue
+                    go_scoping_spec = _changed_since_spec("impacted", list(changed_mapping.impacted_files))
+                elif scoping_active and scoping_uncertain:
+                    go_scoping_spec = _changed_since_spec(
+                        "uncertain_fallback", list(changed_mapping.impacted_files)
+                    )
+                elif changed_result is not None and full_suite:
+                    go_scoping_spec = _changed_since_spec(
+                        "full_suite", list(getattr(changed_mapping, "impacted_files", []) or [])
+                    )
                 go_adapter = GoTestAdapter(GOTEST_ADAPTER_MANIFEST)
                 limits_dict = {
                     "timeout_seconds": min(timeout_ceiling, GOTEST_ADAPTER_MANIFEST.limits.timeout_seconds),
@@ -759,8 +954,9 @@ class DeterministicPlanner:
                     "adapter_version": GOTEST_ADAPTER_MANIFEST.adapter_version,
                     "tool_name": GOTEST_ADAPTER_MANIFEST.tool_name,
                     "tool_versions": {"go": GOTEST_ADAPTER_MANIFEST.tool_version},
-                    "command_argv": go_adapter.build_command(selectors=["./..."]),
-                    "selectors": ["./..."],
+                    "command_argv": go_adapter.build_command(selectors=go_selectors),
+                    "selectors": go_selectors,
+                    **({"changed_since": go_scoping_spec} if go_scoping_spec else {}),
                     "ignore_paths": [],
                     "workdir": workdir,
                     "package_dir": go_rel or ".",
@@ -796,6 +992,16 @@ class DeterministicPlanner:
                     "tool_versions": {"junit": JUNIT_ADAPTER_MANIFEST.tool_version},
                     "command_argv": java_adapter.build_command(selectors=["."]),
                     "selectors": ["."],
+                    **(
+                        {
+                            "changed_since": _changed_since_spec(
+                                "full_suite" if full_suite else "uncertain_fallback",
+                                list(getattr(changed_mapping, "impacted_files", []) or []),
+                            )
+                        }
+                        if changed_result is not None
+                        else {}
+                    ),
                     "ignore_paths": [],
                     "workdir": workdir,
                     "package_dir": java_rel or ".",
@@ -829,6 +1035,16 @@ class DeterministicPlanner:
                     "tool_versions": {"dotnet": DOTNET_TEST_ADAPTER_MANIFEST.tool_version},
                     "command_argv": dotnet_adapter.build_command(selectors=["."]),
                     "selectors": ["."],
+                    **(
+                        {
+                            "changed_since": _changed_since_spec(
+                                "full_suite" if full_suite else "uncertain_fallback",
+                                list(getattr(changed_mapping, "impacted_files", []) or []),
+                            )
+                        }
+                        if changed_result is not None
+                        else {}
+                    ),
                     "ignore_paths": [],
                     "workdir": workdir,
                     "package_dir": dotnet_rel or ".",
@@ -851,6 +1067,33 @@ class DeterministicPlanner:
                 pw_rel = self._resolve_subproject_dir(
                     source_path, ("playwright.config.ts", "playwright.config.js", "playwright.config.mjs")
                 )
+                pw_selectors = ["."]
+                pw_scoping_spec = None
+                if scoping_active and not scoping_uncertain:
+                    def _to_pw_rel(rel: str) -> str | None:
+                        if pw_rel in {"", "."}:
+                            return rel
+                        prefix = f"{pw_rel}/"
+                        return rel[len(prefix) :] if rel.startswith(prefix) else None
+
+                    impacted_pw = sorted(
+                        r
+                        for r in (_to_pw_rel(f) for f in changed_mapping.impacted_files)
+                        if r is not None and (".spec." in r or ".test." in r)
+                    )
+                    if not impacted_pw:
+                        _exclude_unimpacted(check, _changed_since_spec("impacted", impacted_pw))
+                        continue
+                    pw_selectors = impacted_pw
+                    pw_scoping_spec = _changed_since_spec("impacted", impacted_pw)
+                elif scoping_active and scoping_uncertain:
+                    pw_scoping_spec = _changed_since_spec(
+                        "uncertain_fallback", list(changed_mapping.impacted_files)
+                    )
+                elif changed_result is not None and full_suite:
+                    pw_scoping_spec = _changed_since_spec(
+                        "full_suite", list(getattr(changed_mapping, "impacted_files", []) or [])
+                    )
                 pw_adapter = PlaywrightAdapter(PLAYWRIGHT_ADAPTER_MANIFEST)
                 limits_dict = {
                     "timeout_seconds": min(timeout_ceiling, PLAYWRIGHT_ADAPTER_MANIFEST.limits.timeout_seconds),
@@ -870,10 +1113,11 @@ class DeterministicPlanner:
                     "tool_name": "playwright",
                     "tool_versions": {"playwright": PLAYWRIGHT_ADAPTER_MANIFEST.tool_version},
                     "command_argv": pw_adapter.build_command(
-                        selectors=["."],
+                        selectors=pw_selectors,
                         accessibility=(check.capability_id == "playwright_accessibility"),
                     ),
-                    "selectors": ["."],
+                    "selectors": pw_selectors,
+                    **({"changed_since": pw_scoping_spec} if pw_scoping_spec else {}),
                     "ignore_paths": [],
                     "workdir": workdir,
                     "package_dir": pw_rel or ".",
@@ -1313,6 +1557,9 @@ def create_plan(
     authorization_manifest: dict,
     plan_revision: int = 1,
     previous_plan_hash: str = None,
+    changed_mapping: Any = None,
+    changed_result: Any = None,
+    full_suite: bool = False,
 ) -> dict:
     """Main entry point for plan creation."""
     from asta.capability import CapabilityRegistry
@@ -1326,6 +1573,9 @@ def create_plan(
         authorization_manifest=authorization_manifest,
         plan_revision=plan_revision,
         previous_plan_hash=previous_plan_hash,
+        changed_mapping=changed_mapping,
+        changed_result=changed_result,
+        full_suite=full_suite,
     )
 
 
