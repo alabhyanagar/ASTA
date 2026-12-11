@@ -1,0 +1,1 @@
+{"nodes": [{"id": "$graphify-root$_asta_worker_dockerfile_go", "label": "Dockerfile.go", "file_type": "code", "source_file": "asta/worker/Dockerfile.go", "source_location": "L1"}], "edges": [], "raw_calls": [], "go_imports": {}, "go_type_table": {"path": "$graphify-root$/asta/worker/Dockerfile.go", "table": {}, "package_vars": {}}}

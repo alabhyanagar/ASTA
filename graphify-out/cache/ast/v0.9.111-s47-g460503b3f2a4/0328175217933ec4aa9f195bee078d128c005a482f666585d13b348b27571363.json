@@ -1,0 +1,1 @@
+{"nodes": [{"id": "pkg_asta_smoke_passing_python", "label": "asta-smoke-passing-python", "file_type": "code", "type": "package", "ecosystem": "python", "source_file": "ASTA_Smoke_Fixtures/projects/passing_python/pyproject.toml", "source_location": "L1", "version": "0.1.0"}], "edges": []}
