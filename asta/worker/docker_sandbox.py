@@ -1206,6 +1206,8 @@ class DockerSandbox(BaseSandbox):
                 resolved = artifact.resolve()
                 if base not in resolved.parents:
                     continue
+                if resolved.name == "storageState.json":
+                    continue  # ephemeral auth material is never run evidence (ASTA-214)
                 rel = resolved.relative_to(base).as_posix()
                 artifacts.append(rel)
             except Exception:

@@ -46,6 +46,33 @@ def normalize_service_sidecars(values: tuple[str, ...] | list[str]) -> list[str]
     return sorted(resolved)
 
 
+def _resolve_auth_plan_inputs(config_auth: dict, api_config: dict) -> dict | None:
+    """Build the reference-only auth_session binding from [auth]/[api] config.
+
+    Returns None when no [auth] block is configured (existing static-header
+    behavior is preserved byte-for-byte, including approval hashes).
+    """
+    if not config_auth:
+        return None
+    mode = config_auth.get("mode") or "header_token"
+    result: dict = {
+        "mode": mode,
+        "credential_reference": config_auth.get("credential_reference")
+        or api_config.get("credential_reference"),
+        "header": config_auth.get("header") or api_config.get("credential_header", "Authorization"),
+        "prefix": config_auth.get("prefix")
+        if config_auth.get("prefix") is not None
+        else api_config.get("credential_prefix", "Bearer "),
+    }
+    if config_auth.get("login_path"):
+        result["login_path"] = config_auth["login_path"]
+    if config_auth.get("token_field"):
+        result["token_field"] = config_auth["token_field"]
+    if config_auth.get("storage_state_ref"):
+        result["storage_state_ref"] = config_auth["storage_state_ref"]
+    return {k: v for k, v in result.items() if v is not None}
+
+
 def _resolve_api_plan_inputs(
     source_root: Path,
     api_config: dict,
@@ -324,6 +351,9 @@ def sta_plan(
             "security_tools": (config_data.get("security") or {}).get("tools"),
             "security_fail_on_severity": (config_data.get("security") or {}).get(
                 "fail_on_severity", "high"
+            ),
+            "auth_session": _resolve_auth_plan_inputs(
+                config_data.get("auth") or {}, config_data.get("api") or {}
             ),
         },
         plan_revision=plan_revision,

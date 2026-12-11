@@ -51,6 +51,92 @@ def _load_spec(spec_path: str, expected_hash: str) -> dict[str, Any]:
     return document
 
 
+def _origin_of(url: str) -> str:
+    from urllib.parse import urlsplit
+
+    parsed = urlsplit(url)
+    host = f"[{parsed.hostname}]" if parsed.hostname and ":" in parsed.hostname else (parsed.hostname or "")
+    port = parsed.port
+    default_port = 443 if parsed.scheme == "https" else 80
+    suffix = f":{port}" if port and port != default_port else ""
+    return f"{parsed.scheme}://{host}{suffix}"
+
+
+def _parse_cookie_header(header_value: str) -> dict[str, str]:
+    cookies: dict[str, str] = {}
+    for part in header_value.split(";"):
+        part = part.strip()
+        if "=" in part:
+            name, value = part.split("=", 1)
+            cookies[name.strip()] = value.strip()
+    return cookies
+
+
+def _exchange_token(
+    request_fn: Any,
+    *,
+    origin: str,
+    login_path: str,
+    credential: str,
+    token_field: str,
+    timeout: float,
+) -> str:
+    """POST the login credential to the same-origin login path; return the token.
+
+    The login secret travels inside the egress-validated request body and is
+    never echoed into result output or error messages (ASTA-214).
+    """
+    if not login_path.startswith("/") or login_path.startswith("//"):
+        raise ValueError("auth login_path must be a same-origin relative path")
+    url = origin.rstrip("/") + login_path
+    body = json.dumps({"credential": credential}).encode("utf-8")
+    response = request_fn(url, "POST", {"Content-Type": "application/json"}, body, timeout)
+    if not (200 <= int(response.status_code) < 300):
+        raise ValueError(
+            f"auth token exchange failed with HTTP {response.status_code}"
+        )
+    token: str | None = None
+    body_bytes = getattr(response, "content", None)
+    if body_bytes is None:
+        body_bytes = getattr(response, "body", b"")
+    try:
+        data = json.loads(body_bytes.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        data = {}
+    if isinstance(data, dict):
+        candidate = data.get(token_field)
+        if isinstance(candidate, str) and candidate:
+            token = candidate
+    if token is None:
+        headers = response.headers or {}
+        set_cookie = ""
+        for key, value in headers.items():
+            if str(key).lower() == "set-cookie":
+                set_cookie = str(value)
+                break
+        token = _parse_cookie_header(set_cookie).get(token_field)
+    if not token:
+        raise ValueError("auth token exchange response did not contain the bound token field")
+    return token
+
+
+def _scrub_secrets(value: Any, secrets_values: list[str]) -> Any:
+    """Replace dynamic session secrets anywhere in worker output strings."""
+    needles = [s for s in secrets_values if s]
+    if not needles:
+        return value
+    if isinstance(value, str):
+        scrubbed = value
+        for needle in needles:
+            scrubbed = scrubbed.replace(needle, "REDACTED")
+        return scrubbed
+    if isinstance(value, dict):
+        return {k: _scrub_secrets(v, needles) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_scrub_secrets(item, needles) for item in value]
+    return value
+
+
 def run_payload(payload: dict[str, Any], credential: str | None = None) -> dict[str, Any]:
     spec = payload.get("spec")
     if not isinstance(spec, dict):
@@ -95,29 +181,53 @@ def run_payload(payload: dict[str, Any], credential: str | None = None) -> dict[
     credential_header = credential_settings.get("header", "Authorization")
     credential_prefix = credential_settings.get("prefix", "Bearer ")
     timeout = min(10.0, float(spec.get("limits", {}).get("timeout_seconds", 60)))
+
+    # Authenticated session bootstrap (ASTA-214): token_exchange swaps the
+    # static login credential for a short-lived session token inside the
+    # scoped-egress boundary; header_token keeps the static credential.
+    effective_credential = credential
+    session_secrets: list[str] = []
+    auth_session = spec.get("auth_session") if isinstance(spec.get("auth_session"), dict) else {}
+    if auth_session.get("mode") == "token_exchange":
+        if not credential:
+            raise ValueError("token_exchange requires a resolved login credential")
+        effective_credential = _exchange_token(
+            request_fn,
+            origin=_origin_of(str(target)),
+            login_path=str(auth_session.get("login_path") or ""),
+            credential=credential,
+            token_field=str(auth_session.get("token_field") or "access_token"),
+            timeout=timeout,
+        )
+        session_secrets.append(effective_credential)
+
     if adapter_id == "httpx_adapter":
-        return HttpxAdapter().execute(
+        output = HttpxAdapter().execute(
             target_url=target,
             assertions=spec.get("assertions") or [],
             request_fn=request_fn,
             timeout_seconds=timeout,
-            credential=credential,
+            credential=effective_credential,
             credential_header=credential_header,
             credential_prefix=credential_prefix,
         )
-    if adapter_id == "schemathesis_adapter":
+    elif adapter_id == "schemathesis_adapter":
         schema = _load_spec(spec.get("openapi_spec", ""), spec.get("openapi_sha256", ""))
-        return SchemathesisAdapter().execute(
+        output = SchemathesisAdapter().execute(
             target_url=target,
             schema=schema,
             request_fn=request_fn,
             timeout_seconds=timeout,
             max_operations=int(spec.get("max_operations", 20)),
-            credential=credential,
+            credential=effective_credential,
             credential_header=credential_header,
             credential_prefix=credential_prefix,
         )
-    raise ValueError(f"Unsupported API adapter '{adapter_id}'")
+    else:
+        raise ValueError(f"Unsupported API adapter '{adapter_id}'")
+    # Dynamic tokens are registered nowhere host-side; scrub them here so
+    # they cannot leak into stdout evidence even if the target echoes them.
+    return _scrub_secrets(output, session_secrets)
 
 
 def main(argv: list[str] | None = None) -> int:

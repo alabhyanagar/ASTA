@@ -708,6 +708,17 @@ class DeterministicPlanner:
                     ),
                     "evidence_requirements": ["adapter_output", "request_response_evidence"],
                 }
+                _auth = authorization_manifest.get("auth_session")
+                if isinstance(_auth, dict) and _auth.get("mode"):
+                    # Reference-only session binding (ASTA-214): hashed into
+                    # the plan and exact-match approval bound; never a secret.
+                    spec_payload["auth_session"] = dict(_auth)
+                    if _auth.get("credential_reference"):
+                        spec_payload["credential_reference"] = _auth["credential_reference"]
+                    spec_payload["credential_settings"] = {
+                        "header": _auth.get("header", "Authorization"),
+                        "prefix": _auth.get("prefix", "Bearer "),
+                    }
                 if sidecar_cfg.get("enabled"):
                     spec_payload["sidecar"] = sidecar_cfg
                 if service_sidecars:
@@ -1218,6 +1229,14 @@ class DeterministicPlanner:
                     "expectation_source": "existing_test",
                     "evidence_requirements": ["exit_code", "stdout", "stderr", "junit_xml"],
                 }
+                _pw_auth = authorization_manifest.get("auth_session")
+                if isinstance(_pw_auth, dict) and _pw_auth.get("mode"):
+                    bound_auth = dict(_pw_auth)
+                    if bound_auth.get("mode") == "storage_state":
+                        # Fixed scratch delivery path; file itself is ephemeral
+                        # and never stored as evidence (ASTA-214).
+                        bound_auth["storage_state_path"] = "/workspace/outputs/storageState.json"
+                    spec_payload["auth_session"] = bound_auth
                 if sidecar_cfg.get("enabled"):
                     spec_payload["sidecar"] = sidecar_cfg
                 if service_sidecars:

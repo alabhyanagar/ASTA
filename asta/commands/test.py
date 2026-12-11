@@ -143,7 +143,7 @@ def sta_test(
         risk_approval=project.scope.risk_approval,
     )
 
-    from asta.commands.plan import normalize_service_sidecars
+    from asta.commands.plan import _resolve_auth_plan_inputs, normalize_service_sidecars
 
     resolved_service_sidecars = normalize_service_sidecars(service_sidecars)
     api_execution: dict[str, object] = {}
@@ -178,6 +178,9 @@ def sta_test(
         "service_sidecars": resolved_service_sidecars,
         "security_tools": _security_cfg.get("tools"),
         "security_fail_on_severity": _security_cfg.get("fail_on_severity", "high"),
+        "auth_session": _resolve_auth_plan_inputs(
+            _project_config.get("auth") or {}, _project_config.get("api") or {}
+        ),
     }
 
     # Resolve --changed-since scoping before planning (full-suite overrides).

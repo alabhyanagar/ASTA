@@ -70,6 +70,15 @@ def _redact_api_worker_stdout(
     return redacted, bool(findings)
 
 
+STORAGE_STATE_FILENAME = "storageState.json"
+STORAGE_STATE_CONTAINER_PATH = "/workspace/outputs/storageState.json"
+
+
+def _is_ephemeral_auth_file(path: Path) -> bool:
+    """Ephemeral auth material must never be preserved or collected as evidence."""
+    return path.name == STORAGE_STATE_FILENAME
+
+
 COVERAGE_OUTPUT_FILES: dict[str, str] = {
     "pytest_adapter": "coverage.json",
     "jest_adapter": "coverage/coverage-summary.json",
@@ -363,6 +372,22 @@ def validate_approval_and_execution_bindings(
                     f"Playwright check '{check.capability_id}' lacks an explicit target-scoped network policy."
                 )
             validate_command_args(manifest, list(spec.get("command_argv", [])))
+            _pw_auth = spec.get("auth_session")
+            if isinstance(_pw_auth, dict) and _pw_auth.get("mode"):
+                if _pw_auth.get("mode") not in {"header_token", "token_exchange", "storage_state"}:
+                    raise PreflightError(
+                        f"Playwright check '{check.capability_id}' has an unsupported auth mode."
+                    )
+                for _ref_key in ("credential_reference", "storage_state_ref"):
+                    _ref = _pw_auth.get(_ref_key)
+                    if _ref is not None and not str(_ref).startswith(("env:", "os-keyring:")):
+                        raise PreflightError(
+                            f"Playwright check '{check.capability_id}' auth {_ref_key} must be a credential reference (env:/os-keyring:), never a secret value."
+                        )
+                if _pw_auth.get("storage_state_path") not in (None, STORAGE_STATE_CONTAINER_PATH):
+                    raise PreflightError(
+                        f"Playwright check '{check.capability_id}' storage_state_path must be the fixed scratch path."
+                    )
         elif check.adapter_id in {"httpx_adapter", "schemathesis_adapter"}:
             expected_argv = [
                 "python",
@@ -950,7 +975,10 @@ class WorkerRunner:
         self, *, run_id: str, check_id: str, worker_id: str, execution_spec: dict[str, Any]
     ) -> tuple[str | None, str | None]:
         """Resolve one configured API credential for one approved check and target."""
-        reference_value = execution_spec.get("credential_reference")
+        auth_session = execution_spec.get("auth_session") or {}
+        reference_value = auth_session.get("credential_reference") or execution_spec.get(
+            "credential_reference"
+        )
         if not reference_value:
             return None, None
         if reference_value.startswith("os-keyring:"):
@@ -982,6 +1010,34 @@ class WorkerRunner:
                 "check blocked before worker execution."
             )
         return injections[0].secret_value, None
+
+    def _resolve_storage_state_material(
+        self, *, run_id: str, check_id: str, worker_id: str, execution_spec: dict[str, Any]
+    ) -> tuple[Any, str | None]:
+        """Bootstrap ephemeral Playwright storageState material (ASTA-214)."""
+        auth_session = execution_spec.get("auth_session") or {}
+        if auth_session.get("mode") != "storage_state":
+            return None, None
+        reference_value = auth_session.get("storage_state_ref") or auth_session.get(
+            "credential_reference"
+        )
+        if not reference_value:
+            return None, "storage_state auth mode requires a credential reference; check blocked."
+        if not str(reference_value).startswith(("env:", "os-keyring:")):
+            return None, "storage_state credential reference is unsupported; check blocked."
+        material = self.credential_manager.bootstrap_storage_state(
+            check_id=check_id,
+            run_id=run_id,
+            worker_id=worker_id,
+            reference_value=str(reference_value),
+            target=execution_spec.get("target_url") or execution_spec.get("target"),
+        )
+        if material is None:
+            return None, (
+                "Playwright storageState credential is unavailable or not authorized "
+                "for this target; check blocked before worker execution."
+            )
+        return material, None
 
     def _record_blocked_credential_attempt(
         self,
@@ -1411,6 +1467,7 @@ class WorkerRunner:
                         f"Running {plan_check.capability_id} (attempt {attempt_num}/{max_attempts})..."
                     )
                 credential = None
+                auth_material = None
                 try:
                     credential_reason = None
                     if plan_check.adapter_id in {"httpx_adapter", "schemathesis_adapter"}:
@@ -1422,6 +1479,19 @@ class WorkerRunner:
                         )
                         if credential:
                             run_canaries.append(credential)
+                    if not credential_reason:
+                        auth_material, ss_reason = self._resolve_storage_state_material(
+                            run_id=run_id,
+                            check_id=check_id,
+                            worker_id=worker_id,
+                            execution_spec=plan_check.execution_spec or {},
+                        )
+                        if ss_reason:
+                            credential_reason = ss_reason
+                        elif auth_material is not None:
+                            # Every cookie/localStorage value becomes a canary
+                            # so runner/reporting redaction catches real leaks.
+                            run_canaries.extend(auth_material.canaries)
                     if credential_reason:
                         attempt_eval, attempt_rec = self._record_blocked_credential_attempt(
                             run_id=run_id,
@@ -1449,6 +1519,7 @@ class WorkerRunner:
                             explicit_timeout_assertion=explicit_timeout_assertion,
                             cancel_check=_is_cancel_requested,
                             credential=credential,
+                            auth_material=auth_material,
                             timeout_override=timeout_override,
                             keep_artifacts_on_fail=keep_artifacts_on_fail,
                             env_cache_dir=cache_entry[0] if cache_entry else None,
@@ -1461,6 +1532,9 @@ class WorkerRunner:
                 finally:
                     self.credential_manager.cleanup_injections(run_id=run_id, check_id=check_id)
                     credential = None
+                    if auth_material is not None:
+                        auth_material.wipe()
+                        auth_material = None
                     if self._service_sidecar_manager is not None:
                         for svc_name in (plan_check.execution_spec or {}).get("service_sidecars") or []:
                             self._service_sidecar_manager.reset_sidecar(svc_name)
@@ -2193,6 +2267,8 @@ class WorkerRunner:
             for item in scratch_dir.rglob("*"):
                 if item.is_symlink() or not item.is_file():
                     continue
+                if _is_ephemeral_auth_file(item):
+                    continue  # ASTA-214: session material is never persisted
                 rel = item.relative_to(scratch_dir)
                 target = dest_dir / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -2428,6 +2504,7 @@ class WorkerRunner:
         explicit_timeout_assertion: bool,
         cancel_check: Callable[[], bool],
         credential: str | None = None,
+        auth_material: Any = None,
         reuse_attempt_id: str | None = None,
         timeout_override: int | None = None,
         keep_artifacts_on_fail: bool = False,
@@ -2486,6 +2563,10 @@ class WorkerRunner:
             # coverage.py erases/writes its data file in CWD; /workspace/source
             # is read-only, so keep the data file in the outputs scratch.
             req_env["COVERAGE_FILE"] = "/workspace/outputs/.coverage"
+        if auth_material is not None and getattr(auth_material, "storage_state", None):
+            # Path only — the session contents travel in the 0o600 scratch
+            # file written below, never in env values or the spec (ASTA-214).
+            req_env["ASTA_STORAGE_STATE"] = STORAGE_STATE_CONTAINER_PATH
 
         workdir = str(spec.get("workdir") or "/workspace/source")
         if not workdir.startswith("/workspace/source") or ".." in Path(workdir).parts:
@@ -2546,11 +2627,23 @@ class WorkerRunner:
         pw_media: list[tuple[str, str, bytes]] = []
         axe_bytes: bytes | None = None
         scan_bytes: bytes | None = None
+        storage_state_scratch: Path | None = None
         exec_result = None
         cleanup_report: dict[str, Any] = {}
 
         try:
             sandbox.prepare(req)
+            if auth_material is not None and getattr(auth_material, "storage_state", None):
+                scratch_root = getattr(sandbox, "scratch_dir", None)
+                if scratch_root is not None:
+                    storage_state_scratch = Path(scratch_root) / STORAGE_STATE_FILENAME
+                    storage_state_scratch.write_text(
+                        auth_material.storage_state_text(), encoding="utf-8"
+                    )
+                    try:
+                        os.chmod(storage_state_scratch, 0o600)
+                    except OSError:
+                        pass
             if is_api_check:
                 scratch_dir = sandbox.scratch_dir
                 if scratch_dir is None:
@@ -2565,6 +2658,13 @@ class WorkerRunner:
                 except OSError:
                     pass
             exec_result = sandbox.execute(req)
+            if storage_state_scratch is not None:
+                # Session material dies with the attempt: unlink before any
+                # preserve/collect path can see it.
+                try:
+                    storage_state_scratch.unlink(missing_ok=True)
+                except OSError:
+                    pass
             if not is_api_check and plan_check.adapter_id not in {
                 "go_test_adapter",
                 "security_adapter",
@@ -2648,6 +2748,11 @@ class WorkerRunner:
         except Exception as exc:
             sandbox_error = str(exc)
         finally:
+            if storage_state_scratch is not None:
+                try:
+                    storage_state_scratch.unlink(missing_ok=True)
+                except OSError:
+                    pass
             if keep_artifacts_on_fail:
                 failed_exec = (
                     exec_result is None
@@ -2698,7 +2803,14 @@ class WorkerRunner:
 
         stdout_text = exec_result.stdout if exec_result else ""
         stderr_text = exec_result.stderr if exec_result else (sandbox_error or "")
-        secret_canaries = (credential,) if credential else ()
+        secret_canaries = tuple(
+            c
+            for c in (
+                [credential] if credential else []
+            )
+            + list(getattr(auth_material, "canaries", ()) or ())
+            if c
+        )
         if is_api_check:
             redacted_stdout, stdout_redacted = _redact_api_worker_stdout(
                 stdout_text, extra_canaries=secret_canaries

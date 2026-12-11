@@ -117,6 +117,59 @@ class InjectedCredential:
         return data
 
 
+@dataclass
+class AuthSessionMaterial:
+    """Ephemeral authenticated-session material (ASTA-214, ADR-040).
+
+    Holds a Playwright storageState document and every individual secret
+    value inside it (cookie values, localStorage values) as redaction
+    canaries. Exists only in memory for one attempt; ``wipe()`` clears it.
+    Never persisted to SQLite, artifacts, or reports.
+    """
+
+    storage_state: dict[str, Any] | None = None
+    cookies: dict[str, str] = field(default_factory=dict)
+    canaries: tuple[str, ...] = ()
+
+    @classmethod
+    def from_storage_state_json(cls, text: str) -> AuthSessionMaterial:
+        try:
+            data = json.loads(text)
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise ValueError("storageState credential is not valid JSON") from exc
+        if not isinstance(data, dict) or not (
+            isinstance(data.get("cookies"), list) or isinstance(data.get("origins"), list)
+        ):
+            raise ValueError("storageState credential must contain 'cookies' and/or 'origins'")
+        cookies: dict[str, str] = {}
+        canaries: list[str] = []
+        for cookie in data.get("cookies") or []:
+            if isinstance(cookie, dict) and cookie.get("value"):
+                cookies[str(cookie.get("name") or "")] = str(cookie["value"])
+                canaries.append(str(cookie["value"]))
+        for origin in data.get("origins") or []:
+            if not isinstance(origin, dict):
+                continue
+            for entry in origin.get("localStorage") or []:
+                if isinstance(entry, dict) and entry.get("value"):
+                    canaries.append(str(entry["value"]))
+        return cls(
+            storage_state=data,
+            cookies=cookies,
+            canaries=tuple(dict.fromkeys(c for c in canaries if c)),
+        )
+
+    def storage_state_text(self) -> str:
+        if self.storage_state is None:
+            raise ValueError("no storageState material present")
+        return json.dumps(self.storage_state, sort_keys=True)
+
+    def wipe(self) -> None:
+        self.storage_state = None
+        self.cookies.clear()
+        self.canaries = ()
+
+
 # ==============================================================================
 # Credential Store (References Only)
 # ==============================================================================
@@ -445,6 +498,49 @@ class CredentialInjectionManager:
             injections.append(injection)
 
         return injections
+
+    def bootstrap_storage_state(
+        self,
+        *,
+        check_id: str,
+        run_id: str,
+        worker_id: str,
+        reference_value: str,
+        target: str | None = None,
+    ) -> AuthSessionMaterial | None:
+        """Resolve a storageState credential reference into session material.
+
+        The resolved JSON exists only in the returned in-memory material and
+        the manager's active injection record (wiped by cleanup_injections);
+        injection history/audit rows never carry secret values.
+        """
+        if reference_value.startswith("os-keyring:"):
+            reference_type = CredentialReferenceType.OS_KEYRING
+        elif reference_value.startswith("env:"):
+            reference_type = CredentialReferenceType.ENV_VAR
+        else:
+            return None
+        reference = CredentialReference(
+            reference_id="cred_"
+            + hashlib.sha256(reference_value.encode("utf-8")).hexdigest()[:16],
+            reference_type=reference_type,
+            reference_value=reference_value,
+            purpose=CredentialPurpose.API_AUTH,
+            allowed_targets=[target] if target else [],
+        )
+        injections = self.inject_credentials_for_check(
+            check_id=check_id,
+            run_id=run_id,
+            references=[reference],
+            worker_id=worker_id,
+            target=target,
+        )
+        if not injections:
+            return None
+        try:
+            return AuthSessionMaterial.from_storage_state_json(injections[0].secret_value)
+        except ValueError:
+            return None
 
     def _generate_env_var_name(self, reference: CredentialReference) -> str:
         """Generate environment variable name for injected credential."""
