@@ -1,38 +1,56 @@
-# Executed Plan: Docker Execution Catch-up & Complete ASTA CLI User Guide (`v1.1.0`)
+# Executed Plan: M2b (`v1.2.0`) — Coverage, E2E Media Artifacts, Diff Scoping, Auth Sessions & Security Scanners
 
-**Status:** Executed & Verified (`2026-12-09`, branch `m1d-3-migration`)  
-**Approved Decisions:**
-- Bump `pyproject.toml` version to `"1.1.0"` matching the `M2a` release baseline.
-- Build all 6 worker Docker images locally (`asta-worker:1.0`, `asta-worker-node:1.1`, `asta-worker-go:1.1`, `asta-worker-playwright:1.1`, `asta-worker-java:1.1`, `asta-worker-dotnet:1.1`).
+**Status:** Executed & Verified (`2026-12-11`, branch `m1d-3-migration`, commits `079e4d0..ffa2bad`)
+**Approved Decisions (from plan):**
+- Dedicated security worker image `asta-worker-security:1.1` (`Dockerfile.security`); `asta-worker:1.0` stays compact and gains only `pytest-cov==6.0.0`.
+- Vuln DBs (pip-audit/OSV) sync in Phase 1 (`prepare_env`) into `.asta/env_cache/vuln_db/`; Phase-2 scans run `--network none`.
+- Quality-gate breach rejects the run (`Rejected`, exit `1`) by default; `fail_on_gate_breach = false` overrides.
 
 ---
 
 ## Executed Actions
 
-### Phase 1: Docker Worker Builds & Live Container Fixes
-1. **Built all 6 ASTA worker Docker images** with `USER 1000:1000` and `asta-worker-entrypoint`:
-   - `asta-worker:1.0` (`4d4b9bd138f4`, `301MB`)
-   - `asta-worker-node:1.1` (`dfe46f6d5a73`, `358MB`)
-   - `asta-worker-go:1.1` (`009b1b1598cd`, `1.24GB`)
-   - `asta-worker-playwright:1.1` (`16b878811096`, `3.5GB`)
-   - `asta-worker-java:1.1` (`451a89255f0b`, `862MB`)
-   - `asta-worker-dotnet:1.1` (`d609dc1f1aa1`, `1.29GB`)
-2. **Ran all previously skipped Docker E2E & Sandbox tests and resolved 3 real failures uncovered by live container runs:**
-   - **[planner.py](file:///D:/Alabhya/ASTA/asta/planner.py):** Unconditional `-m unit` / `-m integration` via `test_level` caused `pytest` to collect `0` tests (`exit_code=5`) on directory-organized suites lacking `@pytest.mark.*` decorators (`passing_python`, `controlled_failure_python`, `bug-garden`, `test_execution_e2e.py`). Added `_selectors_use_marker()` so `test_level` is passed only when selected `.py` test files actually declare `@pytest.mark.<level>`.
-   - **[runner.py](file:///D:/Alabhya/ASTA/asta/worker/runner.py):** `_check_target_prerequisites()` checked `(source_root / sel_path).exists()` directly, failing for monorepo subprojects using `package_dir` (e.g., `polycalc/frontend` with `tests/unit/Calculator.test.tsx`) and Go package wildcards (`./...`). Updated prerequisite checks to resolve `check_root = source_root / package_dir` and validate Go `package_dir` directories cleanly for `./...`.
-   - **[test_execution_e2e.py](file:///D:/Alabhya/ASTA/tests/test_execution_e2e.py):** Increased `fresh_run` subprocess timeout in `test_active_run_cancellation_via_cli_subprocess_and_cleanup` from `15.0s` to `45.0s` to cover cold multi-container startup plus `time.sleep(3)` cleanly.
+### ASTA-210 — Coverage, quality gates & diffs (`34db067`)
+- New `asta/coverage.py`: typed `CoverageReport`/`PerFileCoverage` (fractions 0–1) + parsers for pytest-cov JSON, Jest/Vitest `coverage-summary.json`, and Go coverprofiles. Missing branch stays `None`; no artifact ⇒ `not measured`.
+- Adapters emit fixed coverage flags (pytest `--cov=.` + JSON report to `/workspace/outputs`, jest/vitest `--coverage`, go `-coverprofile=`); runner parses host-side, stores `coverage` artifacts, merges per-run (`COVERAGE_FILE` env keeps coverage.py data out of the read-only source).
+- `DeterministicEvaluator.evaluate_run(coverage=, quality_gates=)` wires thresholds; `[quality_gates]` in `ASTA_TOML_SCHEMA`; gate breach ⇒ `Rejected` + exit 1 (unless overridden).
+- Persistence migration `1.5.0` (`coverage_metrics`) + `store/get_coverage_metrics`; additive optional `coverage` object in `REPORT_JSON_SCHEMA` (still `1.0.0`), Markdown/HTML rendering, `asta diff` coverage deltas.
 
-### Phase 2: Complete CLI User Guide & Version Alignment
-1. **Version Sync:** Updated `version = "1.1.0"` in [pyproject.toml](file:///D:/Alabhya/ASTA/pyproject.toml#L7).
-2. **Authored [CLI_USER_GUIDE.md](file:///D:/Alabhya/ASTA/docs/reference/CLI_USER_GUIDE.md):** Documented `v1.1.0` at the top, workspace vs. target path rules, exit codes (`0`–`4`), JSON envelope (`1.0.0`), standard end-to-end workflows, `asta.toml` configuration reference, Docker worker images/sidecars, troubleshooting, and every command/subcommand and flag across `asta` / `sta` (`project add/update/archive/delete`, `inspect`, `init`, `suggest`, `draft`, `plan`, `approve`, `test`, `run`, `rerun`, `status`, `cancel`, `report`, `diff`).
-3. **Linked Guide in Indexes:** Updated [DOCUMENTATION_INDEX.md](file:///D:/Alabhya/ASTA/docs/reference/DOCUMENTATION_INDEX.md) and [README.md](file:///D:/Alabhya/ASTA/docs/reference/README.md).
+### ASTA-211 — Playwright media, axe, batching (`876ced5`)
+- `playwright_adapter`: fixed `--screenshot=only-on-failure --trace=retain-on-failure`, validated `--shard=` batching, axe-core parsing; violations ⇒ `accessibility_violations` ⇒ evaluator `Failed`.
+- Runner collects `pw_artifacts/` media (png/zip/webm/axe JSON) under per-kind byte caps into `ArtifactManager` (`screenshot`/`trace`/`video`/`axe_results`); axe JSON redacted structurally; refs flow into reports and `failure_bundle.json` (`pw_artifacts`).
+
+### ASTA-212 — `--changed-since` (`3253f22`)
+- `inspection.inspect_git_diff`: sanitized ref → resolved SHA → read-only `git diff --name-status -z` + untracked listing; repo-root enforced.
+- `map_changed_files_to_tests`: static Python import graph (stdlib `ast`, no execution) + naming conventions; config/conftest/`__init__` and unmappable code ⇒ uncertain; docs ignored.
+- Planner narrows selectors per adapter inside `_bind_execution_specs` (approval-bound via `execution_spec.changed_since`), zero-impacted ⇒ excluded, uncertain ⇒ full-suite fallback recorded; `PlanProvenance` fields added to the content hash. Wired in `asta plan` and `asta test` (reuse guard bypassed when scoping); `--full-suite` overrides.
+
+### ASTA-213 — Security scanners (`ada4160`, fixes in `4552ed4`)
+- New `security_adapter` (semgrep/bandit/gitleaks/pip-audit/osv-scanner): fixed argv per tool, offline rules baked into `asta/worker/security_rules.yml`, normalized redacted findings, severity-driven outcomes (`fail_on_severity`, default `high` blocks).
+- Capabilities `security_sast/bandit/secrets/sca/osv` (`--types security`), planner tool prerequisites + `[security].tools` filtering, runner preflight exact-argv validation, dedicated `asta-worker-security:1.1` image, Phase-1 vuln-DB sync in `prepare_env`, Phase-2 offline scans, `scan_report` artifacts, `security_finding` entries in JSON/SARIF reports.
+- Live-verified: image builds (756MB); semgrep rules fire offline; pip-audit Phase-1 sync → Phase-2 `--network none` scan finds PYSEC-2018-28 (10 vulns for requests==2.19.0).
+
+### ASTA-214 — Auth sessions (`bd87b93`)
+- `[auth]` schema (`header_token` | `token_exchange` | `storage_state`, credential references only); planner binds reference-only `auth_session` into API/Playwright specs.
+- `token_exchange` runs inside `api_worker` over scoped egress (POST `{"credential": …}` to same-origin `login_path`; token from `token_field` JSON or cookie; dynamic token scrubbed from output).
+- `storage_state`: `AuthSessionMaterial` carries cookie/localStorage values as canaries; runner writes `0o600` scratch `storageState.json`, exposes only its path via `ASTA_STORAGE_STATE`, unlinks it after execution and before preserve-on-fail, and excludes it from artifact collection. Zero persistence to DB/artifacts/reports/audit.
+
+### Docs & version (`4552ed4`)
+- `pyproject.toml` → `1.2.0` (+ `uv.lock`), CLI_USER_GUIDE M2b notes, CHANGES.md v1.2.0 entry, `tests/test_m2b_docker_e2e.py` live proof.
 
 ---
 
 ## Verification Results
-- **CLI completeness check:** Verified programmatically against `asta.cli:cli` Click command tree (`MISSING: []`).
-- **Lint (`ruff check --no-cache asta/ tests/`):** `All checks passed!`.
-- **Full unified `pytest` suite with Docker active (`.\.venv\Scripts\python.exe -m pytest -v -rs -o addopts= -p no:cacheprovider --tb=short`):**
-  - **`301 passed, 5 skipped, 1 warning in 772.40s (0:12:52)`**
-  - Zero Docker skips (`test_gate_c_docker.py`, `test_execution_e2e.py`, `test_m1_bug_garden_e2e.py`, `test_m2a_docker_e2e.py`, and `test_sandbox.py` all executed and passed live).
-  - Remaining 5 skips are Windows-host platform constraints (`tests/test_models.py:341` POSIX permissions and 4 WSL2/Windows subprocess checks in `tests/test_sandbox_adversarial.py`).
+- **Ruff:** `uv run --no-sync ruff check asta/ tests/` — all checks passed.
+- **Full suite (Docker active):** `420 passed, 5 skipped, 1 warning (pre-existing schemathesis)` — includes all five new M2b suites and live Docker E2E (`test_m2b_docker_e2e`: measured coverage end-to-end; offline semgrep/bandit/gitleaks/pip-audit/osv findings end-to-end). A fresh-context final review blocked the first pass (dead gitleaks/osv flags, binary-media secret persistence, mapper false-exclusion, empty SARIF, averaged coverage merge, unbound gates); all Critical/Important findings were fixed in `ffa2bad` with RED→GREEN tests and live re-verification.
+- **Worker images:** `asta-worker:1.0` rebuilt (304MB, pytest-cov 6.0.0); `asta-worker-security:1.1` built (756MB).
+- Remaining 5 skips are Windows-host platform constraints (pre-existing).
+
+## Rulings (deviations from plan text, recorded during execution)
+- `REPORT_JSON_SCHEMA` lives in `reporting.py` (plan said `schema.py`); schema version stays `1.0.0` with additive coverage.
+- No `ArtifactKind`/`Finding` class existed; added `ArtifactKind` StrEnum (string-compatible) and normalized finding dicts.
+- pytest coverage flags are fixed tokens in `build_command` (like `--junitxml` precedent), parsed runner-side.
+- Configured-but-unmeasured coverage gate fails closed (`actual=None`), never fabricates 0%.
+- pip-audit/OSV severities default `high` (no CVSS in these report formats; OSV `database_specific.severity` CRITICAL honored).
+- Vuln-DB sync happens on Phase-1 cache miss; no DB baked into the image.
+- `token_exchange` login contract: POST JSON `{"credential": …}`; token via `token_field` (JSON) or same-name cookie.

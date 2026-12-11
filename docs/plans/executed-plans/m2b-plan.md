@@ -1,6 +1,6 @@
 # Executed Plan: M2b (`v1.2.0`) — Coverage, E2E Media Artifacts, Diff Scoping, Auth Sessions & Security Scanners
 
-**Status:** Executed & Verified (`2026-12-11`, branch `m1d-3-migration`, commits `079e4d0..4552ed4` + review fixes)
+**Status:** Executed & Verified (`2026-12-11`, branch `m1d-3-migration`, commits `079e4d0..ffa2bad`)
 **Approved Decisions (from plan):**
 - Dedicated security worker image `asta-worker-security:1.1` (`Dockerfile.security`); `asta-worker:1.0` stays compact and gains only `pytest-cov==6.0.0`.
 - Vuln DBs (pip-audit/OSV) sync in Phase 1 (`prepare_env`) into `.asta/env_cache/vuln_db/`; Phase-2 scans run `--network none`.
@@ -42,7 +42,7 @@
 
 ## Verification Results
 - **Ruff:** `uv run --no-sync ruff check asta/ tests/` — all checks passed.
-- **Full suite (Docker active):** `410 passed, 5 skipped, 1 warning (pre-existing schemathesis) in 826.84s` — includes all five new M2b suites and live Docker E2E (`test_m2b_docker_e2e`: measured coverage end-to-end; offline semgrep eval finding + pip-audit PYSEC findings end-to-end).
+- **Full suite (Docker active):** `420 passed, 5 skipped, 1 warning (pre-existing schemathesis)` — includes all five new M2b suites and live Docker E2E (`test_m2b_docker_e2e`: measured coverage end-to-end; offline semgrep/bandit/gitleaks/pip-audit/osv findings end-to-end). A fresh-context final review blocked the first pass (dead gitleaks/osv flags, binary-media secret persistence, mapper false-exclusion, empty SARIF, averaged coverage merge, unbound gates); all Critical/Important findings were fixed in `ffa2bad` with RED→GREEN tests and live re-verification.
 - **Worker images:** `asta-worker:1.0` rebuilt (304MB, pytest-cov 6.0.0); `asta-worker-security:1.1` built (756MB).
 - Remaining 5 skips are Windows-host platform constraints (pre-existing).
 
