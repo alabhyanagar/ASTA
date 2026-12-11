@@ -355,6 +355,7 @@ def sta_plan(
             "auth_session": _resolve_auth_plan_inputs(
                 config_data.get("auth") or {}, config_data.get("api") or {}
             ),
+            "quality_gates": config_data.get("quality_gates") or {},
         },
         plan_revision=plan_revision,
         previous_plan_hash=previous_plan.content_hash if previous_plan else None,

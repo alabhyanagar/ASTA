@@ -935,6 +935,21 @@ class DeterministicEvaluator:
                 passed = passed and ok
                 if not ok:
                     exit_code = 1
+        mutation_threshold = gates.get("mutation_threshold")
+        if mutation_threshold is not None:
+            # Mutation scoring is not measured until M5b; a configured
+            # threshold must fail closed, never silently pass (FR-EVAL-010).
+            details.append(
+                {
+                    "gate": "mutation",
+                    "threshold": float(mutation_threshold),
+                    "actual": None,
+                    "status": "not measured",
+                    "passed": False,
+                }
+            )
+            passed = False
+            exit_code = 1
         if not details:
             return None
         return {"passed": passed, "details": details, "exit_code": exit_code}

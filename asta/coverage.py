@@ -240,37 +240,54 @@ def parse_go_coverprofile(text: str) -> CoverageReport:
 
 
 def merge_coverage_reports(reports: list[CoverageReport]) -> CoverageReport | None:
-    """Merge same-tool reports statement-weighted; different tools never merge."""
+    """Merge same-tool reports as a per-file union; different tools never merge.
+
+    The headline rate is derived from the merged per-file covered/total
+    counts (max covered per file across reports), never an average of
+    headline rates — an average of two partial measurements is itself a
+    fabricated number. Branch rate is the conservative minimum across
+    reports that measured branches. Reports without per-file totals fall
+    back to the single most comprehensive measured report.
+    """
     if not reports:
         return None
     tool = reports[0].tool
     same = [r for r in reports if r.tool == tool]
-    if len(reports) == 1:
-        return reports[0]
-    # Statement-weighted line rate from per-file totals when available;
-    # otherwise a plain mean of measured line rates (all from same tool).
-    weighted_num = 0.0
-    weighted_den = 0.0
+    if len(same) == 1:
+        return same[0]
+
     files: dict[str, PerFileCoverage] = {}
     for report in same:
         for item in report.per_file:
-            total = item.total_lines or 0
             existing = files.get(item.path)
             if existing is None:
                 files[item.path] = item
-            elif total > (existing.total_lines or 0):
-                files[item.path] = item
-        if report.per_file and all(f.total_lines for f in report.per_file):
-            tot = sum(f.total_lines or 0 for f in report.per_file)
-            cov = sum(f.covered_lines or 0 for f in report.per_file)
-            weighted_num += cov
-            weighted_den += tot
-    if weighted_den > 0:
-        line_rate = weighted_num / weighted_den
+                continue
+            covered = max(existing.covered_lines or 0, item.covered_lines or 0)
+            total = max(existing.total_lines or 0, item.total_lines or 0)
+            branch_candidates = [
+                b for b in (existing.branch_rate, item.branch_rate) if b is not None
+            ]
+            files[item.path] = PerFileCoverage(
+                path=item.path,
+                line_rate=(covered / total) if total else max(existing.line_rate, item.line_rate),
+                branch_rate=min(branch_candidates) if branch_candidates else None,
+                covered_lines=covered,
+                total_lines=total,
+            )
+
+    total_all = sum(f.total_lines or 0 for f in files.values())
+    covered_all = sum(f.covered_lines or 0 for f in files.values())
+    if files and total_all > 0 and all(f.total_lines for f in files.values()):
+        line_rate = covered_all / total_all
     else:
-        line_rate = sum(r.line_rate for r in same) / len(same)
+        # No usable per-file totals: the most comprehensive single measured
+        # report (largest statement count) is the only honest headline.
+        best = max(same, key=lambda r: sum(f.total_lines or 0 for f in r.per_file))
+        return best
+
     branches = [r.branch_rate for r in same if r.branch_rate is not None]
-    branch_rate = (sum(branches) / len(branches)) if branches else None
+    branch_rate = min(branches) if len(branches) == len(same) else None
     return CoverageReport(
         line_rate=line_rate,
         branch_rate=branch_rate,

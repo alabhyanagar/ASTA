@@ -79,6 +79,32 @@ def _is_ephemeral_auth_file(path: Path) -> bool:
     return path.name == STORAGE_STATE_FILENAME
 
 
+def _contains_any_canary(content: bytes, canaries: tuple[str, ...] | list[str]) -> bool:
+    """Byte-level canary scan for binary evidence (traces/screenshots/video).
+
+    Binary media cannot be text-redacted without corruption; when a known
+    session secret appears verbatim in the bytes the file is quarantined
+    (never stored, never preserved) instead of persisted with the secret.
+    """
+    for canary in canaries or ():
+        if canary and canary.encode("utf-8", errors="ignore") in content:
+            return True
+    return False
+
+
+def _merge_axe_reports(contents: list[bytes]) -> bytes:
+    """Merge every axe JSON report so no spec file's violations are masked."""
+    violations: list[Any] = []
+    for content in contents:
+        try:
+            data = json.loads(content.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            continue  # a malformed report never masks later valid ones
+        if isinstance(data, dict) and isinstance(data.get("violations"), list):
+            violations.extend(data["violations"])
+    return json.dumps({"violations": violations}).encode("utf-8")
+
+
 COVERAGE_OUTPUT_FILES: dict[str, str] = {
     "pytest_adapter": "coverage.json",
     "jest_adapter": "coverage/coverage-summary.json",
@@ -388,6 +414,10 @@ def validate_approval_and_execution_bindings(
                     raise PreflightError(
                         f"Playwright check '{check.capability_id}' storage_state_path must be the fixed scratch path."
                     )
+                if _pw_auth.get("mode") in {"header_token", "token_exchange"}:
+                    raise PreflightError(
+                        f"Playwright check '{check.capability_id}' auth mode '{_pw_auth.get('mode')}' is not supported for browser checks; use storage_state."
+                    )
         elif check.adapter_id in {"httpx_adapter", "schemathesis_adapter"}:
             expected_argv = [
                 "python",
@@ -406,6 +436,10 @@ def validate_approval_and_execution_bindings(
                 )
             if net_policy.get("allow_metadata_endpoints", False):
                 raise PreflightError("Cloud metadata endpoints cannot be enabled for API checks.")
+            if (spec.get("auth_session") or {}).get("mode") == "storage_state":
+                raise PreflightError(
+                    f"API check '{check.capability_id}' auth mode 'storage_state' is not supported; use header_token or token_exchange."
+                )
             target_url = spec.get("target_url")
             if not isinstance(target_url, str):
                 raise PreflightError(f"API check '{check.capability_id}' has no target URL.")
@@ -535,6 +569,19 @@ class WorkerRunner:
         self.credential_manager = CredentialInjectionManager(
             self.persistence.db_path, self.audit, keyring_backend=keyring_backend
         )
+        # Sweep ephemeral storageState files a killed host process may have
+        # left in worker scratch (ASTA-214/C2): previous runs are over, so
+        # any such file is orphaned session material by definition.
+        try:
+            scratch_root = self.persistence.artifacts_dir / "worker_scratch"
+            if scratch_root.is_dir():
+                for stale in scratch_root.rglob(STORAGE_STATE_FILENAME):
+                    try:
+                        stale.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
         self.adapter_registry = adapter_registry or AdapterRegistry()
         self.pytest_adapter = PytestAdapter()
         self.evaluator = evaluator or DeterministicEvaluator()
@@ -780,6 +827,12 @@ class WorkerRunner:
                 prov = sandbox.get_image_provenance() if hasattr(sandbox, "get_image_provenance") else {}
                 img_id = str(prov.get("image_id") or img_name)
                 cache_key = DockerSandbox.compute_env_cache_key(source_path, lockfiles, adapter_id, img_id)
+                if adapter_id == "security_adapter":
+                    # Vulnerability DBs must refresh even when lockfiles are
+                    # unchanged (I6): rotate the security cache weekly so
+                    # Phase-1 sync re-runs and Phase-2 stays current.
+                    _now = datetime.now(UTC)
+                    cache_key = f"{cache_key}-w{_now.year}-{_now.isocalendar()[1]}"
                 cache_dir = (self.workspace_path / ".asta" / "env_cache" / project.id / cache_key).resolve()
                 try:
                     sandbox.prepare_env(
@@ -1735,15 +1788,14 @@ class WorkerRunner:
                     except (KeyError, TypeError, ValueError):
                         continue
         run_coverage = merge_coverage_reports(attempt_coverages)
-        gates_config: dict[str, Any] = {}
-        try:
-            from asta.configuration import load_project_configuration
-
-            loaded = load_project_configuration(Path(project.source_path))
-            if loaded:
-                gates_config = loaded.get("quality_gates") or {}
-        except Exception:
-            gates_config = {}
+        # Quality gates come from the approved plan provenance (bound into
+        # the content hash at plan time), never the mutable config at run
+        # time — loosening asta.toml after approval cannot change verdicts.
+        _prov = plan.provenance
+        if isinstance(_prov, dict):
+            gates_config = dict(_prov.get("quality_gates") or {})
+        else:
+            gates_config = dict(getattr(_prov, "quality_gates", None) or {})
         # Security findings (ASTA-213) ride attempt records into the summary.
         security_findings: list[dict[str, Any]] = []
         for detail in check_details:
@@ -2256,7 +2308,12 @@ class WorkerRunner:
         )
 
     def _preserve_failed_scratch(
-        self, scratch_dir: Path, *, run_id: str, attempt_id: str
+        self,
+        scratch_dir: Path,
+        *,
+        run_id: str,
+        attempt_id: str,
+        extra_canaries: tuple[str, ...] = (),
     ) -> Path | None:
         """Copy non-symlink scratch outputs on failure before sandbox cleanup deletes them."""
         import shutil
@@ -2269,6 +2326,16 @@ class WorkerRunner:
                     continue
                 if _is_ephemeral_auth_file(item):
                     continue  # ASTA-214: session material is never persisted
+                if extra_canaries:
+                    # C2: any preserved file embedding session material is
+                    # quarantined; oversized files are not copied either.
+                    try:
+                        if item.stat().st_size > 25 * 1024 * 1024:
+                            continue
+                        if _contains_any_canary(item.read_bytes(), extra_canaries):
+                            continue
+                    except OSError:
+                        continue
                 rel = item.relative_to(scratch_dir)
                 target = dest_dir / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -2567,6 +2634,10 @@ class WorkerRunner:
             # Path only — the session contents travel in the 0o600 scratch
             # file written below, never in env values or the spec (ASTA-214).
             req_env["ASTA_STORAGE_STATE"] = STORAGE_STATE_CONTAINER_PATH
+        if plan_check.adapter_id == "security_adapter" and spec.get("tool") == "osv-scanner":
+            # osv-scanner 1.9.2 caches its offline DB under $HOME; point it at
+            # the Phase-1-synced read-only env cache (seeded from the image).
+            req_env["HOME"] = "/workspace/env_cache/osv-home"
 
         workdir = str(spec.get("workdir") or "/workspace/source")
         if not workdir.startswith("/workspace/source") or ".." in Path(workdir).parts:
@@ -2628,6 +2699,12 @@ class WorkerRunner:
         axe_bytes: bytes | None = None
         scan_bytes: bytes | None = None
         storage_state_scratch: Path | None = None
+        attempt_canaries: tuple[str, ...] = tuple(
+            c
+            for c in ([credential] if credential else [])
+            + list(getattr(auth_material, "canaries", ()) or ())
+            if c
+        )
         exec_result = None
         cleanup_report: dict[str, Any] = {}
 
@@ -2762,7 +2839,12 @@ class WorkerRunner:
                 )
                 scratch_dir = getattr(sandbox, "scratch_dir", None)
                 if failed_exec and scratch_dir is not None and scratch_dir.exists():
-                    self._preserve_failed_scratch(scratch_dir, run_id=run_id, attempt_id=attempt_id)
+                    self._preserve_failed_scratch(
+                        scratch_dir,
+                        run_id=run_id,
+                        attempt_id=attempt_id,
+                        extra_canaries=attempt_canaries,
+                    )
             sandbox.cleanup()
             if proxy_state is not None:
                 proxy_container, _, internal_net, egress_net, _, proxy_sandbox = proxy_state
@@ -2803,14 +2885,7 @@ class WorkerRunner:
 
         stdout_text = exec_result.stdout if exec_result else ""
         stderr_text = exec_result.stderr if exec_result else (sandbox_error or "")
-        secret_canaries = tuple(
-            c
-            for c in (
-                [credential] if credential else []
-            )
-            + list(getattr(auth_material, "canaries", ()) or ())
-            if c
-        )
+        secret_canaries = attempt_canaries
         if is_api_check:
             redacted_stdout, stdout_redacted = _redact_api_worker_stdout(
                 stdout_text, extra_canaries=secret_canaries
@@ -2901,7 +2976,18 @@ class WorkerRunner:
                     artifact_id=cov_art["artifact_id"],
                 )
             media_counters: dict[str, int] = {}
+            axe_contents: list[bytes] = []
             for _rel, kind, media_bytes in pw_media:
+                if kind != "axe_results" and _contains_any_canary(media_bytes, secret_canaries):
+                    # Quarantine (C2): authenticated traces/screenshots can embed
+                    # session secrets; binary evidence containing a known
+                    # canary is never persisted byte-for-byte.
+                    logger.warning(
+                        "Quarantined %s media containing session material for attempt %s",
+                        kind,
+                        attempt_id,
+                    )
+                    continue
                 content = media_bytes
                 if kind == "axe_results":
                     axe_text = media_bytes.decode("utf-8", errors="replace")
@@ -2909,8 +2995,7 @@ class WorkerRunner:
                         axe_text, extra_canaries=secret_canaries
                     )
                     content = redacted_axe.encode("utf-8")
-                    if axe_bytes is None:
-                        axe_bytes = content
+                    axe_contents.append(content)
                 media_counters[kind] = media_counters.get(kind, 0) + 1
                 suffix = media_counters[kind]
                 ref_key = kind if suffix == 1 else f"{kind}_{suffix}"
@@ -2925,6 +3010,8 @@ class WorkerRunner:
                     media_art["content_hash"],
                     media_art["size_bytes"],
                 )
+            if axe_contents:
+                axe_bytes = _merge_axe_reports(axe_contents)
 
             if scan_bytes is not None:
                 # Scanner reports can contain secret material (e.g. gitleaks

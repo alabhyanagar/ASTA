@@ -181,6 +181,7 @@ def sta_test(
         "auth_session": _resolve_auth_plan_inputs(
             _project_config.get("auth") or {}, _project_config.get("api") or {}
         ),
+        "quality_gates": _project_config.get("quality_gates") or {},
     }
 
     # Resolve --changed-since scoping before planning (full-suite overrides).

@@ -541,6 +541,9 @@ class DockerSandbox(BaseSandbox):
             return [
                 "sh",
                 "-c",
+                "mkdir -p /workspace/env_cache/vuln_db/pip-audit /workspace/env_cache/osv-home; "
+                "cp -r /opt/asta-vuln/pip-audit/. /workspace/env_cache/vuln_db/pip-audit/ 2>/dev/null || true; "
+                "cp -r /opt/asta-vuln/osv-home/. /workspace/env_cache/osv-home/ 2>/dev/null || true; "
                 "if [ -f /workspace/source/requirements.txt ]; then "
                 "pip-audit -r /workspace/source/requirements.txt --disable-pip --no-deps "
                 "--cache-dir /workspace/env_cache/vuln_db/pip-audit "
@@ -549,10 +552,9 @@ class DockerSandbox(BaseSandbox):
                 "pip-audit --cache-dir /workspace/env_cache/vuln_db/pip-audit "
                 "--format json --output /workspace/env_cache/vuln_db/pip_audit_sync.json || true; "
                 "fi; "
-                "osv-scanner --format json "
-                "--output /workspace/env_cache/vuln_db/osv_sync.json "
-                "--db-dir=/workspace/env_cache/vuln_db/osv "
-                f"--recursive {pkg_root} || true; true",
+                f"HOME=/workspace/env_cache/osv-home osv-scanner scan --experimental-offline --experimental-download-offline-databases --recursive {pkg_root} || true; "
+                "test -f /workspace/env_cache/vuln_db/pip_audit_sync.json "
+                "|| test -d /workspace/env_cache/osv-home/.cache/osv-scanner",
             ]
 
         if adapter_id == "pytest_adapter" or any("requirements" in f or "pyproject.toml" in f for f in lockfiles):

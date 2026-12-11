@@ -116,6 +116,7 @@ class PlanProvenance:
     changed_files: list[str] = field(default_factory=list)
     uncertain_files: list[str] = field(default_factory=list)
     scoping_mode: str = "full"
+    quality_gates: dict | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -154,6 +155,7 @@ def compute_plan_content_hash(checks: list[PlanCheck], provenance: Any) -> str:
         "changed_files": sorted(_prov("changed_files", []) or []),
         "uncertain_files": sorted(_prov("uncertain_files", []) or []),
         "scoping_mode": _prov("scoping_mode", "full"),
+        "quality_gates": _prov("quality_gates"),
         "checks": [
             {
                 "key": c.key,
@@ -341,6 +343,10 @@ class DeterministicPlanner:
             changed_mapping=changed_mapping,
             changed_result=changed_result,
             full_suite=full_suite,
+            quality_gates=(
+                dict(authorization_manifest.get("quality_gates") or {})
+                or None
+            ),
         )
 
         # Compute content hash
@@ -486,6 +492,7 @@ class DeterministicPlanner:
         changed_mapping: Any = None,
         changed_result: Any = None,
         full_suite: bool = False,
+        quality_gates: dict | None = None,
     ) -> PlanProvenance:
         """Generate provenance information."""
         evidence_sources = ["inspection", "capability_registry"]
@@ -522,6 +529,7 @@ class DeterministicPlanner:
             changed_files=changed_files,
             uncertain_files=uncertain_files,
             scoping_mode=scoping_mode,
+            quality_gates=dict(quality_gates) if quality_gates else None,
         )
 
     def _bind_execution_specs(
@@ -649,6 +657,13 @@ class DeterministicPlanner:
                 if check.adapter_id == "httpx_adapter" and not api.get("assertions"):
                     check.state = "not_applicable"
                     check.reason = "Not applicable: no HTTPX API assertions are configured."
+                    continue
+                if (authorization_manifest.get("auth_session") or {}).get("mode") == "storage_state":
+                    check.state = "blocked"
+                    check.reason = (
+                        "Blocked: storage_state auth sessions apply to Playwright checks; "
+                        "API checks require header_token or token_exchange."
+                    )
                     continue
 
                 limits_dict = {
@@ -957,6 +972,12 @@ class DeterministicPlanner:
                         "full_suite", list(getattr(changed_mapping, "impacted_files", []) or [])
                     )
                 js_adapter = JestAdapter(JEST_ADAPTER_MANIFEST)
+                # Vitest needs a coverage provider package in the target
+                # project; without one, --coverage would break the run
+                # instead of reporting "not measured" (ASTA-210/I7).
+                js_coverage = True
+                if js_runner == "vitest":
+                    js_coverage = self._js_coverage_supported(source_path, pkg_rel)
                 limits_dict = {
                     "timeout_seconds": min(timeout_ceiling, JEST_ADAPTER_MANIFEST.limits.timeout_seconds),
                     "cpu_cores": JEST_ADAPTER_MANIFEST.limits.cpu_cores,
@@ -978,6 +999,7 @@ class DeterministicPlanner:
                         selectors=js_selectors,
                         ignore_paths=js_ignores,
                         runner=js_runner,
+                        coverage=js_coverage,
                     ),
                     "selectors": js_selectors,
                     "ignore_paths": js_ignores,
@@ -1157,6 +1179,16 @@ class DeterministicPlanner:
                     check.state = "blocked"
                     check.reason = "Blocked: Playwright checks require --target-url or --sidecar target authorization."
                     continue
+                if (authorization_manifest.get("auth_session") or {}).get("mode") in {
+                    "header_token",
+                    "token_exchange",
+                }:
+                    check.state = "blocked"
+                    check.reason = (
+                        "Blocked: header_token/token_exchange auth applies to API checks; "
+                        "Playwright checks require storage_state sessions."
+                    )
+                    continue
                 pw_rel = self._resolve_subproject_dir(
                     source_path, ("playwright.config.ts", "playwright.config.js", "playwright.config.mjs")
                 )
@@ -1334,6 +1366,22 @@ class DeterministicPlanner:
             selected = test_files
         selectors = sorted(p.relative_to(pkg_root).as_posix() for p in selected)
         return rel_pkg, runner, selectors, []
+
+    @staticmethod
+    def _js_coverage_supported(source_path: Path, pkg_rel: str) -> bool:
+        """True when the target project declares a Vitest coverage provider."""
+        pkg_dir = source_path if pkg_rel in {"", "."} else source_path / pkg_rel
+        manifest_path = pkg_dir / "package.json"
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        deps: dict = {}
+        for key in ("dependencies", "devDependencies"):
+            section = data.get(key)
+            if isinstance(section, dict):
+                deps.update(section)
+        return any(str(name).startswith("@vitest/coverage") for name in deps)
 
     @staticmethod
     def _resolve_pytest_selectors(

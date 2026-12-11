@@ -75,7 +75,25 @@ def test_security_worker_docker_e2e(tmp_path: Path, monkeypatch) -> None:
     proj = tmp_path / "proj"
     (proj / "src").mkdir(parents=True)
     (proj / "src" / "bad.py").write_text(
-        "def run(expr):\n    return eval(expr)\n", encoding="utf-8"
+        "def run(expr):\n    return eval(expr)\n\npassword = 'hunter2'\n", encoding="utf-8"
+    )
+    # Fake AWS-style key for gitleaks (non-example shape; gitleaks allowlists
+    # the published AWS documentation example key); never a real secret.
+    (proj / "src" / "keys.py").write_text(
+        'aws_key = "AKIAZZZZ1234ABCD5678"\n', encoding="utf-8"
+    )
+    (proj / "package-lock.json").write_text(
+        json.dumps(
+            {
+                "name": "demo",
+                "lockfileVersion": 3,
+                "packages": {
+                    "": {"name": "demo"},
+                    "node_modules/lodash": {"version": "4.17.4"},
+                },
+            }
+        ),
+        encoding="utf-8",
     )
     (proj / "requirements.txt").write_text("requests==2.19.0\n", encoding="utf-8")
     (proj / "pyproject.toml").write_text(
@@ -102,12 +120,24 @@ def test_security_worker_docker_e2e(tmp_path: Path, monkeypatch) -> None:
     by_cap = {c["capability_id"]: c for c in run["checks"]}
     assert by_cap["security_sast"]["status"] == "Failed"
     assert by_cap["security_sca"]["status"] == "Failed"
+    # Final-review C1: every shipped scanner must actually run in the image.
+    assert by_cap["security_secrets"]["status"] == "Failed"
+    assert by_cap["security_osv"]["status"] == "Failed"
 
     findings = run.get("security_findings") or []
     rule_ids = {f.get("rule_id") for f in findings}
     advisory_ids = {f.get("advisory_id") for f in findings}
+    tools = {f.get("tool") for f in findings}
     assert "asta.python.eval-call" in rule_ids
     assert "PYSEC-2018-28" in advisory_ids
+    assert "gitleaks" in tools
+    assert "bandit" in tools
+    assert "GHSA-35jh-r3h4-6jhm" in advisory_ids or "lodash" in {
+        f.get("package_name") for f in findings
+    }
+    # The planted secrets must never appear in persisted findings/reports.
+    assert "AKIAZZZZ1234ABCD5678" not in json.dumps(findings)
+    assert "hunter2" not in json.dumps(findings)
 
     # Security-only run honestly has no coverage measurement.
     assert run.get("coverage") is None

@@ -1630,10 +1630,13 @@ def map_changed_files_to_tests(source_root: Path, changed: ChangedFilesResult) -
                 impacted.add(rel)
             continue
         if suffix not in _CODE_EXTENSIONS:
-            ignored.add(rel)
+            # Unknown/data extensions (fixtures, templates, schemas) can affect
+            # tests invisibly to import analysis — uncertain, never ignored.
+            uncertain.add(rel)
             continue
         # Code file: import-graph impact (Python) + naming fallback.
         found: set[str] = set()
+        conftest_mediated = False
         if rel.endswith(".py"):
             queue = [rel]
             seen = {rel}
@@ -1644,10 +1647,21 @@ def map_changed_files_to_tests(source_root: Path, changed: ChangedFilesResult) -
                         seen.add(importer)
                         queue.append(importer)
             found.update(f for f in seen if f != rel and _is_test_file(f))
+            # conftest.py fixtures reach tests without import edges; if the
+            # impact path passes through any conftest, scope is unknowable.
+            conftest_mediated = any(
+                Path(f).name == "conftest.py" for f in seen if f != rel
+            )
         found.update(naming_matches(rel))
         if found:
             impacted.update(found)
-        else:
+        if conftest_mediated:
+            uncertain.add(rel)
+        elif not rel.endswith(".py"):
+            # No JS/TS/Go/Java/C# import graph exists: naming matches are a
+            # hint, not proof — always fall back to the full suite.
+            uncertain.add(rel)
+        elif not found:
             uncertain.add(rel)
 
     return ChangedMapping(

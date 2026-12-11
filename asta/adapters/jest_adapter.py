@@ -438,6 +438,7 @@ class JestAdapter(BaseAdapter):
         marker: str | None = None,
         flags: list[str] | None = None,
         runner: str = "jest",
+        coverage: bool = True,
     ) -> list[str]:
         """Build an allowlisted argv command (never shell strings)."""
         validated = self.build_input(
@@ -447,14 +448,16 @@ class JestAdapter(BaseAdapter):
             flags=flags,
             runner=runner,
         )
+        coverage_flags = (
+            ["--coverage", "--coverageDirectory=/workspace/outputs/coverage"] if coverage else []
+        )
         if validated["runner"] == "vitest":
             argv = [
                 self.manifest.command_template.executable,
                 "vitest",
                 "run",
                 *validated["flags"],
-                "--coverage",
-                "--coverageDirectory=/workspace/outputs/coverage",
+                *coverage_flags,
                 "--reporter=junit",
                 f"--outputFile={validated['output_path']}",
             ]
@@ -467,8 +470,7 @@ class JestAdapter(BaseAdapter):
                 self.manifest.command_template.executable,
                 *self.manifest.command_template.base_args,
                 *validated["flags"],
-                "--coverage",
-                "--coverageDirectory=/workspace/outputs/coverage",
+                *coverage_flags,
                 f"--outputFile={validated['output_path']}",
                 "--json",
             ]

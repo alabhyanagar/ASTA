@@ -259,6 +259,89 @@ class TestPlannerAuthBinding:
         assert "cookie-secret" not in json.dumps(spec)
 
 
+class TestAuthModeMismatch:
+    """Final-review I5: unsupported mode/adapter combos block, never downgrade."""
+
+    def test_storage_state_on_api_blocked(self, tmp_path: Path) -> None:
+        from asta.capability import CapabilityRegistry
+        from asta.inspection import inspect_project
+        from asta.models import ProjectScope
+        from asta.planner import DeterministicPlanner
+        from tests.test_planner import TestDeterministicPlanner
+
+        helper = TestPlannerAuthBinding()
+        root = helper._project(tmp_path)
+        facts = inspect_project(str(root)).to_dict()["facts"]
+        project = TestDeterministicPlanner().create_sample_project()
+        project.source_path = str(root.resolve())
+        planner = DeterministicPlanner(CapabilityRegistry())
+        plan = planner.create_plan(
+            project=project,
+            inspection_facts=facts,
+            project_scope=ProjectScope(types=["api"], risk_approval="high"),
+            authorization_manifest={
+                "allowed_targets": ["https://api.example.com"],
+                "authorized_risks": ["low", "medium"],
+                "auth_session": {
+                    "mode": "storage_state",
+                    "storage_state_ref": "env:ASTA_TEST_STORAGE_STATE",
+                },
+                "api_execution": {
+                    "target_url": "https://api.example.com/",
+                    "allowed_targets": ["https://api.example.com"],
+                    "allowed_hosts": ["https://api.example.com"],
+                    "openapi_spec": "openapi.json",
+                    "openapi_sha256": "0" * 64,
+                    "credential_reference": "env:ASTA_TEST_API_KEY",
+                },
+            },
+        )
+        api_checks = [c for c in plan.checks if c.adapter_id in {"httpx_adapter", "schemathesis_adapter"}]
+        assert api_checks
+        for check in api_checks:
+            if check.state == "included":
+                pytest.fail(f"{check.capability_id} should be blocked for storage_state mode")
+            assert check.state in {"blocked", "not_applicable", "unsupported", "excluded"}
+
+    def test_header_token_on_playwright_blocked(self, tmp_path: Path) -> None:
+        from asta.capability import CapabilityRegistry
+        from asta.inspection import inspect_project
+        from asta.models import ProjectScope
+        from asta.planner import DeterministicPlanner
+        from tests.test_planner import TestDeterministicPlanner
+
+        helper = TestPlannerAuthBinding()
+        root = helper._project(tmp_path)
+        facts = inspect_project(str(root)).to_dict()["facts"]
+        project = TestDeterministicPlanner().create_sample_project()
+        project.source_path = str(root.resolve())
+        planner = DeterministicPlanner(CapabilityRegistry())
+        plan = planner.create_plan(
+            project=project,
+            inspection_facts=facts,
+            project_scope=ProjectScope(types=["ui"], risk_approval="high"),
+            authorization_manifest={
+                "allowed_targets": ["https://api.example.com"],
+                "authorized_risks": ["low", "medium"],
+                "auth_session": {
+                    "mode": "header_token",
+                    "credential_reference": "env:ASTA_TEST_API_KEY",
+                },
+                "api_execution": {
+                    "target_url": "https://api.example.com/",
+                    "allowed_targets": ["https://api.example.com"],
+                    "allowed_hosts": ["https://api.example.com"],
+                },
+            },
+        )
+        pw = [c for c in plan.checks if c.adapter_id == "playwright_adapter"]
+        assert pw
+        for check in pw:
+            if check.state == "included":
+                pytest.fail(f"{check.capability_id} should be blocked for header_token mode")
+            assert check.state in {"blocked", "not_applicable", "unsupported", "excluded"}
+
+
 class TestPreserveScratchExclusion:
     def test_storage_state_never_preserved(self, tmp_path: Path) -> None:
         from asta.worker.runner import WorkerRunner

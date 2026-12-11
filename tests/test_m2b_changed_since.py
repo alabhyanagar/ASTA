@@ -138,6 +138,41 @@ class TestMapper:
         assert "tests/conftest.py" in mapping.uncertain_files
 
 
+class TestMapperConservatism:
+    """Final-review C3: mapping must fall back to uncertain, never narrow wrongly."""
+
+    def test_conftest_mediated_impact_is_uncertain(self, git_project: Path) -> None:
+        _write(git_project, "src/pkg/svc.py", "def svc():\n    return 1\n")
+        _write(git_project, "tests/conftest.py", "from pkg.svc import svc\n\n\ndef fx():\n    return svc()\n")
+        _write(git_project, "tests/test_svc.py", "def test_svc():\n    assert True\n")
+        _git(git_project, "add", "-A")
+        _git(git_project, "commit", "-qm", "svc base")
+        _commit_change(git_project, "src/pkg/svc.py", "def svc():\n    return 2\n")
+        changed = inspect_git_diff(git_project, "HEAD~1")
+        mapping = map_changed_files_to_tests(git_project, changed)
+        assert "src/pkg/svc.py" in mapping.uncertain_files
+
+    def test_js_naming_only_is_uncertain(self, git_project: Path) -> None:
+        _write(git_project, "src/foo.ts", "export const foo = 1;\n")
+        _write(git_project, "src/foo.test.ts", "test('foo', () => {});\n")
+        _write(git_project, "src/bar.spec.ts", "import { foo } from './foo';\ntest('bar', () => {});\n")
+        _git(git_project, "add", "-A")
+        _git(git_project, "commit", "-qm", "js base")
+        _commit_change(git_project, "src/foo.ts", "export const foo = 2;\n")
+        changed = inspect_git_diff(git_project, "HEAD~1")
+        mapping = map_changed_files_to_tests(git_project, changed)
+        assert "src/foo.ts" in mapping.uncertain_files
+
+    def test_data_fixture_change_is_uncertain(self, git_project: Path) -> None:
+        _write(git_project, "tests/fixtures/data.json", '{"a": 1}\n')
+        _git(git_project, "add", "-A")
+        _git(git_project, "commit", "-qm", "fixture base")
+        _commit_change(git_project, "tests/fixtures/data.json", '{"a": 2}\n')
+        changed = inspect_git_diff(git_project, "HEAD~1")
+        mapping = map_changed_files_to_tests(git_project, changed)
+        assert "tests/fixtures/data.json" in mapping.uncertain_files
+
+
 def _make_plan(root: Path, mapping, changed) -> dict:
     from asta.capability import CapabilityRegistry
     from asta.models import Project, ProjectScope

@@ -47,8 +47,13 @@ class TestBuildCommands:
         assert any("vuln_db" in a for a in argv)
 
     def test_osv_offline(self) -> None:
+        # Final-review C1: osv-scanner 1.9.2 has no --db-dir/--offline flags;
+        # offline mode is --experimental-offline* with the `scan` subcommand.
         argv = SecurityAdapter().build_command(tool="osv-scanner")
-        assert "--offline" in argv
+        assert "--experimental-offline" in argv
+        assert "--experimental-offline-vulnerabilities" in argv
+        assert "--db-dir" not in " ".join(argv)
+        assert argv[1] == "scan"
 
 
 SEMGREP = {
@@ -353,6 +358,16 @@ class TestReportingSecurity:
         assert sec[0]["rule_id"] == "python.lang.security.audit.exec"
         sarif = composer.render_sarif(report)
         assert "python.lang.security.audit.exec" in sarif
+        # Final-review I1: security findings must appear as SARIF results.
+        import json as _json
+
+        doc = _json.loads(sarif)
+        results = doc["runs"][0]["results"]
+        sec_results = [r for r in results if r["ruleId"] == "python.lang.security.audit.exec"]
+        assert sec_results, "SARIF must contain the security result"
+        assert sec_results[0]["level"] == "error"  # high severity -> error level
+        region = sec_results[0]["locations"][0]["physicalLocation"]["region"]
+        assert region["startLine"] == 12
 
 
 class TestSecurityConfig:

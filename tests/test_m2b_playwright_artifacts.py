@@ -150,6 +150,41 @@ class TestAxeOutcomes:
         assert out.axe_violations == []
 
 
+class TestFinalReviewFixes:
+    """Final-review I4 + C2 helpers."""
+
+    def test_merge_axe_reports_combines_files(self) -> None:
+        import json
+
+        from asta.worker.runner import _merge_axe_reports
+
+        first = json.dumps({"violations": [{"id": "a-rule", "nodes": []}]}).encode()
+        second = json.dumps({"violations": [{"id": "b-rule", "nodes": []}]}).encode()
+        merged = _merge_axe_reports([first, second])
+        from asta.adapters.playwright_adapter import parse_axe_results
+
+        findings = parse_axe_results(json.loads(merged))
+        assert {f["rule_id"] for f in findings} == {"a-rule", "b-rule"}
+
+    def test_merge_axe_skips_malformed_without_masking(self) -> None:
+        import json
+
+        from asta.adapters.playwright_adapter import parse_axe_results
+        from asta.worker.runner import _merge_axe_reports
+
+        good = json.dumps({"violations": [{"id": "good-rule", "nodes": []}]}).encode()
+        merged = _merge_axe_reports([b"not json", good])
+        findings = parse_axe_results(json.loads(merged))
+        assert [f["rule_id"] for f in findings] == ["good-rule"]
+
+    def test_contains_any_canary_binary_scan(self) -> None:
+        from asta.worker.runner import _contains_any_canary
+
+        assert _contains_any_canary(b"\x00\x01leak cookie-secret-123\xff", ("cookie-secret-123",))
+        assert not _contains_any_canary(b"clean bytes", ("cookie-secret-123",))
+        assert not _contains_any_canary(b"anything", ())
+
+
 class TestFailureBundleMedia:
     def test_bundle_includes_media_refs(self) -> None:
         from types import SimpleNamespace

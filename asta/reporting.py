@@ -1566,33 +1566,51 @@ class ReportComposer:
                 }]
             }]
         }
+        def _sarif_level(severity: str) -> str:
+            return {
+                "critical": "error",
+                "high": "error",
+                "error": "error",
+                "medium": "warning",
+                "warning": "warning",
+                "low": "note",
+                "info": "note",
+                "note": "note",
+            }.get(str(severity).lower(), "warning")
+
         rule_map = {}
         for finding in report.get("findings", []):
             rule_id = finding.get("rule_id") or finding["title"][:50]
+            level = _sarif_level(finding.get("severity", "unknown"))
             if rule_id not in rule_map:
                 rule_map[rule_id] = {
                     "id": rule_id,
                     "name": finding["title"],
                     "shortDescription": {"text": finding["title"]},
                     "fullDescription": {"text": finding.get("actual", "")},
-                    "defaultConfiguration": {"level": finding["severity"].lower() if finding["severity"] in ["error", "warning", "note"] else "warning"},
+                    "defaultConfiguration": {"level": level},
                 }
                 sarif["runs"][0]["tool"]["driver"].setdefault("rules", []).append(rule_map[rule_id])
 
-            for check in report["checks"]:
-                if check["check_id"] == finding.get("check_id"):
-                    sarif["runs"][0]["results"].append({
-                        "ruleId": rule_id,
-                        "level": finding["severity"].lower() if finding["severity"] in ["error", "warning", "note"] else "warning",
-                        "message": {"text": finding.get("actual", finding["title"])},
-                        "locations": [{
-                            "physicalLocation": {
-                                "artifactLocation": {"uri": finding.get("file_path", check["check_key"])},
-                                "region": {"startLine": finding.get("line", 1)},
-                            }
-                        }],
-                    })
-                    break
+            # Test findings bind to their check; security findings carry no
+            # check_id and must still emit a result (ASTA-213 acceptance).
+            check = next(
+                (c for c in report["checks"] if finding.get("check_id") and c["check_id"] == finding["check_id"]),
+                None,
+            )
+            if finding.get("check_id") and check is None:
+                continue
+            uri = finding.get("file_path") or (check["check_key"] if check else "unknown")
+            physical: dict[str, Any] = {"artifactLocation": {"uri": uri}}
+            line = finding.get("line")
+            if isinstance(line, int) and line >= 1:
+                physical["region"] = {"startLine": line}
+            sarif["runs"][0]["results"].append({
+                "ruleId": rule_id,
+                "level": level,
+                "message": {"text": finding.get("actual", finding["title"])},
+                "locations": [{"physicalLocation": physical}],
+            })
 
         return json.dumps(sarif, indent=2)
 

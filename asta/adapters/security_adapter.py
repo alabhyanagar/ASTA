@@ -5,6 +5,12 @@ worker (``asta-worker-security:1.1``). Findings are normalized to a single
 shape, secret-bearing snippets are redacted before they can be stored, and
 the deterministic outcome derives from finding severities — never from the
 scanner's own exit-code conventions (each tool differs).
+
+Severity policy: pip-audit JSON carries no CVSS severities and OSV entries
+usually carry only ``database_specific.severity`` when present, so known
+dependency vulnerabilities normalize to ``high`` (``critical`` when OSV
+reports it). This is a declared policy, not a measurement: with
+``fail_on_severity = "critical"`` only OSV-critical findings block.
 """
 
 from __future__ import annotations
@@ -330,8 +336,10 @@ SECURITY_ADAPTER_MANIFEST = validate_manifest(
         "limits": {
             "timeout_seconds": 600,
             "cpu_cores": 2.0,
-            "memory_mb": 2048,
-            "disk_mb": 1024,
+            # osv-scanner unmarshals whole ecosystem DBs (npm/PyPI zips are
+            # hundreds of MB unpacked); 2048MB OOM-kills real scans.
+            "memory_mb": 4096,
+            "disk_mb": 2048,
             "max_processes": 50,
             "output_mb": 10,
             "junit_max_bytes": 10 * 1024 * 1024,
@@ -408,6 +416,7 @@ class SecurityAdapter(BaseAdapter):
             argv = [
                 "gitleaks", "detect",
                 "--source=/workspace/source",
+                "--no-git",
                 "--report-format=json",
                 f"--report-path={output}",
                 "--no-banner",
@@ -423,13 +432,14 @@ class SecurityAdapter(BaseAdapter):
                 "--no-deps",
                 f"--requirement={requirement_path}",
             ]
-        else:  # osv-scanner
+        else:  # osv-scanner (1.9.2: `scan` subcommand, HOME-based DB cache)
             argv = [
                 "osv-scanner",
+                "scan",
                 "--format=json",
                 f"--output={output}",
-                "--db-dir=/workspace/env_cache/vuln_db/osv",
-                "--offline",
+                "--experimental-offline",
+                "--experimental-offline-vulnerabilities",
                 "--recursive",
                 "/workspace/source",
             ]

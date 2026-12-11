@@ -183,6 +183,37 @@ class TestEvaluatorGates:
         assert detail["actual"] == pytest.approx(42.0)
 
 
+class TestCoverageMergeUnion:
+    """Final-review I2: merged headline must be a union, not an average."""
+
+    def test_union_not_average(self) -> None:
+        from asta.coverage import PerFileCoverage, merge_coverage_reports
+
+        r1 = CoverageReport(
+            line_rate=0.5, branch_rate=0.4,
+            per_file=(PerFileCoverage("a.py", 0.5, 0.4, 5, 10),), tool="pytest-cov",
+        )
+        r2 = CoverageReport(
+            line_rate=0.8, branch_rate=0.9,
+            per_file=(PerFileCoverage("a.py", 0.8, 0.9, 8, 10),), tool="pytest-cov",
+        )
+        merged = merge_coverage_reports([r1, r2])
+        assert merged is not None
+        assert merged.line_rate == pytest.approx(0.8)  # union max, not 0.65 average
+        assert merged.branch_rate == pytest.approx(0.4)  # conservative min, not average
+
+    def test_mutation_gate_not_measured_fails_closed(self) -> None:
+        ev = DeterministicEvaluator()
+        cov = CoverageReport(line_rate=0.95, branch_rate=None, per_file=(), tool="pytest-cov")
+        result = ev.evaluate_run(
+            [_passed_check()], ["unit"], coverage=cov,
+            quality_gates={"mutation_threshold": 80.0},
+        )
+        assert result.quality_gates is not None
+        assert result.quality_gates["passed"] is False  # never silently pass
+        assert result.quality_disposition.value == "Rejected"
+
+
 class TestQualityGateConfigSchema:
     def test_quality_gates_block_validates(self, tmp_path) -> None:
         from asta.schema import load_toml

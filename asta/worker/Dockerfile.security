@@ -15,7 +15,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # into the project env cache, so Phase-2 scans run strictly offline.
 RUN pip install --no-cache-dir semgrep bandit pip-audit
 
-RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates git \
     && curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
        | tar -xz -C /usr/local/bin gitleaks \
     && curl -fsSL "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64" \
@@ -28,6 +28,22 @@ RUN groupadd -g 1000 asta \
     && useradd -u 1000 -g asta -m -d /home/asta -s /bin/sh asta \
     && mkdir -p /workspace /workspace/source /workspace/outputs /workspace/env_cache /opt/asta-security \
     && chown -R asta:asta /workspace /home/asta /opt/asta-security
+
+# Image-baked offline fallback (ASTA-213 decision 2): warm vulnerability DB
+# caches are baked in; Phase-1 sync refreshes the project env-cache copy.
+# osv-scanner 1.9.2 only downloads DBs for ecosystems present in scanned
+# lockfiles, so the bake scan sees npm + PyPI + Go dummy lockfiles.
+RUN mkdir -p /opt/asta-vuln/pip-audit /opt/asta-vuln/osv-home /tmp/warm \
+    && printf 'requests==2.19.0\n' > /tmp/warm/requirements.txt \
+    && printf '{"name":"warm","lockfileVersion":3,"packages":{"":{"name":"warm"},"node_modules/lodash":{"version":"4.17.4"}}}' > /tmp/warm/package-lock.json \
+    && printf 'module warm\n\ngo 1.23\n' > /tmp/warm/go.mod \
+    && (pip-audit -r /tmp/warm/requirements.txt --disable-pip --no-deps \
+        --cache-dir=/opt/asta-vuln/pip-audit --format json \
+        --output=/tmp/pip-audit-warm.json || true) \
+    && (HOME=/opt/asta-vuln/osv-home osv-scanner scan --experimental-offline \
+        --experimental-download-offline-databases --recursive /tmp/warm || true) \
+    && chown -R asta:asta /opt/asta-vuln \
+    && rm -rf /tmp/warm /tmp/pip-audit-warm.json
 
 COPY --chown=asta:asta asta/worker/security_rules.yml /opt/asta-security/rules.yml
 COPY --chown=asta:asta asta/worker/entrypoint.py /usr/local/bin/asta-worker-entrypoint
