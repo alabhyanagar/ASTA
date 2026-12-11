@@ -94,6 +94,14 @@ def sta_diff(run_a: str, run_b: str, project_path: str | None, json_mode: bool) 
     click.echo(f"  New tests: {len(diff_result['new_tests'])}")
     click.echo(f"  Removed tests: {len(diff_result['removed_tests'])}")
     click.echo(f"  Duration delta: {diff_result['total_duration_delta']:.2f}s")
+    cov = diff_result.get("coverage_delta", {})
+    if cov.get("delta") is not None:
+        click.echo(
+            f"  Coverage (line): {cov['run_a_line_rate'] * 100:.1f}% → "
+            f"{cov['run_b_line_rate'] * 100:.1f}% ({cov['delta'] * 100:+.1f} pts)"
+        )
+    else:
+        click.echo("  Coverage (line): not measured")
     click.echo()
 
     if diff_result['regressions']:
@@ -251,9 +259,34 @@ def _diff_runs(run_a: dict, run_b: dict) -> dict:
                 "run_b_status": status_b,
             })
 
+    def _line_rate(run: dict) -> float | None:
+        cov = run.get("coverage")
+        if isinstance(cov, dict):
+            rate = cov.get("line_rate")
+            if isinstance(rate, (int, float)) and 0.0 <= float(rate) <= 1.0:
+                return float(rate)
+        return None
+
+    rate_a, rate_b = _line_rate(run_a), _line_rate(run_b)
+    if rate_a is None or rate_b is None:
+        coverage_delta: dict = {
+            "run_a_line_rate": rate_a,
+            "run_b_line_rate": rate_b,
+            "delta": None,
+            "status": "not measured",
+        }
+    else:
+        coverage_delta = {
+            "run_a_line_rate": rate_a,
+            "run_b_line_rate": rate_b,
+            "delta": rate_b - rate_a,
+            "status": "measured",
+        }
+
     return {
         "run_a": run_a.get("run_id"),
         "run_b": run_b.get("run_id"),
+        "coverage_delta": coverage_delta,
         "regressions": regressions,
         "fixes": fixes,
         "new_flaky": new_flaky,

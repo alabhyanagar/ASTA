@@ -119,10 +119,17 @@ def sta_run(
             f"  Source Unchanged: {summary.source_unchanged} (sha256={summary.source_hash_after[:12]}...)"
         )
         click.echo(f"  Cleanup Verified: {summary.cleanup.get('cleanup_ok', False)}")
-        click.echo(
-            f"  Unmeasured: coverage={summary.unmeasured.get('coverage')}, "
-            f"mutation_score={summary.unmeasured.get('mutation_score')}"
-        )
+        if getattr(summary, "coverage", None):
+            click.echo(
+                f"  Coverage: {summary.coverage['line_rate'] * 100:.1f}% line "
+                f"({summary.coverage.get('tool', 'unknown')}), "
+                f"mutation_score={summary.unmeasured.get('mutation_score')}"
+            )
+        else:
+            click.echo(
+                f"  Unmeasured: coverage={summary.unmeasured.get('coverage')}, "
+                f"mutation_score={summary.unmeasured.get('mutation_score')}"
+            )
         for chk in summary.checks:
             click.echo(f"  - {chk['capability_id']}: {chk['status']} ({chk['reason']})")
 

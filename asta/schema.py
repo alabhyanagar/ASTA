@@ -61,6 +61,52 @@ ASTA_TOML_SCHEMA = {
             "properties": {"reference": {"type": "string", "minLength": 1}},
             "additionalProperties": False,
         },
+        "quality_gates": {
+            "type": "object",
+            "properties": {
+                "coverage_threshold": {"type": "number", "minimum": 0, "maximum": 100},
+                "branch_coverage_threshold": {"type": "number", "minimum": 0, "maximum": 100},
+                "mutation_threshold": {"type": "number", "minimum": 0, "maximum": 100},
+                "fail_on_gate_breach": {"type": "boolean"},
+            },
+            "additionalProperties": False,
+        },
+        "security": {
+            "type": "object",
+            "properties": {
+                "tools": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "enum": ["semgrep", "bandit", "gitleaks", "pip-audit", "osv-scanner"],
+                    },
+                },
+                "fail_on_severity": {
+                    "type": "string",
+                    "enum": ["critical", "high", "medium", "low"],
+                },
+            },
+            "additionalProperties": False,
+        },
+        "auth": {
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["header_token", "token_exchange", "storage_state"],
+                },
+                "credential_reference": {
+                    "type": "string",
+                    "pattern": "^(os-keyring:[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+|env:[A-Za-z_][A-Za-z0-9_]*)$",
+                },
+                "header": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9-]{0,63}$"},
+                "prefix": {"type": "string", "maxLength": 64},
+                "login_path": {"type": "string", "pattern": "^/(?!/)"},
+                "token_field": {"type": "string", "minLength": 1, "maxLength": 120},
+                "storage_state_ref": {"type": "string", "minLength": 1, "maxLength": 2048},
+            },
+            "additionalProperties": False,
+        },
         "api": {
             "type": "object",
             "properties": {
@@ -188,6 +234,16 @@ def load_toml(config_path: Path) -> tuple[dict[str, Any] | None, list[str]]:
     if api_reference and not api_reference.startswith(("env:", "os-keyring:")):
         return None, [
             "Invalid asta.toml api.credential_reference: use env:NAME or os-keyring:SERVICE:ACCOUNT; do not put a secret value in configuration."
+        ]
+    auth_reference = config.get("auth", {}).get("credential_reference")
+    if auth_reference and not auth_reference.startswith(("env:", "os-keyring:")):
+        return None, [
+            "Invalid asta.toml auth.credential_reference: use env:NAME or os-keyring:SERVICE:ACCOUNT; do not put a secret value in configuration."
+        ]
+    storage_state_ref = config.get("auth", {}).get("storage_state_ref")
+    if storage_state_ref and not storage_state_ref.startswith(("env:", "os-keyring:")):
+        return None, [
+            "Invalid asta.toml auth.storage_state_ref: use env:NAME or os-keyring:SERVICE:ACCOUNT holding storageState JSON; do not put session contents in configuration."
         ]
     for index, assertion in enumerate(config.get("api", {}).get("assertions", [])):
         if any(

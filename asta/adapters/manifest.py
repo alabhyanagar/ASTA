@@ -11,7 +11,19 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 SHELL_META_RE = re.compile(r"[;&|`$><\r\n\x00]")
 MARKER_TOKEN_RE = re.compile(r"^[A-Za-z0-9_ ()]+$")
-ALLOWED_EXECUTABLES = frozenset({"python", "python3", "mvn", "npx", "go", "dotnet"})
+ALLOWED_EXECUTABLES = frozenset({
+    "python",
+    "python3",
+    "mvn",
+    "npx",
+    "go",
+    "dotnet",
+    "semgrep",
+    "bandit",
+    "gitleaks",
+    "pip-audit",
+    "osv-scanner",
+})
 ALLOWED_PYTEST_FLAGS = frozenset({"-q", "-v", "--tb=short", "--tb=line", "--tb=no", "-x"})
 
 
@@ -219,6 +231,8 @@ def validate_command_args(manifest: Any, argv: list[str]) -> list[str]:
         if arg in (
             "--junitxml=/workspace/outputs/junit.xml",
             "--basetemp=/workspace/outputs/pytest_tmp",
+            "--cov=.",
+            "--cov-report=json:/workspace/outputs/coverage.json",
         ):
             idx += 1
             continue

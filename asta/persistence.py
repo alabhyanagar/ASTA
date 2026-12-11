@@ -61,6 +61,22 @@ class EntityType(StrEnum):
     CREDENTIAL_REF = "credential_ref"
 
 
+class ArtifactKind(StrEnum):
+    """Canonical artifact types stored through ArtifactManager (ASTA-211/213)."""
+
+    STDOUT = "stdout"
+    STDERR = "stderr"
+    JUNIT_XML = "junit_xml"
+    WORKER_META = "worker_meta"
+    COVERAGE = "coverage"
+    SCREENSHOT = "screenshot"
+    TRACE = "trace"
+    VIDEO = "video"
+    AXE_RESULTS = "axe_results"
+    SCAN_REPORT = "scan_report"
+    REPORT_JSON = "report_json"
+
+
 class IDFormat(StrEnum):
     """ID format strategies."""
 
@@ -539,6 +555,28 @@ class MigrationManager:
                 ALTER TABLE runs ADD COLUMN partial_reason TEXT;
                 """,
                 down_sql="",
+            )
+        )
+
+        # Migration 1.5.0: run-level measured coverage metrics (ASTA-210, ADR-038)
+        self.migrations.append(
+            Migration(
+                version="1.5.0",
+                name="add_coverage_metrics",
+                up_sql="""
+                CREATE TABLE IF NOT EXISTS coverage_metrics (
+                    id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    tool TEXT NOT NULL,
+                    line_rate REAL NOT NULL,
+                    branch_rate REAL,
+                    per_file_json TEXT,
+                    artifact_id TEXT,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_coverage_metrics_run ON coverage_metrics(run_id);
+                """,
+                down_sql="DROP TABLE IF EXISTS coverage_metrics;",
             )
         )
 
@@ -1248,6 +1286,62 @@ class PersistenceManager:
             )
             conn.commit()
 
+    def store_coverage_metrics(self, run_id: str, coverage: dict[str, Any]) -> str:
+        """Persist measured run coverage (canonical coverage dict, ADR-038)."""
+        metric_id = "cov_" + hashlib.sha256(
+            f"{run_id}:{coverage.get('tool')}:{coverage.get('line_rate')}".encode()
+        ).hexdigest()[:16]
+        with self.get_connection(), _sqlite_connection(self.db_path) as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO coverage_metrics (
+                    id, run_id, tool, line_rate, branch_rate, per_file_json, artifact_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    metric_id,
+                    run_id,
+                    str(coverage.get("tool", "unknown")),
+                    float(coverage["line_rate"]),
+                    coverage.get("branch_rate"),
+                    json.dumps(coverage.get("per_file", []), sort_keys=True),
+                    coverage.get("artifact_id"),
+                    datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+                ),
+            )
+            conn.commit()
+        return metric_id
+
+    def get_coverage_metrics(self, run_id: str) -> dict[str, Any] | None:
+        """Return the latest measured coverage dict for a run, or None."""
+        with _sqlite_connection(self.db_path) as conn:
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            if "coverage_metrics" not in tables:
+                return None
+            row = conn.execute(
+                """
+                SELECT tool, line_rate, branch_rate, per_file_json, artifact_id
+                FROM coverage_metrics WHERE run_id = ? ORDER BY created_at DESC LIMIT 1
+                """,
+                (run_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        result: dict[str, Any] = {
+            "tool": row[0],
+            "line_rate": row[1],
+            "branch_rate": row[2],
+            "per_file": json.loads(row[3] or "[]"),
+        }
+        if row[4] is not None:
+            result["artifact_id"] = row[4]
+        return result
+
     def has_active_run_for_project(
         self, project_id: str, extra_run_ids: list[str] | None = None
     ) -> bool:
@@ -1386,6 +1480,11 @@ class PersistenceManager:
                             candidate_files[content_hash] = file_path
                         conn.execute(
                             f"DELETE FROM run_artifacts WHERE run_id IN ({rph})",
+                            deleted_run_ids,
+                        )
+                    if "coverage_metrics" in tables:
+                        conn.execute(
+                            f"DELETE FROM coverage_metrics WHERE run_id IN ({rph})",
                             deleted_run_ids,
                         )
 

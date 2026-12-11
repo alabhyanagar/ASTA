@@ -453,6 +453,8 @@ class JestAdapter(BaseAdapter):
                 "vitest",
                 "run",
                 *validated["flags"],
+                "--coverage",
+                "--coverageDirectory=/workspace/outputs/coverage",
                 "--reporter=junit",
                 f"--outputFile={validated['output_path']}",
             ]
@@ -465,6 +467,8 @@ class JestAdapter(BaseAdapter):
                 self.manifest.command_template.executable,
                 *self.manifest.command_template.base_args,
                 *validated["flags"],
+                "--coverage",
+                "--coverageDirectory=/workspace/outputs/coverage",
                 f"--outputFile={validated['output_path']}",
                 "--json",
             ]

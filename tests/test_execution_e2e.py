@@ -99,7 +99,8 @@ class TestM1bEndToEndCLI:
         assert "pytest_integration: Passed" in run_res.output
         assert "Source Unchanged: True" in run_res.output
         assert "Cleanup Verified: True" in run_res.output
-        assert "coverage=not measured" in run_res.output
+        # Coverage is measured by pytest-cov in the worker (ASTA-210).
+        assert "Coverage:" in run_res.output and "% line" in run_res.output
 
         # Source fixture must never be modified or receive new workspace files
         assert compute_source_tree_hash(SMOKE_PASSING) == source_hash_before
@@ -117,7 +118,9 @@ class TestM1bEndToEndCLI:
         assert run_json["quality_disposition"] == "Accepted"
         assert run_json["source_unchanged"] is True
         assert run_json["cleanup"]["cleanup_ok"] is True
-        assert run_json["unmeasured"] == {"coverage": "not measured", "mutation_score": "not measured"}
+        assert run_json["unmeasured"] == {"mutation_score": "not measured"}
+        assert run_json["coverage"]["tool"] == "pytest-cov"
+        assert 0.0 < run_json["coverage"]["line_rate"] <= 1.0
 
         by_cap = {c["capability_id"]: c for c in run_json["checks"]}
         unit_out = by_cap["pytest_unit"]["attempts"][0]["adapter_output"]

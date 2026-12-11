@@ -354,6 +354,7 @@ class GoTestAdapter(BaseAdapter):
             self.manifest.command_template.executable,
             *self.manifest.command_template.base_args,
             "-json",
+            "-coverprofile=/workspace/outputs/coverage.out",
             *validated["flags"],
         ]
         argv.extend(validated["selectors"])

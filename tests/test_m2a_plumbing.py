@@ -333,7 +333,13 @@ def test_polyglot_inspection_plan_and_preflight_approval(tmp_path: Path, monkeyp
 
     go_chk = next(c for c in plan.checks if c.capability_id == "go_unit")
     assert go_chk.execution_spec["workdir"] == "/workspace/source/calculator"
-    assert go_chk.execution_spec["command_argv"] == ["go", "test", "-json", "./..."]
+    assert go_chk.execution_spec["command_argv"] == [
+        "go",
+        "test",
+        "-json",
+        "-coverprofile=/workspace/outputs/coverage.out",
+        "./...",
+    ]
 
     from asta.adapters.manifest import AdapterRegistry
     from asta.capability import CapabilityRegistry

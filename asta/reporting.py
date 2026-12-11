@@ -196,6 +196,7 @@ REPORT_JSON_SCHEMA: dict[str, Any] = {
             },
         },
         "unmeasured_metrics": {"type": "object", "additionalProperties": {"const": "not measured"}},
+        "coverage": {"$ref": "#/$defs/coverage"},
         "checks": {"type": "array", "items": {"$ref": "#/$defs/check"}},
         "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}},
         "evidence": {"type": "array", "items": {"$ref": "#/$defs/evidence"}},
@@ -205,6 +206,32 @@ REPORT_JSON_SCHEMA: dict[str, Any] = {
         "scope_notice": {"type": "string", "minLength": 1},
     },
     "$defs": {
+        "coverage": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["line_rate", "tool"],
+            "properties": {
+                "line_rate": {"type": "number", "minimum": 0, "maximum": 1},
+                "branch_rate": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+                "tool": {"type": "string", "minLength": 1},
+                "artifact_id": {"type": "string"},
+                "per_file": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["path", "line_rate"],
+                        "properties": {
+                            "path": {"type": "string"},
+                            "line_rate": {"type": "number", "minimum": 0, "maximum": 1},
+                            "branch_rate": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+                            "covered_lines": {"type": ["integer", "null"], "minimum": 0},
+                            "total_lines": {"type": ["integer", "null"], "minimum": 0},
+                        },
+                    },
+                },
+            },
+        },
         "evidence": {
             "type": "object",
             "additionalProperties": False,
@@ -838,12 +865,21 @@ class ReportComposer:
             "coverage": "not measured",
             "mutation_score": "not measured",
         }
-        for key in unmeasured_metrics:
-            if str(unmeasured.get(key, "not measured")).casefold() != "not measured":
-                # This version reports measurements only when a verified metric source is added.
-                integrity_issues.append(
-                    f"Stored {key} metric was not included because report v1.0.0 has no verified metric contract."
-                )
+        # Measured coverage (ADR-038): only a validated coverage object is
+        # reported as a measurement; anything else stays "not measured".
+        from asta.coverage import normalize_coverage_dict
+
+        measured_coverage = normalize_coverage_dict(summary.get("coverage"))
+        if measured_coverage is not None:
+            unmeasured_metrics.pop("coverage")
+        elif summary.get("coverage") is not None:
+            integrity_issues.append(
+                "Stored coverage metric was not included because it failed validation; coverage reported as not measured."
+            )
+        if str(unmeasured.get("mutation_score", "not measured")).casefold() != "not measured":
+            integrity_issues.append(
+                "Stored mutation_score metric was not included because report v1.0.0 has no verified metric contract."
+            )
 
         limitations = []
         if summary_excluded:
@@ -948,6 +984,7 @@ class ReportComposer:
             "attempt_status_counts": attempt_counts,
             "dispositions": dispositions,
             "unmeasured_metrics": unmeasured_metrics,
+            **({"coverage": measured_coverage} if measured_coverage is not None else {}),
             "checks": checks,
             "findings": findings,
             "evidence": sorted(evidence_by_id.values(), key=lambda item: item["artifact_id"]),
@@ -1178,12 +1215,22 @@ class ReportComposer:
                 lines.append(
                     f"- **{md(finding['title'])}** (severity: {md(finding['severity'])}; {md(finding['kind'])}). {actual}"
                 )
+        coverage_obj = report.get("coverage")
+        if isinstance(coverage_obj, dict):
+            coverage_line = (
+                f"- Coverage: {float(coverage_obj['line_rate']) * 100:.1f}% line "
+                f"(measured by {coverage_obj.get('tool', 'unknown tool')})"
+            )
+            if coverage_obj.get("branch_rate") is not None:
+                coverage_line += f", {float(coverage_obj['branch_rate']) * 100:.1f}% branch"
+        else:
+            coverage_line = "- Coverage: not measured"
         lines.extend(
             [
                 "",
                 "## Measurements",
                 "",
-                "- Coverage: not measured",
+                coverage_line,
                 "- Mutation score: not measured",
                 "",
             ]
@@ -1207,6 +1254,23 @@ class ReportComposer:
 
         # Build checks data for JavaScript
         checks_json = json.dumps(checks)
+        _cov = report.get("coverage") if isinstance(report, dict) else None
+        if isinstance(_cov, dict):
+            coverage_card = (
+                f'<div class="stat-card"><h3>Coverage</h3>'
+                f'<div class="count">{float(_cov["line_rate"]) * 100:.1f}%</div>'
+                f'<div>line ({html.escape(str(_cov.get("tool", "measured")))}'
+                + (
+                    f', {float(_cov["branch_rate"]) * 100:.1f}% branch)'
+                    if _cov.get("branch_rate") is not None
+                    else ")"
+                )
+                + "</div></div>"
+            )
+            coverage_section = ""
+        else:
+            coverage_card = ""
+            coverage_section = '<p>Coverage: not measured</p>'
 
         return f"""<!DOCTYPE html>
 <html lang="en">
@@ -1279,8 +1343,10 @@ class ReportComposer:
             <div class="stat-card stat-inconclusive"><h3>Inconclusive</h3><div class="count">{counts.get('Inconclusive', 0)}</div></div>
             <div class="stat-card stat-unsupported"><h3>Unsupported</h3><div class="count">{counts.get('Unsupported', 0)}</div></div>
             <div class="stat-card stat-error"><h3>Error</h3><div class="count">{counts.get('Error', 0)}</div></div>
+            {coverage_card}
         </div>
         <main>
+            {coverage_section}
             <div class="toolbar">
                 <input type="text" id="search" placeholder="Search checks...">
                 <select id="status-filter">

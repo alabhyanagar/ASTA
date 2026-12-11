@@ -38,6 +38,13 @@ from asta.evaluator import (
     RunEvaluation,
     analyze_executed_pytest_assertions,
 )
+from asta.coverage import (
+    CoverageReport,
+    merge_coverage_reports,
+    parse_go_coverprofile,
+    parse_jest_coverage_summary,
+    parse_pytest_cov_json,
+)
 from asta.language_boundary import LanguageBoundaryEngine
 from asta.models import Plan, Project
 from asta.persistence import PersistenceManager
@@ -61,6 +68,27 @@ def _redact_api_worker_stdout(
     """Redact API worker JSON structurally so secret removal cannot corrupt JSON syntax."""
     redacted, findings = SecretRedactor.redact_json_text(stdout, extra_canaries=extra_canaries)
     return redacted, bool(findings)
+
+
+COVERAGE_OUTPUT_FILES: dict[str, str] = {
+    "pytest_adapter": "coverage.json",
+    "jest_adapter": "coverage/coverage-summary.json",
+    "go_test_adapter": "coverage.out",
+}
+
+
+def parse_coverage_bytes(adapter_id: str, content: bytes) -> CoverageReport | None:
+    """Parse a coverage artifact host-side; malformed input is never measured."""
+    try:
+        if adapter_id == "pytest_adapter":
+            return parse_pytest_cov_json(json.loads(content.decode("utf-8")))
+        if adapter_id == "jest_adapter":
+            return parse_jest_coverage_summary(json.loads(content.decode("utf-8")))
+        if adapter_id == "go_test_adapter":
+            return parse_go_coverprofile(content.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return None
 
 
 class PreflightError(ValueError):
@@ -148,6 +176,9 @@ class RunExecutionSummary:
     quality_reason: str | None = None
     partial_reason: str | None = None
     exit_code: int = 0
+    coverage: dict[str, Any] | None = None
+    quality_gates: dict[str, Any] | None = None
+    security_findings: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1585,10 +1616,40 @@ class WorkerRunner:
         assertion_analysis = self._analyze_pytest_assertions(
             source_path=source_path, check_details=check_details
         )
+        # Aggregate measured coverage from attempt records (ASTA-210). Absent
+        # or malformed coverage stays unmeasured — never estimated.
+        attempt_coverages: list[CoverageReport] = []
+        for detail in check_details:
+            for attempt in detail.get("attempts", []) if isinstance(detail, dict) else []:
+                raw_cov = attempt.get("coverage") if isinstance(attempt, dict) else None
+                if isinstance(raw_cov, dict):
+                    try:
+                        attempt_coverages.append(CoverageReport.from_dict(raw_cov))
+                    except (KeyError, TypeError, ValueError):
+                        continue
+        run_coverage = merge_coverage_reports(attempt_coverages)
+        gates_config: dict[str, Any] = {}
+        try:
+            from asta.configuration import load_project_configuration
+
+            loaded = load_project_configuration(Path(project.source_path))
+            if loaded:
+                gates_config = loaded.get("quality_gates") or {}
+        except Exception:
+            gates_config = {}
+        # Security findings (ASTA-213) ride attempt records into the summary.
+        security_findings: list[dict[str, Any]] = []
+        for detail in check_details:
+            if isinstance(detail, dict):
+                for finding in detail.get("security_findings", []) or []:
+                    if isinstance(finding, dict):
+                        security_findings.append(finding)
         run_eval: RunEvaluation = self.evaluator.evaluate_run(
             check_evaluations,
             tested_scope=selected_types,
             assertion_analysis=assertion_analysis,
+            coverage=run_coverage,
+            quality_gates=gates_config or None,
         )
         cleanup_summary = {
             "cleanup_ok": all(r.get("cleanup_ok", False) for r in cleanup_reports),
@@ -1637,6 +1698,9 @@ class WorkerRunner:
                 quality_reason=run_eval.quality_reason,
                 partial_reason=None,
                 exit_code=3,
+                coverage=run_eval.coverage.to_dict() if run_eval.coverage else None,
+                quality_gates=run_eval.quality_gates,
+                security_findings=security_findings,
             )
             self.state_machine.snapshot(run_id)
             write_run_json_summary(self.workspace_path, project, summary.to_dict())
@@ -1661,6 +1725,10 @@ class WorkerRunner:
             if run_eval.overall_verdict.value == "Passed in tested scope"
             else (1 if run_eval.overall_verdict.value == "Failures found" else 2)
         )
+        # Quality-gate breach with fail_on_gate_breach (default) forces exit 1
+        # even when every check passed (ASTA-210 confirmed decision 3).
+        if run_eval.quality_gates and run_eval.quality_gates.get("exit_code") == 1:
+            exit_code = 1
         summary = RunExecutionSummary(
             run_id=run_id,
             project_id=project.id,
@@ -1694,7 +1762,15 @@ class WorkerRunner:
             quality_reason=run_eval.quality_reason,
             partial_reason=None,
             exit_code=exit_code,
+            coverage=run_eval.coverage.to_dict() if run_eval.coverage else None,
+            quality_gates=run_eval.quality_gates,
+            security_findings=security_findings,
         )
+        if run_eval.coverage is not None:
+            try:
+                self.persistence.store_coverage_metrics(run_id, summary.coverage or {})
+            except Exception:
+                pass  # metrics table is supplementary; run summary remains authoritative
 
         canary_tuple = tuple(c for c in (run_canaries or []) if c)
         try:
@@ -2347,6 +2423,10 @@ class WorkerRunner:
             req_env.update(service_env)
         if is_playwright:
             req_env["PLAYWRIGHT_JUNIT_OUTPUT_NAME"] = "/workspace/outputs/junit.xml"
+        if plan_check.adapter_id == "pytest_adapter":
+            # coverage.py erases/writes its data file in CWD; /workspace/source
+            # is read-only, so keep the data file in the outputs scratch.
+            req_env["COVERAGE_FILE"] = "/workspace/outputs/.coverage"
 
         workdir = str(spec.get("workdir") or "/workspace/source")
         if not workdir.startswith("/workspace/source") or ".." in Path(workdir).parts:
@@ -2402,6 +2482,8 @@ class WorkerRunner:
         )
         junit_bytes: bytes | None = None
         worker_meta_bytes: bytes | None = None
+        coverage_bytes: bytes | None = None
+        measured_coverage: CoverageReport | None = None
         exec_result = None
         cleanup_report: dict[str, Any] = {}
 
@@ -2441,6 +2523,18 @@ class WorkerRunner:
                 )
             except ValueError:
                 pass
+            coverage_rel = COVERAGE_OUTPUT_FILES.get(plan_check.adapter_id)
+            if coverage_rel and not is_api_check:
+                try:
+                    coverage_bytes = sandbox.read_output_file(
+                        coverage_rel, max_bytes=10 * 1024 * 1024
+                    )
+                except ValueError:
+                    coverage_bytes = None
+                if coverage_bytes is not None:
+                    measured_coverage = parse_coverage_bytes(
+                        plan_check.adapter_id, coverage_bytes
+                    )
         except Exception as exc:
             sandbox_error = str(exc)
         finally:
@@ -2565,6 +2659,25 @@ class WorkerRunner:
                     attempt_id, "worker_meta", worker_meta_bytes, redaction_state="checked_clean"
                 )
                 artifact_refs["worker_meta"] = meta_art
+            if coverage_bytes is not None and measured_coverage is not None:
+                cov_art = self.persistence.artifact_manager.store_artifact(
+                    attempt_id, "coverage", coverage_bytes, redaction_state="checked_clean"
+                )
+                artifact_refs["coverage"] = cov_art
+                self.audit.artifact_created(
+                    cov_art["artifact_id"],
+                    attempt_id,
+                    "coverage",
+                    cov_art["content_hash"],
+                    cov_art["size_bytes"],
+                )
+                measured_coverage = CoverageReport(
+                    line_rate=measured_coverage.line_rate,
+                    branch_rate=measured_coverage.branch_rate,
+                    per_file=measured_coverage.per_file,
+                    tool=measured_coverage.tool,
+                    artifact_id=cov_art["artifact_id"],
+                )
 
             for ref in artifact_refs.values():
                 if not self.persistence.artifact_manager.verify_artifact_integrity(
@@ -2678,6 +2791,8 @@ class WorkerRunner:
             "adapter_output": _serialize_adapter_output(adapter_output),
             "artifacts": artifact_refs,
         }
+        if measured_coverage is not None:
+            record["coverage"] = measured_coverage.to_dict()
         return attempt_eval, record, cleanup_report
 
     def _parse_api_adapter_output(

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from asta.adapters.pytest_adapter import PytestExecutionOutput
+from asta.coverage import CoverageReport
 
 
 class AttemptStatus(StrEnum):
@@ -169,6 +170,8 @@ class RunEvaluation:
         }
     )
     quality_reason: str | None = None
+    coverage: CoverageReport | None = None
+    quality_gates: dict[str, Any] | None = None
     scope_limitation_note: str = (
         "Result applies strictly to the tested scope and executed checks; "
         "it does not certify overall system correctness or security."
@@ -186,6 +189,10 @@ class RunEvaluation:
         }
         if self.quality_reason:
             data["quality_reason"] = self.quality_reason
+        if self.coverage is not None:
+            data["coverage"] = self.coverage.to_dict()
+        if self.quality_gates is not None:
+            data["quality_gates"] = dict(self.quality_gates)
         return data
 
 
@@ -767,6 +774,8 @@ class DeterministicEvaluator:
         tested_scope: Sequence[str],
         unmeasured: Mapping[str, str] | None = None,
         assertion_analysis: AssertionAnalysisResult | None = None,
+        coverage: CoverageReport | None = None,
+        quality_gates: Mapping[str, Any] | None = None,
     ) -> RunEvaluation:
         """Compute canonical overall verdict and separate quality disposition."""
         counts: dict[str, int] = {status.value: 0 for status in AttemptStatus}
@@ -813,6 +822,25 @@ class DeterministicEvaluator:
         for key, val in list(safe_unmeasured.items()):
             if not isinstance(val, str) or val.strip() in ("", "0", "passed"):
                 safe_unmeasured[key] = "not measured"
+        if coverage is not None:
+            # Measured coverage (ADR-038): never list it as unmeasured.
+            safe_unmeasured.pop("coverage", None)
+
+        gates_result: dict[str, Any] | None = None
+        if quality_gates:
+            gates_result = self._evaluate_coverage_gates(coverage, dict(quality_gates))
+            if gates_result is not None and not gates_result["passed"]:
+                fail_on_breach = bool(quality_gates.get("fail_on_gate_breach", True))
+                if not fail_on_breach:
+                    gates_result["exit_code"] = 0
+                if fail_on_breach:
+                    disposition = QualityDisposition.REJECTED
+                    breached = [
+                        d["gate"] for d in gates_result["details"] if not d["passed"]
+                    ]
+                    quality_reason = (
+                        "Quality gate failed: " + ", ".join(breached) + " below threshold."
+                    )
 
         return RunEvaluation(
             overall_verdict=verdict,
@@ -822,7 +850,83 @@ class DeterministicEvaluator:
             tested_scope=list(tested_scope),
             unmeasured=safe_unmeasured,
             quality_reason=quality_reason,
+            coverage=coverage,
+            quality_gates=gates_result,
         )
+
+    @staticmethod
+    def _evaluate_coverage_gates(
+        coverage: CoverageReport | None, gates: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """Evaluate configured coverage thresholds against measured coverage.
+
+        A threshold with no measurement is recorded as not measured, never as
+        0% (FR-EVAL-010): the gate is neither passed nor failed on fabrication.
+        """
+        details: list[dict[str, Any]] = []
+        passed = True
+        exit_code = 0
+        line_threshold = gates.get("coverage_threshold")
+        if line_threshold is not None:
+            if coverage is None:
+                details.append(
+                    {
+                        "gate": "coverage",
+                        "threshold": float(line_threshold),
+                        "actual": None,
+                        "status": "not measured",
+                        "passed": False,
+                    }
+                )
+                passed = False
+                exit_code = 1
+            else:
+                actual = coverage.line_percent
+                ok = actual >= float(line_threshold)
+                details.append(
+                    {
+                        "gate": "coverage",
+                        "threshold": float(line_threshold),
+                        "actual": round(actual, 4),
+                        "status": "passed" if ok else "failed",
+                        "passed": ok,
+                    }
+                )
+                passed = passed and ok
+                if not ok:
+                    exit_code = 1
+        branch_threshold = gates.get("branch_coverage_threshold")
+        if branch_threshold is not None:
+            if coverage is None or coverage.branch_rate is None:
+                details.append(
+                    {
+                        "gate": "branch_coverage",
+                        "threshold": float(branch_threshold),
+                        "actual": None,
+                        "status": "not measured",
+                        "passed": False,
+                    }
+                )
+                passed = False
+                exit_code = 1
+            else:
+                actual = coverage.branch_percent or 0.0
+                ok = actual >= float(branch_threshold)
+                details.append(
+                    {
+                        "gate": "branch_coverage",
+                        "threshold": float(branch_threshold),
+                        "actual": round(actual, 4),
+                        "status": "passed" if ok else "failed",
+                        "passed": ok,
+                    }
+                )
+                passed = passed and ok
+                if not ok:
+                    exit_code = 1
+        if not details:
+            return None
+        return {"passed": passed, "details": details, "exit_code": exit_code}
 
     def evaluate_quality_gates(
         self,
@@ -859,6 +963,8 @@ class DeterministicEvaluator:
                 total = sum(coverage_data.values())
                 count = len(coverage_data)
                 overall_coverage = total / count if count > 0 else 0.0
+            elif getattr(run_eval, "coverage", None) is not None:
+                overall_coverage = run_eval.coverage.line_percent
             else:
                 # Try to get from unmeasured
                 cov_str = run_eval.unmeasured.get("coverage", "0")

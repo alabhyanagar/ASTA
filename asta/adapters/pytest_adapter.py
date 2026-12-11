@@ -293,6 +293,7 @@ class PytestAdapter(BaseAdapter):
         marker: str | None = None,
         flags: list[str] | None = None,
         test_level: str | None = None,
+        coverage: bool = True,
     ) -> list[str]:
         """Build an allowlisted argv command (never shell strings)."""
         validated = self.build_input(
@@ -311,6 +312,8 @@ class PytestAdapter(BaseAdapter):
             "-o",
             "cache_dir=/workspace/outputs/.pytest_cache",
         ]
+        if coverage:
+            argv.extend(["--cov=.", "--cov-report=json:/workspace/outputs/coverage.json"])
         for rel in validated["ignore_paths"]:
             argv.append(f"--ignore={rel}")
         if validated["marker"]:
