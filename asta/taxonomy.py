@@ -485,7 +485,7 @@ class TaxonomyRegistry:
             sources["toml"] = toml_types
 
         if nl_request:
-            # Simple NL keyword extraction
+            # Deterministic NL phrase -> taxonomy alias extraction (ASTA-222)
             nl_lower = nl_request.lower()
             keyword_map = {
                 "unit": "unit",
@@ -497,11 +497,24 @@ class TaxonomyRegistry:
                 "component test": "component",
                 "system": "system",
                 "system test": "system",
+                "e2e": "system",
+                "end to end": "system",
+                "end-to-end": "system",
+                "browser": "system",
+                "playwright": "system",
+                "login flow": "system",
+                "login": "system",
+                "ui": "system",
+                "accessibility": "system",
+                "wcag": "system",
+                "a11y": "system",
                 "api": "api",
                 "api test": "api",
                 "rest": "api",
                 "graphql": "api",
                 "grpc": "api",
+                "openapi": "api",
+                "endpoint": "api",
                 "regression": "regression",
                 "regression test": "regression",
                 "smoke": "smoke",
@@ -524,15 +537,22 @@ class TaxonomyRegistry:
                 "spike test": "spike",
                 "security": "security",
                 "security test": "security",
+                "owasp": "security",
+                "sast": "security",
+                "secrets": "security",
+                "vulnerability": "security",
+                "cve": "security",
                 "compliance": "compliance",
             }
 
+            matched_phrases: list[str] = []
             for keyword, alias in keyword_map.items():
                 if keyword in nl_lower:
                     all_aliases.append(alias)
+                    matched_phrases.append(keyword)
 
-            if all_aliases:
-                sources["nl"] = nl_request
+            if matched_phrases:
+                sources["nl"] = {"request": nl_request, "matched_phrases": matched_phrases}
 
         # Resolve all aliases
         canonical, unrecognized = self.alias_registry.resolve_many(all_aliases)

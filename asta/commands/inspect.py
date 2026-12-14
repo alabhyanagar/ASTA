@@ -8,41 +8,85 @@ from pathlib import Path
 import click
 
 from asta.commands.common import EXIT_BLOCKED_OR_INVALID, EXIT_SUCCESS, AstaCliError, finish_command
-from asta.inspection import inspect_project
+from asta.inspection import extract_project_context, inspect_project
+from asta.models import Project, resolve_workspace_path
 
 
-@click.command("inspect", help="Inspect project profile")
+@click.command("inspect", help="Inspect project profile, code context, spec oracles, or black-box URLs")
 @click.argument("path", type=str, required=False)
+@click.option(
+    "--spec",
+    "spec_files",
+    multiple=True,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="PRD, user story, Markdown, YAML, or Jira JSON spec file(s) to ingest into RequirementOracles.",
+)
+@click.option(
+    "--context",
+    "include_context",
+    is_flag=True,
+    default=False,
+    help="Extract bounded SymbolContextExtractor summary (functions, routes, schemas).",
+)
+@click.option(
+    "--crawl",
+    "crawl_live",
+    is_flag=True,
+    default=False,
+    help="Crawl a registered --black-box target URL inside the isolated Playwright sandbox.",
+)
+@click.option(
+    "--max-pages",
+    type=int,
+    default=15,
+    show_default=True,
+    help="Maximum pages to crawl when --crawl is set.",
+)
+@click.option(
+    "--max-depth",
+    type=int,
+    default=2,
+    show_default=True,
+    help="Maximum BFS link depth when --crawl is set.",
+)
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON.")
-def sta_inspect(path: str | None, json_mode: bool) -> None:
-    """Inspect project profile without executing project modules.
-
-    \b
-    Examples:
-        asta inspect /path/to/project
-        asta inspect /path/to/project --json
-    """
+def sta_inspect(
+    path: str | None,
+    spec_files: tuple[Path, ...],
+    include_context: bool,
+    crawl_live: bool,
+    max_pages: int,
+    max_depth: int,
+    json_mode: bool,
+) -> None:
+    """Inspect project profile, symbols, specs, or black-box live pages cleanly."""
     if path is None:
         if json_mode:
             raise AstaCliError(
-                "Project path is required when --json is enabled.",
+                "Project path or URL is required when --json is enabled.",
                 exit_code=EXIT_BLOCKED_OR_INVALID,
                 status="invalid_usage",
                 error_code="missing_argument",
                 command="inspect",
             )
-        path = click.prompt("Project path", type=str)
+        path = click.prompt("Project path or URL", type=str)
 
-    path_obj = Path(path)
-    if not path_obj.exists() or not path_obj.is_dir():
-        raise AstaCliError(
-            f"Project path does not exist or is not a directory: {path}",
-            exit_code=EXIT_BLOCKED_OR_INVALID,
-            status="not_found",
-            error_code="path_not_found",
-            data={"project_path": str(path)},
-            command="inspect",
-        )
+    workspace_path = resolve_workspace_path()
+    registered = Project.load(path, workspace_path)
+
+    if registered is not None and registered.intake_mode == "black_box":
+        path_obj = Path(registered.source_path)
+    else:
+        path_obj = Path(path)
+        if not path_obj.exists() or not path_obj.is_dir():
+            raise AstaCliError(
+                f"Project path does not exist or is not a directory: {path}",
+                exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="not_found",
+                error_code="path_not_found",
+                data={"project_path": str(path)},
+                command="inspect",
+            )
 
     # Detect project profile (deterministic, no module import)
     result = inspect_project(str(path_obj))
@@ -55,8 +99,10 @@ def sta_inspect(path: str | None, json_mode: bool) -> None:
     dep_facts = result.get_facts_by_category("dependency")
 
     primary_fact = next((f for f in lang_facts if f.name == "primary"), None)
-    data = {
+    data: dict[str, object] = {
         "project_path": result.project_path,
+        "intake_mode": registered.intake_mode if registered else "local",
+        "target_url": registered.target_url if registered else None,
         "detected_type": primary_fact.value if primary_fact else "unknown",
         "language": primary_fact.name if primary_fact else "unknown",
         "confidence": primary_fact.confidence.value if primary_fact else "unknown",
@@ -68,9 +114,79 @@ def sta_inspect(path: str | None, json_mode: bool) -> None:
         "unknown_facts": [str(f) for f in result.unknown_facts],
     }
 
+    if include_context and (registered is None or registered.intake_mode != "black_box"):
+        bundle = extract_project_context(
+            str(path_obj), project_id=registered.id if registered else None
+        )
+        data["context_bundle"] = bundle.model_dump()
+
+    if spec_files:
+        from asta.oracle_extractor import extract_oracles_from_files, save_project_oracles
+
+        try:
+            oracle_bundle = extract_oracles_from_files(
+                list(spec_files),
+                project_id=registered.id if registered else None,
+            )
+            if registered is not None:
+                save_project_oracles(workspace_path, registered.id, oracle_bundle)
+            data["oracles"] = oracle_bundle.model_dump()
+        except Exception as exc:
+            raise AstaCliError(
+                f"Spec oracle extraction failed: {exc}",
+                exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="invalid_usage",
+                error_code="invalid_spec",
+                command="inspect",
+            ) from exc
+
+    if crawl_live:
+        if registered is None or not registered.target_url:
+            raise AstaCliError(
+                "Live --crawl requires a registered --black-box project with target_url (run 'asta project add <url> --black-box --confirm-ownership' first).",
+                exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="invalid_usage",
+                error_code="black_box_required",
+                command="inspect",
+            )
+        from urllib.parse import urlsplit
+
+        from asta.adapters.playwright_crawler import BlackBoxCrawlConfig, crawl_black_box_target
+        from asta.configuration import load_project_configuration
+
+        cfg_data = load_project_configuration(path_obj) or {}
+        api_cfg = cfg_data.get("api") or {}
+        auth_cfg = cfg_data.get("auth") or {}
+        host = (urlsplit(registered.target_url).hostname or "").lower()
+        is_loopback = host in {"localhost", "127.0.0.1", "::1"}
+        try:
+            pages = crawl_black_box_target(
+                workspace_path=workspace_path,
+                project_id=registered.id,
+                config=BlackBoxCrawlConfig(
+                    target_url=registered.target_url,
+                    max_pages=max_pages,
+                    max_depth=max_depth,
+                    allow_private_targets=bool(api_cfg.get("allow_private_targets", is_loopback)),
+                    allow_loopback_targets=bool(api_cfg.get("allow_loopback_targets", is_loopback)),
+                    storage_state_ref=auth_cfg.get("storage_state_ref"),
+                ),
+            )
+            data["pages"] = [p.model_dump() for p in pages]
+        except Exception as exc:
+            raise AstaCliError(
+                f"Sandboxed Playwright crawl failed: {exc}",
+                exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="crawl_failed",
+                error_code="crawl_failed",
+                command="inspect",
+            ) from exc
+
     if not json_mode:
         click.echo("--- Project Profile ---")
         click.echo(f"Path: {result.project_path}")
+        if registered and registered.target_url:
+            click.echo(f"Target URL ({registered.intake_mode}): {registered.target_url}")
         for fact in lang_facts:
             if fact.name == "primary":
                 click.echo(f"Detected type: {fact.value}")
@@ -85,6 +201,20 @@ def sta_inspect(path: str | None, json_mode: bool) -> None:
             click.echo(f"Test commands: {', '.join(f.name for f in test_facts)}")
         if dep_facts:
             click.echo(f"Dependencies: {', '.join(f.name for f in dep_facts)}")
+        if "context_bundle" in data:
+            cb = data["context_bundle"]
+            assert isinstance(cb, dict)
+            click.echo(
+                f"Symbol context: {len(cb.get('modules', []))} module(s), {cb.get('total_chars', 0)}/{cb.get('char_budget', 0)} chars"
+            )
+        if "oracles" in data:
+            ob = data["oracles"]
+            assert isinstance(ob, dict)
+            click.echo(f"Requirement oracles: {len(ob.get('oracles', []))} extracted")
+        if "pages" in data:
+            pgs = data["pages"]
+            assert isinstance(pgs, list)
+            click.echo(f"Crawled pages: {len(pgs)}")
         for fact in lang_facts:
             if fact.name == "primary":
                 click.echo(f"Confidence: {fact.confidence.value}")

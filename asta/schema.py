@@ -190,6 +190,45 @@ ASTA_TOML_SCHEMA = {
             },
             "additionalProperties": False,
         },
+        "ai": {
+            "type": "object",
+            "properties": {
+                "enabled": {"type": "boolean"},
+                "provider": {
+                    "type": "string",
+                    "enum": ["ollama", "anthropic", "openai", "gemini"],
+                },
+                "model": {"type": "string", "minLength": 1, "maxLength": 120},
+                "vision_model": {"type": "string", "minLength": 1, "maxLength": 120},
+                "endpoint": {"type": "string", "minLength": 8, "maxLength": 512},
+                "credential_ref": {
+                    "type": "string",
+                    "pattern": "^(os-keyring:[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+|env:[A-Za-z_][A-Za-z0-9_]*)$",
+                },
+                "allow_remote": {"type": "boolean"},
+                "require_preview_confirmation": {"type": "boolean"},
+                "max_tokens_per_run": {"type": "integer", "minimum": 256, "maximum": 1000000},
+                "max_retries": {"type": "integer", "minimum": 0, "maximum": 5},
+                "timeout_seconds": {"type": "integer", "minimum": 5, "maximum": 300},
+                "task_routing": {
+                    "type": "object",
+                    "maxProperties": 10,
+                    "additionalProperties": {
+                        "type": "object",
+                        "properties": {
+                            "provider": {
+                                "type": "string",
+                                "enum": ["ollama", "anthropic", "openai", "gemini"],
+                            },
+                            "model": {"type": "string", "minLength": 1, "maxLength": 120},
+                            "endpoint": {"type": "string", "minLength": 8, "maxLength": 512},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "additionalProperties": False,
+        },
     },
     "additionalProperties": False,
 }
@@ -288,6 +327,26 @@ def load_toml(config_path: Path) -> tuple[dict[str, Any] | None, list[str]]:
             return None, [
                 f"Invalid asta.toml api.assertions[{index}].headers: authentication and cookie headers must use api.credential_reference."
             ]
+    ai_cfg = config.get("ai") or {}
+    if ai_cfg:
+        ai_cred = ai_cfg.get("credential_ref")
+        if ai_cred and not ai_cred.startswith(("env:", "os-keyring:")):
+            return None, [
+                "Invalid asta.toml ai.credential_ref: use env:NAME or os-keyring:SERVICE:ACCOUNT; do not put an API key in configuration."
+            ]
+        ai_provider = ai_cfg.get("provider", "ollama")
+        if ai_provider != "ollama" and not ai_cfg.get("allow_remote", False):
+            return None, [
+                f"Invalid asta.toml ai: remote provider '{ai_provider}' requires ai.allow_remote = true."
+            ]
+        if ai_cfg.get("endpoint"):
+            from urllib.parse import urlsplit
+
+            parsed_ep = urlsplit(str(ai_cfg["endpoint"]))
+            if parsed_ep.scheme not in {"http", "https"} or not parsed_ep.hostname or parsed_ep.username or parsed_ep.password:
+                return None, [
+                    "Invalid asta.toml ai.endpoint: must be an http(s) URL without embedded credentials."
+                ]
     return config, []
 
 

@@ -197,6 +197,8 @@ class Project:
     ownership_confirmed: bool = False
     status: str = "active"
     archived_at: str | None = None
+    intake_mode: str = "local"
+    target_url: str | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -219,6 +221,8 @@ class Project:
             "ownership_confirmed": self.ownership_confirmed,
             "status": self.status,
             "archived_at": self.archived_at,
+            "intake_mode": self.intake_mode,
+            "target_url": self.target_url,
         }
 
     @classmethod
@@ -243,6 +247,8 @@ class Project:
             ownership_confirmed=data.get("ownership_confirmed", False),
             status=data.get("status", "active"),
             archived_at=data.get("archived_at"),
+            intake_mode=data.get("intake_mode", "local"),
+            target_url=data.get("target_url"),
         )
 
     def save(self, workspace_path: Path) -> None:
@@ -273,6 +279,13 @@ class Project:
             if project_file.exists():
                 data = json.loads(project_file.read_text())
                 stored_source = data.get("source_path")
+                stored_target_url = data.get("target_url")
+
+                if data.get("id") == source_path:
+                    return cls.from_dict(data)
+
+                if stored_target_url and str(source_path).strip().lower().rstrip("/") == str(stored_target_url).strip().lower().rstrip("/"):
+                    return cls.from_dict(data)
 
                 # First try resolved path comparison (handles relative vs absolute paths & Windows case)
                 if resolved_target and stored_source:
@@ -299,8 +312,51 @@ class Project:
         credentials: ProjectCredentials = None,
         dependencies: ProjectDependencies = None,
         name: str | None = None,
+        black_box: bool = False,
     ) -> "Project":
-        """Create a new project from source path."""
+        """Create a new project from a local folder or --black-box HTTP(S) target URL."""
+        if black_box:
+            normalized_url = normalize_black_box_url(path)
+            existing = cls.load(normalized_url, workspace_path)
+            if existing:
+                raise ValueError(f"Project already exists: {existing.id} ({existing.name})")
+
+            from urllib.parse import urlsplit
+
+            parsed = urlsplit(normalized_url)
+            url_hash = hashlib.sha256(normalized_url.encode("utf-8")).hexdigest()[:12]
+            project_id = f"proj_{url_hash}"
+            black_box_dir = workspace_path / ".asta" / "projects" / project_id / "black_box"
+            black_box_dir.mkdir(parents=True, exist_ok=True)
+            resolved_host = parsed.netloc or parsed.hostname or "black-box-target"
+            now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+            profile = ProjectProfile(
+                detected_type=ProjectType.UNKNOWN,
+                frameworks=[],
+                manifests=[],
+                build_commands=[],
+                test_commands=[],
+                dependencies=[],
+                confidence=1.0,
+                unknown=["black_box_url_no_local_source"],
+            )
+            project = cls(
+                id=project_id,
+                name=name or resolved_host,
+                source_path=str(black_box_dir.resolve()),
+                created_at=now,
+                updated_at=now,
+                profile=profile,
+                scope=ProjectScope(types=scope_types or [], risk_approval=risk_approval),
+                config=config or ProjectConfig(),
+                credentials=credentials or ProjectCredentials(),
+                dependencies=dependencies or ProjectDependencies(),
+                intake_mode="black_box",
+                target_url=normalized_url,
+            )
+            project.save(workspace_path)
+            return project
+
         unsupported = classify_intake_source(path)
         if unsupported:
             raise UnsupportedIntakeError(unsupported)
@@ -608,19 +664,54 @@ class ConfirmationRequiredError(ValueError):
     """Raised when required explicit confirmation was declined or omitted non-interactively."""
 
 
-def classify_intake_source(path: str) -> str | None:
+def normalize_black_box_url(raw_url: str) -> str:
+    """Validate and normalize an HTTP(S) target URL for --black-box project intake (ADR-040)."""
+    from urllib.parse import urlsplit, urlunsplit
+
+    raw = str(raw_url or "").strip()
+    if not raw:
+        raise UnsupportedIntakeError("Black-box target URL cannot be empty.")
+    lowered = raw.lower()
+    if any(lowered.endswith(ext) for ext in ARCHIVE_EXTENSIONS):
+        raise UnsupportedIntakeError(
+            f"Unsupported intake source '{raw}': archive URLs/files are not valid black-box targets."
+        )
+    parsed = urlsplit(raw)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise UnsupportedIntakeError(
+            f"Unsupported black-box intake target '{raw}': provide an http:// or https:// URL."
+        )
+    if parsed.username or parsed.password:
+        raise UnsupportedIntakeError(
+            "Black-box target URL must not contain embedded username/password credentials."
+        )
+    host = f"[{parsed.hostname.lower()}]" if ":" in parsed.hostname else parsed.hostname.lower()
+    default_port = 443 if parsed.scheme == "https" else 80
+    netloc = f"{host}:{parsed.port}" if parsed.port and parsed.port != default_port else host
+    path = (parsed.path or "").rstrip("/")
+    return urlunsplit((parsed.scheme, netloc, path, "", ""))
+
+
+def classify_intake_source(path: str, *, black_box: bool = False) -> str | None:
     """Classify unsupported remote URLs, Git addresses, and archives without misclassifying Windows drives."""
     raw = str(path or "").strip()
     if not raw:
         return None
+
+    if black_box:
+        try:
+            normalize_black_box_url(raw)
+            return None
+        except UnsupportedIntakeError as exc:
+            return str(exc)
 
     # Windows drive paths (e.g. D:\project, D:/project) and UNC paths are local filesystem paths.
     if not WINDOWS_DRIVE_RE.match(raw) and not raw.startswith(("\\\\", "//")):
         if REMOTE_URL_OR_GIT_RE.match(raw):
             return (
                 f"Unsupported intake source '{raw}': remote Git repositories and URLs "
-                "('http://', 'https://', 'git@', 'ssh://', 'file://') are not supported in M1. "
-                "Provide a local directory path."
+                "('http://', 'https://', 'git@', 'ssh://', 'file://') are not supported without --black-box. "
+                "Provide a local directory path or pass --black-box for an authorized HTTP(S) target URL."
             )
 
     candidate = Path(raw)
@@ -635,8 +726,10 @@ def classify_intake_source(path: str) -> str | None:
     return None
 
 
-def validate_project_intake(path: str, workspace_path: Path | None = None) -> list[str]:
-    """Validate project intake path. Returns list of errors (empty = valid)."""
+def validate_project_intake(
+    path: str, workspace_path: Path | None = None, *, black_box: bool = False
+) -> list[str]:
+    """Validate project intake path or black-box URL. Returns list of errors (empty = valid)."""
     errors = []
 
     raw = str(path or "").strip()
@@ -644,10 +737,13 @@ def validate_project_intake(path: str, workspace_path: Path | None = None) -> li
         errors.append("Project path cannot be empty.")
         return errors
 
-    unsupported_reason = classify_intake_source(raw)
+    unsupported_reason = classify_intake_source(raw, black_box=black_box)
     if unsupported_reason:
         errors.append(unsupported_reason)
         return errors
+
+    if black_box:
+        return []
 
     path_obj = Path(raw)
 
@@ -671,19 +767,23 @@ def validate_project_intake(path: str, workspace_path: Path | None = None) -> li
     return errors
 
 
-def confirm_project_ownership(path: str) -> bool:
+def confirm_project_ownership(path: str, *, black_box: bool = False) -> bool:
     """Prompt user to confirm project ownership/authorization."""
     import click
 
-    path_obj = Path(path).resolve()
-
-    click.echo(f"Project intake: {path_obj}")
-    click.echo("Detected project type: will be determined by inspection")
+    if black_box:
+        click.echo(f"Black-box target intake: {path}")
+        click.echo("Mode: remote HTTP(S) target only (no local source directory)")
+    else:
+        path_obj = Path(path).resolve()
+        click.echo(f"Project intake: {path_obj}")
+        click.echo("Detected project type: will be determined by inspection")
     click.echo("")
     click.echo("By proceeding, you confirm:")
-    click.echo("  - You own or are authorized to test this project")
-    click.echo("  - The project source will NOT be modified during testing")
-    click.echo("  - Test execution will occur in isolated containers")
+    click.echo("  - You own or are authorized to test this project/target")
+    if not black_box:
+        click.echo("  - The project source will NOT be modified during testing")
+    click.echo("  - Test execution and crawling will occur in isolated containers")
     click.echo("")
 
     return click.confirm("Do you confirm ownership/authorization?", default=True)
@@ -700,8 +800,9 @@ def project_add_command(
     risk_approval: str = None,
     workspace_path: Path = None,
     confirm_ownership: bool | None = None,
+    black_box: bool = False,
 ) -> Project:
-    """Validate, authorize, and register a local project without touching its source."""
+    """Validate, authorize, and register a local project or black-box URL without modifying targets."""
     from asta.configuration import load_project_configuration
     from asta.scope import normalize_scope_types
 
@@ -709,15 +810,59 @@ def project_add_command(
         workspace_path = resolve_workspace_path()
 
     # All read-only validation happens before workspace creation or authorization prompts.
-    unsupported_reason = classify_intake_source(path)
+    unsupported_reason = classify_intake_source(path, black_box=black_box)
     if unsupported_reason:
         raise UnsupportedIntakeError(unsupported_reason)
 
-    errors = validate_project_intake(path, workspace_path=workspace_path)
+    errors = validate_project_intake(path, workspace_path=workspace_path, black_box=black_box)
     if errors:
         raise ValueError(
             "Project intake validation failed:\n" + "\n".join(f"  - {e}" for e in errors)
         )
+
+    if black_box:
+        normalized_url = normalize_black_box_url(path)
+        existing = Project.load(normalized_url, workspace_path)
+        if existing:
+            raise ValueError(f"Project already exists: {existing.id} ({existing.name})")
+
+        selected_types = normalize_scope_types(scope_types) if scope_types else []
+        selected_risk = risk_approval or "high"
+        if confirm_ownership is False:
+            raise ConfirmationRequiredError(
+                "Target ownership/authorization confirmation is required; "
+                "pass --confirm-ownership when running non-interactively."
+            )
+        if confirm_ownership is None and not confirm_project_ownership(normalized_url, black_box=True):
+            raise ConfirmationRequiredError("Target ownership not confirmed. Aborting.")
+
+        Workspace(workspace_path).initialize()
+        from asta.persistence import PersistenceManager
+
+        pm = PersistenceManager(workspace_path)
+        project = Project.create(
+            path=normalized_url,
+            workspace_path=workspace_path,
+            scope_types=selected_types,
+            risk_approval=selected_risk,
+            black_box=True,
+        )
+        project.ownership_confirmed = True
+        project.authorization_confirmed = True
+        project.save(workspace_path)
+        pm.sync_project_record(project)
+
+        from asta.audit import AuditFacade
+
+        audit = AuditFacade(workspace_path / ".asta" / "asta.db")
+        audit.target_authorized(
+            actor_id="cli-user",
+            actor_source="cli",
+            target=normalized_url,
+            reason="Project owner confirmed authorization during black-box URL intake.",
+            metadata={"project_id": project.id, "ownership_confirmed": True, "intake_mode": "black_box"},
+        )
+        return project
 
     project_path = Path(path).resolve()
     config_data = load_project_configuration(project_path) or {}

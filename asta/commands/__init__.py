@@ -5,6 +5,7 @@ from asta.commands.cancel import sta_cancel
 from asta.commands.diff import sta_diff
 from asta.commands.draft import sta_draft
 from asta.commands.inspect import sta_inspect
+from asta.commands.mcp import sta_mcp
 from asta.commands.plan import sta_plan
 from asta.commands.project_add import project_add
 from asta.commands.project_lifecycle import project_archive, project_delete, project_update
@@ -33,4 +34,5 @@ __all__ = [
     "sta_suggest",
     "sta_draft",
     "sta_diff",
+    "sta_mcp",
 ]

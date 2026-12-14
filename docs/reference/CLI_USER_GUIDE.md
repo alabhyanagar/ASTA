@@ -1,6 +1,6 @@
 # ASTA CLI User Guide & Command Manual
 
-**Latest ASTA Version:** `v1.2.0` *(Package metadata: `asta 1.2.0` · Milestone baseline: `M1 + M2a-Pre + M2a + M2b`)*  
+**Latest ASTA Version:** `v1.3.0` *(Package metadata: `asta 1.3.0` · Milestone baseline: `M1 + M2a + M2b + M2c`)*  
 **CLI Entrypoints:** `asta` (alias: `sta`)  
 **Required Runtime:** Python `>= 3.12`, Docker Desktop / Linux Docker Engine (for isolated test execution)
 
@@ -37,6 +37,7 @@
 10. [Reporting & Comparison Commands](#10-reporting--comparison-commands)
     - [`asta report`](#asta-report)
     - [`asta diff`](#asta-diff)
+    - [`asta mcp serve`](#asta-mcp-serve)
 11. [Appendix A: `asta.toml` Configuration Reference](#11-appendix-a-astatoml-configuration-reference)
 12. [Appendix B: Supported Docker Worker Images & Sidecars](#12-appendix-b-supported-docker-worker-images--sidecars)
 13. [Appendix C: Troubleshooting](#13-appendix-c-troubleshooting)
@@ -245,17 +246,18 @@ Command group for managing project registrations and lifecycle state inside ASTA
 
 **Purpose:** Register a local project folder into the current workspace, run static inspection, confirm ownership/authorization, and optionally persist an initial test scope and risk approval ceiling.
 
-- **When to use:** As the first step in a controlled workflow (`add` → `plan` → `approve` → `run`), or whenever registering a new repository in a workspace. Do **not** pass remote Git URLs or archive files (`.zip`/`.tar`); only local directories are supported.
+- **When to use:** As the first step in a controlled workflow (`add` → `plan` → `approve` → `run`), or whenever registering a new repository or authorized web target URL (`--black-box`) in a workspace. Do **not** pass remote Git URLs (`git@`, `ssh://`) or archive files (`.zip`/`.tar`). Use `--black-box` exclusively for authorized live HTTP(S) web targets (`project add --black-box` never sends live traffic).
 - **Syntax:**
   ```text
   asta project add PATH [OPTIONS]
   ```
 - **Arguments:**
-  - `PATH` *(required, text)* — Local filesystem path to the project root directory.
+  - `PATH` *(required, text)* — Local filesystem path to the project root directory, OR an HTTP(S) target URL when `--black-box` is passed.
 - **Options:**
+  - `--black-box` *(flag, M2c)* — Register an authorized HTTP(S) web URL without local source directories (non-executing).
   - `--risk-approval [low|medium|high|critical]` — Set the project's allowed check risk ceiling (defaults to config/`low` if unset).
   - `--types TEXT` *(repeatable)* — Select initial scope types (repeatable or comma-separated, e.g., `--types unit,integration` or `--types unit --types api`). Valid taxonomy types include `unit`, `integration`, `api`, `regression`, `system`, `ui`, `accessibility`, `security`, etc.
-  - `--confirm-ownership` *(flag)* — Explicitly confirm you own or are authorized to test the target repository without interactive prompting (**required** when `--json` is used).
+  - `--confirm-ownership` *(flag)* — Explicitly confirm you own or are authorized to test the target repository/URL without interactive prompting (**required** when `--json` is used).
   - `--json` *(flag)* — Emit structured JSON (`command: "project.add"`, `status: "created"`).
   - `-h`, `--help` — Show command help.
 - **Examples:**
@@ -265,6 +267,9 @@ Command group for managing project registrations and lifecycle state inside ASTA
 
   # Non-interactive / scriptable registration
   asta project add D:\repos\my-app --types unit,integration,api --risk-approval medium --confirm-ownership --json
+
+  # URL-only black-box intake (M2c)
+  asta project add https://staging.example.com --black-box --confirm-ownership --types api --json
   ```
 
 ---
@@ -352,22 +357,28 @@ Command group for managing project registrations and lifecycle state inside ASTA
 
 ### `asta inspect`
 
-**Purpose:** Inspect a local project directory deterministically **without registering it, executing project code, or importing project Python modules**.
+**Purpose:** Inspect a local project directory deterministically **without registering it, executing project code, or importing project Python modules**, or extract bounded AST symbol context (`--context`), product requirements (`--spec`), or live DOM/form context (`--crawl` inside isolated Playwright Docker sandbox).
 
-- **When to use:** Before adding/planning a project, to verify what languages, frameworks, dependency manifests, build commands, test commands, and unknown facts ASTA detects statically.
+- **When to use:** Before adding/planning a project, to inspect detected stacks, bounded symbols (`SymbolContextExtractor`), `RequirementOracle` specs, or crawl a registered `--black-box` URL safely.
 - **Syntax:**
   ```text
   asta inspect [PATH] [OPTIONS]
   ```
 - **Arguments:**
-  - `PATH` *(optional, text)* — Path to any existing local project folder (does **not** require `asta project add` first). Prompts interactively if omitted unless `--json` is enabled.
+  - `PATH` *(optional, text)* — Path to any local project folder OR registered `--black-box` URL / project ID. Prompts interactively if omitted unless `--json` is enabled.
 - **Options:**
+  - `--context` *(flag, M2c)* — Extract bounded `SymbolContextExtractor` summary (functions, routes, Pydantic/TS/Go schemas, nearest test snippets).
+  - `--spec PATH` *(repeatable, M2c)* — Extract structured `RequirementOracle` entries from PRDs, Markdown/text user stories, YAML, or Jira/GitHub JSON exports.
+  - `--crawl` *(flag, M2c)* — Run the isolated `asta-worker-playwright:1.1` DOM/form/ARIA crawler against a registered `--black-box` project URL.
+  - `--max-pages INTEGER` *(default: `15`, M2c)* — Max same-origin pages visited during `--crawl`.
+  - `--max-depth INTEGER` *(default: `2`, M2c)* — Max BFS crawl depth during `--crawl`.
   - `--json` *(flag)* — Emit structured JSON (`command: "inspect"`, `status: "ok"`).
   - `-h`, `--help` — Show command help.
 - **Examples:**
   ```powershell
-  asta inspect D:\repos\my-app
-  asta inspect . --json
+  asta inspect D:\repos\my-app --context --json
+  asta inspect D:\repos\my-app --spec docs\PRD.md --spec jira.json --json
+  asta inspect https://staging.example.com --crawl --max-pages 10 --json
   ```
 
 ---
@@ -435,11 +446,12 @@ Command group for managing project registrations and lifecycle state inside ASTA
   - `PATH` *(optional, text)* — Registered project path. Prompts if omitted unless `--json` is set.
 - **Options:**
   - `-o`, `--output-dir PATH` — Output directory for generated drafts (default: `<resolved_project_path>/.asta/drafts`).
+  - `--spec PATH` *(repeatable, M2c)* — Extract `RequirementOracle` gaps from PRDs/stories/Jira JSON and emit acceptance stub drafts under `tests/requirements/`.
   - `--json` *(flag)* — Emit structured JSON (`command: "draft"`, `status: "completed"`).
   - `-h`, `--help` — Show command help.
 - **Examples:**
   ```powershell
-  asta draft D:\repos\my-app
+  asta draft D:\repos\my-app --spec PRD.md
   asta draft D:\repos\my-app -o D:\tmp\review-drafts --json
   ```
 
@@ -471,6 +483,8 @@ Command group for managing project registrations and lifecycle state inside ASTA
   - `--health-url TEXT` — Health check endpoint path/URL for sidecar readiness (defaults to `/health` when `--sidecar` is enabled).
   - `--sidecar-port INTEGER` *(default: `8000`)* — Container TCP port (`1`–`65535`) exposed by the app sidecar service.
   - `--service-sidecar TEXT` *(repeatable)* — Ephemeral infrastructure sidecar(s) to start for `integration` / `system` / API checks: `postgres`, `redis`, `mysql`, `kafka` (repeatable or comma-separated).
+  - `--nl TEXT` *(M2c)* — Natural-language test scope description normalized via deterministic rules first (and optional `[ai]` fallback) into proposed test types (requires confirmation).
+  - `--confirm-scope` *(flag, M2c)* — Confirm the `--nl` scope proposal without interactive prompting (**required** with `--nl --json`).
   - `--json` *(flag)* — Emit structured JSON (`command: "plan"`, `status: "created"`).
   - `-h`, `--help` — Show command help.
 - **Examples:**
@@ -723,6 +737,21 @@ Command group for managing project registrations and lifecycle state inside ASTA
 
 ---
 
+### `asta mcp serve`
+
+**Purpose:** Launch the Phase 2 Model Context Protocol (MCP) stdio server (`IF-MCP-001`) built on the official MIT-licensed `mcp` Python SDK (`asta.mcp_server` / `apps/mcp/server.py`).
+
+- **Exposed MCP Tools:** `asta_inspect`, `asta_plan`, `asta_approve`, `asta_run`, `asta_status`, `asta_cancel`, `asta_report`, `asta_diff`.
+- **Safety Guarantees:** Shares the exact core engine and `ApprovalBinding` checks with the CLI; `asta_approve` refuses unconfirmed automatic approvals (`confirm_human_approval=false`) and directs the host back to human CLI confirmation when needed.
+- **Examples:**
+  ```powershell
+  asta mcp serve
+  # or directly via module entrypoint:
+  .\.venv\Scripts\python.exe -m apps.mcp.server
+  ```
+
+---
+
 ## 11. Appendix A: `asta.toml` Configuration Reference
 
 Generate a starter file with `asta init`. Schema version `1` uses `[project]`, `[scope]`, `[execution]`, and optional `[api]`:
@@ -768,9 +797,31 @@ max_workers = 1         # must be > 0
 # login_path = "/auth/login"           # token_exchange only (same-origin)
 # token_field = "access_token"         # token_exchange only
 # storage_state_ref = "env:ASTA_STORAGE_STATE_JSON"  # storage_state only
+
+[ai]              # optional, M2c (ASTA-221) — disabled & Ollama-first by default
+# enabled = false
+# provider = "ollama"                  # ollama | anthropic | openai | gemini
+# model = "qwen2.5-coder:7b"
+# vision_model = "qwen2.5vl:7b"
+# endpoint = "http://127.0.0.1:11434"
+# credential_ref = "env:OPENAI_API_KEY"  # required for remote providers; never literal secrets
+# allow_remote = false                 # explicit opt-in required for remote providers
+# require_preview_confirmation = true
+# max_tokens_per_run = 32000
+# max_retries = 2
+# timeout_seconds = 60
 ```
 
-> **Security rule:** Never place plaintext API keys or passwords inside `asta.toml`. Always use `credential_reference` pointing to an OS keyring entry, environment variable reference, or approved credential reference mechanism.
+> **Security rule:** Never place plaintext API keys or passwords inside `asta.toml`. Always use `credential_reference` / `credential_ref` pointing to an OS keyring entry or environment variable reference.
+
+**M2c notes (`v1.3.0`):**
+
+- **Context Extractor (ASTA-220):** `asta inspect <dir> --context` extracts bounded AST/route/schema slices (`ModuleContext` / `ContextBundle`) under character budgets without importing target code.
+- **Tiered LLM Gateway (ASTA-221):** `[ai]` defaults to `enabled = false` and Ollama-first; remote providers require `allow_remote = true`, payload preview confirmation, secret scrubbing (`SecretRedactor`), and `AuditFacade.ai_model_invoked()` logging.
+- **Requirement Oracles (ASTA-225):** `asta inspect|draft --spec <file>` ingests Markdown PRDs, user stories, YAML, or Jira JSON exports into `RequirementOracle` records (`user_criteria`).
+- **NL Scope Normalization (ASTA-222):** `asta plan <path> --nl "..." --confirm-scope` maps natural language via deterministic rules (plus optional enabled AI fallback) and always requires explicit confirmation.
+- **Black-Box URL Intake & Crawler (ASTA-224):** `asta project add <url> --black-box --confirm-ownership` registers authorized URLs non-executing; `asta inspect <url> --crawl` runs the read-only Playwright crawler inside `asta-worker-playwright:1.1`.
+- **Phase 2 MCP Server (ASTA-223):** `asta mcp serve` exposes ASTA's core workflow over stdio MCP cleanly without bypassing human approvals or Docker isolation.
 
 **M2b notes:**
 

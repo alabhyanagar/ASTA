@@ -23,7 +23,7 @@ from asta.inspection import inspect_project
 from asta.models import resolve_workspace_path
 from asta.persistence import PersistenceManager
 from asta.planner import create_plan
-from asta.scope import normalize_scope_types
+from asta.scope import normalize_scope_types, propose_scope_from_nl
 
 MAX_OPENAPI_BYTES = 2 * 1024 * 1024
 ALLOWED_SERVICE_SIDECARS = ("postgres", "redis", "mysql", "kafka")
@@ -231,6 +231,18 @@ def _resolve_api_plan_inputs(
     default=None,
     help="Playwright shard for batched suites, form current/total (e.g. 1/4).",
 )
+@click.option(
+    "--nl",
+    "nl_scope",
+    default=None,
+    help="Natural-language scope description normalized to proposed test types (requires confirmation).",
+)
+@click.option(
+    "--confirm-scope",
+    is_flag=True,
+    default=False,
+    help="Explicitly confirm NL-proposed test scope without interactive prompting.",
+)
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON.")
 def sta_plan(
     path: str | None,
@@ -246,6 +258,8 @@ def sta_plan(
     changed_since: str | None,
     full_suite: bool,
     shard: str | None,
+    nl_scope: str | None,
+    confirm_scope: bool,
     json_mode: bool,
 ) -> None:
     """Create and persist a versioned plan from the explicit project scope."""
@@ -261,6 +275,45 @@ def sta_plan(
         configured_scope = config_data.get("scope", {})
         if scope_types:
             project.scope.types = normalize_scope_types(list(scope_types))
+        elif nl_scope:
+            from asta.ai.provider import AIConfig, LLMClient
+
+            ai_cfg = AIConfig.from_project_config(config_data)
+            llm_client = LLMClient(ai_cfg, db_path=workspace_path / ".asta" / "asta.db") if ai_cfg.enabled else None
+            proposal = propose_scope_from_nl(nl_scope, llm_client=llm_client)
+            proposed = list(proposal.get("proposed_types") or [])
+            if not proposed:
+                raise AstaCliError(
+                    (proposal.get("clarification_questions") or ["Could not resolve NL test scope."])[0],
+                    exit_code=EXIT_BLOCKED_OR_INVALID,
+                    status="clarification_required",
+                    error_code="nl_scope_unresolved",
+                    data=proposal,
+                    command="plan",
+                )
+            if not confirm_scope:
+                if json_mode:
+                    raise AstaCliError(
+                        "Natural-language scope proposal requires explicit confirmation; re-run with --confirm-scope or --types.",
+                        exit_code=EXIT_BLOCKED_OR_INVALID,
+                        status="confirmation_required",
+                        error_code="scope_confirmation_required",
+                        data=proposal,
+                        command="plan",
+                    )
+                click.echo(f"Proposed test types from NL request: {', '.join(proposed)}")
+                for q in proposal.get("clarification_questions") or []:
+                    click.echo(f"  Note: {q}")
+                if not click.confirm("Confirm and bind this test scope?", default=True):
+                    raise AstaCliError(
+                        "NL test scope proposal declined by user.",
+                        exit_code=EXIT_BLOCKED_OR_INVALID,
+                        status="confirmation_required",
+                        error_code="scope_confirmation_declined",
+                        data=proposal,
+                        command="plan",
+                    )
+            project.scope.types = normalize_scope_types(proposed)
         elif configured_scope.get("types"):
             project.scope.types = normalize_scope_types(configured_scope["types"])
         if risk_approval:
@@ -294,8 +347,11 @@ def sta_plan(
         )
 
     facts = inspect_project(resolved_path)
+    effective_target_url = target_url or (
+        project.target_url if getattr(project, "intake_mode", "local") == "black_box" else None
+    )
     api_execution, api_facts = _resolve_api_plan_inputs(
-        Path(project.source_path), config_data.get("api", {}), target_url, openapi_spec
+        Path(project.source_path), config_data.get("api", {}), effective_target_url, openapi_spec
     )
 
     # Add sidecar and service-sidecar configuration

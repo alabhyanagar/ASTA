@@ -41,7 +41,11 @@ class DraftResult:
         }
 
 
-def analyze_test_gaps(project_path: str) -> GapAnalysisResult:
+def analyze_test_gaps(
+    project_path: str,
+    *,
+    oracles: list[Any] | None = None,
+) -> GapAnalysisResult:
     """
     Analyze test gaps in a project without AI.
 
@@ -74,6 +78,43 @@ def analyze_test_gaps(project_path: str) -> GapAnalysisResult:
     general_gaps, general_suggestions = _analyze_general_gaps(project_root, existing_tests)
     gaps.extend(general_gaps)
     suggested_checks.extend(general_suggestions)
+
+    for orc in oracles or []:
+        title = orc.title if hasattr(orc, "title") else str(orc.get("title") or "Requirement")
+        orc_id = orc.oracle_id if hasattr(orc, "oracle_id") else str(orc.get("oracle_id") or "orc")
+        criteria = (
+            list(orc.acceptance_criteria)
+            if hasattr(orc, "acceptance_criteria")
+            else list(orc.get("acceptance_criteria") or [])
+        )
+        gaps.append(
+            {
+                "type": "requirement_oracle",
+                "oracle_id": orc_id,
+                "severity": "medium",
+                "description": f"Requirement oracle '{title}' ({len(criteria)} criteria) needs verification test coverage.",
+                "expectation_source": "user_criteria",
+            }
+        )
+        safe_slug = "".join(ch if ch.isalnum() else "_" for ch in orc_id.lower()).strip("_") or "oracle"
+        criteria_comments = "\n".join(f"# AC: {c}" for c in criteria) or "# AC: Verify requirement behavior"
+        suggested_checks.append(
+            {
+                "type": "requirement_oracle",
+                "test_type": "acceptance",
+                "file": f"tests/requirements/test_{safe_slug}.py",
+                "content": (
+                    f'"""Requirement oracle verification stub for {title}."""\n'
+                    f"# Expectation source: user_criteria (oracle_id={orc_id})\n"
+                    f"{criteria_comments}\n"
+                    "import pytest\n\n\n"
+                    f"@pytest.mark.acceptance\n"
+                    f"def test_{safe_slug}() -> None:\n"
+                    f'    pytest.skip("Review and implement oracle checks for {title}")\n'
+                ),
+                "description": f"Requirement oracle test draft for '{title}'",
+            }
+        )
 
     return GapAnalysisResult(
         project_path=str(project_root),
@@ -376,6 +417,8 @@ def generate_test_drafts(
 def analyze_and_draft(
     project_path: str,
     output_dir: str | None = None,
+    *,
+    oracles: list[Any] | None = None,
 ) -> tuple[GapAnalysisResult, DraftResult]:
     """
     Run complete gap analysis and generate drafts.
@@ -383,12 +426,13 @@ def analyze_and_draft(
     Args:
         project_path: Path to project root
         output_dir: Optional directory to write drafts (defaults to .asta/drafts)
+        oracles: Optional RequirementOracle records from spec ingestion (ASTA-225)
 
     Returns:
         Tuple of (GapAnalysisResult, DraftResult)
     """
     project_root = Path(project_path).resolve()
-    gap_analysis = analyze_test_gaps(str(project_root))
+    gap_analysis = analyze_test_gaps(str(project_root), oracles=oracles)
     draft_result = generate_test_drafts(str(project_root), gap_analysis)
 
     # Write drafts if output_dir specified
@@ -401,6 +445,6 @@ def analyze_and_draft(
     for draft in draft_result.drafts:
         draft_file = output_path / draft["file"]
         draft_file.parent.mkdir(parents=True, exist_ok=True)
-        draft_file.write_text(draft["content"])
+        draft_file.write_text(draft["content"], encoding="utf-8")
 
     return gap_analysis, draft_result

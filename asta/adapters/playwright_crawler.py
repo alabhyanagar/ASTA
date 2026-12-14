@@ -1,0 +1,416 @@
+"""Sandboxed Playwright DOM, form, ARIA, and route crawler (ASTA-224, ADR-040).
+
+Runs strictly inside the isolated ``asta-worker-playwright:1.1`` container routed
+through ASTA's allowlisted HTTP/CONNECT egress proxy, enforcing strict same-origin
+navigation, secret redaction, and bounded BFS limits.
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from asta.audit import AuditFacade, SecretRedactor
+from asta.context_extractor import PageContext, PageFormField, PageFormInfo
+from asta.credentials import CredentialInjectionManager
+from asta.models import normalize_black_box_url
+from asta.worker.auth_session import STORAGE_STATE_FILENAME, write_private_file
+from asta.worker.docker_sandbox import DockerSandbox
+from asta.worker.runner import WorkerRunner
+from asta.worker.sandbox import ExecutionRequest, NetworkPolicy, ResourceLimits
+
+PLAYWRIGHT_IMAGE = "asta-worker-playwright:1.1"
+
+_NODE_CRAWLER_SCRIPT = r"""
+const fs = require('fs');
+const path = require('path');
+
+async function main() {
+  const cfgPath = '/workspace/outputs/crawl_config.json';
+  const outPath = '/workspace/outputs/crawl_result.json';
+  const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+  const startUrl = cfg.target_url;
+  const maxPages = Math.max(1, Math.min(50, Number(cfg.max_pages || 15)));
+  const maxDepth = Math.max(0, Math.min(4, Number(cfg.max_depth || 2)));
+  const storageStatePath = cfg.storage_state_path || null;
+
+  const { chromium } = require('playwright');
+  const launchOpts = { headless: true };
+  if (process.env.HTTP_PROXY || process.env.HTTPS_PROXY) {
+    launchOpts.proxy = { server: process.env.HTTPS_PROXY || process.env.HTTP_PROXY };
+  }
+  const browser = await chromium.launch(launchOpts);
+  const ctxOpts = { ignoreHTTPSErrors: true };
+  if (storageStatePath && fs.existsSync(storageStatePath)) {
+    ctxOpts.storageState = storageStatePath;
+  }
+  const context = await browser.newContext(ctxOpts);
+  const startOrigin = new URL(startUrl).origin;
+  const visited = new Set();
+  const queue = [{ url: startUrl, depth: 0 }];
+  const pages = [];
+
+  try {
+    while (queue.length > 0 && pages.length < maxPages) {
+      const item = queue.shift();
+      let parsed;
+      try {
+        parsed = new URL(item.url);
+      } catch (_) {
+        continue;
+      }
+      if (parsed.origin !== startOrigin) continue;
+      parsed.hash = '';
+      const normUrl = parsed.toString();
+      if (visited.has(normUrl)) continue;
+      visited.add(normUrl);
+
+      const page = await context.newPage();
+      const consoleErrors = [];
+      page.on('pageerror', (err) => consoleErrors.push(String(err).slice(0, 240)));
+      page.on('console', (msg) => {
+        if (msg.type() === 'error') consoleErrors.push(msg.text().slice(0, 240));
+      });
+
+      let statusCode = null;
+      try {
+        const resp = await page.goto(normUrl, { waitUntil: 'domcontentloaded', timeout: 15000 });
+        statusCode = resp ? resp.status() : null;
+        const snapshot = await page.evaluate(() => {
+          const title = document.title || null;
+          const links = Array.from(document.querySelectorAll('a[href]'))
+            .map((a) => a.href)
+            .filter(Boolean)
+            .slice(0, 80);
+          const forms = Array.from(document.querySelectorAll('form')).slice(0, 20).map((form) => {
+            const fields = Array.from(form.querySelectorAll('input,select,textarea')).slice(0, 40).map((el) => {
+              const id = el.getAttribute('id');
+              const labelEl = id ? document.querySelector(`label[for="${CSS.escape(id)}"]`) : el.closest('label');
+              return {
+                name: el.getAttribute('name') || null,
+                input_type: (el.getAttribute('type') || el.tagName.toLowerCase() || 'text').toLowerCase(),
+                label: labelEl ? labelEl.textContent.trim().slice(0, 80) : null,
+                placeholder: (el.getAttribute('placeholder') || '').slice(0, 80) || null,
+                required: Boolean(el.required || el.hasAttribute('required')),
+                aria_label: el.getAttribute('aria-label') || null,
+              };
+            });
+            const submit = form.querySelector('button[type="submit"],input[type="submit"],button');
+            return {
+              action: form.getAttribute('action') || null,
+              method: (form.getAttribute('method') || 'GET').toUpperCase(),
+              fields,
+              submit_text: submit ? (submit.textContent || submit.value || '').trim().slice(0, 60) : null,
+            };
+          });
+          const interactive = Array.from(document.querySelectorAll('button,a,[role="button"],[role="link"]'))
+            .slice(0, 40)
+            .map((el) => ({
+              tag: el.tagName.toLowerCase(),
+              role: el.getAttribute('role') || '',
+              text: (el.textContent || el.getAttribute('aria-label') || '').trim().slice(0, 80),
+            }));
+          const landmarks = Array.from(document.querySelectorAll('main,nav,header,footer,[role="main"],[role="navigation"]'))
+            .map((el) => el.getAttribute('role') || el.tagName.toLowerCase())
+            .slice(0, 25);
+          const ariaIssues = [];
+          if (!document.querySelector('main,[role="main"]')) {
+            ariaIssues.push('Missing <main> or [role="main"] landmark');
+          }
+          document.querySelectorAll('img:not([alt])').forEach(() => ariaIssues.push('Image missing alt attribute'));
+          document.querySelectorAll('input:not([type="hidden"]):not([aria-label])').forEach((inp) => {
+            const id = inp.getAttribute('id');
+            const hasLabel = id && document.querySelector(`label[for="${CSS.escape(id)}"]`);
+            if (!hasLabel && !inp.closest('label')) {
+              ariaIssues.push(`Input missing accessible label: ${inp.getAttribute('name') || inp.type || 'input'}`);
+            }
+          });
+          return {
+            title,
+            links,
+            forms,
+            interactive,
+            landmarks: Array.from(new Set(landmarks)),
+            ariaIssues: ariaIssues.slice(0, 25),
+          };
+        });
+
+        const sameOriginLinks = [];
+        for (const href of snapshot.links) {
+          try {
+            const u = new URL(href);
+            if (u.origin === startOrigin) {
+              u.hash = '';
+              const clean = u.toString();
+              if (!sameOriginLinks.includes(clean)) sameOriginLinks.push(clean);
+              if (item.depth + 1 <= maxDepth && !visited.has(clean)) {
+                queue.push({ url: clean, depth: item.depth + 1 });
+              }
+            }
+          } catch (_) {}
+        }
+
+        pages.push({
+          url: normUrl,
+          title: snapshot.title,
+          status_code: statusCode,
+          routes_discovered: sameOriginLinks.slice(0, 40),
+          forms: snapshot.forms,
+          interactive_elements: snapshot.interactive,
+          aria_landmarks: snapshot.landmarks,
+          aria_issues: snapshot.ariaIssues,
+          console_errors: consoleErrors.slice(0, 20),
+        });
+      } catch (err) {
+        pages.push({
+          url: normUrl,
+          title: null,
+          status_code: statusCode,
+          routes_discovered: [],
+          forms: [],
+          interactive_elements: [],
+          aria_landmarks: [],
+          aria_issues: [],
+          console_errors: [String(err).slice(0, 240)],
+        });
+      } finally {
+        await page.close();
+      }
+    }
+  } finally {
+    await context.close();
+    await browser.close();
+  }
+  fs.writeFileSync(outPath, JSON.stringify({ pages }, null, 2), 'utf8');
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+""".strip()
+
+
+class BlackBoxCrawlConfig(BaseModel):
+    """Bounded configuration for sandboxed Playwright black-box crawling."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    target_url: str
+    max_pages: int = Field(default=15, ge=1, le=50)
+    max_depth: int = Field(default=2, ge=0, le=4)
+    timeout_seconds: int = Field(default=60, ge=10, le=240)
+    allow_private_targets: bool = False
+    allow_loopback_targets: bool = False
+    allowed_hosts: list[str] = Field(default_factory=list)
+    storage_state_ref: str | None = None
+
+
+def _origin_for_url(url: str) -> str:
+    parsed = urlsplit(url)
+    host = f"[{parsed.hostname.lower()}]" if parsed.hostname and ":" in parsed.hostname else (parsed.hostname or "").lower()
+    default_port = 443 if parsed.scheme == "https" else 80
+    if parsed.port and parsed.port != default_port:
+        return f"{parsed.scheme}://{host}:{parsed.port}"
+    return f"{parsed.scheme}://{host}"
+
+
+def parse_crawl_result_bytes(raw: bytes, *, extra_canaries: list[str] | tuple[str, ...] = ()) -> list[PageContext]:
+    """Validate and redact raw crawler JSON into typed PageContext records."""
+    redacted_json, _ = SecretRedactor.redact_json_text(
+        raw.decode("utf-8"), extra_canaries=extra_canaries
+    )
+    payload = json.loads(redacted_json)
+    raw_pages = payload.get("pages") if isinstance(payload, dict) else []
+    pages: list[PageContext] = []
+    for item in raw_pages:
+        if not isinstance(item, dict):
+            continue
+        forms: list[PageFormInfo] = []
+        for form in item.get("forms") or []:
+            if not isinstance(form, dict):
+                continue
+            fields = [
+                PageFormField(**f) for f in (form.get("fields") or []) if isinstance(f, dict)
+            ]
+            forms.append(
+                PageFormInfo(
+                    action=form.get("action"),
+                    method=str(form.get("method") or "GET"),
+                    fields=fields,
+                    submit_text=form.get("submit_text"),
+                )
+            )
+        pages.append(
+            PageContext(
+                url=str(item.get("url") or ""),
+                title=item.get("title"),
+                status_code=item.get("status_code"),
+                routes_discovered=list(item.get("routes_discovered") or []),
+                forms=forms,
+                interactive_elements=list(item.get("interactive_elements") or []),
+                aria_landmarks=list(item.get("aria_landmarks") or []),
+                aria_issues=list(item.get("aria_issues") or []),
+                console_errors=list(item.get("console_errors") or []),
+            )
+        )
+    return pages
+
+
+def save_page_contexts(workspace_path: Path, project_id: str, pages: list[PageContext]) -> Path:
+    """Persist redacted PageContext discoveries under .asta/projects/<id>/context/."""
+    target_dir = Path(workspace_path) / ".asta" / "projects" / project_id / "context"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / "page_contexts.json"
+    payload = [p.model_dump() for p in pages]
+    target.write_text(json.dumps({"schema_version": "1.0", "pages": payload}, indent=2), encoding="utf-8")
+    return target
+
+
+def crawl_black_box_target(
+    *,
+    workspace_path: Path,
+    project_id: str,
+    config: BlackBoxCrawlConfig,
+    sandbox_factory: Callable[..., DockerSandbox] | None = None,
+    worker_image: str = PLAYWRIGHT_IMAGE,
+) -> list[PageContext]:
+    """Crawl an authorized web URL strictly inside an isolated Playwright DockerSandbox."""
+    normalized_url = normalize_black_box_url(config.target_url)
+    origin = _origin_for_url(normalized_url)
+    run_id = f"crawl_{uuid.uuid4().hex[:10]}"
+    attempt_id = f"att_{uuid.uuid4().hex[:10]}"
+    artifacts_root = Path(workspace_path) / ".asta" / "artifacts" / "worker_scratch"
+
+    canaries: list[str] = []
+    storage_state_json: str | None = None
+    if config.storage_state_ref:
+        db_path = Path(workspace_path) / ".asta" / "asta.db"
+        audit = AuditFacade(db_path)
+        cred_mgr = CredentialInjectionManager(db_path, audit)
+        material = cred_mgr.bootstrap_storage_state(
+            check_id="black_box_crawl",
+            run_id=run_id,
+            worker_id="playwright_crawler",
+            reference_value=config.storage_state_ref,
+            target=normalized_url,
+        )
+        if material is None:
+            raise RuntimeError(
+                "Black-box crawl storage_state credential is unavailable or unauthorized for this target."
+            )
+        storage_state_json = material.json_payload
+        canaries.extend(material.secret_canaries)
+
+    runner = WorkerRunner(workspace_path, sandbox_factory=sandbox_factory, worker_image=DockerSandbox.DEFAULT_IMAGE)
+    proxy_tuple = None
+    proxy_url = None
+    pw_net_name = None
+    if sandbox_factory is None:
+        proxy_tuple = runner._start_playwright_egress_proxy(
+            run_id=run_id,
+            attempt_id=attempt_id,
+            network_cfg={
+                "allowed_targets": [origin],
+                "allowed_hosts": list(config.allowed_hosts),
+                "allow_private_targets": config.allow_private_targets,
+                "allow_loopback_targets": config.allow_loopback_targets,
+            },
+        )
+        _, pw_net_name, _, _, proxy_url, _ = proxy_tuple
+
+    env_vars: dict[str, str] = {}
+    if proxy_url:
+        env_vars["HTTP_PROXY"] = proxy_url
+        env_vars["HTTPS_PROXY"] = proxy_url
+
+    sandbox = (
+        sandbox_factory(
+            run_id=run_id,
+            image=worker_image,
+            shared_network_name=pw_net_name,
+            extra_allowed_env_keys={"HTTP_PROXY", "HTTPS_PROXY"},
+        )
+        if sandbox_factory is not None
+        else DockerSandbox(
+            image=worker_image,
+            artifact_dir=artifacts_root,
+            pull_policy="never",
+            labels={"asta.run_id": run_id},
+            shared_network_name=pw_net_name,
+            extra_allowed_env_keys={"HTTP_PROXY", "HTTPS_PROXY"},
+        )
+    )
+
+    try:
+        if not sandbox.is_available:
+            raise RuntimeError(
+                f"Playwright crawler image '{worker_image}' or Docker daemon is unavailable."
+            )
+        req = ExecutionRequest(
+            command=["node", "/workspace/outputs/asta_crawl.mjs"],
+            workdir="/workspace/outputs",
+            env=env_vars,
+            resource_limits=ResourceLimits(
+                cpu_cores=2.0,
+                memory_mb=2048,
+                disk_mb=512,
+                max_processes=64,
+                wall_clock_seconds=config.timeout_seconds,
+                output_mb=5,
+            ),
+            network_policy=NetworkPolicy(
+                enabled=True,
+                allowed_hosts=[origin, *list(config.allowed_hosts)],
+                allow_dns=True,
+                scoped_api_egress=True,
+            ),
+            mounts=[],
+            timeout_seconds=config.timeout_seconds,
+        )
+        sandbox.prepare(req)
+        assert sandbox.scratch_dir is not None
+        (sandbox.scratch_dir / "asta_crawl.mjs").write_text(_NODE_CRAWLER_SCRIPT, encoding="utf-8")
+        cfg_payload: dict[str, Any] = {
+            "target_url": normalized_url,
+            "max_pages": config.max_pages,
+            "max_depth": config.max_depth,
+        }
+        if storage_state_json is not None:
+            ss_path = sandbox.scratch_dir / STORAGE_STATE_FILENAME
+            write_private_file(ss_path, storage_state_json)
+            cfg_payload["storage_state_path"] = "/workspace/outputs/" + STORAGE_STATE_FILENAME
+        (sandbox.scratch_dir / "crawl_config.json").write_text(
+            json.dumps(cfg_payload, indent=2), encoding="utf-8"
+        )
+
+        result = sandbox.execute(req)
+        raw_bytes = sandbox.read_output_file("crawl_result.json", max_bytes=4 * 1024 * 1024)
+        if not raw_bytes:
+            raise RuntimeError(
+                f"Playwright crawler produced no output (exit_code={result.exit_code}): {result.stderr[:300]}"
+            )
+        pages = parse_crawl_result_bytes(raw_bytes, extra_canaries=canaries)
+        save_page_contexts(workspace_path, project_id, pages)
+        return pages
+    finally:
+        if getattr(sandbox, "scratch_dir", None):
+            ss_cleanup = sandbox.scratch_dir / STORAGE_STATE_FILENAME
+            if ss_cleanup.exists():
+                ss_cleanup.unlink(missing_ok=True)
+        sandbox.cleanup()
+        if proxy_tuple is not None:
+            proxy_container, _, internal_net, egress_net, _, proxy_sb = proxy_tuple
+            for obj in (proxy_container, internal_net, egress_net):
+                if obj is not None:
+                    try:
+                        obj.remove(force=True) if hasattr(obj, "kill") else obj.remove()
+                    except Exception:
+                        pass
+            proxy_sb.cleanup()

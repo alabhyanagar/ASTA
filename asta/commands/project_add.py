@@ -14,8 +14,14 @@ from asta.models import (
 from asta.scope import normalize_scope_types
 
 
-@click.command(name="add", help="Create project from enabled local folder")
+@click.command(name="add", help="Create project from local folder or --black-box URL")
 @click.argument("path", type=str)
+@click.option(
+    "--black-box",
+    is_flag=True,
+    default=False,
+    help="Register an authorized HTTP(S) target URL without local source code (non-executing).",
+)
 @click.option(
     "--risk-approval",
     type=click.Choice(["low", "medium", "high", "critical"]),
@@ -35,6 +41,7 @@ from asta.scope import normalize_scope_types
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON.")
 def project_add(
     path: str,
+    black_box: bool,
     scope_types: tuple[str, ...],
     risk_approval: str | None,
     confirm_ownership: bool,
@@ -52,6 +59,7 @@ def project_add(
             risk_approval=risk_approval,
             workspace_path=workspace_path,
             confirm_ownership=confirm_arg,
+            black_box=black_box,
         )
     except UnsupportedIntakeError as exc:
         finish_command(
@@ -91,6 +99,8 @@ def project_add(
         "project_id": project.id,
         "name": project.name,
         "source_path": project.source_path,
+        "intake_mode": project.intake_mode,
+        "target_url": project.target_url,
         "status": project.status,
         "detected_type": project.profile.detected_type.value,
         "confidence": project.profile.confidence,
@@ -102,6 +112,9 @@ def project_add(
     if not json_mode:
         click.echo(f"Project created: {project.name}")
         click.echo(f"  ID: {project.id}")
+        click.echo(f"  Intake mode: {project.intake_mode}")
+        if project.target_url:
+            click.echo(f"  Target URL: {project.target_url}")
         click.echo(f"  Source: {project.source_path}")
         click.echo(
             f"  Detected: {project.profile.detected_type.value} ({project.profile.confidence:.0%} confidence)"

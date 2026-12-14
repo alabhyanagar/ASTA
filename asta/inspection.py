@@ -14,6 +14,7 @@ import subprocess
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
+from typing import Any
 
 # ==============================================================================
 # Inspection Result Models
@@ -1307,6 +1308,20 @@ def inspect_project_to_json(project_path: str) -> str:
     """Inspect project and return JSON result."""
     result = inspect_project(project_path)
     return json.dumps(result.to_dict(), indent=2)
+
+
+def extract_project_context(
+    project_path: str,
+    *,
+    target_files: list[str] | None = None,
+    char_budget: int = 16_000,
+    project_id: str | None = None,
+) -> Any:
+    """Extract deterministic bounded SymbolContextExtractor slices without importing code."""
+    from asta.context_extractor import SymbolContextExtractor
+
+    extractor = SymbolContextExtractor(Path(project_path), char_budget=char_budget)
+    return extractor.extract_bundle(target_files=target_files, project_id=project_id)
 
 
 # ==============================================================================

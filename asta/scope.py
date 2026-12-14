@@ -9,6 +9,7 @@ into canonical CheckIDs with alias resolution and unrecognized handling.
 from __future__ import annotations
 
 import json
+from typing import Any
 
 # Import from taxonomy
 from asta.taxonomy import TAXONOMY_REGISTRY, CanonicalCheckID
@@ -93,6 +94,104 @@ def normalize_scope_input(
     from asta.taxonomy import TAXONOMY_REGISTRY
 
     return TAXONOMY_REGISTRY.parse_scope_input(cli_types, toml_types, nl_request)
+
+
+def propose_scope_from_nl(
+    nl_request: str,
+    *,
+    llm_client: Any = None,
+) -> dict[str, Any]:
+    """Map natural-language scope request into proposed canonical types and checks (ASTA-222).
+
+    Always runs deterministic taxonomy keyword matching first. Only consults LLMClient
+    when deterministic matching yields nothing or fails to resolve terms, and always
+    marks the resulting proposal ``requires_confirmation=True`` so nothing executes
+    without explicit human approval.
+    """
+    raw = str(nl_request or "").strip()
+    if not raw:
+        return {
+            "nl_request": raw,
+            "proposed_types": [],
+            "canonical_checks": [],
+            "matched_phrases": [],
+            "unrecognized": [],
+            "resolution_mode": "deterministic",
+            "clarification_questions": [
+                "Specify what to test, e.g. 'unit tests', 'api contract checks', 'login browser e2e', or 'security scan'."
+            ],
+            "requires_confirmation": True,
+        }
+
+    canonical, info = TAXONOMY_REGISTRY.parse_scope_input(nl_request=raw)
+    nl_source = info.get("sources", {}).get("nl")
+    matched_phrases = (
+        list(nl_source.get("matched_phrases") or [])
+        if isinstance(nl_source, dict)
+        else []
+    )
+    proposed_types: list[str] = []
+    for check in canonical:
+        lvl = check.test_level.value
+        if lvl not in proposed_types:
+            proposed_types.append(lvl)
+
+    resolution_mode = "deterministic"
+    if not proposed_types and llm_client is not None and getattr(llm_client.config, "enabled", False):
+        from pydantic import BaseModel, ConfigDict, Field
+
+        from asta.ai.provider import AITask
+
+        class _AIScopePayload(BaseModel):
+            model_config = ConfigDict(extra="forbid")
+
+            test_types: list[str] = Field(default_factory=list)
+            clarification_question: str | None = None
+
+        try:
+            ai_res = llm_client.generate_structured(
+                task=AITask.SCOPE_PARSE,
+                system_prompt="Map user testing requests strictly to canonical ASTA test types (unit, integration, api, system, security, regression, smoke, acceptance).",
+                user_prompt="Map this test request into valid test_types.",
+                response_model=_AIScopePayload,
+                untrusted_context=raw,
+            )
+            ai_payload = ai_res.parsed
+            assert isinstance(ai_payload, _AIScopePayload)
+            if ai_payload.test_types:
+                ai_canonical, ai_info = TAXONOMY_REGISTRY.parse_scope_input(
+                    cli_types=ai_payload.test_types
+                )
+                canonical = ai_canonical
+                info = ai_info
+                for check in canonical:
+                    lvl = check.test_level.value
+                    if lvl not in proposed_types:
+                        proposed_types.append(lvl)
+                resolution_mode = "ai_assisted"
+        except Exception:
+            pass
+
+    clarifications: list[str] = []
+    if not proposed_types:
+        clarifications.append(
+            f"Could not map '{raw}' to known ASTA test types. Choose from unit, integration, api, system, security, regression, smoke, or acceptance."
+        )
+    elif len(raw.split()) >= 8 and not any(tok in raw.lower() for tok in ("only", "just")):
+        clarifications.append(
+            f"Confirm proposed test scope ({', '.join(proposed_types)}) derived from your request before persisting."
+        )
+
+    return {
+        "nl_request": raw,
+        "proposed_types": proposed_types,
+        "canonical_checks": [str(c) for c in canonical],
+        "matched_phrases": matched_phrases,
+        "unrecognized": list(info.get("unrecognized") or []),
+        "resolution_mode": resolution_mode,
+        "clarification_questions": clarifications,
+        "requires_confirmation": True,
+    }
 
 
 # ==============================================================================

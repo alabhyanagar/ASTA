@@ -18,7 +18,23 @@ EXIT_CANCELLED = 3
 EXIT_INTERNAL_ERROR = 4
 
 KNOWN_TOP_LEVEL_COMMANDS = frozenset(
-    {"project", "inspect", "plan", "approve", "run", "status", "cancel", "rerun", "report", "test", "init"}
+    {
+        "project",
+        "inspect",
+        "plan",
+        "approve",
+        "run",
+        "status",
+        "cancel",
+        "rerun",
+        "report",
+        "test",
+        "init",
+        "suggest",
+        "draft",
+        "diff",
+        "mcp",
+    }
 )
 KNOWN_PROJECT_SUBCOMMANDS = frozenset({"add", "update", "archive", "delete"})
 

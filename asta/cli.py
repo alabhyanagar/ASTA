@@ -13,6 +13,7 @@ from asta.commands import (
     sta_draft,
     sta_init,
     sta_inspect,
+    sta_mcp,
     sta_plan,
     sta_report,
     sta_rerun,
@@ -57,6 +58,7 @@ cli.add_command(sta_report)
 cli.add_command(sta_suggest)
 cli.add_command(sta_draft)
 cli.add_command(sta_diff)
+cli.add_command(sta_mcp)
 
 
 def main() -> None:
