@@ -11,29 +11,15 @@ import logging
 import os
 import uuid
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import jsonschema
-
-from asta.adapters.manifest import AdapterRegistry, validate_command_args
+from asta.adapters.manifest import AdapterRegistry
 from asta.adapters.pytest_adapter import PytestAdapter, PytestExecutionOutput
 from asta.audit import AuditActorType, AuditEventType, AuditFacade, AuditSeverity, SecretRedactor
-from asta.coverage import (
-    CoverageReport,
-    merge_coverage_reports,
-    parse_go_coverprofile,
-    parse_jest_coverage_summary,
-    parse_pytest_cov_json,
-)
-from asta.credentials import (
-    CredentialInjectionManager,
-    CredentialPurpose,
-    CredentialReference,
-    CredentialReferenceType,
-)
+from asta.coverage import CoverageReport, merge_coverage_reports
+from asta.credentials import CredentialInjectionManager
 from asta.evaluator import (
     AssertionAnalysisResult,
     AttemptEvaluation,
@@ -43,163 +29,84 @@ from asta.evaluator import (
     QualityDisposition,
     RetryPolicy,
     RunEvaluation,
-    analyze_executed_pytest_assertions,
 )
-from asta.language_boundary import LanguageBoundaryEngine
 from asta.models import Plan, Project
 from asta.persistence import PersistenceManager
 from asta.planner import PlanCheck
 from asta.recommendation import ApprovalBinding, RecommendationReviewWorkflow
 from asta.reporting import ReportComposer
 from asta.state_machine import AttemptState, CheckState, RunState, RunStateMachine
+from asta.worker.auth_session import (
+    STORAGE_STATE_CONTAINER_PATH,
+    STORAGE_STATE_FILENAME,
+)
+from asta.worker.auth_session import (
+    contains_any_canary as _contains_any_canary,
+)
+from asta.worker.auth_session import (
+    is_ephemeral_auth_file as _is_ephemeral_auth_file,
+)
+from asta.worker.auth_session import (
+    record_blocked_credential_attempt as _record_blocked_credential_attempt,
+)
+from asta.worker.auth_session import (
+    redact_api_worker_stdout as _redact_api_worker_stdout,
+)
+from asta.worker.auth_session import (
+    resolve_api_credential as _resolve_api_credential,
+)
+from asta.worker.auth_session import (
+    resolve_storage_state_material as _resolve_storage_state_material,
+)
+from asta.worker.auth_session import (
+    write_private_file as _write_private_file,
+)
 from asta.worker.docker_sandbox import DockerSandbox
+from asta.worker.env_prep import (
+    IGNORED_HASH_DIRS,
+)
+from asta.worker.env_prep import (
+    prepare_adapter_environments as _prepare_adapter_environments,
+)
+from asta.worker.preflight import (
+    BlockedExecutionError,
+    PreflightError,
+    SecurityIntegrityError,
+    validate_approval_and_execution_bindings,
+)
+from asta.worker.preflight import (
+    check_docker_worker_ready as _check_docker_worker_ready_fn,
+)
+from asta.worker.preflight import (
+    check_extra_adapter_images_ready as _check_extra_adapter_images_ready_fn,
+)
+from asta.worker.preflight import (
+    check_target_prerequisites as _check_target_prerequisites_fn,
+)
+from asta.worker.result_parser import (
+    COVERAGE_OUTPUT_FILES,
+    RunExecutionSummary,
+    parse_coverage_bytes,
+    write_run_json_summary,
+)
+from asta.worker.result_parser import (
+    analyze_pytest_assertions as _analyze_pytest_assertions_fn,
+)
+from asta.worker.result_parser import (
+    merge_axe_reports as _merge_axe_reports,
+)
+from asta.worker.result_parser import (
+    parse_api_adapter_output as _parse_api_adapter_output_fn,
+)
+from asta.worker.result_parser import (
+    parse_non_api_adapter_output as _parse_non_api_adapter_output_fn,
+)
+from asta.worker.result_parser import (
+    serialize_adapter_output as _serialize_adapter_output,
+)
 from asta.worker.sandbox import ExecutionRequest, MountSpec, NetworkPolicy, ResourceLimits
 
 logger = logging.getLogger(__name__)
-
-IGNORED_HASH_DIRS = frozenset(
-    {".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".ruff_cache", ".asta"}
-)
-
-
-def _redact_api_worker_stdout(
-    stdout: str, extra_canaries: tuple[str, ...] | list[str] = ()
-) -> tuple[str, bool]:
-    """Redact API worker JSON structurally so secret removal cannot corrupt JSON syntax."""
-    redacted, findings = SecretRedactor.redact_json_text(stdout, extra_canaries=extra_canaries)
-    return redacted, bool(findings)
-
-
-STORAGE_STATE_FILENAME = "storageState.json"
-STORAGE_STATE_CONTAINER_PATH = "/workspace/outputs/storageState.json"
-
-
-def _is_ephemeral_auth_file(path: Path) -> bool:
-    """Ephemeral auth material must never be preserved or collected as evidence."""
-    return path.name.lower() == STORAGE_STATE_FILENAME.lower()
-
-
-def _write_private_file(path: Path, content: str) -> None:
-    """Write a secret-bearing scratch file atomically private (0o600 from creation)."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, content.encode("utf-8"))
-    finally:
-        os.close(fd)
-
-
-def _iso_week_cache_suffix(moment: Any) -> str:
-    """Weekly cache rotation key using the ISO year (not calendar year)."""
-    iso_year, iso_week, _ = moment.isocalendar()
-    return f"w{iso_year}-{iso_week}"
-
-
-def _canary_variants(canary: str) -> list[bytes]:
-    raw = canary.encode("utf-8", errors="ignore")
-    if not raw:
-        return []
-    import base64
-
-    return [
-        raw,
-        base64.b64encode(raw),
-        base64.urlsafe_b64encode(raw),
-        raw.hex().encode("ascii"),
-        raw.hex().upper().encode("ascii"),
-        canary.encode("utf-16-le", errors="ignore"),
-    ]
-
-
-def _contains_any_canary(content: bytes, canaries: tuple[str, ...] | list[str]) -> bool:
-    """Byte-level canary scan for binary evidence (traces/screenshots/video).
-
-    Binary media cannot be text-redacted without corruption; when a known
-    session secret appears in the bytes the file is quarantined (never
-    stored, never preserved) instead of persisted with the secret. Playwright
-    traces are DEFLATED zips whose headers would never match a raw substring
-    scan, so zip entries are decompressed and scanned too, plus common
-    encodings (base64/hex/UTF-16) an authenticated page or test could emit.
-    """
-    if not canaries:
-        return False
-    haystacks: list[bytes] = [content]
-    try:
-        import io
-        import zipfile
-
-        if zipfile.is_zipfile(io.BytesIO(content)):
-            with zipfile.ZipFile(io.BytesIO(content)) as archive:
-                total = 0
-                for info in archive.infolist():
-                    if info.file_size > 32 * 1024 * 1024:
-                        continue
-                    total += info.file_size
-                    if total > 64 * 1024 * 1024:
-                        break
-                    try:
-                        haystacks.append(archive.read(info))
-                    except (OSError, RuntimeError, zipfile.BadZipFile):
-                        continue
-    except (OSError, zipfile.BadZipFile):
-        pass
-    for canary in canaries:
-        if not canary:
-            continue
-        for variant in _canary_variants(canary):
-            if any(variant in haystack for haystack in haystacks):
-                return True
-    return False
-
-
-def _merge_axe_reports(contents: list[bytes]) -> bytes:
-    """Merge every axe JSON report so no spec file's violations are masked."""
-    violations: list[Any] = []
-    for content in contents:
-        try:
-            data = json.loads(content.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
-            continue  # a malformed report never masks later valid ones
-        if isinstance(data, dict) and isinstance(data.get("violations"), list):
-            violations.extend(data["violations"])
-    return json.dumps({"violations": violations}).encode("utf-8")
-
-
-COVERAGE_OUTPUT_FILES: dict[str, str] = {
-    "pytest_adapter": "coverage.json",
-    "jest_adapter": "coverage/coverage-summary.json",
-    "go_test_adapter": "coverage.out",
-}
-
-
-def parse_coverage_bytes(adapter_id: str, content: bytes) -> CoverageReport | None:
-    """Parse a coverage artifact host-side; malformed input is never measured."""
-    try:
-        if adapter_id == "pytest_adapter":
-            return parse_pytest_cov_json(json.loads(content.decode("utf-8")))
-        if adapter_id == "jest_adapter":
-            return parse_jest_coverage_summary(json.loads(content.decode("utf-8")))
-        if adapter_id == "go_test_adapter":
-            return parse_go_coverprofile(content.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
-        return None
-    return None
-
-
-class PreflightError(ValueError):
-    """Raised when plan, approval, scope, or policy preflight fails before execution."""
-
-    def __init__(self, message: str, exit_code: int = 2) -> None:
-        super().__init__(message)
-        self.exit_code = exit_code
-
-
-class BlockedExecutionError(RuntimeError):
-    """Raised when isolation worker or prerequisites are unavailable (no worker started)."""
-
-    def __init__(self, message: str, run_id: str | None = None, exit_code: int = 2) -> None:
-        super().__init__(message)
-        self.run_id = run_id
-        self.exit_code = exit_code
 
 
 def utc_now_iso() -> str:
@@ -232,401 +139,6 @@ def compute_source_tree_hash(source_path: Path) -> str:
                     hasher.update(chunk)
         hasher.update(b"\x00")
     return hasher.hexdigest()
-
-
-@dataclass
-class RunExecutionSummary:
-    """Structured summary returned by WorkerRunner and persisted to run_<n>.json."""
-
-    run_id: str
-    project_id: str
-    project_name: str
-    plan_revision: int
-    content_hash: str
-    binding_id: str
-    status: str
-    verdict: str
-    quality_disposition: str
-    started_at: str
-    completed_at: str
-    scope_types: list[str]
-    checks_total: int
-    passed_count: int
-    failed_count: int
-    flaky_count: int
-    skipped_count: int
-    blocked_count: int
-    unsupported_count: int
-    inconclusive_count: int
-    error_count: int
-    source_hash_before: str
-    source_hash_after: str
-    source_unchanged: bool
-    worker_started: bool
-    cleanup: dict[str, Any]
-    unmeasured: dict[str, str]
-    checks: list[dict[str, Any]] = field(default_factory=list)
-    excluded_checks: list[str] = field(default_factory=list)
-    quality_reason: str | None = None
-    partial_reason: str | None = None
-    exit_code: int = 0
-    coverage: dict[str, Any] | None = None
-    quality_gates: dict[str, Any] | None = None
-    security_findings: list[dict[str, Any]] = field(default_factory=list)
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-
-def _serialize_adapter_output(
-    adapter_output: Any,
-) -> dict[str, Any] | None:
-    """Serialize supported adapter result contracts for persisted attempts."""
-    if adapter_output is None:
-        return None
-    if hasattr(adapter_output, "to_dict"):
-        return adapter_output.to_dict()
-    if isinstance(adapter_output, dict):
-        return dict(adapter_output)
-    raise TypeError(
-        "Adapter output must implement to_dict(), be a validated result dictionary, or None; "
-        f"got {type(adapter_output).__name__}"
-    )
-
-
-def validate_approval_and_execution_bindings(
-    *,
-    project: Project,
-    plan: Plan,
-    binding: ApprovalBinding | None,
-    selected_types: list[str],
-    adapter_registry: AdapterRegistry,
-) -> list[PlanCheck]:
-    """Verify exact plan, approval binding, execution specs, and scope before any worker starts."""
-    if getattr(project, "status", "active") == "archived":
-        raise PreflightError(
-            f"Project '{project.name}' is archived and read-only. Update status to active before running checks."
-        )
-
-    if not project.ownership_confirmed or not project.authorization_confirmed:
-        raise PreflightError(
-            "Project ownership/authorization is not confirmed. Run 'asta project add' first."
-        )
-
-    if list(plan.scope_types) != list(project.scope.types):
-        raise PreflightError(
-            "Saved plan scope is stale relative to project scope. Regenerate with 'asta plan' and re-approve."
-        )
-
-    outside_scope = sorted(set(selected_types) - set(project.scope.types))
-    if outside_scope:
-        raise PreflightError(
-            "Requested types are outside the saved project scope: "
-            + ", ".join(outside_scope)
-            + ". Update and review the plan before running."
-        )
-
-    if binding is None:
-        raise PreflightError(
-            "Approval missing: no approval binding found for the current plan. "
-            "No worker was started and no run record was created. Run 'asta approve' first."
-        )
-
-    if not binding.valid:
-        raise PreflightError(
-            f"Approval binding '{binding.binding_id}' is invalidated ({binding.invalidation_reason}). "
-            "No worker was started and no run record was created. Re-approve the current plan."
-        )
-
-    if (
-        binding.plan_content_hash != plan.content_hash
-        or binding.plan_revision != plan.plan_revision
-    ):
-        raise PreflightError(
-            "Approval binding is stale: plan revision or content hash changed. "
-            "No worker was started and no run record was created. Run 'asta approve' for the current plan."
-        )
-
-    if set(binding.scope_types) != set(plan.scope_types):
-        raise PreflightError(
-            "Approval binding scope does not match the current plan. Re-approve with 'asta approve'."
-        )
-
-    plan_policy = (
-        plan.provenance.policy_version
-        if hasattr(plan.provenance, "policy_version")
-        else plan.provenance.get("policy_version", "1.0")
-    )
-    if binding.policy_version != plan_policy:
-        raise PreflightError(
-            "Approval binding policy version does not match the current plan. Re-approve with 'asta approve'."
-        )
-
-    resolved_source = str(Path(project.source_path).resolve())
-    if not binding.source_path or binding.source_path != resolved_source:
-        raise PreflightError(
-            "Approval binding does not bind the current execution source identity (stale M1a or mismatched binding). "
-            "Regenerate the plan with 'asta plan' and re-approve with 'asta approve'."
-        )
-
-    selected_set = set(selected_types)
-    included_checks = [
-        check for check in plan.get_included_checks() if check.test_type in selected_set
-    ]
-    if not included_checks:
-        raise PreflightError(
-            f"No included executable checks match selected types ({', '.join(selected_types)})."
-        )
-
-    boundary_engine = LanguageBoundaryEngine()
-    from asta.capability import CapabilityRegistry
-
-    cap_registry = CapabilityRegistry()
-
-    for check in included_checks:
-        if check.capability_id in getattr(binding, "excluded_checks", []):
-            raise PreflightError(
-                f"Check '{check.capability_id}' is marked excluded in approval binding '{binding.binding_id}'."
-            )
-        if check.capability_id not in binding.approved_checks:
-            raise PreflightError(
-                f"Check '{check.capability_id}' is not covered by approval binding '{binding.binding_id}'. "
-                "Re-approve with 'asta approve'."
-            )
-        spec = check.execution_spec
-        if not spec:
-            raise PreflightError(
-                f"Plan check '{check.capability_id}' lacks M1b execution bindings. "
-                "Regenerate the plan with 'asta plan' and create a fresh approval with 'asta approve'."
-            )
-        bound_spec = binding.execution_bindings.get(check.capability_id)
-        if bound_spec != spec:
-            raise PreflightError(
-                f"Approval binding does not match execution specification for '{check.capability_id}'. "
-                "Regenerate the plan and re-approve."
-            )
-        if spec.get("source_path") != resolved_source:
-            raise PreflightError(
-                f"Source identity mismatch in plan check '{check.capability_id}'. Regenerate and re-approve."
-            )
-        if spec.get("auth_session") and check.adapter_id not in {
-            "httpx_adapter",
-            "schemathesis_adapter",
-            "playwright_adapter",
-        }:
-            raise PreflightError(
-                f"Check '{check.capability_id}' ({check.adapter_id}) carries an auth_session "
-                "binding this adapter cannot honor; refusing silent unauthenticated execution."
-            )
-        net_policy = spec.get("network_policy", {})
-        manifest = adapter_registry.get(check.adapter_id)
-        if manifest is None:
-            raise PreflightError(f"Adapter '{check.adapter_id}' is not registered.")
-        if check.adapter_id in {
-            "pytest_adapter",
-            "jest_adapter",
-            "go_test_adapter",
-            "junit_adapter",
-            "dotnet_test_adapter",
-        }:
-            if net_policy.get("enabled", False):
-                raise PreflightError(
-                    f"Check '{check.capability_id}' ({check.adapter_id}) must enforce network disabled (network_policy.enabled=False)."
-                )
-            validate_command_args(manifest, list(spec.get("command_argv", [])))
-        elif check.adapter_id == "security_adapter":
-            if net_policy.get("enabled", False):
-                raise PreflightError(
-                    f"Security check '{check.capability_id}' must enforce network disabled "
-                    "(Phase-2 scans run --network none; vuln DBs sync in Phase 1)."
-                )
-            from asta.adapters.security_adapter import (
-                SECURITY_TOOLS,
-                TOOL_CAPABILITY,
-                SecurityAdapter,
-            )
-
-            tool = spec.get("tool")
-            if tool not in SECURITY_TOOLS:
-                raise PreflightError(f"Security check '{check.capability_id}' has no bound tool.")
-            # Tool must be the one bound to this capability, and the argv is
-            # pinned to the planner's canonical requirement path — neither is
-            # taken from the (attacker-influenceable) spec fields themselves.
-            if TOOL_CAPABILITY.get(str(tool)) != check.capability_id:
-                raise PreflightError(
-                    f"Security check '{check.capability_id}' tool '{tool}' does not match its capability."
-                )
-            if spec.get("fail_on_severity") not in (None, "critical", "high", "medium", "low"):
-                raise PreflightError(
-                    f"Security check '{check.capability_id}' has an invalid fail_on_severity."
-                )
-            sec_adapter = SecurityAdapter()
-            expected_argv = sec_adapter.build_command(
-                tool=tool,
-                requirement_path="/workspace/source/requirements.txt",
-            )
-            if list(spec.get("command_argv", [])) != expected_argv:
-                raise PreflightError(
-                    f"Security check '{check.capability_id}' uses an unapproved scanner command."
-                )
-            if spec.get("output_path") != sec_adapter.output_path_for(tool):
-                raise PreflightError(
-                    f"Security check '{check.capability_id}' scan report path is not confined to /workspace/outputs."
-                )
-        elif check.adapter_id == "playwright_adapter":
-            if net_policy.get("enabled") is not True or not net_policy.get("allowed_targets"):
-                raise PreflightError(
-                    f"Playwright check '{check.capability_id}' lacks an explicit target-scoped network policy."
-                )
-            validate_command_args(manifest, list(spec.get("command_argv", [])))
-            _pw_auth = spec.get("auth_session")
-            if isinstance(_pw_auth, dict) and _pw_auth.get("mode"):
-                if _pw_auth.get("mode") not in {"header_token", "token_exchange", "storage_state"}:
-                    raise PreflightError(
-                        f"Playwright check '{check.capability_id}' has an unsupported auth mode."
-                    )
-                for _ref_key in ("credential_reference", "storage_state_ref"):
-                    _ref = _pw_auth.get(_ref_key)
-                    if _ref is not None and not str(_ref).startswith(("env:", "os-keyring:")):
-                        raise PreflightError(
-                            f"Playwright check '{check.capability_id}' auth {_ref_key} must be a credential reference (env:/os-keyring:), never a secret value."
-                        )
-                if _pw_auth.get("storage_state_path") not in (None, STORAGE_STATE_CONTAINER_PATH):
-                    raise PreflightError(
-                        f"Playwright check '{check.capability_id}' storage_state_path must be the fixed scratch path."
-                    )
-                if _pw_auth.get("mode") in {"header_token", "token_exchange"}:
-                    raise PreflightError(
-                        f"Playwright check '{check.capability_id}' auth mode '{_pw_auth.get('mode')}' is not supported for browser checks; use storage_state."
-                    )
-        elif check.adapter_id in {"httpx_adapter", "schemathesis_adapter"}:
-            expected_argv = [
-                "python",
-                "-m",
-                "asta.worker.api_worker",
-                "--input",
-                "/workspace/outputs/api_input.json",
-            ]
-            if spec.get("command_argv") != expected_argv:
-                raise PreflightError(
-                    f"API check '{check.capability_id}' uses an unapproved worker command."
-                )
-            if net_policy.get("enabled") is not True or not net_policy.get("allowed_targets"):
-                raise PreflightError(
-                    f"API check '{check.capability_id}' lacks an explicit target-scoped egress policy."
-                )
-            if net_policy.get("allow_metadata_endpoints", False):
-                raise PreflightError("Cloud metadata endpoints cannot be enabled for API checks.")
-            if (spec.get("auth_session") or {}).get("mode") == "storage_state":
-                raise PreflightError(
-                    f"API check '{check.capability_id}' auth mode 'storage_state' is not supported; use header_token or token_exchange."
-                )
-            target_url = spec.get("target_url")
-            if not isinstance(target_url, str):
-                raise PreflightError(f"API check '{check.capability_id}' has no target URL.")
-            from urllib.parse import urlsplit
-
-            parsed = urlsplit(target_url)
-            if (
-                parsed.scheme not in {"http", "https"}
-                or not parsed.hostname
-                or parsed.username
-                or parsed.password
-            ):
-                raise PreflightError(f"API check '{check.capability_id}' target URL is invalid.")
-            host = (
-                f"[{parsed.hostname.lower()}]"
-                if ":" in parsed.hostname
-                else parsed.hostname.lower()
-            )
-            port = parsed.port
-            default_port = 443 if parsed.scheme == "https" else 80
-            expected_origin = f"{parsed.scheme}://{host}" + (
-                f":{port}" if port and port != default_port else ""
-            )
-            if net_policy.get("allowed_targets") != [expected_origin]:
-                raise PreflightError(
-                    f"API check '{check.capability_id}' target is not exactly bound to its approved origin."
-                )
-            if spec.get("source_path") != resolved_source:
-                raise PreflightError(
-                    f"API check '{check.capability_id}' source identity is stale; regenerate the plan."
-                )
-            if check.adapter_id == "httpx_adapter":
-                from asta.adapters.httpx_adapter import HttpxAdapter
-
-                try:
-                    HttpxAdapter().validate_assertions(spec.get("assertions") or [])
-                except ValueError as exc:
-                    raise PreflightError(f"Invalid bound HTTPX assertions: {exc}") from exc
-            if check.adapter_id == "schemathesis_adapter":
-                spec_path = spec.get("openapi_spec")
-                if (
-                    not isinstance(spec_path, str)
-                    or Path(spec_path).is_absolute()
-                    or ".." in Path(spec_path).parts
-                ):
-                    raise PreflightError(
-                        "OpenAPI specification must be bound as a safe relative source path."
-                    )
-                digest = spec.get("openapi_sha256")
-                if not isinstance(digest, str) or len(digest) != 64:
-                    raise PreflightError(
-                        "OpenAPI specification SHA-256 binding is missing or malformed."
-                    )
-        else:
-            raise PreflightError(
-                f"Adapter '{check.adapter_id}' is not permitted for sandboxed execution."
-            )
-
-        if check.adapter_id in {"httpx_adapter", "schemathesis_adapter", "security_adapter"}:
-            # Security scans are language-agnostic static analysis over the
-            # read-only source copy; the language boundary does not apply.
-            continue
-
-        lang_binding = boundary_engine.determine_binding(
-            capability_id=check.capability_id,
-            project_profile=project.profile.to_dict(),
-            capability_registry=cap_registry,
-            project_scope=project.scope.to_dict(),
-        )
-        valid_lang, lang_reason = boundary_engine.validate_binding(
-            lang_binding, project.profile.to_dict()
-        )
-        if not valid_lang:
-            raise PreflightError(
-                f"Language boundary check failed for '{check.capability_id}': {lang_reason}"
-            )
-
-    return included_checks
-
-
-def write_run_json_summary(workspace_path: Path, project: Project, summary: dict[str, Any]) -> Path:
-    """Atomically persist run summary JSON alongside SQLite state."""
-    runs_dir = project.get_runs_dir(workspace_path)
-    runs_dir.mkdir(parents=True, exist_ok=True)
-    run_id = summary["run_id"]
-    existing_files = sorted(runs_dir.glob("run_*.json"))
-    target = None
-    for path in existing_files:
-        try:
-            if json.loads(path.read_text(encoding="utf-8")).get("run_id") == run_id:
-                target = path
-                break
-        except Exception:
-            pass
-    if target is None:
-        next_idx = 1
-        for path in existing_files:
-            stem = path.stem
-            if stem.startswith("run_") and stem[4:].isdigit():
-                next_idx = max(next_idx, int(stem[4:]) + 1)
-        target = runs_dir / f"run_{next_idx}.json"
-
-    tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
-    tmp.write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")
-    os.replace(tmp, target)
-    return target
 
 
 class WorkerRunner:
@@ -744,65 +256,22 @@ class WorkerRunner:
         )
 
     def _check_docker_worker_ready(self, run_id: str) -> tuple[bool, str, dict[str, Any]]:
-        probe = self._create_sandbox(run_id=run_id, image=self.worker_image)
-        try:
-            if not isinstance(probe, DockerSandbox):
-                return False, "Non-Docker sandbox rejected; Docker worker is required.", {}
-            if not probe.is_available:
-                return (
-                    False,
-                    f"Docker worker unavailable (Linux Docker daemon unreachable or image '{self.worker_image}' missing). "
-                    "Start Docker Desktop (WSL2 backend) and build the worker image.",
-                    {},
-                )
-            return True, "Docker worker ready", probe.get_image_provenance()
-        finally:
-            probe.cleanup()
+        return _check_docker_worker_ready_fn(self._create_sandbox, run_id, self.worker_image)
 
     def _check_extra_adapter_images_ready(
         self, run_id: str, checks: list[PlanCheck]
     ) -> tuple[bool, str]:
         """Verify availability of any non-default language worker images needed by checks."""
-        checked: set[str] = {self.worker_image}
-        for check in checks:
-            img = self._image_for_adapter(check.adapter_id)
-            if img in checked:
-                continue
-            checked.add(img)
-            probe = self._create_sandbox(run_id=run_id, image=img)
-            try:
-                if not isinstance(probe, DockerSandbox) or not probe.is_available:
-                    return (
-                        False,
-                        f"Docker worker unavailable (Linux Docker daemon unreachable or image '{img}' missing). "
-                        "Start Docker Desktop (WSL2 backend) and build the worker image.",
-                    )
-            finally:
-                probe.cleanup()
-        return True, "Extra adapter worker images ready"
+        return _check_extra_adapter_images_ready_fn(
+            self._create_sandbox,
+            self._image_for_adapter,
+            self.worker_image,
+            run_id,
+            checks,
+        )
 
     def _check_target_prerequisites(self, project: Project, checks: list[PlanCheck]) -> str | None:
-        source_root = Path(project.source_path).resolve()
-        if not source_root.exists() or not source_root.is_dir():
-            return f"Target source directory is inaccessible: {source_root}"
-
-        for check in checks:
-            if check.state == "blocked":
-                return check.reason or f"Check '{check.capability_id}' is blocked"
-            spec = check.execution_spec or {}
-            pkg_dir = str(spec.get("package_dir") or ".").strip("/") or "."
-            check_root = source_root if pkg_dir == "." else (source_root / pkg_dir)
-            for sel in spec.get("selectors", []):
-                sel_path = sel.split("::", 1)[0]
-                if sel_path == "./...":
-                    if not check_root.exists() or not check_root.is_dir():
-                        return (
-                            f"Configured package directory '{pkg_dir}' does not exist in target project"
-                        )
-                    continue
-                if not (check_root / sel_path).exists():
-                    return f"Configured test selector '{sel}' does not exist in target project"
-        return None
+        return _check_target_prerequisites_fn(project, checks)
 
     def _prepare_environments(
         self,
@@ -811,157 +280,16 @@ class WorkerRunner:
         source_path: Path,
         progress_cb: Callable[[str], None] | None = None,
     ) -> dict[str, tuple[Path, dict[str, str]]]:
-        """
-        Phase 1: Prepare dependencies into persistent project-scoped .asta/env_cache/.
-
-        Returns mapping adapter_id -> (cache_dir, runtime_env_overrides) for read-only
-        mounting during Phase 2 execution.
-        """
-        lockfile_patterns = {
-            "pytest_adapter": ["requirements.txt", "requirements-dev.txt", "pyproject.toml", "Pipfile", "poetry.lock"],
-            "junit_adapter": ["pom.xml", "build.gradle", "build.gradle.kts"],
-            "jest_adapter": ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "package.json"],
-            "go_test_adapter": ["go.mod", "go.sum"],
-            "dotnet_test_adapter": ["*.csproj", "*.sln"],
-            "playwright_adapter": ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "package.json"],
-            "security_adapter": [
-                "requirements.txt", "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
-                "go.sum", "poetry.lock", "Pipfile.lock", "Cargo.lock", "pyproject.toml",
-            ],
-        }
-
-        adapter_lockfiles: dict[str, list[str]] = {}
-        adapter_pkg_dirs: dict[str, str] = {}
-        for check in checks:
-            if check.state != "included" or check.adapter_id in {"httpx_adapter", "schemathesis_adapter"}:
-                continue
-            adapter_id = check.adapter_id
-            spec = check.execution_spec or {}
-            pkg_dir = str(spec.get("package_dir") or ".").strip("/") or "."
-            adapter_pkg_dirs.setdefault(adapter_id, pkg_dir)
-            bucket = adapter_lockfiles.setdefault(adapter_id, [])
-            for lf in spec.get("lockfiles", []):
-                if lf not in bucket:
-                    bucket.append(lf)
-
-            patterns = lockfile_patterns.get(adapter_id, [])
-            search_root = source_path if pkg_dir == "." else (source_path / pkg_dir)
-            skip_parts = set(IGNORED_HASH_DIRS) | {"dist", "build"}
-            for pattern in patterns:
-                if pattern.startswith("*"):
-                    import glob
-
-                    for match in glob.glob(str(search_root / "**" / pattern), recursive=True):
-                        rel_path = Path(match).relative_to(source_path)
-                        if any(part in skip_parts for part in rel_path.parts):
-                            continue
-                        rel = rel_path.as_posix()
-                        if rel not in bucket:
-                            bucket.append(rel)
-                else:
-                    candidate = search_root / pattern
-                    if candidate.exists():
-                        rel = candidate.relative_to(source_path).as_posix()
-                        if rel not in bucket:
-                            bucket.append(rel)
-                    elif search_root != source_path and (source_path / pattern).exists():
-                        if pattern not in bucket:
-                            bucket.append(pattern)
-                    else:
-                        for match in sorted(search_root.rglob(pattern)):
-                            if not match.is_file():
-                                continue
-                            rel_path = match.relative_to(source_path)
-                            if any(part in skip_parts for part in rel_path.parts):
-                                continue
-                            rel = rel_path.as_posix()
-                            if rel not in bucket:
-                                bucket.append(rel)
-
-        prepared_caches: dict[str, tuple[Path, dict[str, str]]] = {}
-        for adapter_id, lockfiles in adapter_lockfiles.items():
-            if not lockfiles:
-                continue
-
-            adapter_check = next(
-                (c for c in checks if c.adapter_id == adapter_id and c.state == "included"),
-                None,
-            )
-            if not adapter_check:
-                continue
-
-            if progress_cb:
-                progress_cb(f"Preparing {adapter_id} environment ({', '.join(lockfiles)})...")
-
-            spec = adapter_check.execution_spec or {}
-            limits_cfg = spec.get("limits", {})
-            limits = ResourceLimits(
-                cpu_cores=float(limits_cfg.get("cpu_cores", 2.0)),
-                memory_mb=int(limits_cfg.get("memory_mb", 2048)),
-                disk_mb=int(limits_cfg.get("disk_mb", 512)),
-                max_processes=int(limits_cfg.get("max_processes", 50)),
-                wall_clock_seconds=int(limits_cfg.get("timeout_seconds", 300)),
-                output_mb=int(limits_cfg.get("output_mb", 5)),
-            )
-            req = ExecutionRequest(
-                command=spec.get("command_argv", ["python", "-m", "pytest"]),
-                workdir=spec.get("workdir", "/workspace/source"),
-                env={},
-                resource_limits=limits,
-                network_policy=NetworkPolicy(enabled=False, allowed_hosts=[], allow_dns=False),
-                mounts=[MountSpec(source=str(source_path), target="/workspace/source", read_only=True)],
-                timeout_seconds=int(limits_cfg.get("timeout_seconds", 300)),
-            )
-
-            img_name = self._image_for_adapter(adapter_id)
-            pkg_dir = adapter_pkg_dirs.get(adapter_id, ".")
-            sandbox = self._create_sandbox(run_id=f"prep-{uuid.uuid4().hex[:8]}", image=img_name)
-            try:
-                prov = sandbox.get_image_provenance() if hasattr(sandbox, "get_image_provenance") else {}
-                img_id = str(prov.get("image_id") or img_name)
-                cache_key = DockerSandbox.compute_env_cache_key(source_path, lockfiles, adapter_id, img_id)
-                if adapter_id == "security_adapter":
-                    # Vulnerability DBs must refresh even when lockfiles are
-                    # unchanged (I6): rotate the security cache weekly so
-                    # Phase-1 sync re-runs and Phase-2 stays current.
-                    cache_key = f"{cache_key}-{_iso_week_cache_suffix(datetime.now(UTC))}"
-                cache_dir = (self.workspace_path / ".asta" / "env_cache" / project.id / cache_key).resolve()
-                try:
-                    sandbox.prepare_env(
-                        req,
-                        lockfiles=lockfiles,
-                        cache_dir=cache_dir,
-                        cache_key=cache_key,
-                        adapter_id=adapter_id,
-                        package_dir=pkg_dir,
-                    )
-                except TypeError:
-                    sandbox.prepare_env(req, lockfiles=lockfiles)
-
-                if DockerSandbox.is_env_cache_ready(cache_dir, cache_key):
-                    env_overrides: dict[str, str] = {}
-                    if adapter_id == "pytest_adapter":
-                        env_overrides["PYTHONPATH"] = "/workspace/env_cache/py:/workspace/source"
-                        env_overrides["PATH"] = "/workspace/env_cache/py/bin:/usr/local/bin:/usr/bin:/bin"
-                    elif adapter_id in {"jest_adapter", "playwright_adapter"}:
-                        env_overrides["NODE_PATH"] = "/workspace/env_cache/node/node_modules"
-                        env_overrides["PATH"] = "/workspace/env_cache/node/node_modules/.bin:/usr/local/bin:/usr/bin:/bin"
-                    elif adapter_id == "go_test_adapter":
-                        env_overrides["GOMODCACHE"] = "/workspace/env_cache/go/pkg/mod"
-                        env_overrides["GOPATH"] = "/workspace/env_cache/go"
-                        env_overrides["GOCACHE"] = "/workspace/outputs/.gocache"
-                    elif adapter_id == "junit_adapter":
-                        env_overrides["MAVEN_OPTS"] = "-Dmaven.repo.local=/workspace/env_cache/m2"
-                        env_overrides["GRADLE_USER_HOME"] = "/workspace/env_cache/gradle"
-                    elif adapter_id == "dotnet_test_adapter":
-                        env_overrides["NUGET_PACKAGES"] = "/workspace/env_cache/nuget"
-                    prepared_caches[adapter_id] = (cache_dir, env_overrides)
-            except Exception as exc:
-                logger.warning("Dependency installation for %s failed: %s", adapter_id, exc)
-            finally:
-                sandbox.cleanup()
-
-        return prepared_caches
+        """Phase 1: Prepare dependencies into persistent project-scoped .asta/env_cache/."""
+        return _prepare_adapter_environments(
+            workspace_path=self.workspace_path,
+            project=project,
+            checks=checks,
+            source_path=source_path,
+            image_resolver=self._image_for_adapter,
+            sandbox_factory=self._create_sandbox,
+            progress_cb=progress_cb,
+        )
 
     def _start_sidecar(
         self,
@@ -1120,69 +448,25 @@ class WorkerRunner:
         self, *, run_id: str, check_id: str, worker_id: str, execution_spec: dict[str, Any]
     ) -> tuple[str | None, str | None]:
         """Resolve one configured API credential for one approved check and target."""
-        auth_session = execution_spec.get("auth_session") or {}
-        reference_value = auth_session.get("credential_reference") or execution_spec.get(
-            "credential_reference"
-        )
-        if not reference_value:
-            return None, None
-        if reference_value.startswith("os-keyring:"):
-            reference_type = CredentialReferenceType.OS_KEYRING
-        elif reference_value.startswith("env:"):
-            reference_type = CredentialReferenceType.ENV_VAR
-        else:
-            return None, "Configured API credential reference is unsupported; check blocked."
-
-        reference = CredentialReference(
-            reference_id="cred_" + hashlib.sha256(reference_value.encode("utf-8")).hexdigest()[:16],
-            reference_type=reference_type,
-            reference_value=reference_value,
-            purpose=CredentialPurpose.API_AUTH,
-            allowed_targets=list(
-                execution_spec.get("network_policy", {}).get("allowed_targets", [])
-            ),
-        )
-        injections = self.credential_manager.inject_credentials_for_check(
-            check_id=check_id,
+        return _resolve_api_credential(
+            self.credential_manager,
             run_id=run_id,
-            references=[reference],
+            check_id=check_id,
             worker_id=worker_id,
-            target=execution_spec.get("target_url"),
+            execution_spec=execution_spec,
         )
-        if not injections:
-            return None, (
-                "Configured API credential is unavailable or not authorized for this target; "
-                "check blocked before worker execution."
-            )
-        return injections[0].secret_value, None
 
     def _resolve_storage_state_material(
         self, *, run_id: str, check_id: str, worker_id: str, execution_spec: dict[str, Any]
     ) -> tuple[Any, str | None]:
         """Bootstrap ephemeral Playwright storageState material (ASTA-214)."""
-        auth_session = execution_spec.get("auth_session") or {}
-        if auth_session.get("mode") != "storage_state":
-            return None, None
-        reference_value = auth_session.get("storage_state_ref") or auth_session.get(
-            "credential_reference"
-        )
-        if not reference_value:
-            return None, "storage_state auth mode requires a credential reference; check blocked."
-        if not str(reference_value).startswith(("env:", "os-keyring:")):
-            return None, "storage_state credential reference is unsupported; check blocked."
-        material = self.credential_manager.bootstrap_storage_state(
-            check_id=check_id,
+        return _resolve_storage_state_material(
+            self.credential_manager,
             run_id=run_id,
+            check_id=check_id,
             worker_id=worker_id,
-            reference_value=str(reference_value),
-            target=execution_spec.get("target_url") or execution_spec.get("target"),
+            execution_spec=execution_spec,
         )
-        if material is None:
-            return None, (
-                "Playwright storageState credential is unavailable or not authorized "
-                "for this target; check blocked before worker execution."
-            )
-        return material, None
 
     def _record_blocked_credential_attempt(
         self,
@@ -1195,66 +479,18 @@ class WorkerRunner:
         reason: str,
     ) -> tuple[AttemptEvaluation, dict[str, Any]]:
         """Persist a blocked result and non-secret evidence without starting a container."""
-        attempt_id = f"att_{uuid.uuid4().hex[:14]}"
-        self.state_machine.engine.create_attempt(attempt_id, check_id, attempt_num, worker_id)
-        evidence = json.dumps(
-            {"status": "Blocked", "reason": reason, "worker_started": False},
-            sort_keys=True,
-        ).encode("utf-8")
-        artifact = self.persistence.artifact_manager.store_artifact(
-            attempt_id, "credential_blocked", evidence, redaction_state="checked_clean"
-        )
-        self.audit.artifact_created(
-            artifact["artifact_id"],
-            attempt_id,
-            "credential_blocked",
-            artifact["content_hash"],
-            artifact["size_bytes"],
-        )
-        self.audit.logger.log_event(
-            event_type=AuditEventType.ATTEMPT_COMPLETED,
-            severity=AuditSeverity.WARNING,
-            actor_type=AuditActorType.SYSTEM,
-            actor_id=worker_id,
-            actor_source="credential_manager",
-            entity_type="attempt",
-            entity_id=attempt_id,
-            action="blocked_before_worker_start",
+        return _record_blocked_credential_attempt(
+            state_machine=self.state_machine,
+            persistence=self.persistence,
+            audit=self.audit,
+            evaluator=self.evaluator,
+            run_id=run_id,
+            worker_id=worker_id,
+            check_id=check_id,
+            attempt_num=attempt_num,
+            execution_spec=execution_spec,
             reason=reason,
-            outcome="blocked",
-            metadata={"run_id": run_id, "check_id": check_id},
         )
-        evaluation = self.evaluator.evaluate_attempt(
-            adapter_output=None,
-            expectation_source=execution_spec.get("expectation_source"),
-            blocked_reason=reason,
-            evidence_persisted=True,
-            evidence_integrity_ok=self.persistence.artifact_manager.verify_artifact_integrity(
-                artifact["artifact_id"]
-            ),
-        )
-        self.state_machine.engine.complete_attempt(
-            attempt_id=attempt_id,
-            state=AttemptStatus.BLOCKED.value,
-            exit_code=2,
-            stdout="",
-            stderr=reason,
-            duration_seconds=0,
-            evidence_hash=artifact["content_hash"],
-            error_message=reason,
-        )
-        return evaluation, {
-            "attempt_id": attempt_id,
-            "attempt_number": attempt_num,
-            "status": AttemptStatus.BLOCKED.value,
-            "reason": reason,
-            "exit_code": 2,
-            "duration_seconds": 0,
-            "cancelled": False,
-            "timed_out": False,
-            "worker_started": False,
-            "artifacts": {"credential_blocked": artifact},
-        }
 
     def _record_blocked_run(
         self,
@@ -1831,18 +1067,7 @@ class WorkerRunner:
         check_details: list[dict[str, Any]],
     ) -> AssertionAnalysisResult | None:
         """Analyze executed pytest cases statically to detect assertion-free tests."""
-        pytest_cases: list[dict[str, Any]] = []
-        for detail in check_details:
-            for attempt in reversed(detail.get("attempts") or []):
-                output = attempt.get("adapter_output")
-                if isinstance(output, dict) and output.get("adapter_id") == "pytest_adapter":
-                    cases = output.get("cases") or []
-                    if cases:
-                        pytest_cases.extend(cases)
-                    break
-        if not pytest_cases:
-            return None
-        return analyze_executed_pytest_assertions(source_path, pytest_cases)
+        return _analyze_pytest_assertions_fn(source_path=source_path, check_details=check_details)
 
     def _finalize_execution_summary(
         self,
@@ -2455,104 +1680,9 @@ class WorkerRunner:
         scan_json_bytes: bytes | None = None,
     ) -> Any:
         """Dispatch raw execution evidence to the approved non-API language adapter."""
-        adapter_id = plan_check.adapter_id
-        spec = plan_check.execution_spec or {}
-        if adapter_id == "jest_adapter":
-            from asta.adapters.jest_adapter import JestAdapter
-
-            return JestAdapter().parse_output(
-                exit_code=exit_code,
-                duration_seconds=duration_seconds,
-                stdout=stdout,
-                stderr=stderr,
-                junit_xml_bytes=junit_xml_bytes,
-                timed_out=timed_out,
-                killed=killed,
-                cancelled=cancelled,
-                worker_meta_bytes=worker_meta_bytes,
-                artifact_refs=artifact_refs,
-                runner=spec.get("runner"),
-            )
-        if adapter_id == "go_test_adapter":
-            from asta.adapters.go_test_adapter import GoTestAdapter
-
-            return GoTestAdapter().parse_output(
-                exit_code=exit_code,
-                duration_seconds=duration_seconds,
-                stdout=stdout,
-                stderr=stderr,
-                output_json_bytes=stdout.encode("utf-8") if stdout.strip() else None,
-                timed_out=timed_out,
-                killed=killed,
-                cancelled=cancelled,
-                worker_meta_bytes=worker_meta_bytes,
-                artifact_refs=artifact_refs,
-            )
-        if adapter_id == "junit_adapter":
-            from asta.adapters.junit_adapter import JUnitAdapter
-
-            return JUnitAdapter().parse_output(
-                exit_code=exit_code,
-                duration_seconds=duration_seconds,
-                stdout=stdout,
-                stderr=stderr,
-                junit_xml_bytes=junit_xml_bytes,
-                timed_out=timed_out,
-                killed=killed,
-                cancelled=cancelled,
-                worker_meta_bytes=worker_meta_bytes,
-                artifact_refs=artifact_refs,
-            )
-        if adapter_id == "dotnet_test_adapter":
-            from asta.adapters.dotnet_test_adapter import DotNetTestAdapter
-
-            return DotNetTestAdapter().parse_output(
-                exit_code=exit_code,
-                duration_seconds=duration_seconds,
-                stdout=stdout,
-                stderr=stderr,
-                junit_xml_bytes=junit_xml_bytes,
-                timed_out=timed_out,
-                killed=killed,
-                cancelled=cancelled,
-                worker_meta_bytes=worker_meta_bytes,
-                artifact_refs=artifact_refs,
-            )
-        if adapter_id == "playwright_adapter":
-            from asta.adapters.playwright_adapter import PlaywrightAdapter
-
-            return PlaywrightAdapter().parse_output(
-                exit_code=exit_code,
-                duration_seconds=duration_seconds,
-                stdout=stdout,
-                stderr=stderr,
-                junit_xml_bytes=junit_xml_bytes,
-                timed_out=timed_out,
-                killed=killed,
-                cancelled=cancelled,
-                worker_meta_bytes=worker_meta_bytes,
-                artifact_refs=artifact_refs,
-                axe_json_bytes=axe_json_bytes,
-                axe_required=plan_check.capability_id == "playwright_accessibility",
-            )
-        if adapter_id == "security_adapter":
-            from asta.adapters.security_adapter import SecurityAdapter
-
-            return SecurityAdapter().parse_output(
-                tool=str(spec.get("tool") or ""),
-                exit_code=exit_code,
-                duration_seconds=duration_seconds,
-                stdout=stdout,
-                stderr=stderr,
-                scan_json_bytes=scan_json_bytes,
-                timed_out=timed_out,
-                killed=killed,
-                cancelled=cancelled,
-                worker_meta_bytes=worker_meta_bytes,
-                artifact_refs=artifact_refs,
-                fail_on_severity=str(spec.get("fail_on_severity") or "high"),
-            )
-        return self.pytest_adapter.parse_output(
+        return _parse_non_api_adapter_output_fn(
+            pytest_adapter=self.pytest_adapter,
+            plan_check=plan_check,
             exit_code=exit_code,
             duration_seconds=duration_seconds,
             stdout=stdout,
@@ -2563,6 +1693,8 @@ class WorkerRunner:
             cancelled=cancelled,
             worker_meta_bytes=worker_meta_bytes,
             artifact_refs=artifact_refs,
+            axe_json_bytes=axe_json_bytes,
+            scan_json_bytes=scan_json_bytes,
         )
 
     def _start_playwright_egress_proxy(
@@ -3290,61 +2422,14 @@ class WorkerRunner:
         artifact_refs: dict[str, Any],
     ) -> dict[str, Any]:
         """Parse and validate the fixed API worker's JSON result contract."""
-        adapter_id = plan_check.adapter_id
-        if cancelled:
-            raw_outcome = "cancelled"
-            reason = "API worker cancelled"
-        elif timed_out:
-            raw_outcome = "timed_out"
-            reason = "API worker exceeded its configured execution timeout"
-        elif killed:
-            raw_outcome = "resource_killed"
-            reason = "API worker was killed by a resource limit"
-        else:
-            try:
-                payload = json.loads(stdout)
-                manifest = self.adapter_registry.get(adapter_id)
-                if manifest is None:
-                    raise ValueError(f"Adapter '{adapter_id}' is not registered")
-                if not isinstance(payload, dict) or payload.get("adapter_id") != adapter_id:
-                    raise ValueError(
-                        "API worker output adapter identity does not match the approved plan"
-                    )
-                if payload.get("exit_code") != exit_code:
-                    raise ValueError(
-                        "API worker output exit code does not match the container exit code"
-                    )
-                jsonschema.validate(payload, manifest.output_schema)
-                payload = dict(payload)
-                payload["artifact_refs"] = artifact_refs
-                return payload
-            except Exception as exc:
-                raw_outcome = "malformed_output"
-                reason = f"Invalid API adapter output: {type(exc).__name__}: {exc}"
-
-        manifest = self.adapter_registry.get(adapter_id)
-        tool_version = manifest.tool_version if manifest is not None else "unknown"
-        tool_name = manifest.tool_name if manifest is not None else adapter_id
-        return {
-            "adapter_id": adapter_id,
-            "adapter_version": "1.0.0",
-            "tool_name": tool_name,
-            "tool_version": tool_version,
-            "exit_code": exit_code,
-            "duration_seconds": max(float(duration_seconds), 0.0),
-            "raw_outcome": raw_outcome,
-            "tests_total": 0,
-            "tests_executed": 0,
-            "passed_count": 0,
-            "failed_count": 0,
-            "error_count": 1,
-            "skipped_count": 0,
-            "junit_valid": False,
-            "failure_reason": reason,
-            "cases": [],
-            "artifact_refs": artifact_refs,
-        }
-
-
-class SecurityIntegrityError(RuntimeError):
-    """Raised when source tree mutates unexpectedly during an isolated run."""
+        return _parse_api_adapter_output_fn(
+            adapter_registry=self.adapter_registry,
+            plan_check=plan_check,
+            exit_code=exit_code,
+            stdout=stdout,
+            duration_seconds=duration_seconds,
+            timed_out=timed_out,
+            killed=killed,
+            cancelled=cancelled,
+            artifact_refs=artifact_refs,
+        )

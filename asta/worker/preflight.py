@@ -1,0 +1,415 @@
+"""Preflight, approval-binding, and adapter-image validation helpers for WorkerRunner.
+
+This module must never import or invoke any AI/LLM module.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from asta.adapters.manifest import AdapterRegistry, validate_command_args
+from asta.language_boundary import LanguageBoundaryEngine
+from asta.models import Plan, Project
+from asta.planner import PlanCheck
+from asta.recommendation import ApprovalBinding
+from asta.worker.auth_session import STORAGE_STATE_CONTAINER_PATH
+from asta.worker.docker_sandbox import DockerSandbox
+
+
+class PreflightError(ValueError):
+    """Raised when plan, approval, scope, or policy preflight fails before execution."""
+
+    def __init__(self, message: str, exit_code: int = 2) -> None:
+        super().__init__(message)
+        self.exit_code = exit_code
+
+
+class BlockedExecutionError(RuntimeError):
+    """Raised when isolation worker or prerequisites are unavailable (no worker started)."""
+
+    def __init__(self, message: str, run_id: str | None = None, exit_code: int = 2) -> None:
+        super().__init__(message)
+        self.run_id = run_id
+        self.exit_code = exit_code
+
+
+class SecurityIntegrityError(RuntimeError):
+    """Raised when source tree mutates unexpectedly during an isolated run."""
+
+
+def validate_approval_and_execution_bindings(
+    *,
+    project: Project,
+    plan: Plan,
+    binding: ApprovalBinding | None,
+    selected_types: list[str],
+    adapter_registry: AdapterRegistry,
+) -> list[PlanCheck]:
+    """Verify exact plan, approval binding, execution specs, and scope before any worker starts."""
+    if getattr(project, "status", "active") == "archived":
+        raise PreflightError(
+            f"Project '{project.name}' is archived and read-only. Update status to active before running checks."
+        )
+
+    if not project.ownership_confirmed or not project.authorization_confirmed:
+        raise PreflightError(
+            "Project ownership/authorization is not confirmed. Run 'asta project add' first."
+        )
+
+    if list(plan.scope_types) != list(project.scope.types):
+        raise PreflightError(
+            "Saved plan scope is stale relative to project scope. Regenerate with 'asta plan' and re-approve."
+        )
+
+    outside_scope = sorted(set(selected_types) - set(project.scope.types))
+    if outside_scope:
+        raise PreflightError(
+            "Requested types are outside the saved project scope: "
+            + ", ".join(outside_scope)
+            + ". Update and review the plan before running."
+        )
+
+    if binding is None:
+        raise PreflightError(
+            "Approval missing: no approval binding found for the current plan. "
+            "No worker was started and no run record was created. Run 'asta approve' first."
+        )
+
+    if not binding.valid:
+        raise PreflightError(
+            f"Approval binding '{binding.binding_id}' is invalidated ({binding.invalidation_reason}). "
+            "No worker was started and no run record was created. Re-approve the current plan."
+        )
+
+    if (
+        binding.plan_content_hash != plan.content_hash
+        or binding.plan_revision != plan.plan_revision
+    ):
+        raise PreflightError(
+            "Approval binding is stale: plan revision or content hash changed. "
+            "No worker was started and no run record was created. Run 'asta approve' for the current plan."
+        )
+
+    if set(binding.scope_types) != set(plan.scope_types):
+        raise PreflightError(
+            "Approval binding scope does not match the current plan. Re-approve with 'asta approve'."
+        )
+
+    plan_policy = (
+        plan.provenance.policy_version
+        if hasattr(plan.provenance, "policy_version")
+        else plan.provenance.get("policy_version", "1.0")
+    )
+    if binding.policy_version != plan_policy:
+        raise PreflightError(
+            "Approval binding policy version does not match the current plan. Re-approve with 'asta approve'."
+        )
+
+    resolved_source = str(Path(project.source_path).resolve())
+    if not binding.source_path or binding.source_path != resolved_source:
+        raise PreflightError(
+            "Approval binding does not bind the current execution source identity (stale M1a or mismatched binding). "
+            "Regenerate the plan with 'asta plan' and re-approve with 'asta approve'."
+        )
+
+    selected_set = set(selected_types)
+    included_checks = [
+        check for check in plan.get_included_checks() if check.test_type in selected_set
+    ]
+    if not included_checks:
+        raise PreflightError(
+            f"No included executable checks match selected types ({', '.join(selected_types)})."
+        )
+
+    boundary_engine = LanguageBoundaryEngine()
+    from asta.capability import CapabilityRegistry
+
+    cap_registry = CapabilityRegistry()
+
+    for check in included_checks:
+        if check.capability_id in getattr(binding, "excluded_checks", []):
+            raise PreflightError(
+                f"Check '{check.capability_id}' is marked excluded in approval binding '{binding.binding_id}'."
+            )
+        if check.capability_id not in binding.approved_checks:
+            raise PreflightError(
+                f"Check '{check.capability_id}' is not covered by approval binding '{binding.binding_id}'. "
+                "Re-approve with 'asta approve'."
+            )
+        spec = check.execution_spec
+        if not spec:
+            raise PreflightError(
+                f"Plan check '{check.capability_id}' lacks M1b execution bindings. "
+                "Regenerate the plan with 'asta plan' and create a fresh approval with 'asta approve'."
+            )
+        bound_spec = binding.execution_bindings.get(check.capability_id)
+        if bound_spec != spec:
+            raise PreflightError(
+                f"Approval binding does not match execution specification for '{check.capability_id}'. "
+                "Regenerate the plan and re-approve."
+            )
+        if spec.get("source_path") != resolved_source:
+            raise PreflightError(
+                f"Source identity mismatch in plan check '{check.capability_id}'. Regenerate and re-approve."
+            )
+        if spec.get("auth_session") and check.adapter_id not in {
+            "httpx_adapter",
+            "schemathesis_adapter",
+            "playwright_adapter",
+        }:
+            raise PreflightError(
+                f"Check '{check.capability_id}' ({check.adapter_id}) carries an auth_session "
+                "binding this adapter cannot honor; refusing silent unauthenticated execution."
+            )
+        net_policy = spec.get("network_policy", {})
+        manifest = adapter_registry.get(check.adapter_id)
+        if manifest is None:
+            raise PreflightError(f"Adapter '{check.adapter_id}' is not registered.")
+        if check.adapter_id in {
+            "pytest_adapter",
+            "jest_adapter",
+            "go_test_adapter",
+            "junit_adapter",
+            "dotnet_test_adapter",
+        }:
+            if net_policy.get("enabled", False):
+                raise PreflightError(
+                    f"Check '{check.capability_id}' ({check.adapter_id}) must enforce network disabled (network_policy.enabled=False)."
+                )
+            validate_command_args(manifest, list(spec.get("command_argv", [])))
+        elif check.adapter_id == "security_adapter":
+            if net_policy.get("enabled", False):
+                raise PreflightError(
+                    f"Security check '{check.capability_id}' must enforce network disabled "
+                    "(Phase-2 scans run --network none; vuln DBs sync in Phase 1)."
+                )
+            from asta.adapters.security_adapter import (
+                SECURITY_TOOLS,
+                TOOL_CAPABILITY,
+                SecurityAdapter,
+            )
+
+            tool = spec.get("tool")
+            if tool not in SECURITY_TOOLS:
+                raise PreflightError(f"Security check '{check.capability_id}' has no bound tool.")
+            if TOOL_CAPABILITY.get(str(tool)) != check.capability_id:
+                raise PreflightError(
+                    f"Security check '{check.capability_id}' tool '{tool}' does not match its capability."
+                )
+            if spec.get("fail_on_severity") not in (None, "critical", "high", "medium", "low"):
+                raise PreflightError(
+                    f"Security check '{check.capability_id}' has an invalid fail_on_severity."
+                )
+            sec_adapter = SecurityAdapter()
+            expected_argv = sec_adapter.build_command(
+                tool=tool,
+                requirement_path="/workspace/source/requirements.txt",
+            )
+            if list(spec.get("command_argv", [])) != expected_argv:
+                raise PreflightError(
+                    f"Security check '{check.capability_id}' uses an unapproved scanner command."
+                )
+            if spec.get("output_path") != sec_adapter.output_path_for(tool):
+                raise PreflightError(
+                    f"Security check '{check.capability_id}' scan report path is not confined to /workspace/outputs."
+                )
+        elif check.adapter_id == "playwright_adapter":
+            if net_policy.get("enabled") is not True or not net_policy.get("allowed_targets"):
+                raise PreflightError(
+                    f"Playwright check '{check.capability_id}' lacks an explicit target-scoped network policy."
+                )
+            validate_command_args(manifest, list(spec.get("command_argv", [])))
+            _pw_auth = spec.get("auth_session")
+            if isinstance(_pw_auth, dict) and _pw_auth.get("mode"):
+                if _pw_auth.get("mode") not in {"header_token", "token_exchange", "storage_state"}:
+                    raise PreflightError(
+                        f"Playwright check '{check.capability_id}' has an unsupported auth mode."
+                    )
+                for _ref_key in ("credential_reference", "storage_state_ref"):
+                    _ref = _pw_auth.get(_ref_key)
+                    if _ref is not None and not str(_ref).startswith(("env:", "os-keyring:")):
+                        raise PreflightError(
+                            f"Playwright check '{check.capability_id}' auth {_ref_key} must be a credential reference (env:/os-keyring:), never a secret value."
+                        )
+                if _pw_auth.get("storage_state_path") not in (None, STORAGE_STATE_CONTAINER_PATH):
+                    raise PreflightError(
+                        f"Playwright check '{check.capability_id}' storage_state_path must be the fixed scratch path."
+                    )
+                if _pw_auth.get("mode") in {"header_token", "token_exchange"}:
+                    raise PreflightError(
+                        f"Playwright check '{check.capability_id}' auth mode '{_pw_auth.get('mode')}' is not supported for browser checks; use storage_state."
+                    )
+        elif check.adapter_id in {"httpx_adapter", "schemathesis_adapter"}:
+            expected_argv = [
+                "python",
+                "-m",
+                "asta.worker.api_worker",
+                "--input",
+                "/workspace/outputs/api_input.json",
+            ]
+            if spec.get("command_argv") != expected_argv:
+                raise PreflightError(
+                    f"API check '{check.capability_id}' uses an unapproved worker command."
+                )
+            if net_policy.get("enabled") is not True or not net_policy.get("allowed_targets"):
+                raise PreflightError(
+                    f"API check '{check.capability_id}' lacks an explicit target-scoped egress policy."
+                )
+            if net_policy.get("allow_metadata_endpoints", False):
+                raise PreflightError("Cloud metadata endpoints cannot be enabled for API checks.")
+            if (spec.get("auth_session") or {}).get("mode") == "storage_state":
+                raise PreflightError(
+                    f"API check '{check.capability_id}' auth mode 'storage_state' is not supported; use header_token or token_exchange."
+                )
+            target_url = spec.get("target_url")
+            if not isinstance(target_url, str):
+                raise PreflightError(f"API check '{check.capability_id}' has no target URL.")
+            from urllib.parse import urlsplit
+
+            parsed = urlsplit(target_url)
+            if (
+                parsed.scheme not in {"http", "https"}
+                or not parsed.hostname
+                or parsed.username
+                or parsed.password
+            ):
+                raise PreflightError(f"API check '{check.capability_id}' target URL is invalid.")
+            host = (
+                f"[{parsed.hostname.lower()}]"
+                if ":" in parsed.hostname
+                else parsed.hostname.lower()
+            )
+            port = parsed.port
+            default_port = 443 if parsed.scheme == "https" else 80
+            expected_origin = f"{parsed.scheme}://{host}" + (
+                f":{port}" if port and port != default_port else ""
+            )
+            if net_policy.get("allowed_targets") != [expected_origin]:
+                raise PreflightError(
+                    f"API check '{check.capability_id}' target is not exactly bound to its approved origin."
+                )
+            if spec.get("source_path") != resolved_source:
+                raise PreflightError(
+                    f"API check '{check.capability_id}' source identity is stale; regenerate the plan."
+                )
+            if check.adapter_id == "httpx_adapter":
+                from asta.adapters.httpx_adapter import HttpxAdapter
+
+                try:
+                    HttpxAdapter().validate_assertions(spec.get("assertions") or [])
+                except ValueError as exc:
+                    raise PreflightError(f"Invalid bound HTTPX assertions: {exc}") from exc
+            if check.adapter_id == "schemathesis_adapter":
+                spec_path = spec.get("openapi_spec")
+                if (
+                    not isinstance(spec_path, str)
+                    or Path(spec_path).is_absolute()
+                    or ".." in Path(spec_path).parts
+                ):
+                    raise PreflightError(
+                        "OpenAPI specification must be bound as a safe relative source path."
+                    )
+                digest = spec.get("openapi_sha256")
+                if not isinstance(digest, str) or len(digest) != 64:
+                    raise PreflightError(
+                        "OpenAPI specification SHA-256 binding is missing or malformed."
+                    )
+        else:
+            raise PreflightError(
+                f"Adapter '{check.adapter_id}' is not permitted for sandboxed execution."
+            )
+
+        if check.adapter_id in {"httpx_adapter", "schemathesis_adapter", "security_adapter"}:
+            continue
+
+        lang_binding = boundary_engine.determine_binding(
+            capability_id=check.capability_id,
+            project_profile=project.profile.to_dict(),
+            capability_registry=cap_registry,
+            project_scope=project.scope.to_dict(),
+        )
+        valid_lang, lang_reason = boundary_engine.validate_binding(
+            lang_binding, project.profile.to_dict()
+        )
+        if not valid_lang:
+            raise PreflightError(
+                f"Language boundary check failed for '{check.capability_id}': {lang_reason}"
+            )
+
+    return included_checks
+
+
+def check_docker_worker_ready(
+    sandbox_factory: Callable[..., DockerSandbox],
+    run_id: str,
+    worker_image: str,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Verify primary Docker worker image reachability and return image provenance."""
+    probe = sandbox_factory(run_id=run_id, image=worker_image)
+    try:
+        if not isinstance(probe, DockerSandbox):
+            return False, "Non-Docker sandbox rejected; Docker worker is required.", {}
+        if not probe.is_available:
+            return (
+                False,
+                f"Docker worker unavailable (Linux Docker daemon unreachable or image '{worker_image}' missing). "
+                "Start Docker Desktop (WSL2 backend) and build the worker image.",
+                {},
+            )
+        return True, "Docker worker ready", probe.get_image_provenance()
+    finally:
+        probe.cleanup()
+
+
+def check_extra_adapter_images_ready(
+    sandbox_factory: Callable[..., DockerSandbox],
+    image_resolver: Callable[[str], str],
+    base_worker_image: str,
+    run_id: str,
+    checks: list[PlanCheck],
+) -> tuple[bool, str]:
+    """Verify availability of any non-default language worker images needed by checks."""
+    checked: set[str] = {base_worker_image}
+    for check in checks:
+        img = image_resolver(check.adapter_id)
+        if img in checked:
+            continue
+        checked.add(img)
+        probe = sandbox_factory(run_id=run_id, image=img)
+        try:
+            if not isinstance(probe, DockerSandbox) or not probe.is_available:
+                return (
+                    False,
+                    f"Docker worker unavailable (Linux Docker daemon unreachable or image '{img}' missing). "
+                    "Start Docker Desktop (WSL2 backend) and build the worker image.",
+                )
+        finally:
+            probe.cleanup()
+    return True, "Extra adapter worker images ready"
+
+
+def check_target_prerequisites(project: Project, checks: list[PlanCheck]) -> str | None:
+    """Verify source directory accessibility and test selectors before container startup."""
+    source_root = Path(project.source_path).resolve()
+    if not source_root.exists() or not source_root.is_dir():
+        return f"Target source directory is inaccessible: {source_root}"
+
+    for check in checks:
+        if check.state == "blocked":
+            return check.reason or f"Check '{check.capability_id}' is blocked"
+        spec = check.execution_spec or {}
+        pkg_dir = str(spec.get("package_dir") or ".").strip("/") or "."
+        check_root = source_root if pkg_dir == "." else (source_root / pkg_dir)
+        for sel in spec.get("selectors", []):
+            sel_path = sel.split("::", 1)[0]
+            if sel_path == "./...":
+                if not check_root.exists() or not check_root.is_dir():
+                    return (
+                        f"Configured package directory '{pkg_dir}' does not exist in target project"
+                    )
+                continue
+            if not (check_root / sel_path).exists():
+                return f"Configured test selector '{sel}' does not exist in target project"
+    return None

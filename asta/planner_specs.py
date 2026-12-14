@@ -1,0 +1,720 @@
+"""Execution-spec binding helpers for DeterministicPlanner."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from asta.models import Project
+from asta.planner_selectors import (
+    expand_pytest_selectors,
+    js_coverage_supported,
+    resolve_js_selectors,
+    resolve_pytest_selectors,
+    resolve_subproject_dir,
+    selectors_use_marker,
+)
+
+if TYPE_CHECKING:
+    from asta.planner import PlanCheck
+
+
+def _limits_from_manifest(manifest: Any, timeout_override: int | None = None) -> dict[str, Any]:
+    return {
+        "timeout_seconds": (
+            timeout_override
+            if timeout_override is not None
+            else manifest.limits.timeout_seconds
+        ),
+        "cpu_cores": manifest.limits.cpu_cores,
+        "memory_mb": manifest.limits.memory_mb,
+        "disk_mb": manifest.limits.disk_mb,
+        "max_processes": manifest.limits.max_processes,
+        "output_mb": manifest.limits.output_mb,
+    }
+
+
+def bind_execution_specs(
+    *,
+    project: Project,
+    checks: list[PlanCheck],
+    authorization_manifest: dict[str, Any] | None = None,
+    changed_mapping: Any = None,
+    changed_result: Any = None,
+    full_suite: bool = False,
+) -> list[PlanCheck]:
+    """Bind deterministic execution inputs to approved checks across all adapters."""
+    from asta.adapters.dotnet_test_adapter import DOTNET_TEST_ADAPTER_MANIFEST, DotNetTestAdapter
+    from asta.adapters.go_test_adapter import GOTEST_ADAPTER_MANIFEST, GoTestAdapter
+    from asta.adapters.httpx_adapter import HTTPX_ADAPTER_MANIFEST
+    from asta.adapters.jest_adapter import JEST_ADAPTER_MANIFEST, JestAdapter
+    from asta.adapters.junit_adapter import JUNIT_ADAPTER_MANIFEST, JUnitAdapter
+    from asta.adapters.manifest import PYTEST_ADAPTER_MANIFEST, ManifestValidationError
+    from asta.adapters.playwright_adapter import PLAYWRIGHT_ADAPTER_MANIFEST, PlaywrightAdapter
+    from asta.adapters.pytest_adapter import PytestAdapter
+    from asta.adapters.schemathesis_adapter import SCHEMATHESIS_ADAPTER_MANIFEST
+    from asta.adapters.security_adapter import (
+        SECURITY_ADAPTER_MANIFEST,
+        TOOL_CAPABILITY,
+        SecurityAdapter,
+    )
+
+    authorization_manifest = authorization_manifest or {}
+    api = authorization_manifest.get("api_execution") or {}
+    sidecar_cfg = dict(api.get("sidecar") or {})
+    service_sidecars = sorted(
+        {
+            str(s).strip().lower()
+            for s in (authorization_manifest.get("service_sidecars") or [])
+            if str(s).strip()
+        }
+    )
+    source_path = Path(project.source_path)
+    resolved_source = str(source_path.resolve()) if project.source_path else ""
+    adapter = PytestAdapter(PYTEST_ADAPTER_MANIFEST)
+
+    included_pytest = {
+        c.capability_id: c
+        for c in checks
+        if c.adapter_id == "pytest_adapter" and c.state == "included"
+    }
+    selector_plan = resolve_pytest_selectors(source_path, set(included_pytest.keys()))
+
+    scoping_active = (
+        changed_mapping is not None and changed_result is not None and not full_suite
+    )
+    scoping_uncertain = bool(
+        scoping_active and getattr(changed_mapping, "uncertain_files", None)
+    )
+
+    def _changed_since_spec(mode: str, impacted_for_check: list[str]) -> dict[str, Any] | None:
+        if changed_result is None:
+            return None
+        return {
+            "base_ref": changed_result.base_ref,
+            "resolved_ref": changed_result.resolved_ref,
+            "changed_files": list(changed_result.changed_files),
+            "impacted_files": sorted(impacted_for_check),
+            "uncertain_files": list(getattr(changed_mapping, "uncertain_files", []) or []),
+            "mode": mode,
+        }
+
+    def _exclude_unimpacted(check_obj: PlanCheck, spec: dict[str, Any] | None) -> None:
+        check_obj.state = "excluded"
+        check_obj.reason = f"No impacted tests for changes since {changed_result.base_ref}."
+        check_obj.execution_spec = {"changed_since": spec} if spec else {}
+
+    timeout_ceiling = min(
+        int(getattr(project.config, "timeout_seconds", 300) or 300),
+        PYTEST_ADAPTER_MANIFEST.limits.timeout_seconds,
+    )
+
+    for check in checks:
+        if check.adapter_id in {"httpx_adapter", "schemathesis_adapter"}:
+            if check.state != "included":
+                continue
+            manifest = (
+                SCHEMATHESIS_ADAPTER_MANIFEST
+                if check.adapter_id == "schemathesis_adapter"
+                else HTTPX_ADAPTER_MANIFEST
+            )
+            target_url = api.get("target_url")
+            allowed_targets = list(api.get("allowed_targets") or [])
+            if not target_url or not allowed_targets:
+                check.state = "blocked"
+                check.reason = (
+                    "Blocked: API checks require an explicitly configured and approved target URL."
+                )
+                continue
+            if check.adapter_id == "schemathesis_adapter" and not api.get("openapi_spec"):
+                check.state = "blocked"
+                check.reason = (
+                    "Blocked: Schemathesis requires an OpenAPI specification inside the project source."
+                )
+                continue
+            if (authorization_manifest.get("auth_session") or {}).get("mode") == "storage_state":
+                check.state = "blocked"
+                check.reason = (
+                    "Blocked: storage_state auth sessions apply to Playwright checks; "
+                    "API checks require header_token or token_exchange."
+                )
+                continue
+            if check.adapter_id == "httpx_adapter" and not api.get("assertions"):
+                check.state = "not_applicable"
+                check.reason = "Not applicable: no HTTPX API assertions are configured."
+                continue
+
+            limits_dict = _limits_from_manifest(manifest)
+            check.target = target_url
+            check.limits = dict(limits_dict)
+            spec_payload: dict[str, Any] = {
+                "schema_version": "1.0",
+                "adapter_id": manifest.adapter_id,
+                "adapter_version": manifest.adapter_version,
+                "tool_name": manifest.tool_name,
+                "tool_versions": {
+                    manifest.tool_name: manifest.tool_version,
+                    "httpx": "0.28.1",
+                    "python": manifest.supported_runtime,
+                },
+                "command_argv": [
+                    "python",
+                    "-m",
+                    "asta.worker.api_worker",
+                    "--input",
+                    "/workspace/outputs/api_input.json",
+                ],
+                "source_path": resolved_source,
+                "target": target_url,
+                "target_url": target_url,
+                "openapi_spec": api.get("openapi_spec"),
+                "openapi_sha256": api.get("openapi_sha256"),
+                "assertions": (
+                    api.get("assertions", []) if check.adapter_id == "httpx_adapter" else []
+                ),
+                "max_operations": api.get("max_operations", 20),
+                "credential_reference": api.get("credential_reference"),
+                "credential_settings": {
+                    "header": api.get("credential_header", "Authorization"),
+                    "prefix": api.get("credential_prefix", "Bearer "),
+                },
+                "network_policy": {
+                    "enabled": True,
+                    "allowed_targets": allowed_targets,
+                    "allowed_hosts": list(api.get("allowed_hosts") or []),
+                    "allow_dns": True,
+                    "allow_private_targets": bool(api.get("allow_private_targets", False)),
+                    "allow_loopback_targets": bool(api.get("allow_loopback_targets", False)),
+                },
+                "limits": limits_dict,
+                "expectation_source": (
+                    "formal_specification"
+                    if check.adapter_id == "schemathesis_adapter"
+                    else "user_criteria"
+                ),
+                "evidence_requirements": ["adapter_output", "request_response_evidence"],
+            }
+            _auth = authorization_manifest.get("auth_session")
+            if isinstance(_auth, dict) and _auth.get("mode"):
+                spec_payload["auth_session"] = dict(_auth)
+                if _auth.get("credential_reference"):
+                    spec_payload["credential_reference"] = _auth["credential_reference"]
+                spec_payload["credential_settings"] = {
+                    "header": _auth.get("header", "Authorization"),
+                    "prefix": _auth.get("prefix", "Bearer "),
+                }
+            if sidecar_cfg.get("enabled"):
+                spec_payload["sidecar"] = sidecar_cfg
+            if service_sidecars:
+                spec_payload["service_sidecars"] = service_sidecars
+            check.execution_spec = spec_payload
+            continue
+
+        if check.adapter_id == "pytest_adapter":
+            if check.capability_id in selector_plan:
+                sel_info = selector_plan[check.capability_id]
+                if sel_info.get("unsupported_reason"):
+                    check.state = "unsupported"
+                    check.reason = sel_info["unsupported_reason"]
+                    continue
+                selectors = list(sel_info["selectors"])
+                ignore_paths = list(sel_info.get("ignore_paths", []))
+            else:
+                selectors = (
+                    ["tests/integration"]
+                    if check.capability_id == "pytest_integration"
+                    else ["tests"]
+                )
+                ignore_paths = []
+
+            if check.state != "included":
+                continue
+
+            pytest_scoping_spec = None
+            if scoping_active:
+                if scoping_uncertain:
+                    pytest_scoping_spec = _changed_since_spec(
+                        "uncertain_fallback", list(changed_mapping.impacted_files)
+                    )
+                else:
+                    expanded = expand_pytest_selectors(source_path, selectors, ignore_paths)
+                    impacted_py = sorted(
+                        f
+                        for f in changed_mapping.impacted_files
+                        if f.endswith(".py") and f in expanded
+                    )
+                    if not impacted_py:
+                        _exclude_unimpacted(check, _changed_since_spec("impacted", impacted_py))
+                        continue
+                    selectors = impacted_py
+                    ignore_paths = []
+                    pytest_scoping_spec = _changed_since_spec("impacted", impacted_py)
+            elif changed_result is not None and full_suite:
+                pytest_scoping_spec = _changed_since_spec(
+                    "full_suite", list(getattr(changed_mapping, "impacted_files", []) or [])
+                )
+
+            candidate_level = {
+                "pytest_unit": "unit",
+                "pytest_integration": "integration",
+                "pytest_regression": "regression",
+                "pytest_system": "system",
+            }.get(check.capability_id)
+
+            test_level = (
+                candidate_level
+                if candidate_level and selectors_use_marker(source_path, selectors, candidate_level)
+                else None
+            )
+
+            limits_dict = _limits_from_manifest(PYTEST_ADAPTER_MANIFEST, timeout_ceiling)
+            command_argv = adapter.build_command(
+                selectors=selectors,
+                ignore_paths=ignore_paths,
+                test_level=test_level,
+            )
+            check.limits = dict(limits_dict)
+            spec_payload = {
+                "schema_version": "1.0",
+                "adapter_id": PYTEST_ADAPTER_MANIFEST.adapter_id,
+                "adapter_version": PYTEST_ADAPTER_MANIFEST.adapter_version,
+                "tool_name": PYTEST_ADAPTER_MANIFEST.tool_name,
+                "tool_versions": {
+                    "pytest": PYTEST_ADAPTER_MANIFEST.tool_version,
+                    "python": PYTEST_ADAPTER_MANIFEST.supported_runtime,
+                },
+                "command_argv": command_argv,
+                "selectors": selectors,
+                "ignore_paths": ignore_paths,
+                "source_path": resolved_source,
+                "target": check.target or "local",
+                "network_policy": {
+                    "enabled": False,
+                    "allowed_hosts": [],
+                    "allow_dns": False,
+                },
+                "limits": limits_dict,
+                "expectation_source": "existing_test",
+                "evidence_requirements": [
+                    "exit_code",
+                    "stdout",
+                    "stderr",
+                    "junit_xml",
+                    "pytest_version",
+                ],
+            }
+            if service_sidecars and check.capability_id in {"pytest_integration", "pytest_system"}:
+                spec_payload["service_sidecars"] = service_sidecars
+            if sidecar_cfg.get("enabled") and check.capability_id == "pytest_system":
+                spec_payload["sidecar"] = sidecar_cfg
+            if pytest_scoping_spec is not None:
+                spec_payload["changed_since"] = pytest_scoping_spec
+            check.execution_spec = spec_payload
+            continue
+
+        if check.adapter_id == "security_adapter":
+            if check.state != "included":
+                continue
+            tool = next(
+                (t for t, cap in TOOL_CAPABILITY.items() if cap == check.capability_id),
+                None,
+            )
+            if tool is None:
+                check.state = "unsupported"
+                check.reason = f"No security tool bound for capability '{check.capability_id}'."
+                continue
+            enabled_tools = authorization_manifest.get("security_tools")
+            if enabled_tools is not None and tool not in enabled_tools:
+                check.state = "excluded"
+                check.reason = (
+                    f"Security tool '{tool}' not enabled in [security].tools configuration."
+                )
+                continue
+            requirement_path = "/workspace/source/requirements.txt"
+            if tool == "pip-audit" and not (source_path / "requirements.txt").exists():
+                check.state = "not_applicable"
+                check.reason = (
+                    "Not applicable: pip-audit requires requirements.txt in the project root."
+                )
+                continue
+            if tool == "osv-scanner":
+                lockfile_names = (
+                    "package-lock.json",
+                    "yarn.lock",
+                    "pnpm-lock.yaml",
+                    "go.sum",
+                    "poetry.lock",
+                    "Pipfile.lock",
+                    "Cargo.lock",
+                )
+                if not any((source_path / name).exists() for name in lockfile_names):
+                    check.state = "not_applicable"
+                    check.reason = (
+                        "Not applicable: osv-scanner requires a supported lockfile "
+                        "(package-lock.json, yarn.lock, go.sum, poetry.lock, ...)."
+                    )
+                    continue
+            sec_adapter = SecurityAdapter(SECURITY_ADAPTER_MANIFEST)
+            limits_dict = _limits_from_manifest(
+                SECURITY_ADAPTER_MANIFEST,
+                min(timeout_ceiling, SECURITY_ADAPTER_MANIFEST.limits.timeout_seconds),
+            )
+            check.limits = dict(limits_dict)
+            check.execution_spec = {
+                "schema_version": "1.0",
+                "adapter_id": SECURITY_ADAPTER_MANIFEST.adapter_id,
+                "adapter_version": SECURITY_ADAPTER_MANIFEST.adapter_version,
+                "tool_name": "security",
+                "tool": tool,
+                "tool_versions": {tool: SECURITY_ADAPTER_MANIFEST.tool_version},
+                "command_argv": sec_adapter.build_command(
+                    tool=tool, requirement_path=requirement_path
+                ),
+                "selectors": ["."],
+                "ignore_paths": [],
+                "source_path": resolved_source,
+                "target": "local",
+                "output_path": sec_adapter.output_path_for(tool),
+                "fail_on_severity": str(
+                    authorization_manifest.get("security_fail_on_severity") or "high"
+                ),
+                "network_policy": {"enabled": False, "allowed_hosts": [], "allow_dns": False},
+                "limits": limits_dict,
+                "expectation_source": "existing_test",
+                "evidence_requirements": ["exit_code", "stdout", "stderr", "scan_report"],
+            }
+            continue
+
+        if check.state != "included":
+            continue
+
+        if check.adapter_id == "jest_adapter":
+            pkg_rel, js_runner, js_selectors, js_ignores = resolve_js_selectors(
+                source_path, integration=(check.capability_id == "jest_integration")
+            )
+            if not js_selectors:
+                check.state = "unsupported"
+                check.reason = "No non-overlapping Jest/Vitest selectors found."
+                continue
+            jest_scoping_spec = None
+            if scoping_active and not scoping_uncertain:
+                def _to_pkg_rel(rel: str, _pkg_rel: str = pkg_rel) -> str | None:
+                    if _pkg_rel in {"", "."}:
+                        return rel
+                    prefix = f"{_pkg_rel}/"
+                    return rel[len(prefix) :] if rel.startswith(prefix) else None
+
+                impacted_js = sorted(
+                    r
+                    for r in (_to_pkg_rel(f) for f in changed_mapping.impacted_files)
+                    if r is not None and r in js_selectors
+                )
+                if not impacted_js:
+                    _exclude_unimpacted(check, _changed_since_spec("impacted", impacted_js))
+                    continue
+                js_selectors = impacted_js
+                jest_scoping_spec = _changed_since_spec("impacted", impacted_js)
+            elif scoping_active and scoping_uncertain:
+                jest_scoping_spec = _changed_since_spec(
+                    "uncertain_fallback", list(changed_mapping.impacted_files)
+                )
+            elif changed_result is not None and full_suite:
+                jest_scoping_spec = _changed_since_spec(
+                    "full_suite", list(getattr(changed_mapping, "impacted_files", []) or [])
+                )
+            js_adapter = JestAdapter(JEST_ADAPTER_MANIFEST)
+            js_coverage = (
+                js_coverage_supported(source_path, pkg_rel) if js_runner == "vitest" else True
+            )
+            limits_dict = _limits_from_manifest(
+                JEST_ADAPTER_MANIFEST,
+                min(timeout_ceiling, JEST_ADAPTER_MANIFEST.limits.timeout_seconds),
+            )
+            workdir = "/workspace/source" if pkg_rel in {"", "."} else f"/workspace/source/{pkg_rel}"
+            check.limits = dict(limits_dict)
+            spec_payload = {
+                "schema_version": "1.0",
+                "adapter_id": JEST_ADAPTER_MANIFEST.adapter_id,
+                "adapter_version": JEST_ADAPTER_MANIFEST.adapter_version,
+                "tool_name": js_runner,
+                "runner": js_runner,
+                "tool_versions": {js_runner: JEST_ADAPTER_MANIFEST.tool_version},
+                "command_argv": js_adapter.build_command(
+                    selectors=js_selectors,
+                    ignore_paths=js_ignores,
+                    runner=js_runner,
+                    coverage=js_coverage,
+                ),
+                "selectors": js_selectors,
+                "ignore_paths": js_ignores,
+                "workdir": workdir,
+                "package_dir": pkg_rel or ".",
+                "source_path": resolved_source,
+                "target": check.target or "local",
+                "network_policy": {"enabled": False, "allowed_hosts": [], "allow_dns": False},
+                "limits": limits_dict,
+                "expectation_source": "existing_test",
+                "evidence_requirements": ["exit_code", "stdout", "stderr", "junit_xml"],
+            }
+            if service_sidecars and check.capability_id == "jest_integration":
+                spec_payload["service_sidecars"] = service_sidecars
+            if jest_scoping_spec is not None:
+                spec_payload["changed_since"] = jest_scoping_spec
+            check.execution_spec = spec_payload
+            continue
+
+        if check.adapter_id == "go_test_adapter":
+            go_rel = resolve_subproject_dir(source_path, ("go.mod",))
+            go_selectors = ["./..."]
+            go_scoping_spec = None
+            if scoping_active and not scoping_uncertain:
+                go_dirs = sorted(
+                    {
+                        str(Path(f).parent.as_posix())
+                        for f in changed_mapping.impacted_files
+                        if f.endswith("_test.go")
+                    }
+                )
+                rel_dirs = []
+                for d in go_dirs:
+                    if go_rel in {"", "."}:
+                        rel_dirs.append(d)
+                    elif d == go_rel or d.startswith(f"{go_rel}/"):
+                        rel_dirs.append(d[len(go_rel) + 1 :] if d != go_rel else ".")
+                go_selectors = sorted(
+                    {"./..." if d in {".", ""} else f"./{d}/..." for d in rel_dirs}
+                )
+                if not go_selectors:
+                    _exclude_unimpacted(check, _changed_since_spec("impacted", []))
+                    continue
+                go_scoping_spec = _changed_since_spec("impacted", list(changed_mapping.impacted_files))
+            elif scoping_active and scoping_uncertain:
+                go_scoping_spec = _changed_since_spec(
+                    "uncertain_fallback", list(changed_mapping.impacted_files)
+                )
+            elif changed_result is not None and full_suite:
+                go_scoping_spec = _changed_since_spec(
+                    "full_suite", list(getattr(changed_mapping, "impacted_files", []) or [])
+                )
+            go_adapter = GoTestAdapter(GOTEST_ADAPTER_MANIFEST)
+            limits_dict = _limits_from_manifest(
+                GOTEST_ADAPTER_MANIFEST,
+                min(timeout_ceiling, GOTEST_ADAPTER_MANIFEST.limits.timeout_seconds),
+            )
+            workdir = "/workspace/source" if go_rel in {"", "."} else f"/workspace/source/{go_rel}"
+            check.limits = dict(limits_dict)
+            check.execution_spec = {
+                "schema_version": "1.0",
+                "adapter_id": GOTEST_ADAPTER_MANIFEST.adapter_id,
+                "adapter_version": GOTEST_ADAPTER_MANIFEST.adapter_version,
+                "tool_name": GOTEST_ADAPTER_MANIFEST.tool_name,
+                "tool_versions": {"go": GOTEST_ADAPTER_MANIFEST.tool_version},
+                "command_argv": go_adapter.build_command(selectors=go_selectors),
+                "selectors": go_selectors,
+                **({"changed_since": go_scoping_spec} if go_scoping_spec else {}),
+                "ignore_paths": [],
+                "workdir": workdir,
+                "package_dir": go_rel or ".",
+                "source_path": resolved_source,
+                "target": check.target or "local",
+                "network_policy": {"enabled": False, "allowed_hosts": [], "allow_dns": False},
+                "limits": limits_dict,
+                "expectation_source": "existing_test",
+                "evidence_requirements": ["exit_code", "stdout", "stderr"],
+            }
+            continue
+
+        if check.adapter_id == "junit_adapter":
+            java_rel = resolve_subproject_dir(
+                source_path, ("pom.xml", "build.gradle", "build.gradle.kts")
+            )
+            java_adapter = JUnitAdapter(JUNIT_ADAPTER_MANIFEST)
+            limits_dict = _limits_from_manifest(
+                JUNIT_ADAPTER_MANIFEST,
+                min(timeout_ceiling, JUNIT_ADAPTER_MANIFEST.limits.timeout_seconds),
+            )
+            workdir = "/workspace/source" if java_rel in {"", "."} else f"/workspace/source/{java_rel}"
+            check.limits = dict(limits_dict)
+            check.execution_spec = {
+                "schema_version": "1.0",
+                "adapter_id": JUNIT_ADAPTER_MANIFEST.adapter_id,
+                "adapter_version": JUNIT_ADAPTER_MANIFEST.adapter_version,
+                "tool_name": JUNIT_ADAPTER_MANIFEST.tool_name,
+                "tool_versions": {"junit": JUNIT_ADAPTER_MANIFEST.tool_version},
+                "command_argv": java_adapter.build_command(selectors=["."]),
+                "selectors": ["."],
+                **(
+                    {
+                        "changed_since": _changed_since_spec(
+                            "full_suite" if full_suite else "uncertain_fallback",
+                            list(getattr(changed_mapping, "impacted_files", []) or []),
+                        )
+                    }
+                    if changed_result is not None
+                    else {}
+                ),
+                "ignore_paths": [],
+                "workdir": workdir,
+                "package_dir": java_rel or ".",
+                "source_path": resolved_source,
+                "target": check.target or "local",
+                "network_policy": {"enabled": False, "allowed_hosts": [], "allow_dns": False},
+                "limits": limits_dict,
+                "expectation_source": "existing_test",
+                "evidence_requirements": ["exit_code", "stdout", "stderr", "junit_xml"],
+            }
+            continue
+
+        if check.adapter_id == "dotnet_test_adapter":
+            dotnet_rel = resolve_subproject_dir(source_path, ("*.sln", "*.csproj"))
+            dotnet_adapter = DotNetTestAdapter(DOTNET_TEST_ADAPTER_MANIFEST)
+            limits_dict = _limits_from_manifest(
+                DOTNET_TEST_ADAPTER_MANIFEST,
+                min(timeout_ceiling, DOTNET_TEST_ADAPTER_MANIFEST.limits.timeout_seconds),
+            )
+            workdir = (
+                "/workspace/source" if dotnet_rel in {"", "."} else f"/workspace/source/{dotnet_rel}"
+            )
+            check.limits = dict(limits_dict)
+            check.execution_spec = {
+                "schema_version": "1.0",
+                "adapter_id": DOTNET_TEST_ADAPTER_MANIFEST.adapter_id,
+                "adapter_version": DOTNET_TEST_ADAPTER_MANIFEST.adapter_version,
+                "tool_name": DOTNET_TEST_ADAPTER_MANIFEST.tool_name,
+                "tool_versions": {"dotnet": DOTNET_TEST_ADAPTER_MANIFEST.tool_version},
+                "command_argv": dotnet_adapter.build_command(selectors=["."]),
+                "selectors": ["."],
+                **(
+                    {
+                        "changed_since": _changed_since_spec(
+                            "full_suite" if full_suite else "uncertain_fallback",
+                            list(getattr(changed_mapping, "impacted_files", []) or []),
+                        )
+                    }
+                    if changed_result is not None
+                    else {}
+                ),
+                "ignore_paths": [],
+                "workdir": workdir,
+                "package_dir": dotnet_rel or ".",
+                "source_path": resolved_source,
+                "target": check.target or "local",
+                "network_policy": {"enabled": False, "allowed_hosts": [], "allow_dns": False},
+                "limits": limits_dict,
+                "expectation_source": "existing_test",
+                "evidence_requirements": ["exit_code", "stdout", "stderr", "trx"],
+            }
+            continue
+
+        if check.adapter_id == "playwright_adapter":
+            target_url = api.get("target_url")
+            allowed_targets = list(api.get("allowed_targets") or [])
+            if not target_url or not allowed_targets:
+                check.state = "blocked"
+                check.reason = (
+                    "Blocked: Playwright checks require --target-url or --sidecar target authorization."
+                )
+                continue
+            if (authorization_manifest.get("auth_session") or {}).get("mode") in {
+                "header_token",
+                "token_exchange",
+            }:
+                check.state = "blocked"
+                check.reason = (
+                    "Blocked: header_token/token_exchange auth applies to API checks; "
+                    "Playwright checks require storage_state sessions."
+                )
+                continue
+            pw_rel = resolve_subproject_dir(
+                source_path, ("playwright.config.ts", "playwright.config.js", "playwright.config.mjs")
+            )
+            pw_selectors = ["."]
+            pw_scoping_spec = None
+            if scoping_active and not scoping_uncertain:
+                def _to_pw_rel(rel: str, _pw_rel: str = pw_rel) -> str | None:
+                    if _pw_rel in {"", "."}:
+                        return rel
+                    prefix = f"{_pw_rel}/"
+                    return rel[len(prefix) :] if rel.startswith(prefix) else None
+
+                impacted_pw = sorted(
+                    r
+                    for r in (_to_pw_rel(f) for f in changed_mapping.impacted_files)
+                    if r is not None
+                    and (".spec." in r or ".test." in r)
+                    and (source_path / pw_rel / r).exists()
+                )
+                if not impacted_pw:
+                    _exclude_unimpacted(check, _changed_since_spec("impacted", impacted_pw))
+                    continue
+                pw_selectors = impacted_pw
+                pw_scoping_spec = _changed_since_spec("impacted", impacted_pw)
+            elif scoping_active and scoping_uncertain:
+                pw_scoping_spec = _changed_since_spec(
+                    "uncertain_fallback", list(changed_mapping.impacted_files)
+                )
+            elif changed_result is not None and full_suite:
+                pw_scoping_spec = _changed_since_spec(
+                    "full_suite", list(getattr(changed_mapping, "impacted_files", []) or [])
+                )
+            pw_adapter = PlaywrightAdapter(PLAYWRIGHT_ADAPTER_MANIFEST)
+            _pw_shard = authorization_manifest.get("playwright_shard")
+            if _pw_shard is not None:
+                try:
+                    pw_adapter.build_command(selectors=["."], shard=str(_pw_shard))
+                except ManifestValidationError as _shard_exc:
+                    check.state = "blocked"
+                    check.reason = f"Blocked: invalid Playwright shard '{_pw_shard}': {_shard_exc}"
+                    continue
+            limits_dict = _limits_from_manifest(
+                PLAYWRIGHT_ADAPTER_MANIFEST,
+                min(timeout_ceiling, PLAYWRIGHT_ADAPTER_MANIFEST.limits.timeout_seconds),
+            )
+            workdir = "/workspace/source" if pw_rel in {"", "."} else f"/workspace/source/{pw_rel}"
+            check.target = target_url
+            check.limits = dict(limits_dict)
+            spec_payload = {
+                "schema_version": "1.0",
+                "adapter_id": PLAYWRIGHT_ADAPTER_MANIFEST.adapter_id,
+                "adapter_version": PLAYWRIGHT_ADAPTER_MANIFEST.adapter_version,
+                "tool_name": "playwright",
+                "tool_versions": {"playwright": PLAYWRIGHT_ADAPTER_MANIFEST.tool_version},
+                "command_argv": pw_adapter.build_command(
+                    selectors=pw_selectors,
+                    accessibility=(check.capability_id == "playwright_accessibility"),
+                    shard=(str(_pw_shard) if _pw_shard is not None else None),
+                ),
+                "selectors": pw_selectors,
+                **({"changed_since": pw_scoping_spec} if pw_scoping_spec else {}),
+                "ignore_paths": [],
+                "workdir": workdir,
+                "package_dir": pw_rel or ".",
+                "source_path": resolved_source,
+                "target": target_url,
+                "target_url": target_url,
+                "network_policy": {
+                    "enabled": True,
+                    "allowed_targets": allowed_targets,
+                    "allowed_hosts": list(api.get("allowed_hosts") or []),
+                    "allow_dns": True,
+                    "allow_private_targets": bool(api.get("allow_private_targets", False)),
+                    "allow_loopback_targets": bool(api.get("allow_loopback_targets", False)),
+                },
+                "limits": limits_dict,
+                "expectation_source": "existing_test",
+                "evidence_requirements": ["exit_code", "stdout", "stderr", "junit_xml"],
+            }
+            _pw_auth = authorization_manifest.get("auth_session")
+            if isinstance(_pw_auth, dict) and _pw_auth.get("mode"):
+                bound_auth = dict(_pw_auth)
+                if bound_auth.get("mode") == "storage_state":
+                    bound_auth["storage_state_path"] = "/workspace/outputs/storageState.json"
+                spec_payload["auth_session"] = bound_auth
+            if sidecar_cfg.get("enabled"):
+                spec_payload["sidecar"] = sidecar_cfg
+            if service_sidecars:
+                spec_payload["service_sidecars"] = service_sidecars
+            check.execution_spec = spec_payload
+            continue
+
+    return checks
