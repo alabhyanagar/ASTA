@@ -349,7 +349,7 @@ def merge_coverage_reports(reports: list[CoverageReport]) -> CoverageReport | No
 
     total_all = sum(f.total_lines or 0 for f in files.values())
     covered_all = sum(f.covered_lines or 0 for f in files.values())
-    if files and total_all > 0 and all(f.total_lines for f in files.values()):
+    if files and total_all > 0 and all(f.total_lines is not None for f in files.values()):
         line_rate = covered_all / total_all
     else:
         # No usable per-file totals: the most comprehensive single measured

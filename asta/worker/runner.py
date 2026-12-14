@@ -2729,8 +2729,13 @@ class WorkerRunner:
             req_env["ASTA_STORAGE_STATE"] = STORAGE_STATE_CONTAINER_PATH
         if plan_check.adapter_id == "security_adapter" and spec.get("tool") == "osv-scanner":
             # osv-scanner 1.9.2 caches its offline DB under $HOME; point it at
-            # the Phase-1-synced read-only env cache (seeded from the image).
-            req_env["HOME"] = "/workspace/env_cache/osv-home"
+            # the Phase-1-synced read-only env cache, or fall back to the
+            # image-baked offline DB when no cache is mounted.
+            req_env["HOME"] = (
+                "/workspace/env_cache/osv-home"
+                if (env_cache_dir is not None and env_cache_dir.exists())
+                else "/opt/asta-vuln/osv-home"
+            )
 
         workdir = str(spec.get("workdir") or "/workspace/source")
         if not workdir.startswith("/workspace/source") or ".." in Path(workdir).parts:

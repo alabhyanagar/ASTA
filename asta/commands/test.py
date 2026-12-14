@@ -330,12 +330,17 @@ def sta_test(
         click.echo(f"  Verdict: {summary.verdict}")
         click.echo(f"  Counts: total={summary.checks_total}, passed={summary.passed_count}, failed={summary.failed_count}, flaky={summary.flaky_count}")
 
+    from asta.commands.common import run_summary_outcome
+
+    status, exit_code, error_message, error_code = run_summary_outcome(summary)
     finish_command(
         json_mode=json_mode,
         command="test",
-        status="completed",
-        exit_code=EXIT_SUCCESS,
-        data={"run_id": summary.run_id},
+        status=status,
+        exit_code=exit_code,
+        data={"run_id": summary.run_id, "verdict": summary.verdict, "exit_code": exit_code},
+        error_message=error_message if json_mode else None,
+        error_code=error_code,
     )
 
 

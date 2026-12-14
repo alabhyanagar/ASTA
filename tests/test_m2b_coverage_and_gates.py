@@ -293,6 +293,33 @@ class TestCoverageMergeUnion:
         assert merged.line_rate == pytest.approx(0.8)  # union max, not 0.65 average
         assert merged.branch_rate == pytest.approx(0.4)  # conservative min, not average
 
+    def test_union_preserves_zero_statement_files(self) -> None:
+        from asta.coverage import PerFileCoverage, merge_coverage_reports
+
+        r1 = CoverageReport(
+            line_rate=0.5,
+            branch_rate=None,
+            per_file=(
+                PerFileCoverage("pkg/__init__.py", 1.0, None, 0, 0),
+                PerFileCoverage("pkg/a.py", 1.0, None, 5, 5),
+                PerFileCoverage("pkg/b.py", 0.0, None, 0, 5),
+            ),
+            tool="pytest-cov",
+        )
+        r2 = CoverageReport(
+            line_rate=0.5,
+            branch_rate=None,
+            per_file=(
+                PerFileCoverage("pkg/__init__.py", 1.0, None, 0, 0),
+                PerFileCoverage("pkg/a.py", 0.0, None, 0, 5),
+                PerFileCoverage("pkg/b.py", 1.0, None, 5, 5),
+            ),
+            tool="pytest-cov",
+        )
+        merged = merge_coverage_reports([r1, r2])
+        assert merged is not None
+        assert merged.line_rate == pytest.approx(1.0)
+
     def test_mutation_gate_not_measured_fails_closed(self) -> None:
         ev = DeterministicEvaluator()
         cov = CoverageReport(line_rate=0.95, branch_rate=None, per_file=(), tool="pytest-cov")
