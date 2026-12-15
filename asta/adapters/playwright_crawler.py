@@ -28,8 +28,19 @@ from asta.worker.sandbox import ExecutionRequest, NetworkPolicy, ResourceLimits
 PLAYWRIGHT_IMAGE = "asta-worker-playwright:1.1"
 
 _NODE_CRAWLER_SCRIPT = r"""
-const fs = require('fs');
-const path = require('path');
+import fs from 'fs';
+import { createRequire } from 'module';
+
+const requireGlobal = createRequire('/usr/lib/node_modules/_asta_anchor.js');
+const requireLocal = createRequire(import.meta.url);
+function loadPlaywright() {
+  for (const mod of ['playwright', '@playwright/test']) {
+    for (const req of [requireGlobal, requireLocal]) {
+      try { return req(mod); } catch (_) {}
+    }
+  }
+  throw new Error('Playwright module is not installed in container');
+}
 
 async function main() {
   const cfgPath = '/workspace/outputs/crawl_config.json';
@@ -40,11 +51,12 @@ async function main() {
   const maxDepth = Math.max(0, Math.min(4, Number(cfg.max_depth || 2)));
   const storageStatePath = cfg.storage_state_path || null;
 
-  const { chromium } = require('playwright');
-  const launchOpts = { headless: true };
+  const { chromium } = loadPlaywright();
+  const launchArgs = ['--disable-dev-shm-usage'];
+  const launchOpts = { headless: true, args: launchArgs };
   if (process.env.HTTP_PROXY || process.env.HTTPS_PROXY) {
     launchOpts.proxy = { server: process.env.HTTPS_PROXY || process.env.HTTP_PROXY };
-    launchOpts.args = ['--proxy-bypass-list=<-loopback>'];
+    launchArgs.push('--proxy-bypass-list=<-loopback>');
   }
   const browser = await chromium.launch(launchOpts);
   const ctxOpts = { ignoreHTTPSErrors: true };
@@ -496,7 +508,7 @@ def crawl_black_box_target(
                 cpu_cores=2.0,
                 memory_mb=2048,
                 disk_mb=512,
-                max_processes=64,
+                max_processes=256,
                 wall_clock_seconds=config.timeout_seconds,
                 output_mb=5,
             ),

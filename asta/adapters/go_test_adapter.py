@@ -275,7 +275,7 @@ GOTEST_ADAPTER_MANIFEST = validate_manifest(
             "cpu_cores": 2.0,
             "memory_mb": 2048,
             "disk_mb": 512,
-            "max_processes": 50,
+            "max_processes": 192,
             "output_mb": 5,
             "junit_max_bytes": 5 * 1024 * 1024,
         },

@@ -518,11 +518,27 @@ class EgressPolicyValidator:
                 raise PermissionError(rechecked.reason)
 
             parsed = parse_and_normalize_url(rechecked.normalized_url)
-            pinned_ip = rechecked.resolved_ips[0]
-            if parsed.scheme == "https":
-                conn = _PinnedHTTPSConnection(parsed.host, pinned_ip, parsed.port, timeout)
-            else:
-                conn = _PinnedHTTPConnection(parsed.host, pinned_ip, parsed.port, timeout)
+            conn = None
+            last_conn_err: OSError | None = None
+            for pinned_ip in rechecked.resolved_ips:
+                candidate_conn = (
+                    _PinnedHTTPSConnection(parsed.host, pinned_ip, parsed.port, timeout)
+                    if parsed.scheme == "https"
+                    else _PinnedHTTPConnection(parsed.host, pinned_ip, parsed.port, timeout)
+                )
+                try:
+                    candidate_conn.connect()
+                    conn = candidate_conn
+                    break
+                except OSError as exc:
+                    last_conn_err = exc
+                    try:
+                        candidate_conn.close()
+                    except Exception:
+                        pass
+            if conn is None:
+                assert last_conn_err is not None
+                raise last_conn_err
             try:
                 path_and_query = parsed.path
                 raw_q = urlparse(rechecked.normalized_url).query
@@ -626,12 +642,16 @@ def run_allowlisted_proxy_server(policy: TargetPolicy, host: str = "0.0.0.0", po
             if not decision.allowed or not decision.resolved_ips or not decision.port:
                 self._deny(403, decision.reason or "CONNECT target denied by egress policy")
                 return
-            try:
-                upstream = socket.create_connection(
-                    (decision.resolved_ips[0], decision.port), timeout=15
-                )
-            except OSError as exc:
-                self._deny(502, f"Upstream connection failed: {exc}")
+            upstream = None
+            last_upstream_err: OSError | None = None
+            for ip_addr in decision.resolved_ips:
+                try:
+                    upstream = socket.create_connection((ip_addr, decision.port), timeout=15)
+                    break
+                except OSError as exc:
+                    last_upstream_err = exc
+            if upstream is None:
+                self._deny(502, f"Upstream connection failed: {last_upstream_err}")
                 return
             self.send_response(200, "Connection Established")
             self.end_headers()
@@ -653,7 +673,37 @@ def run_allowlisted_proxy_server(policy: TargetPolicy, host: str = "0.0.0.0", po
         def _forward_http(self) -> None:
             length = int(self.headers.get("Content-Length", "0") or 0)
             body = self.rfile.read(length) if length > 0 else None
-            headers = {k: v for k, v in self.headers.items() if k.lower() != "proxy-connection"}
+            # Reject mismatched Host headers (HTTP request smuggling guard), then strip
+            # hop-by-hop + Host headers so request_http_checked controls Host cleanly.
+            incoming_host = (self.headers.get("Host") or "").strip().lower()
+            if incoming_host:
+                try:
+                    parsed_target = parse_and_normalize_url(self.path)
+                    expected_host = (
+                        f"[{parsed_target.host}]" if ":" in parsed_target.host else parsed_target.host
+                    )
+                    expected_with_port = (
+                        expected_host
+                        if parsed_target.port in (80, 443)
+                        else f"{expected_host}:{parsed_target.port}"
+                    )
+                    if incoming_host not in {expected_host.lower(), expected_with_port.lower()}:
+                        self._deny(403, "Proxy Host header mismatch")
+                        return
+                except ValueError:
+                    pass
+            hop_headers = {
+                "proxy-connection",
+                "host",
+                "connection",
+                "keep-alive",
+                "proxy-authenticate",
+                "proxy-authorization",
+                "te",
+                "trailers",
+                "upgrade",
+            }
+            headers = {k: v for k, v in self.headers.items() if k.lower() not in hop_headers}
             try:
                 resp = controller.request_http_checked(
                     self.path, method=self.command, headers=headers, body=body, timeout=15.0
@@ -666,8 +716,9 @@ def run_allowlisted_proxy_server(policy: TargetPolicy, host: str = "0.0.0.0", po
                 return
             self.send_response(resp.status_code)
             for key, value in resp.headers.items():
-                if key.lower() not in {"transfer-encoding", "connection"}:
+                if key.lower() not in {"transfer-encoding", "connection", "content-length"}:
                     self.send_header(key, value)
+            self.send_header("Content-Length", str(len(resp.body)))
             self.end_headers()
             self.wfile.write(resp.body)
 

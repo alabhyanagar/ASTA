@@ -176,6 +176,7 @@ def prepare_adapter_environments(
                     env_overrides["GOMODCACHE"] = "/workspace/env_cache/go/pkg/mod"
                     env_overrides["GOPATH"] = "/workspace/env_cache/go"
                     env_overrides["GOCACHE"] = "/workspace/outputs/.gocache"
+                    env_overrides["GOTMPDIR"] = "/workspace/outputs/.gotmp"
                 elif adapter_id == "junit_adapter":
                     env_overrides["MAVEN_OPTS"] = "-Dmaven.repo.local=/workspace/env_cache/m2"
                     env_overrides["GRADLE_USER_HOME"] = "/workspace/env_cache/gradle"

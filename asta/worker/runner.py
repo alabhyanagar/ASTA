@@ -1821,6 +1821,21 @@ class WorkerRunner:
             proxy_container = client.containers.get(created["Id"])
             internal_net.connect(proxy_container, aliases=["egress-proxy"])
             proxy_container.start()
+            # Wait briefly until the proxy listener binds :8888 so fast browser
+            # workers do not race container startup with ERR_PROXY_CONNECTION_FAILED.
+            import time as _time
+
+            for _ in range(30):
+                probe = proxy_container.exec_run(
+                    [
+                        "python",
+                        "-c",
+                        "import socket; s=socket.create_connection(('127.0.0.1', 8888), 0.3); s.close()",
+                    ]
+                )
+                if getattr(probe, "exit_code", 1) == 0:
+                    break
+                _time.sleep(0.2)
             return proxy_container, internal_net_name, internal_net, egress_net, "http://egress-proxy:8888", proxy_sandbox
         except Exception:
             for obj in (proxy_container, internal_net, egress_net):
@@ -1906,6 +1921,11 @@ class WorkerRunner:
             # coverage.py erases/writes its data file in CWD; /workspace/source
             # is read-only, so keep the data file in the outputs scratch.
             req_env["COVERAGE_FILE"] = "/workspace/outputs/.coverage"
+        if plan_check.adapter_id == "go_test_adapter":
+            # /tmp tmpfs may be mounted noexec in hardened Docker engines; keep
+            # compiled Go test binaries and build cache inside writable outputs.
+            req_env.setdefault("GOCACHE", "/workspace/outputs/.gocache")
+            req_env["GOTMPDIR"] = "/workspace/outputs/.gotmp"
         if auth_material is not None and getattr(auth_material, "storage_state", None):
             # Path only — the session contents travel in the 0o600 scratch
             # file written below, never in env values or the spec (ASTA-214).
@@ -2074,6 +2094,9 @@ class WorkerRunner:
                         else None
                     ),
                 )
+            elif plan_check.adapter_id == "go_test_adapter" and getattr(sandbox, "scratch_dir", None):
+                (Path(sandbox.scratch_dir) / ".gotmp").mkdir(parents=True, exist_ok=True)
+                (Path(sandbox.scratch_dir) / ".gocache").mkdir(parents=True, exist_ok=True)
             exec_result = sandbox.execute(req)
             if storage_state_scratch is not None:
                 # Session material dies with the attempt: unlink before any

@@ -16,9 +16,29 @@ from typing import Any
 BLACKBOX_WORKER_ARGV = ["node", "/workspace/outputs/asta_blackbox_audit.mjs"]
 
 _NODE_BLACKBOX_AUDIT_SCRIPT = r"""
-const fs = require('fs');
-const path = require('path');
-const { execFileSync } = require('child_process');
+import fs from 'fs';
+import path from 'path';
+import { execFileSync } from 'child_process';
+import { createRequire } from 'module';
+
+const requireGlobal = createRequire('/usr/lib/node_modules/_asta_anchor.js');
+const requireLocal = createRequire(import.meta.url);
+function resolveFirst(candidates) {
+  for (const cand of candidates) {
+    for (const req of [requireGlobal, requireLocal]) {
+      try { return req.resolve(cand); } catch (_) {}
+    }
+  }
+  return null;
+}
+function loadPlaywright() {
+  for (const cand of ['playwright', '@playwright/test']) {
+    for (const req of [requireGlobal, requireLocal]) {
+      try { return req(cand); } catch (_) {}
+    }
+  }
+  throw new Error('Playwright module is not installed in container');
+}
 
 function escapeXml(str) {
   return String(str ?? '')
@@ -58,13 +78,7 @@ module.exports = {
 
 async function runDeterministicWcagAudit(page) {
   // Prefer official axe-core when available in container/node_modules
-  let axeModulePath = null;
-  for (const candidate of ['axe-core', '/usr/lib/node_modules/axe-core', '/usr/local/lib/node_modules/axe-core']) {
-    try {
-      axeModulePath = require.resolve(candidate);
-      break;
-    } catch (_) {}
-  }
+  const axeModulePath = resolveFirst(['axe-core', '/usr/lib/node_modules/axe-core', '/usr/local/lib/node_modules/axe-core']);
   if (axeModulePath) {
     try {
       const axeSource = fs.readFileSync(axeModulePath, 'utf8');
@@ -148,16 +162,20 @@ async function main() {
 
   let playwrightVersion = '>=1.40.0';
   try {
-    const pkg = require('playwright/package.json');
-    if (pkg && pkg.version) playwrightVersion = String(pkg.version);
+    const pkgPath = resolveFirst(['playwright/package.json', '@playwright/test/package.json']);
+    if (pkgPath) {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+      if (pkg && pkg.version) playwrightVersion = String(pkg.version);
+    }
   } catch (_) {}
   fs.writeFileSync(metaPath, JSON.stringify({ playwright_version: playwrightVersion }, null, 2), 'utf8');
 
-  const { chromium } = require('playwright');
-  const launchOpts = { headless: true };
+  const { chromium } = loadPlaywright();
+  const launchArgs = ['--disable-dev-shm-usage'];
+  const launchOpts = { headless: true, args: launchArgs };
   if (proxyServer) {
     launchOpts.proxy = { server: proxyServer };
-    launchOpts.args = ['--proxy-bypass-list=<-loopback>'];
+    launchArgs.push('--proxy-bypass-list=<-loopback>');
   }
 
   const testCases = [];

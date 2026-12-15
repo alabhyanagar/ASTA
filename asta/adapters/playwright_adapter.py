@@ -392,7 +392,7 @@ PLAYWRIGHT_ADAPTER_MANIFEST = validate_manifest(
             "cpu_cores": 2.0,
             "memory_mb": 4096,
             "disk_mb": 2048,
-            "max_processes": 50,
+            "max_processes": 256,
             "output_mb": 50,
             "junit_max_bytes": 10 * 1024 * 1024,
         },

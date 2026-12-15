@@ -476,7 +476,7 @@ class CapabilityRegistry:
                     "timeout_seconds": 300,
                     "memory_mb": 2048,
                     "cpu_cores": 2.0,
-                    "process_limit": 50,
+                    "process_limit": 192,
                     "output_mb": 5,
                 },
                 unsupported_conditions=["No go.mod found", "No Go test files found"],
@@ -625,7 +625,7 @@ class CapabilityRegistry:
                         "timeout_seconds": 600,
                         "memory_mb": 4096,
                         "cpu_cores": 2.0,
-                        "process_limit": 50,
+                        "process_limit": 256,
                         "output_mb": 50,
                     },
                     unsupported_conditions=[
