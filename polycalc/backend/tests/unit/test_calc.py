@@ -39,3 +39,16 @@ class TestCalculator:
     def test_invalid_operation(self):
         response = client.post("/calc", json={"operation": "modulo", "a": 10, "b": 3})
         assert response.status_code == 400
+
+    def test_overflow_returns_400(self):
+        response = client.post("/calc", json={"operation": "multiply", "a": 1e308, "b": 10})
+        assert response.status_code == 400
+
+    def test_non_finite_input_returns_400(self):
+        response = client.post("/calc", json={"operation": "add", "a": "NaN", "b": 1})
+        assert response.status_code == 400
+
+    def test_negative_zero_normalized(self):
+        response = client.post("/calc", json={"operation": "multiply", "a": -1, "b": 0})
+        assert response.status_code == 200
+        assert str(response.json()["result"]) == "0.0"

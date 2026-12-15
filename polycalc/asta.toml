@@ -1,0 +1,13 @@
+schema_version = 1
+
+[project]
+name = "polycalc"
+source = "."
+
+[scope]
+types = ["unit", "integration"]
+risk_approval = "low"
+
+[execution]
+timeout_seconds = 300
+max_workers = 1

@@ -25,6 +25,430 @@
     "approved_by": "cli-user",
     "valid": true,
     "invalidation_reason": null,
-    "invalidated_at": null
+    "invalidated_at": null,
+    "source_path": "",
+    "execution_bindings": {}
+  },
+  {
+    "binding_id": "bind_2fd116b6efe1",
+    "plan_content_hash": "9366f20352c5b7e6816c1a94d8f8f0c284130ec81c7004f107c5aad51c4529a9",
+    "plan_revision": 2,
+    "project_name": "polycalc",
+    "scope_types": [
+      "integration"
+    ],
+    "risk_approval": "low",
+    "policy_version": "1.0",
+    "approved_checks": [
+      "pytest_integration",
+      "jest_integration"
+    ],
+    "excluded_checks": [
+      "pytest_unit",
+      "schemathesis_api",
+      "httpx_api_assert",
+      "jest_unit",
+      "go_unit",
+      "junit_unit",
+      "dotnet_unit",
+      "playwright_ui",
+      "playwright_accessibility",
+      "security_sast",
+      "security_bandit",
+      "security_secrets",
+      "security_sca",
+      "security_osv"
+    ],
+    "approved_recommendations": [],
+    "declined_recommendations": [],
+    "deferred_recommendations": [],
+    "approved_at": "2026-12-14T11:59:48.435952Z",
+    "approved_by": "cli-user",
+    "valid": true,
+    "invalidation_reason": null,
+    "invalidated_at": null,
+    "source_path": "D:\\agent_software_testing\\ASTA\\polycalc",
+    "execution_bindings": {
+      "pytest_integration": {
+        "schema_version": "1.0",
+        "adapter_id": "pytest_adapter",
+        "adapter_version": "1.0.0",
+        "tool_name": "pytest",
+        "tool_versions": {
+          "pytest": ">=8.2.0",
+          "python": "python>=3.12"
+        },
+        "command_argv": [
+          "python",
+          "-m",
+          "pytest",
+          "-q",
+          "--tb=short",
+          "--junitxml=/workspace/outputs/junit.xml",
+          "--basetemp=/workspace/outputs/pytest_tmp",
+          "-o",
+          "cache_dir=/workspace/outputs/.pytest_cache",
+          "--cov=.",
+          "--cov-report=json:/workspace/outputs/coverage.json",
+          "-m",
+          "integration",
+          "backend/tests/integration/test_api_integration.py"
+        ],
+        "selectors": [
+          "backend/tests/integration/test_api_integration.py"
+        ],
+        "ignore_paths": [],
+        "source_path": "D:\\agent_software_testing\\ASTA\\polycalc",
+        "target": "local",
+        "network_policy": {
+          "enabled": false,
+          "allowed_hosts": [],
+          "allow_dns": false
+        },
+        "limits": {
+          "timeout_seconds": 300,
+          "cpu_cores": 2.0,
+          "memory_mb": 2048,
+          "disk_mb": 512,
+          "max_processes": 50,
+          "output_mb": 5
+        },
+        "expectation_source": "existing_test",
+        "evidence_requirements": [
+          "exit_code",
+          "stdout",
+          "stderr",
+          "junit_xml",
+          "pytest_version"
+        ]
+      },
+      "jest_integration": {
+        "schema_version": "1.0",
+        "adapter_id": "jest_adapter",
+        "adapter_version": "1.0.0",
+        "tool_name": "vitest",
+        "runner": "vitest",
+        "tool_versions": {
+          "vitest": ">=9.0.0"
+        },
+        "command_argv": [
+          "npx",
+          "vitest",
+          "run",
+          "--reporter=junit",
+          "--outputFile=/workspace/outputs/junit.xml",
+          "tests/integration/api.test.ts"
+        ],
+        "selectors": [
+          "tests/integration/api.test.ts"
+        ],
+        "ignore_paths": [],
+        "workdir": "/workspace/source/frontend",
+        "package_dir": "frontend",
+        "source_path": "D:\\agent_software_testing\\ASTA\\polycalc",
+        "target": "local",
+        "network_policy": {
+          "enabled": false,
+          "allowed_hosts": [],
+          "allow_dns": false
+        },
+        "limits": {
+          "timeout_seconds": 300,
+          "cpu_cores": 2.0,
+          "memory_mb": 2048,
+          "disk_mb": 512,
+          "max_processes": 50,
+          "output_mb": 5
+        },
+        "expectation_source": "existing_test",
+        "evidence_requirements": [
+          "exit_code",
+          "stdout",
+          "stderr",
+          "junit_xml"
+        ]
+      }
+    }
+  },
+  {
+    "binding_id": "bind_51616b4169a3",
+    "plan_content_hash": "6d20e6e3c44d76950292f8bd9152833db632bd7438897a4819f1c666d0e31283",
+    "plan_revision": 4,
+    "project_name": "polycalc",
+    "scope_types": [
+      "unit",
+      "integration",
+      "api"
+    ],
+    "risk_approval": "low",
+    "policy_version": "1.0",
+    "approved_checks": [
+      "pytest_unit",
+      "pytest_integration",
+      "jest_unit",
+      "jest_integration",
+      "go_unit"
+    ],
+    "excluded_checks": [
+      "playwright_ui",
+      "playwright_accessibility",
+      "security_sast",
+      "security_bandit",
+      "security_secrets",
+      "security_sca",
+      "security_osv"
+    ],
+    "approved_recommendations": [],
+    "declined_recommendations": [],
+    "deferred_recommendations": [],
+    "approved_at": "2026-12-14T12:09:39.051790Z",
+    "approved_by": "cli-user",
+    "valid": true,
+    "invalidation_reason": null,
+    "invalidated_at": null,
+    "source_path": "D:\\agent_software_testing\\ASTA\\polycalc",
+    "execution_bindings": {
+      "pytest_unit": {
+        "schema_version": "1.0",
+        "adapter_id": "pytest_adapter",
+        "adapter_version": "1.0.0",
+        "tool_name": "pytest",
+        "tool_versions": {
+          "pytest": ">=8.2.0",
+          "python": "python>=3.12"
+        },
+        "command_argv": [
+          "python",
+          "-m",
+          "pytest",
+          "-q",
+          "--tb=short",
+          "--junitxml=/workspace/outputs/junit.xml",
+          "--basetemp=/workspace/outputs/pytest_tmp",
+          "-o",
+          "cache_dir=/workspace/outputs/.pytest_cache",
+          "--cov=.",
+          "--cov-report=json:/workspace/outputs/coverage.json",
+          "-m",
+          "unit",
+          "backend/tests/unit/test_calc.py"
+        ],
+        "selectors": [
+          "backend/tests/unit/test_calc.py"
+        ],
+        "ignore_paths": [],
+        "source_path": "D:\\agent_software_testing\\ASTA\\polycalc",
+        "target": "local",
+        "network_policy": {
+          "enabled": false,
+          "allowed_hosts": [],
+          "allow_dns": false
+        },
+        "limits": {
+          "timeout_seconds": 300,
+          "cpu_cores": 2.0,
+          "memory_mb": 2048,
+          "disk_mb": 512,
+          "max_processes": 50,
+          "output_mb": 5
+        },
+        "expectation_source": "existing_test",
+        "evidence_requirements": [
+          "exit_code",
+          "stdout",
+          "stderr",
+          "junit_xml",
+          "pytest_version"
+        ]
+      },
+      "pytest_integration": {
+        "schema_version": "1.0",
+        "adapter_id": "pytest_adapter",
+        "adapter_version": "1.0.0",
+        "tool_name": "pytest",
+        "tool_versions": {
+          "pytest": ">=8.2.0",
+          "python": "python>=3.12"
+        },
+        "command_argv": [
+          "python",
+          "-m",
+          "pytest",
+          "-q",
+          "--tb=short",
+          "--junitxml=/workspace/outputs/junit.xml",
+          "--basetemp=/workspace/outputs/pytest_tmp",
+          "-o",
+          "cache_dir=/workspace/outputs/.pytest_cache",
+          "--cov=.",
+          "--cov-report=json:/workspace/outputs/coverage.json",
+          "-m",
+          "integration",
+          "backend/tests/integration/test_api_integration.py"
+        ],
+        "selectors": [
+          "backend/tests/integration/test_api_integration.py"
+        ],
+        "ignore_paths": [],
+        "source_path": "D:\\agent_software_testing\\ASTA\\polycalc",
+        "target": "local",
+        "network_policy": {
+          "enabled": false,
+          "allowed_hosts": [],
+          "allow_dns": false
+        },
+        "limits": {
+          "timeout_seconds": 300,
+          "cpu_cores": 2.0,
+          "memory_mb": 2048,
+          "disk_mb": 512,
+          "max_processes": 50,
+          "output_mb": 5
+        },
+        "expectation_source": "existing_test",
+        "evidence_requirements": [
+          "exit_code",
+          "stdout",
+          "stderr",
+          "junit_xml",
+          "pytest_version"
+        ]
+      },
+      "jest_unit": {
+        "schema_version": "1.0",
+        "adapter_id": "jest_adapter",
+        "adapter_version": "1.0.0",
+        "tool_name": "vitest",
+        "runner": "vitest",
+        "tool_versions": {
+          "vitest": ">=9.0.0"
+        },
+        "command_argv": [
+          "npx",
+          "vitest",
+          "run",
+          "--reporter=junit",
+          "--outputFile=/workspace/outputs/junit.xml",
+          "tests/unit/Calculator.test.tsx"
+        ],
+        "selectors": [
+          "tests/unit/Calculator.test.tsx"
+        ],
+        "ignore_paths": [],
+        "workdir": "/workspace/source/frontend",
+        "package_dir": "frontend",
+        "source_path": "D:\\agent_software_testing\\ASTA\\polycalc",
+        "target": "local",
+        "network_policy": {
+          "enabled": false,
+          "allowed_hosts": [],
+          "allow_dns": false
+        },
+        "limits": {
+          "timeout_seconds": 300,
+          "cpu_cores": 2.0,
+          "memory_mb": 2048,
+          "disk_mb": 512,
+          "max_processes": 50,
+          "output_mb": 5
+        },
+        "expectation_source": "existing_test",
+        "evidence_requirements": [
+          "exit_code",
+          "stdout",
+          "stderr",
+          "junit_xml"
+        ]
+      },
+      "jest_integration": {
+        "schema_version": "1.0",
+        "adapter_id": "jest_adapter",
+        "adapter_version": "1.0.0",
+        "tool_name": "vitest",
+        "runner": "vitest",
+        "tool_versions": {
+          "vitest": ">=9.0.0"
+        },
+        "command_argv": [
+          "npx",
+          "vitest",
+          "run",
+          "--reporter=junit",
+          "--outputFile=/workspace/outputs/junit.xml",
+          "tests/integration/api.test.ts"
+        ],
+        "selectors": [
+          "tests/integration/api.test.ts"
+        ],
+        "ignore_paths": [],
+        "workdir": "/workspace/source/frontend",
+        "package_dir": "frontend",
+        "source_path": "D:\\agent_software_testing\\ASTA\\polycalc",
+        "target": "local",
+        "network_policy": {
+          "enabled": false,
+          "allowed_hosts": [],
+          "allow_dns": false
+        },
+        "limits": {
+          "timeout_seconds": 300,
+          "cpu_cores": 2.0,
+          "memory_mb": 2048,
+          "disk_mb": 512,
+          "max_processes": 50,
+          "output_mb": 5
+        },
+        "expectation_source": "existing_test",
+        "evidence_requirements": [
+          "exit_code",
+          "stdout",
+          "stderr",
+          "junit_xml"
+        ]
+      },
+      "go_unit": {
+        "schema_version": "1.0",
+        "adapter_id": "go_test_adapter",
+        "adapter_version": "1.0.0",
+        "tool_name": "go",
+        "tool_versions": {
+          "go": ">=1.21.0"
+        },
+        "command_argv": [
+          "go",
+          "test",
+          "-json",
+          "-coverprofile=/workspace/outputs/coverage.out",
+          "./..."
+        ],
+        "selectors": [
+          "./..."
+        ],
+        "ignore_paths": [],
+        "workdir": "/workspace/source/calculator",
+        "package_dir": "calculator",
+        "source_path": "D:\\agent_software_testing\\ASTA\\polycalc",
+        "target": "local",
+        "network_policy": {
+          "enabled": false,
+          "allowed_hosts": [],
+          "allow_dns": false
+        },
+        "limits": {
+          "timeout_seconds": 300,
+          "cpu_cores": 2.0,
+          "memory_mb": 2048,
+          "disk_mb": 512,
+          "max_processes": 50,
+          "output_mb": 5
+        },
+        "expectation_source": "existing_test",
+        "evidence_requirements": [
+          "exit_code",
+          "stdout",
+          "stderr"
+        ]
+      }
+    }
   }
 ]
