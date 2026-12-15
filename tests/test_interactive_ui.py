@@ -1,0 +1,219 @@
+"""Tests for ASTA interactive CLI UI shell (`asta ui` and live REPL behavior)."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+from pathlib import Path
+
+from click.testing import CliRunner
+from prompt_toolkit.completion import CompleteEvent
+from prompt_toolkit.document import Document
+from rich.console import Console
+
+from asta.cli import cli
+from asta.evaluator import AttemptEvaluation, AttemptStatus
+from asta.ui.shell import AstaInteractiveShell, AstaSlashCompleter
+from asta.worker.runner import WorkerRunner
+
+
+def _make_sample_project(root: Path, name: str = "uiapp") -> Path:
+    repo = root / name
+    (repo / "tests" / "unit").mkdir(parents=True)
+    (repo / "pyproject.toml").write_text(
+        f'[project]\nname="{name}"\nversion="0.1.0"\ndependencies=["pytest>=8.0"]\n',
+        encoding="utf-8",
+    )
+    (repo / "app.py").write_text("def double(n: int) -> int:\n    return n * 2\n", encoding="utf-8")
+    (repo / "tests" / "unit" / "test_double.py").write_text(
+        "from app import double\ndef test_double():\n    assert double(3) == 6\n",
+        encoding="utf-8",
+    )
+    return repo
+
+
+def _stub_worker(monkeypatch) -> None:
+    def _ready(self, run_id: str):
+        return True, "ok", {"image": "asta-worker:1.0", "digest": "sha256:ui"}
+
+    def _prep(self, project, checks, source_path, progress_cb=None):
+        return {}
+
+    def _attempt(
+        self,
+        *,
+        run_id: str,
+        worker_id: str,
+        check_id: str,
+        attempt_num: int,
+        plan_check,
+        source_path: Path,
+        image_prov: dict,
+        explicit_timeout_assertion: bool,
+        cancel_check,
+        **kwargs,
+    ):
+        attempt_id = f"att_{hashlib.sha256(f'{run_id}:{check_id}'.encode()).hexdigest()[:12]}"
+        self.state_machine.engine.create_attempt(attempt_id, check_id, attempt_num, worker_id)
+        self.state_machine.engine.complete_attempt(
+            attempt_id=attempt_id,
+            state=AttemptStatus.PASSED.value,
+            exit_code=0,
+            stdout="1 passed",
+            stderr="",
+            duration_seconds=1,
+            evidence_hash=hashlib.sha256(attempt_id.encode()).hexdigest(),
+        )
+        ev = AttemptEvaluation(
+            status=AttemptStatus.PASSED,
+            expectation_source="test_exit_code",
+            reason="Passed in interactive test stub",
+            evidence_verified=True,
+            authoritative_oracle=True,
+        )
+        return (
+            ev,
+            {
+                "attempt_id": attempt_id,
+                "attempt_number": attempt_num,
+                "status": AttemptStatus.PASSED.value,
+                "exit_code": 0,
+                "duration_seconds": 1.0,
+                "reason": ev.reason,
+                "artifacts": {},
+            },
+            {"attempt_id": attempt_id, "cleanup_ok": True},
+        )
+
+    monkeypatch.setattr(WorkerRunner, "_check_docker_worker_ready", _ready)
+    monkeypatch.setattr(WorkerRunner, "_prepare_environments", _prep)
+    monkeypatch.setattr(WorkerRunner, "_execute_single_attempt", _attempt)
+
+
+def test_bare_asta_non_tty_still_prints_help() -> None:
+    runner = CliRunner()
+    res = runner.invoke(cli, [])
+    assert res.exit_code == 0, res.output
+    assert "Usage:" in res.output
+    assert "ui" in res.output
+
+
+def test_interactive_shell_header_help_pickers_run_and_diff(tmp_path: Path, monkeypatch) -> None:
+    workspace = tmp_path / "ws_ui"
+    workspace.mkdir()
+    proj_one = _make_sample_project(tmp_path, "proj_one")
+    proj_two = _make_sample_project(tmp_path, "proj_two")
+    monkeypatch.chdir(workspace)
+    _stub_worker(monkeypatch)
+
+    cli_runner = CliRunner()
+    for p in (proj_one, proj_two):
+        assert (
+            cli_runner.invoke(
+                cli,
+                ["project", "add", str(p), "--types", "unit", "--confirm-ownership", "--json"],
+            ).exit_code
+            == 0
+        )
+
+    assert (
+        cli_runner.invoke(
+            cli, ["plan", str(proj_two), "--types", "unit", "--name", "smoke-v1", "--json"]
+        ).exit_code
+        == 0
+    )
+    assert (
+        cli_runner.invoke(cli, ["approve", str(proj_two), "--confirm-all", "--json"]).exit_code
+        == 0
+    )
+    assert (
+        cli_runner.invoke(
+            cli, ["plan", str(proj_two), "--types", "unit", "--name", "smoke-v2", "--json"]
+        ).exit_code
+        == 0
+    )
+
+    scripted_inputs = iter(
+        [
+            "/help",
+            "/unknown-cmd",
+            "/projects",
+            "2",  # Switch active project to proj_two
+            "/plans",
+            "1",  # Switch back to approved smoke-v1 plan
+            "/run",
+            "run-one",  # Interactive optional run name prompt
+            "/run --name run-two",  # Explicit flag skips prompt
+            "/runs",
+            "/diff",
+            "1",
+            "2",
+            "project list --json",
+            "run unit and api tests",
+            "/exit",
+        ]
+    )
+    out = io.StringIO()
+    console = Console(file=out, force_terminal=False, no_color=True, width=140)
+    shell = AstaInteractiveShell(
+        workspace_path=workspace,
+        console=console,
+        read_line=lambda _prompt: next(scripted_inputs),
+        confirm_fn=lambda _q, _d: False,
+    )
+    rc = shell.run()
+    assert rc == 0
+
+    rendered = out.getvalue()
+    assert "ASTA Interactive Shell v1.3.1" in rendered
+    assert "ASTA Interactive Commands" in rendered
+    assert "Unknown slash command '/unknown-cmd'" in rendered
+    assert "Active project: proj_two" in rendered
+    assert "Selected Plan Revision 1 (smoke-v1)" in rendered
+    assert "Run Name: run-one" in rendered
+    assert "Run Name: run-two" in rendered
+    assert "Run Comparison:" in rendered
+    assert '"command": "project.list"' in rendered
+    assert "NL Scope Proposal" in rendered
+
+
+def test_slash_completer_suggests_commands_plans_and_runs(tmp_path: Path, monkeypatch) -> None:
+    workspace = tmp_path / "ws_comp"
+    workspace.mkdir()
+    repo = _make_sample_project(tmp_path, "comp_app")
+    monkeypatch.chdir(workspace)
+    _stub_worker(monkeypatch)
+
+    runner = CliRunner()
+    assert (
+        runner.invoke(
+            cli, ["project", "add", str(repo), "--types", "unit", "--confirm-ownership", "--json"]
+        ).exit_code
+        == 0
+    )
+    assert (
+        runner.invoke(
+            cli, ["plan", str(repo), "--types", "unit", "--name", "baseline-plan", "--json"]
+        ).exit_code
+        == 0
+    )
+    assert runner.invoke(cli, ["approve", str(repo), "--confirm-all", "--json"]).exit_code == 0
+    assert (
+        runner.invoke(cli, ["run", str(repo), "--name", "alpha-run", "--json"]).exit_code == 0
+    )
+
+    shell = AstaInteractiveShell(
+        workspace_path=workspace,
+        console=Console(file=io.StringIO(), force_terminal=False, no_color=True),
+    )
+    completer = AstaSlashCompleter(shell)
+
+    slash_cmds = [c.text for c in completer.get_completions(Document("/pl"), CompleteEvent())]
+    assert "/plan" in slash_cmds
+    assert "/plans" in slash_cmds
+
+    plan_args = [c.text for c in completer.get_completions(Document("/plan base"), CompleteEvent())]
+    assert "baseline-plan" in plan_args
+
+    diff_args = [c.text for c in completer.get_completions(Document("/diff al"), CompleteEvent())]
+    assert "alpha-run" in diff_args

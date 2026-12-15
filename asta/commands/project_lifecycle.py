@@ -19,7 +19,7 @@ from asta.commands.common import (
     finish_command,
     resolve_project_for_cli,
 )
-from asta.models import resolve_workspace_path
+from asta.models import Project, resolve_workspace_path
 from asta.persistence import PersistenceManager
 from asta.scope import normalize_scope_types
 
@@ -85,6 +85,126 @@ def _prune_approval_bindings_for_project(
     if removed:
         bindings_file.write_text(json.dumps(kept, indent=2), encoding="utf-8")
     return removed
+
+
+def _count_project_runs(project: Project, workspace_path: Path) -> int:
+    runs_dir = project.get_runs_dir(workspace_path)
+    if not runs_dir.exists():
+        return 0
+    return sum(1 for _ in runs_dir.glob("run_*.json"))
+
+
+def _project_summary_row(project: Project, workspace_path: Path) -> dict[str, Any]:
+    plans = project.list_plans(workspace_path)
+    active_plan = project.get_current_plan(workspace_path)
+    target = (
+        project.target_url
+        if project.intake_mode == "black_box" and project.target_url
+        else project.source_path
+    )
+    return {
+        "project_id": project.id,
+        "name": project.name,
+        "status": project.status,
+        "intake_mode": project.intake_mode,
+        "detected_type": project.profile.detected_type.value,
+        "scope": list(project.scope.types),
+        "plans_count": len(plans),
+        "active_plan_revision": active_plan.plan_revision if active_plan else None,
+        "active_plan_name": active_plan.plan_name if active_plan else None,
+        "runs_count": _count_project_runs(project, workspace_path),
+        "target": target,
+        "source_path": project.source_path,
+        "target_url": project.target_url,
+        "updated_at": project.updated_at,
+    }
+
+
+@click.command("list", help="List registered ASTA projects")
+@click.option(
+    "--status",
+    "status_filter",
+    type=click.Choice(["active", "archived", "all"], case_sensitive=False),
+    default="all",
+    help="Filter projects by lifecycle status (default: all).",
+)
+@click.option("--json", "json_mode", is_flag=True, help="Output structured JSON.")
+def project_list(status_filter: str = "all", json_mode: bool = False) -> None:
+    """List all registered ASTA projects in the current workspace."""
+    import io
+    import sys
+
+    from rich.console import Console
+    from rich.table import Table
+
+    workspace_path = resolve_workspace_path()
+    normalized_filter = status_filter.lower()
+    projects = Project.list_all(
+        workspace_path,
+        status_filter=None if normalized_filter == "all" else normalized_filter,
+    )
+    rows = [_project_summary_row(project, workspace_path) for project in projects]
+
+    if not json_mode:
+        if not rows:
+            click.echo(f"No ASTA projects found in workspace: {workspace_path}")
+            click.echo("Register a project with: asta project add <path>")
+        else:
+            table = Table(
+                title=f"ASTA Projects ({len(rows)})",
+                show_header=True,
+                header_style="bold cyan",
+            )
+            table.add_column("ID", overflow="fold", no_wrap=True)
+            table.add_column("Name", overflow="fold")
+            table.add_column("Status")
+            table.add_column("Mode")
+            table.add_column("Type")
+            table.add_column("Scope")
+            table.add_column("Plan")
+            table.add_column("Runs", justify="right")
+            table.add_column("Target", overflow="fold")
+
+            for row in rows:
+                rev = row["active_plan_revision"]
+                pname = row["active_plan_name"]
+                if rev is None:
+                    plan_str = "-"
+                elif pname:
+                    plan_str = f"rev {rev} ({pname}) [{row['plans_count']}]"
+                else:
+                    plan_str = f"rev {rev} [{row['plans_count']}]"
+
+                table.add_row(
+                    row["project_id"],
+                    row["name"],
+                    row["status"],
+                    row["intake_mode"],
+                    row["detected_type"],
+                    ", ".join(row["scope"]) or "-",
+                    plan_str,
+                    str(row["runs_count"]),
+                    str(row["target"] or ""),
+                )
+
+            buf = io.StringIO()
+            is_tty = sys.stdout.isatty()
+            console = Console(file=buf, force_terminal=is_tty, no_color=not is_tty, width=160)
+            console.print(table)
+            click.echo(buf.getvalue().rstrip())
+
+    finish_command(
+        json_mode=json_mode,
+        command="project.list",
+        status="ok",
+        exit_code=EXIT_SUCCESS,
+        data={
+            "workspace": str(workspace_path),
+            "status_filter": normalized_filter,
+            "count": len(rows),
+            "projects": rows,
+        },
+    )
 
 
 @click.command("update")

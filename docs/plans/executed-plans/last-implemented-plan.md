@@ -1,7 +1,7 @@
 # Last Implemented Plan
 
-See [m2c-plan.md](file:///D:/Alabhya/ASTA/docs/plans/executed-plans/m2c-plan.md) for the complete executed Pre-M2c Refactor & Milestone `M2c` (`v1.3.0`) implementation plan.
+See [m2c-ux-plan.md](file:///D:/Alabhya/ASTA/docs/plans/executed-plans/m2c-ux-plan.md) for the executed `v1.3.1` Interactive CLI UI, Multi-Plan Selection, `asta project list`, Named Runs, and `sta` Removal plan.
 
-- **Milestone:** `M2c` (`v1.3.0`)
-- **Date:** 2026-12-14
-- **Verification:** `ruff check` clean, `uv lock --check` clean, `tests/test_m2c_*.py` `18 passed`, full suite `474 passed, 5 skipped` (with 1 pre-existing `polycalc` Docker E2E failure returning `exit_code=2` after `d2d0ff8` wired real exit codes on `sta_test`).
+- **Release:** `v1.3.1` (Interactive CLI / UX upgrade on `M2c` baseline)
+- **Date:** 2026-12-15
+- **Verification:** `uv lock --check` clean, `ruff check` clean, UX/UI/CLI/MCP targeted run `28 passed`, full suite `466 passed, 22 skipped` (Docker-gated & OS-specific skips unverified in non-daemon test run).

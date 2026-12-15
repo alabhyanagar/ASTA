@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import click
 
 from asta.commands.common import (
@@ -24,7 +26,27 @@ from asta.worker.runner import BlockedExecutionError, PreflightError, WorkerRunn
 @click.option("--types", multiple=True, help="Select types from the saved project scope.")
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON.")
 @click.option("--flake-check", is_flag=True, help="Quarantine flaky tests: only rerun flaky checks from prior run.")
-def sta_rerun(path: str | None, types: tuple[str, ...], json_mode: bool, flake_check: bool) -> None:
+@click.option(
+    "--plan",
+    "plan_selector",
+    default=None,
+    help="Target plan revision number or plan name (defaults to active selected plan).",
+)
+@click.option(
+    "--name",
+    "--run-name",
+    "run_name",
+    default=None,
+    help="Optional unique label for this rerun (used with 'asta diff' / 'asta report').",
+)
+def sta_rerun(
+    path: str | None,
+    types: tuple[str, ...],
+    json_mode: bool,
+    flake_check: bool,
+    plan_selector: str | None,
+    run_name: str | None,
+) -> None:
     """Revalidate target/plan/approval/policy and execute rerun preserving prior results."""
     workspace_path = resolve_workspace_path()
     project, resolved_path = resolve_project_for_cli(
@@ -63,7 +85,25 @@ def sta_rerun(path: str | None, types: tuple[str, ...], json_mode: bool, flake_c
         )
         return
 
-    selected_types = prepare_run_scope(project, resolved_path, types, command="rerun")
+    default_scope: list[str] | None = None
+    if plan_selector is not None:
+        target_plan = project.get_plan(workspace_path, plan_selector)
+        if target_plan is None:
+            raise AstaCliError(
+                f"Plan '{plan_selector}' not found for project '{project.name}'. Run 'asta plan --list' to inspect plans.",
+                exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="not_found",
+                error_code="plan_not_found",
+                command="rerun",
+            )
+        default_scope = list(target_plan.scope_types)
+    selected_types = prepare_run_scope(
+        project,
+        resolved_path,
+        types,
+        command="rerun",
+        default_scope_types=default_scope,
+    )
     prior_run_id = prior_run.get("run_id", prior_run.get("id"))
 
     if not json_mode:
@@ -78,13 +118,18 @@ def sta_rerun(path: str | None, types: tuple[str, ...], json_mode: bool, flake_c
     runner = WorkerRunner(workspace_path)
     progress = None if json_mode else (lambda msg: click.echo(f"  {msg}"))
     try:
-        summary = runner.rerun_project(
-            project=project,
-            selected_types=selected_types,
-            prior_run_id=prior_run_id,
-            progress_cb=progress,
-            flake_check=flake_check,
-        )
+        rerun_kwargs: dict[str, Any] = {
+            "project": project,
+            "selected_types": selected_types,
+            "prior_run_id": prior_run_id,
+            "progress_cb": progress,
+            "flake_check": flake_check,
+        }
+        if plan_selector is not None:
+            rerun_kwargs["plan_selector"] = plan_selector
+        if run_name is not None:
+            rerun_kwargs["run_name"] = run_name
+        summary = runner.rerun_project(**rerun_kwargs)
     except PreflightError as exc:
         raise AstaCliError(
             str(exc),
@@ -104,6 +149,8 @@ def sta_rerun(path: str | None, types: tuple[str, ...], json_mode: bool, flake_c
         ) from exc
 
     if not json_mode:
+        if summary.run_name:
+            click.echo(f"  New Run Name: {summary.run_name}")
         click.echo(f"  New/Resumed Run ID: {summary.run_id}")
         click.echo(f"  Status: {summary.status}")
         click.echo(f"  Overall Verdict: {summary.verdict}")
@@ -118,6 +165,8 @@ def sta_rerun(path: str | None, types: tuple[str, ...], json_mode: bool, flake_c
             f"  Counts: passed={summary.passed_count}, failed={summary.failed_count}, "
             f"flaky={summary.flaky_count}, error={summary.error_count}"
         )
+        run_ref = summary.run_name or summary.run_id
+        click.echo(f"  Inspect/Diff: asta report --run-id {run_ref} | asta diff {prior_run_id} {run_ref}")
 
     data = summary.to_dict()
     data["prior_run_id"] = prior_run_id

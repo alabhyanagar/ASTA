@@ -30,7 +30,7 @@ from asta.evaluator import (
     RetryPolicy,
     RunEvaluation,
 )
-from asta.models import Plan, Project
+from asta.models import Plan, Project, validate_run_name_available
 from asta.persistence import PersistenceManager
 from asta.planner import PlanCheck
 from asta.recommendation import ApprovalBinding, RecommendationReviewWorkflow
@@ -503,6 +503,7 @@ class WorkerRunner:
         checks: list[PlanCheck],
         blocked_reason: str,
         source_hash: str,
+        run_name: str | None = None,
     ) -> RunExecutionSummary:
         started_at = utc_now_iso()
         sm_checks = [
@@ -521,6 +522,7 @@ class WorkerRunner:
             scope_types=selected_types,
             risk_approval=project.scope.risk_approval,
             checks=sm_checks,
+            run_name=run_name,
         )
         check_results: list[dict[str, Any]] = []
         for idx, c in enumerate(checks):
@@ -587,6 +589,7 @@ class WorkerRunner:
             unmeasured={"coverage": "not measured", "mutation_score": "not measured"},
             checks=check_results,
             exit_code=2,
+            run_name=run_name,
         )
         write_run_json_summary(self.workspace_path, project, summary.to_dict())
         return summary
@@ -601,24 +604,40 @@ class WorkerRunner:
         fail_fast: bool = False,
         timeout_override: int | None = None,
         keep_artifacts_on_fail: bool = False,
+        plan_selector: int | str | None = None,
+        run_name: str | None = None,
     ) -> RunExecutionSummary:
         """Validate approvals & isolation gate, execute approved checks in Docker, evaluate, and persist."""
         from asta.capability import CapabilityRegistry
 
-        plan = project.get_current_plan(self.workspace_path)
+        try:
+            normalized_run_name = validate_run_name_available(
+                self.workspace_path, project, run_name
+            )
+        except ValueError as exc:
+            raise PreflightError(str(exc), exit_code=2) from exc
+
+        plan = project.get_plan(self.workspace_path, plan_selector)
         if plan is None:
+            if plan_selector is not None:
+                raise PreflightError(
+                    f"Plan '{plan_selector}' not found for project '{project.name}'. Run 'asta plan --list' to inspect plans."
+                )
             raise PreflightError(
                 "No saved plan found. Run 'asta plan <path> --types unit,integration' before running."
             )
 
         workflow = RecommendationReviewWorkflow(CapabilityRegistry(), self.workspace_path)
-        binding = workflow.binding_manager.get_latest_binding(project.name)
+        binding = workflow.binding_manager.get_binding_for_plan(
+            project.name, plan.plan_revision, plan.content_hash
+        )
         included_checks = validate_approval_and_execution_bindings(
             project=project,
             plan=plan,
             binding=binding,
             selected_types=selected_types,
             adapter_registry=self.adapter_registry,
+            plan_override_explicit=plan_selector is not None,
         )
         assert binding is not None
 
@@ -660,6 +679,7 @@ class WorkerRunner:
                 checks=included_checks,
                 blocked_reason=prereq_blocker,
                 source_hash=source_hash_before,
+                run_name=normalized_run_name,
             )
             raise BlockedExecutionError(prereq_blocker, run_id=summary.run_id, exit_code=2)
 
@@ -678,6 +698,7 @@ class WorkerRunner:
                 checks=included_checks,
                 blocked_reason=worker_reason,
                 source_hash=source_hash_before,
+                run_name=normalized_run_name,
             )
             raise BlockedExecutionError(worker_reason, run_id=summary.run_id, exit_code=2)
 
@@ -763,6 +784,7 @@ class WorkerRunner:
             scope_types=selected_types,
             risk_approval=project.scope.risk_approval,
             checks=sm_checks,
+            run_name=normalized_run_name,
         ):
             raise RuntimeError(f"Failed to create run {run_id}")
 
@@ -1058,6 +1080,7 @@ class WorkerRunner:
             cancelled=bool(cancelled or _is_cancel_requested()),
             run_canaries=run_canaries,
             progress_cb=progress_cb,
+            run_name=normalized_run_name,
         )
 
     def _analyze_pytest_assertions(
@@ -1088,6 +1111,7 @@ class WorkerRunner:
         cancelled: bool,
         run_canaries: list[str] | None = None,
         progress_cb: Callable[[str], None] | None = None,
+        run_name: str | None = None,
     ) -> RunExecutionSummary:
         """Evaluate check outputs, generate reports atomically, and handle Partial recovery."""
         assertion_analysis = self._analyze_pytest_assertions(
@@ -1183,6 +1207,7 @@ class WorkerRunner:
                 coverage=run_eval.coverage.to_dict() if run_eval.coverage else None,
                 quality_gates=run_eval.quality_gates,
                 security_findings=security_findings,
+                run_name=run_name,
             )
             self.state_machine.snapshot(run_id)
             write_run_json_summary(self.workspace_path, project, summary.to_dict())
@@ -1247,6 +1272,7 @@ class WorkerRunner:
             coverage=run_eval.coverage.to_dict() if run_eval.coverage else None,
             quality_gates=run_eval.quality_gates,
             security_findings=security_findings,
+            run_name=run_name,
         )
         if run_eval.coverage is not None:
             try:
@@ -1343,6 +1369,8 @@ class WorkerRunner:
         prior_run_id: str | None = None,
         progress_cb: Callable[[str], None] | None = None,
         flake_check: bool = False,
+        plan_selector: int | str | None = None,
+        run_name: str | None = None,
     ) -> RunExecutionSummary:
         """Revalidate approvals and rerun a paused or completed project without overwriting prior history.
 
@@ -1350,20 +1378,34 @@ class WorkerRunner:
         """
         from asta.capability import CapabilityRegistry
 
-        plan = project.get_current_plan(self.workspace_path)
+        try:
+            normalized_run_name = validate_run_name_available(
+                self.workspace_path, project, run_name
+            )
+        except ValueError as exc:
+            raise PreflightError(str(exc), exit_code=2) from exc
+
+        plan = project.get_plan(self.workspace_path, plan_selector)
         if plan is None:
+            if plan_selector is not None:
+                raise PreflightError(
+                    f"Plan '{plan_selector}' not found for project '{project.name}'. Run 'asta plan --list' to inspect plans."
+                )
             raise PreflightError(
                 "No saved plan found. Run 'asta plan <path> --types unit,integration' before rerunning."
             )
 
         workflow = RecommendationReviewWorkflow(CapabilityRegistry(), self.workspace_path)
-        binding = workflow.binding_manager.get_latest_binding(project.name)
+        binding = workflow.binding_manager.get_binding_for_plan(
+            project.name, plan.plan_revision, plan.content_hash
+        )
         included_checks = validate_approval_and_execution_bindings(
             project=project,
             plan=plan,
             binding=binding,
             selected_types=selected_types,
             adapter_registry=self.adapter_registry,
+            plan_override_explicit=plan_selector is not None,
         )
         assert binding is not None
 
@@ -1406,6 +1448,8 @@ class WorkerRunner:
             project=project,
             selected_types=selected_types,
             progress_cb=progress_cb,
+            plan_selector=plan_selector,
+            run_name=normalized_run_name,
         )
         # Annotate link to prior run in persisted JSON without altering prior run files.
         summary_dict = summary.to_dict()
@@ -1622,6 +1666,7 @@ class WorkerRunner:
             check_details=check_details,
             cleanup_reports=cleanup_reports,
             cancelled=False,
+            run_name=(run_row or {}).get("run_name"),
         )
 
     def _preserve_failed_scratch(

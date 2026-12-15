@@ -23,12 +23,19 @@ from asta.recommendation import approve_command
     multiple=True,
     help="Exclude a check ID or key from approval/execution (repeatable).",
 )
+@click.option(
+    "--plan",
+    "plan_selector",
+    default=None,
+    help="Target plan revision number or plan name (defaults to active selected plan).",
+)
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON.")
 def sta_approve(
     path: str | None,
     confirm_all: bool,
     show_plan: bool,
     exclude_checks: tuple[str, ...],
+    plan_selector: str | None,
     json_mode: bool,
 ) -> None:
     """Review and approve checks; high-risk checks await separate authorization."""
@@ -41,6 +48,7 @@ def sta_approve(
         exclude_checks=list(exclude_checks),
         non_interactive=json_mode,
         quiet=json_mode,
+        plan_selector=plan_selector,
     )
     if json_mode:
         finish_command(

@@ -433,14 +433,14 @@ class TestCLIWorkspacePathPropagation:
         assert "asta plan" in rerun_empty.output
         assert not stale_sta_re.search(rerun_empty.output)
 
-    def test_sta_console_alias_preserved_in_pyproject(self):
+    def test_sta_console_alias_removed_from_pyproject(self):
         import tomllib
 
         pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
         data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
         scripts = data["project"]["scripts"]
         assert scripts["asta"] == "asta.cli:cli"
-        assert scripts["sta"] == "asta.cli:cli"
+        assert "sta" not in scripts
 
 
 

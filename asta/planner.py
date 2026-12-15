@@ -24,7 +24,7 @@ from asta.capability import (
     Capability,
     CapabilityRegistry,
 )
-from asta.models import Project, ProjectScope
+from asta.models import Project, ProjectScope, validate_user_label
 from asta.planner_selectors import (
     js_coverage_supported as _js_coverage_supported_fn,
 )
@@ -203,6 +203,7 @@ class Plan:
     checks: list[PlanCheck]
     provenance: dict
     ai_off: bool = True
+    plan_name: str | None = None
 
     def recompute_content_hash(self) -> str:
         """Recompute and synchronize content_hash on the plan and provenance."""
@@ -226,6 +227,7 @@ class Plan:
             "checks": [c.to_dict() for c in self.checks],
             "provenance": prov,
             "ai_off": self.ai_off,
+            "plan_name": self.plan_name,
         }
 
     @classmethod
@@ -249,6 +251,7 @@ class Plan:
             ],
             provenance=provenance,
             ai_off=data.get("ai_off", True),
+            plan_name=data.get("plan_name"),
         )
 
     def save(self, workspace_path: Path, project_id: str) -> None:
@@ -309,6 +312,7 @@ class DeterministicPlanner:
         changed_mapping: Any = None,
         changed_result: Any = None,
         full_suite: bool = False,
+        plan_name: str | None = None,
     ) -> Plan:
         """
         Create a deterministic testing plan.
@@ -373,6 +377,9 @@ class DeterministicPlanner:
             if hasattr(provenance, "generated_at")
             else provenance["generated_at"]
         )
+        normalized_plan_name = validate_user_label(
+            plan_name, kind="Plan name", disallow_digits_only=True
+        )
         provenance.content_hash = content_hash
         plan = Plan(
             project_name=project.name,
@@ -384,6 +391,7 @@ class DeterministicPlanner:
             checks=checks,
             provenance=provenance,
             ai_off=True,
+            plan_name=normalized_plan_name,
         )
 
         return plan
@@ -776,6 +784,7 @@ def create_plan(
     changed_mapping: Any = None,
     changed_result: Any = None,
     full_suite: bool = False,
+    plan_name: str | None = None,
 ) -> dict:
     """Main entry point for plan creation."""
     from asta.capability import CapabilityRegistry
@@ -792,6 +801,7 @@ def create_plan(
         changed_mapping=changed_mapping,
         changed_result=changed_result,
         full_suite=full_suite,
+        plan_name=plan_name,
     )
 
 

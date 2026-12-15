@@ -8,7 +8,7 @@ Local-first testing platform: inspect a project → reviewable plan → approved
 - Tests: `.\.venv\Scripts\python.exe -m pytest -q`; single file/case: `.\.venv\Scripts\python.exe -m pytest tests/test_planner.py -k <name> -q`.
 - Full-suite verification (clears the `-v --tb=short` in `addopts`, avoids cache/basetemp collisions): `.\.venv\Scripts\python.exe -m pytest -q -o addopts= -p no:cacheprovider --basetemp $env:TEMP\asta-tests-<guid>` (use a fresh GUID path per run).
 - Lint: `ruff`/`black`/`mypy` are in the `[dev]` extra + `uv.lock` but may be absent from `.venv` (synced `--no-dev`); use `uv run --no-sync ruff check asta/ tests/` (line-length 100, py312, config in `pyproject.toml`). Run `uv lock --check` after touching dependencies.
-- CLI: `.\.venv\Scripts\python.exe -m asta.cli --help`, or installed `asta`/`sta` (both → `asta.cli:cli` in `pyproject.toml`). Keep the same CWD for the whole `project add → inspect → plan → approve → run → status → report` chain — state lives in `.asta/` under the CWD/workspace.
+- CLI: `.\.venv\Scripts\python.exe -m asta.cli --help`, or installed `asta` (`asta.cli:cli` in `pyproject.toml`). Keep the same CWD for the whole `project add → inspect → plan → approve → run → status → report` chain — state lives in `.asta/` under the CWD/workspace.
 - Install: `.\.venv\Scripts\python.exe -m pip install -e ".[dev]"` or `uv sync --locked`.
 - Dependencies are declared in BOTH `pyproject.toml` and `requirements.txt` (and they already drift, e.g. `rich` only in `requirements.txt`); check/update both when adding one.
 

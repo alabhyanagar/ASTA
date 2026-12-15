@@ -34,9 +34,10 @@ KNOWN_TOP_LEVEL_COMMANDS = frozenset(
         "draft",
         "diff",
         "mcp",
+        "ui",
     }
 )
-KNOWN_PROJECT_SUBCOMMANDS = frozenset({"add", "update", "archive", "delete"})
+KNOWN_PROJECT_SUBCOMMANDS = frozenset({"add", "list", "update", "archive", "delete"})
 
 
 class AstaCliError(click.ClickException):
@@ -195,6 +196,7 @@ def prepare_run_scope(
     types: tuple[str, ...] | list[str],
     *,
     command: str,
+    default_scope_types: list[str] | None = None,
 ) -> list[str]:
     """Validate project configuration consistency and requested run scope types."""
     from asta.configuration import ProjectConfigurationError, load_project_configuration
@@ -224,7 +226,12 @@ def prepare_run_scope(
             )
 
     try:
-        selected_types = normalize_scope_types(list(types)) if types else list(project.scope.types)
+        fallback_types = (
+            list(default_scope_types)
+            if default_scope_types is not None
+            else list(project.scope.types)
+        )
+        selected_types = normalize_scope_types(list(types)) if types else fallback_types
     except ValueError as exc:
         raise AstaCliError(
             str(exc),

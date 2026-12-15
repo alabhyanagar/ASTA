@@ -343,6 +343,32 @@ class ApprovalBindingManager:
             return None
         return max(project_bindings, key=_get_approved_at)
 
+    def get_binding_for_plan(
+        self,
+        project_name: str,
+        plan_revision: int,
+        content_hash: str | None = None,
+    ) -> ApprovalBinding | None:
+        """Look up the best matching binding for a specific plan revision and content hash."""
+
+        def _val(b: Any, attr: str, default: Any = None) -> Any:
+            return b.get(attr, default) if isinstance(b, dict) else getattr(b, attr, default)
+
+        rev_bindings = [
+            b
+            for b in self.bindings.values()
+            if _val(b, "project_name") == project_name and _val(b, "plan_revision") == plan_revision
+        ]
+        if not rev_bindings:
+            return None
+
+        if content_hash is not None:
+            exact = [b for b in rev_bindings if _val(b, "plan_content_hash") == content_hash]
+            if exact:
+                return max(exact, key=lambda b: (bool(_val(b, "valid", False)), str(_val(b, "approved_at", ""))))
+
+        return max(rev_bindings, key=lambda b: (bool(_val(b, "valid", False)), str(_val(b, "approved_at", ""))))
+
     def validate_binding(self, binding: ApprovalBinding, plan: Any) -> tuple[bool, str]:
         """
         Validate if an approval binding is still valid for a plan.
@@ -697,6 +723,7 @@ def approve_command(
     exclude_checks: list[str] | tuple[str, ...] | None = None,
     non_interactive: bool = False,
     quiet: bool = False,
+    plan_selector: int | str | None = None,
 ) -> dict[str, Any]:
     """CLI command for reviewing and approving checks."""
     import click
@@ -720,6 +747,7 @@ def approve_command(
         exclude_checks=exclude_checks,
         non_interactive=non_interactive,
         quiet=quiet,
+        plan_selector=plan_selector,
     )
 
 
@@ -731,6 +759,7 @@ def approve_command_impl(
     exclude_checks: list[str] | tuple[str, ...] | None = None,
     non_interactive: bool = False,
     quiet: bool = False,
+    plan_selector: int | str | None = None,
 ) -> dict[str, Any]:
     """Review and approve checks; high-risk checks await separate authorization."""
     import click
@@ -743,9 +772,12 @@ def approve_command_impl(
             click.echo(message)
 
     ws_path = workspace_path if workspace_path is not None else resolve_workspace_path()
-    resolved_path = str(Path(path).resolve())
+    try:
+        resolved_path = str(Path(path).resolve())
+    except (OSError, ValueError):
+        resolved_path = str(path)
 
-    project = Project.load(resolved_path, ws_path)
+    project = Project.load(path, ws_path) or Project.load(resolved_path, ws_path)
     if not project:
         msg = "Project not found. Run 'asta project add' first."
         _say(msg)
@@ -772,11 +804,14 @@ def approve_command_impl(
             },
         }
 
-    plan = project.get_current_plan(ws_path)
+    plan = project.get_plan(ws_path, plan_selector)
     if plan is None:
-        msg = (
-            "No saved plan found. Run 'asta plan <path> --types unit,integration' before approval."
-        )
+        if plan_selector is not None:
+            msg = f"Plan '{plan_selector}' not found for project '{project.name}'. Use 'asta plan --list' to inspect plans."
+        else:
+            msg = (
+                "No saved plan found. Run 'asta plan <path> --types unit,integration' before approval."
+            )
         _say(msg)
         return {
             "ok": False,
@@ -785,7 +820,7 @@ def approve_command_impl(
             "error": msg,
             "data": {"project_id": project.id, "project_name": project.name},
         }
-    if list(plan.scope_types) != list(project.scope.types):
+    if plan_selector is None and list(plan.scope_types) != list(project.scope.types):
         msg = "The saved plan scope is stale. Regenerate it with 'asta plan' before approval."
         _say(msg)
         return {
@@ -830,6 +865,8 @@ def approve_command_impl(
     _say("--- Approval Review Plan ---")
     _say(f"Project: {plan.project_name}")
     _say(f"Plan Revision: {plan.plan_revision}")
+    if getattr(plan, "plan_name", None):
+        _say(f"Plan Name: {plan.plan_name}")
     _say(f"Content Hash: {plan.content_hash[:12]}...")
     _say(f"Scope Types: {', '.join(plan.scope_types)}")
     _say(f"Risk Approval: {plan.risk_approval}")
@@ -869,6 +906,7 @@ def approve_command_impl(
         "project_id": project.id,
         "project_name": project.name,
         "plan_revision": plan.plan_revision,
+        "plan_name": getattr(plan, "plan_name", None),
         "content_hash": new_hash,
         "previous_plan_hash": old_hash,
         "scope_types": list(plan.scope_types),
@@ -935,6 +973,7 @@ def approve_command_impl(
         for existing_binding in workflow.binding_manager.bindings.values():
             if (
                 existing_binding.project_name == project.name
+                and existing_binding.plan_revision == plan.plan_revision
                 and existing_binding.valid
                 and existing_binding.plan_content_hash != new_hash
             ):
@@ -961,13 +1000,15 @@ def approve_command_impl(
         execution_bindings=execution_bindings,
     )
 
-    project.checks_included = [c.capability_id for c in included]
-    project.checks_excluded = [c.capability_id for c in excluded]
-    project.checks_blocked = [c.capability_id for c in blocked]
-    project.checks_unsupported = [c.capability_id for c in unsupported]
-    project.checks_awaiting_authorization = [c.capability_id for c in awaiting_auth]
-    project.save(ws_path)
-    PersistenceManager(ws_path).sync_project_record(project)
+    current_plan = project.get_current_plan(ws_path)
+    if current_plan is None or current_plan.plan_revision == plan.plan_revision:
+        project.checks_included = [c.capability_id for c in included]
+        project.checks_excluded = [c.capability_id for c in excluded]
+        project.checks_blocked = [c.capability_id for c in blocked]
+        project.checks_unsupported = [c.capability_id for c in unsupported]
+        project.checks_awaiting_authorization = [c.capability_id for c in awaiting_auth]
+        project.save(ws_path)
+        PersistenceManager(ws_path).sync_project_record(project)
 
     from asta.audit import AuditActorType, AuditEventType, AuditFacade, AuditSeverity
 

@@ -1,22 +1,24 @@
 ================================================================================
 ASTA COMPLETE CLI COMMANDS, OPTIONS & USAGE REFERENCE
 ================================================================================
-Version       : v1.3.0 (M1 + M2a + M2b + M2c)
-Entrypoints   : asta (alias: sta), python -m asta.cli, python -m apps.mcp.server
+Version       : v1.3.1 (M1 + M2a + M2b + M2c + Interactive UX)
+Entrypoints   : asta, python -m asta.cli, python -m apps.mcp.server
 Requirements  : Python >= 3.12, Docker Desktop / Linux Docker Engine (for workers)
 ================================================================================
 
 
 TABLE OF CONTENTS
 --------------------------------------------------------------------------------
-1. Global Behavior, Help, Exit Codes & --json Envelope
+1. Global Behavior, Help, Naming Rules, Exit Codes & --json Envelope
 2. Complete Command Index
 3. Root & Group Commands
-   - asta / sta
+   - asta
+   - asta ui
    - asta project
    - asta mcp
 4. Project Lifecycle Commands
    - asta project add
+   - asta project list
    - asta project update
    - asta project archive
    - asta project delete
@@ -38,7 +40,8 @@ TABLE OF CONTENTS
    - asta report
    - asta diff
    - asta mcp serve
-9. End-to-End Workflows & Worker / Config Quick Reference
+9. Interactive Terminal UI (TUI) Slash Commands & Workflow
+10. End-to-End Workflows, asta.toml Sections & Docker Worker Quick Reference
 
 
 ================================================================================
@@ -53,6 +56,19 @@ TABLE OF CONTENTS
 
 - Global Help Flags (accepted by root, every group, and every command):
   -h, --help    Show command syntax, arguments, options, and exit (code 0).
+
+- Interactive Shell & Environment Behavior:
+  Running bare `asta` with no subcommand inside a live interactive terminal (TTY)
+  launches the Rich + prompt_toolkit interactive shell (`asta ui`). Set
+  `ASTA_NO_INTERACTIVE=1` (or pipe stdio / pass `--help`) to suppress the TTY
+  shell and print standard CLI help instead. Note: legacy alias `sta` has been
+  removed (`asta` is the sole CLI executable).
+
+- Plan & Run Naming Rules (`--name` / `--run-name`):
+  Valid labels match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` (1-64 chars, no spaces
+  or slashes). Both plan names and run names must be unique within a project
+  (duplicates exit with code 2). Plan `--name` also disallows purely numeric
+  labels (such as `"2"`) so revision numbers and plan names never collide.
 
 - Canonical Exit Codes:
   0  Success             All executed checks passed, or non-run command succeeded.
@@ -79,13 +95,15 @@ TABLE OF CONTENTS
 2. COMPLETE COMMAND INDEX
 ================================================================================
 Root / Groups:
-  asta [COMMAND] / sta [COMMAND]     Unified CLI entrypoint
-  asta project <SUBCOMMAND>          Project lifecycle group
-  asta mcp <SUBCOMMAND>              Phase 2 MCP server group
+  asta [COMMAND]                   Unified CLI entrypoint (interactive TUI when run in TTY)
+  asta ui [PROJECT_PATH]           Launch interactive ASTA terminal UI shell directly
+  asta project <SUBCOMMAND>        Project lifecycle group
+  asta mcp <SUBCOMMAND>            Phase 2 MCP server group
 
 Project Lifecycle:
-  asta project add PATH              Register local project folder or --black-box URL
-  asta project update [PATH]         Update name, types, risk ceiling, timeout, workers, status
+  asta project add PATH            Register local project folder or --black-box URL
+  asta project list                List registered projects in current workspace
+  asta project update [PATH]       Update name, types, risk ceiling, timeout, workers, status
   asta project archive [PATH]        Set project read-only ('archived')
   asta project delete [PATH]         Delete ASTA metadata/reports only (never source files)
 
@@ -117,18 +135,39 @@ Reporting & Agent Integration:
 ================================================================================
 
 --------------------------------------------------------------------------------
-COMMAND: asta / sta
+COMMAND: asta
 --------------------------------------------------------------------------------
 Purpose : Root CLI entrypoint ("ASTA - Autonomous Software Testing Platform").
-          `asta` and `sta` invoke the identical CLI group.
+          When invoked bare (`asta`) in an interactive TTY, launches the
+          interactive TUI shell (`asta ui`); in non-TTY / piped environments,
+          test runners, with `ASTA_NO_INTERACTIVE=1`, or with `-h`/`--help`,
+          prints Click command help.
 Usage   :
-  asta [OPTIONS] COMMAND [ARGS]...
-  sta  [OPTIONS] COMMAND [ARGS]...
+  asta [OPTIONS] [COMMAND] [ARGS]...
 Options :
   -h, --help      Show help listing all commands and exit.
 Examples:
+  asta
   asta --help
-  sta status --json
+  asta status --json
+
+--------------------------------------------------------------------------------
+COMMAND: asta ui
+--------------------------------------------------------------------------------
+Purpose : Explicitly launch ASTA's Antigravity / Claude Code-inspired interactive
+          terminal UI shell with live slash-command autocomplete, bottom status
+          bar, interactive pickers, and NL scope assistant. See Section 9 for
+          all interactive slash commands and shortcuts.
+Usage   :
+  asta ui [OPTIONS] [PROJECT_PATH]
+Arguments:
+  PROJECT_PATH           [optional, STRING] Initial project path, URL, or ID
+                         to set as the active project on startup.
+Options :
+  -h, --help             Show help.
+Examples:
+  asta ui
+  asta ui D:\repos\my-app
 
 --------------------------------------------------------------------------------
 COMMAND: asta project
@@ -137,7 +176,7 @@ Purpose : Command group for project registration and lifecycle operations.
 Usage   :
   asta project [OPTIONS] COMMAND [ARGS]...
 Subcommands:
-  add, update, archive, delete
+  add, list, update, archive, delete
 Options :
   -h, --help      Show project subcommands and exit.
 Example :
@@ -189,6 +228,21 @@ Examples:
   asta project add D:\repos\my-app --types unit,integration --confirm-ownership
   asta project add D:\repos\my-app --types unit,security --risk-approval high --confirm-ownership --json
   asta project add https://staging.example.com --black-box --confirm-ownership --types api --json
+
+--------------------------------------------------------------------------------
+COMMAND: asta project list
+--------------------------------------------------------------------------------
+Purpose : List all registered ASTA projects in the current workspace with ID,
+          status, intake mode, scope, active plan revision/name, and run count.
+Usage   :
+  asta project list [OPTIONS]
+Options :
+  --status CHOICE        [active | archived | all] Filter by status (default: all).
+  --json                 [FLAG] Emit structured JSON (command="project.list").
+  -h, --help             Show help.
+Examples:
+  asta project list
+  asta project list --status active --json
 
 --------------------------------------------------------------------------------
 COMMAND: asta project update
@@ -363,9 +417,13 @@ COMMAND: asta plan
 --------------------------------------------------------------------------------
 Purpose : Build and save a deterministic, content-hashed test plan resolving
           applicable adapters, selectors, limits, network policies, sidecars,
-          auth references, security scanners, and changed-since narrowing.
-When    : After `asta project add` (before `asta approve` and `asta run`), or
-          after changing scope, asta.toml, target URLs, specs, or sidecars.
+          auth references, security scanners, and changed-since narrowing; or
+          list/switch between multiple saved plan revisions for the project.
+When    : After `asta project add` (before `asta approve` and `asta run`), after
+          changing scope/config/targets, or when inspecting (`--list`) and
+          switching (`--select`) among saved named/numbered plan revisions.
+          Note: creating a new plan revision preserves valid ApprovalBindings on
+          earlier untouched revisions.
 Usage   :
   asta plan [PATH] [OPTIONS]
 Arguments:
@@ -393,10 +451,19 @@ Options :
                          (e.g. HEAD~1, main), falling back safely when uncertain.
   --full-suite           [FLAG, default: False] Override --changed-since narrowing.
   --shard TEXT           Playwright shard slice in form current/total (e.g. 1/4).
-  --json                 [FLAG] Emit structured JSON (command="plan").
+  --name TEXT            Optional unique memorable label for this plan revision
+                         (cannot be purely numeric).
+  --list                 [FLAG] List all saved plan revisions and exit (read-only).
+  --select TEXT          Switch active plan selection to an existing revision
+                         number or plan name (cannot combine with --list).
+  --json                 [FLAG] Emit structured JSON
+                         (command="plan", "plan.list", or "plan.select").
   -h, --help             Show help.
 Examples:
-  asta plan D:\repos\my-app --types unit,integration,security
+  asta plan D:\repos\my-app --types unit,integration --name pr-baseline
+  asta plan D:\repos\my-app --list
+  asta plan D:\repos\my-app --select pr-baseline
+  asta plan D:\repos\my-app --select 1 --json
   asta plan D:\repos\my-app --nl "run unit tests and security scan" --confirm-scope --json
   asta plan D:\repos\api --types api --openapi-spec openapi.yaml --sidecar --start-cmd "uvicorn app:app --host 0.0.0.0 --port 8000" --health-url /health --service-sidecar postgres,redis
   asta plan D:\repos\my-app --types unit --changed-since main
@@ -404,9 +471,11 @@ Examples:
 --------------------------------------------------------------------------------
 COMMAND: asta approve
 --------------------------------------------------------------------------------
-Purpose : Review the saved plan and create a cryptographic-hash ApprovalBinding
-          required before `asta run` or `asta rerun` can start workers.
-When    : After every `asta plan` revision and before `asta run`.
+Purpose : Review the active or --plan-selected revision and create a
+          cryptographic-hash ApprovalBinding required before `asta run` or
+          `asta rerun` can start workers.
+When    : After `asta plan` and before `asta run`, or when targeting a specific
+          plan revision/name directly via `--plan`.
 Usage   :
   asta approve [PATH] [OPTIONS]
 Arguments:
@@ -416,11 +485,13 @@ Options :
                          (required in --json mode unless --show-plan is used).
   --show-plan            [FLAG] Preview plan checks/limits/policies without approving.
   --exclude TEXT         [MULTI] Exclude check ID or canonical key from execution.
+  --plan TEXT            Target plan revision number or plan name (defaults to
+                         active selected plan).
   --json                 [FLAG] Emit structured JSON (command="approve").
   -h, --help             Show help.
 Examples:
   asta approve D:\repos\my-app --show-plan
-  asta approve D:\repos\my-app
+  asta approve D:\repos\my-app --plan pr-baseline --confirm-all
   asta approve D:\repos\my-app --confirm-all --exclude security_gitleaks --json
 
 
@@ -462,10 +533,13 @@ Options :
   --confirm-ownership    [FLAG] Non-interactive ownership confirmation if project
                          is not yet registered (required in --json mode).
   -v, --verbose          [FLAG] Print high-confidence inspection facts & progress.
+  --name, --run-name TEXT Optional unique label for this run (used with
+                         'asta diff' / 'asta report'; unique per project).
   --json                 [FLAG] Emit structured JSON (command="test").
   -h, --help             Show help.
 Examples:
   asta test D:\repos\my-app --types unit,integration --confirm-ownership
+  asta test D:\repos\my-app --types unit --name dev-baseline --confirm-ownership
   asta test D:\repos\my-app --types unit,security --changed-since HEAD~1 --fail-fast
   asta test D:\repos\my-app --types unit --dry-run --json
 
@@ -486,11 +560,15 @@ Options :
   --keep-artifacts-on-fail [FLAG] Retain worker scratch artifacts when checks fail.
   --ci-mode              [FLAG] Generate CI PR summaries (pr_summary.json/.md) and
                          failure reproduction bundles on failure; map exit codes.
+  --plan TEXT            Target plan revision number or plan name (defaults to
+                         active selected plan).
+  --name, --run-name TEXT Optional unique label for this run (used with
+                         'asta diff' / 'asta report'; rejected if duplicate).
   --json                 [FLAG] Emit structured JSON (command="run").
   -h, --help             Show help.
 Examples:
-  asta run D:\repos\my-app
-  asta run D:\repos\my-app --types unit --fail-fast --timeout 120
+  asta run D:\repos\my-app --name baseline
+  asta run D:\repos\my-app --plan pr-baseline --name pr-check --types unit --fail-fast
   asta run D:\repos\my-app --ci-mode --keep-artifacts-on-fail --json
 
 --------------------------------------------------------------------------------
@@ -506,26 +584,35 @@ Arguments:
 Options :
   --types TEXT           [MULTI] Select types from saved project scope.
   --flake-check          [FLAG] Run only checks marked Flaky in the prior run.
+  --plan TEXT            Target plan revision number or plan name (defaults to
+                         active selected plan).
+  --name, --run-name TEXT Optional unique label for this rerun (used with
+                         'asta diff' / 'asta report').
   --json                 [FLAG] Emit structured JSON (command="rerun").
   -h, --help             Show help.
 Examples:
-  asta rerun D:\repos\my-app
+  asta rerun D:\repos\my-app --name after-fix
   asta rerun D:\repos\my-app --flake-check --json
 
 --------------------------------------------------------------------------------
 COMMAND: asta status
 --------------------------------------------------------------------------------
 Purpose : Display latest persisted run status, verdict, quality disposition,
-          check counts, partial/excluded reasons, and cleanup status. Never runs code.
+          check counts, partial/excluded reasons, and cleanup status — or list
+          all saved runs with Run Name & Run ID (`--list`). Never runs code.
 Usage   :
   asta status [PATH] [OPTIONS]
 Arguments:
   PATH                   [optional, STRING] Filter by project path, URL, or ID.
 Options :
-  --json                 [FLAG] Emit structured JSON (command="status").
+  --list, --all          [FLAG] List saved runs with Run Name, Run ID, Project,
+                         Plan revision, Status, Verdict, Coverage, and Started time.
+  --json                 [FLAG] Emit structured JSON (command="status" or "status.list").
   -h, --help             Show help.
 Examples:
   asta status
+  asta status --list
+  asta status D:\repos\my-app --list --json
   asta status D:\repos\my-app --json
 
 --------------------------------------------------------------------------------
@@ -554,12 +641,16 @@ COMMAND: asta report
 --------------------------------------------------------------------------------
 Purpose : Generate deterministic multi-format reports from a saved run without
           rerunning code, or verify stored artifact SHA-256 hashes (`--replay`).
+          Run selectors resolve in order: exact run_id -> exact run_name ->
+          unique run_id prefix (fails with exit code 2 if ambiguous across
+          projects without PATH).
 Usage   :
   asta report [PATH] [OPTIONS]
 Arguments:
-  PATH                   [optional, STRING] Filter latest run by project.
+  PATH                   [optional, STRING] Filter runs to a specific project.
 Options :
-  --run-id TEXT          Specific run ID (required when --replay is passed).
+  --run-id TEXT          Target run ID, prefix, or run name (defaults to latest
+                         matching run; required when --replay is passed).
   --format TEXT          [default: 'all'] Output format(s), comma-separated allowed:
                          all, markdown, json, html, junit, sarif, csv, pdf.
   --output-dir DIR       Custom directory to write generated report files.
@@ -569,7 +660,7 @@ Options :
   -h, --help             Show help.
 Examples:
   asta report D:\repos\my-app --format all
-  asta report --run-id run_abc123 --format sarif,junit
+  asta report D:\repos\my-app --run-id baseline --format sarif,junit
   asta report --run-id run_abc123 --replay --json
 
 --------------------------------------------------------------------------------
@@ -577,18 +668,21 @@ COMMAND: asta diff
 --------------------------------------------------------------------------------
 Purpose : Compare two saved runs to report regressions (passed->failed), fixes
           (failed->passed), flaky shifts, new/removed tests, duration deltas,
-          and measured line/branch coverage deltas.
+          and measured line/branch coverage deltas. Supports Run Names, exact
+          Run IDs, or unique Run ID prefixes (same resolution order as `report`).
 Usage   :
   asta diff RUN_A RUN_B [OPTIONS]
 Arguments:
-  RUN_A                  [required, STRING] Baseline run ID (full or prefix).
-  RUN_B                  [required, STRING] Target run ID (full or prefix).
+  RUN_A                  [required, STRING] Baseline run name (--name), exact ID, or prefix.
+  RUN_B                  [required, STRING] Target run name (--name), exact ID, or prefix.
 Options :
-  --project TEXT         Optional project path/filter for disambiguation.
+  --project TEXT         Optional project path/filter for disambiguation when
+                         two projects share the same run_name.
   --json                 [FLAG] Emit structured JSON (command="diff").
   -h, --help             Show help.
 Examples:
-  asta diff run_a1b2c3d4 run_e5f6g7h8
+  asta diff baseline after-fix
+  asta diff baseline after-fix --project D:\repos\my-app
   asta diff run_a1b2 run_e5f6 --project D:\repos\my-app --json
 
 --------------------------------------------------------------------------------
@@ -604,9 +698,11 @@ Options :
 Exposed MCP Tools:
   - asta_inspect(path_or_url, spec_files, include_context)
   - asta_plan(path_or_url, scope_types, nl_request, confirm_nl_scope,
-              target_url, openapi_spec, changed_since, full_suite)
-  - asta_approve(path_or_url, plan_hash, confirm_human_approval, exclude_checks)
-  - asta_run(path_or_url, types, fail_fast, timeout_override)
+              target_url, openapi_spec, changed_since, full_suite, plan_name)
+  - asta_list_plans(path_or_url)
+  - asta_select_plan(path_or_url, plan_selector)
+  - asta_approve(path_or_url, plan_hash, confirm_human_approval, exclude_checks, plan_selector)
+  - asta_run(path_or_url, types, fail_fast, timeout_override, plan_selector, run_name)
   - asta_status(path_or_url)
   - asta_cancel(path_or_url)
   - asta_report(path_or_url, run_id, report_format, replay)
@@ -616,8 +712,64 @@ Example :
 
 
 ================================================================================
-9. QUICK REFERENCE: config sections (asta.toml) & worker images
+9. INTERACTIVE TERMINAL UI (TUI) SLASH COMMANDS & WORKFLOW
 ================================================================================
+Launch via `asta` inside an interactive TTY or `asta ui [PROJECT_PATH]`.
+
+UI Features:
+- Header & Live Bottom Toolbar : Displays Workspace, Active Project, Active Plan
+                                 revision/name + approval status, and Last Run.
+- Auto Active-Project Target   : Commands omitting PATH automatically target the
+                                 currently selected active project.
+- Dynamic Tab Autocomplete     : Suggests slash commands (`/`), project names,
+                                 active project plan revisions/names (`/plan`,
+                                 `/plans`, `/approve`, `/run`), and saved run
+                                 names/IDs (`/diff`, `/report`).
+- Non-Slash Smart Routing      : Explicit CLI syntax (e.g. `project list --json`,
+                                 `status --list`) dispatches to Click directly;
+                                 plain phrases (e.g. `run unit and api tests`)
+                                 propose normalized test scope via
+                                 `propose_scope_from_nl` with [y/N] confirmation.
+
+Interactive Slash Commands:
+  /projects [name|id]      List registered projects and pick/switch active project
+  /add <path|url> [opts]   Register local repo or --black-box URL (sets active)
+  /inspect [path] [opts]   Inspect active or specified project cleanly
+  /plans [rev|name]        List saved plan revisions and interactively switch active plan
+  /plan [opts]             Create named plan (--name), --list, or --select <rev|name>
+  /approve [opts]          Review and confirm checks (--plan, --exclude, --confirm-all)
+  /run [opts]              Run checks (prompts once for optional Run Name if --name omitted)
+  /rerun [opts]            Rerun checks preserving evidence (prompts optional Run Name)
+  /test [opts]             Run one-shot inspect -> plan -> approve -> run workflow
+  /runs [all]              Show runs table for active project (or `all` workspace projects)
+  /status [opts]           Show latest run status or --list run history
+  /diff [run_a] [run_b]    Compare two runs (opens interactive 2-run picker when omitted)
+  /report [opts]           Generate or --replay run reports (--run-id <name|id>)
+  /cancel [path]           Cancel active test run and trigger sandbox cleanup
+  /suggest [path]          Run AI-free gap analysis for active or specified project
+  /draft [path]            Generate starter/requirement test drafts in .asta/drafts/
+  /clear                   Clear terminal screen and reprint ASTA header panel
+  /help                    Show Rich slash-command reference table
+  /exit, /quit             Exit the interactive shell
+
+
+================================================================================
+10. END-TO-END WORKFLOWS, asta.toml SECTIONS & DOCKER WORKER QUICK REFERENCE
+================================================================================
+Multi-Plan + Named-Run Workflow Example:
+  asta project add D:\repos\my-app --types unit,integration --confirm-ownership
+  asta project list
+  asta plan D:\repos\my-app --types unit --name smoke-unit
+  asta approve D:\repos\my-app --confirm-all
+  asta plan D:\repos\my-app --types unit,integration --name full-pr
+  asta plan D:\repos\my-app --list
+  asta plan D:\repos\my-app --select smoke-unit
+  asta run D:\repos\my-app --name baseline
+  asta rerun D:\repos\my-app --plan full-pr --name after-fix   # or approve full-pr first
+  asta status --list
+  asta diff baseline after-fix --project D:\repos\my-app
+  asta report D:\repos\my-app --run-id after-fix --format markdown,json
+
 Schema-v1 asta.toml sections:
   Required : [project], [scope], [execution]
   Optional : [dependencies], [credentials], [quality_gates], [security],

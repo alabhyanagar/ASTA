@@ -20,7 +20,7 @@ from asta.commands.common import (
 )
 from asta.configuration import load_project_configuration
 from asta.inspection import inspect_project
-from asta.models import resolve_workspace_path
+from asta.models import resolve_workspace_path, validate_user_label
 from asta.persistence import PersistenceManager
 from asta.planner import create_plan
 from asta.scope import normalize_scope_types, propose_scope_from_nl
@@ -174,6 +174,97 @@ def _resolve_api_plan_inputs(
     return api_execution, fact_list
 
 
+def summarize_project_plans(project, workspace_path: Path) -> list[dict]:
+    """Return structured metadata for all saved plans of a project."""
+    from asta.capability import CapabilityRegistry
+    from asta.recommendation import RecommendationReviewWorkflow
+
+    plans = project.list_plans(workspace_path)
+    if not plans:
+        return []
+    current = project.get_current_plan(workspace_path)
+    active_rev = current.plan_revision if current else None
+    workflow = RecommendationReviewWorkflow(CapabilityRegistry(), workspace_path)
+
+    rows: list[dict] = []
+    for p in plans:
+        binding = workflow.binding_manager.get_binding_for_plan(
+            project.name, p.plan_revision, p.content_hash
+        )
+        approval_status = "pending"
+        binding_id = None
+        if binding is not None:
+            is_valid, _ = workflow.binding_manager.validate_binding(binding, p)
+            if is_valid:
+                approval_status = "approved"
+                binding_id = binding.binding_id
+            elif not binding.valid:
+                approval_status = "invalidated"
+            else:
+                approval_status = "stale"
+
+        rows.append(
+            {
+                "plan_revision": p.plan_revision,
+                "plan_name": p.plan_name,
+                "active": p.plan_revision == active_rev,
+                "scope_types": list(p.scope_types),
+                "risk_approval": p.risk_approval,
+                "content_hash": p.content_hash,
+                "generated_at": p.generated_at,
+                "included_count": len(p.get_included_checks()),
+                "approval_status": approval_status,
+                "binding_id": binding_id,
+            }
+        )
+    return rows
+
+
+def _render_plan_list(project, rows: list[dict]) -> None:
+    import io
+    import sys
+
+    from rich.console import Console
+    from rich.table import Table
+
+    if not rows:
+        click.echo(f"No saved plans found for '{project.name}'.")
+        click.echo(f'Create one with: asta plan "{project.source_path}" --types unit,integration')
+        return
+
+    table = Table(
+        title=f"Saved Plans for '{project.name}' ({len(rows)})",
+        show_header=True,
+        header_style="bold cyan",
+    )
+    table.add_column("Active", justify="center")
+    table.add_column("Rev", justify="right")
+    table.add_column("Name", overflow="fold")
+    table.add_column("Scope")
+    table.add_column("Checks", justify="right")
+    table.add_column("Approval")
+    table.add_column("Hash")
+    table.add_column("Generated")
+
+    for row in rows:
+        table.add_row(
+            "*" if row["active"] else "",
+            str(row["plan_revision"]),
+            row["plan_name"] or "-",
+            ", ".join(row["scope_types"]) or "-",
+            str(row["included_count"]),
+            row["approval_status"],
+            row["content_hash"][:12],
+            row["generated_at"],
+        )
+
+    buf = io.StringIO()
+    is_tty = sys.stdout.isatty()
+    console = Console(file=buf, force_terminal=is_tty, no_color=not is_tty, width=160)
+    console.print(table)
+    click.echo(buf.getvalue().rstrip())
+
+
 @click.command("plan", help="Present versioned plan with expectation provenance and limits")
 @click.argument("path", type=str, required=False)
 @click.option(
@@ -243,6 +334,25 @@ def _resolve_api_plan_inputs(
     default=False,
     help="Explicitly confirm NL-proposed test scope without interactive prompting.",
 )
+@click.option(
+    "--name",
+    "plan_name",
+    default=None,
+    help="Optional label for the new plan revision (e.g. smoke-unit, pr-full).",
+)
+@click.option(
+    "--list",
+    "list_plans_mode",
+    is_flag=True,
+    default=False,
+    help="List all saved plan revisions and exit.",
+)
+@click.option(
+    "--select",
+    "select_plan_selector",
+    default=None,
+    help="Switch active plan selection to an existing revision number or plan name.",
+)
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON.")
 def sta_plan(
     path: str | None,
@@ -260,6 +370,9 @@ def sta_plan(
     shard: str | None,
     nl_scope: str | None,
     confirm_scope: bool,
+    plan_name: str | None,
+    list_plans_mode: bool,
+    select_plan_selector: str | None,
     json_mode: bool,
 ) -> None:
     """Create and persist a versioned plan from the explicit project scope."""
@@ -267,6 +380,110 @@ def sta_plan(
     project, resolved_path = resolve_project_for_cli(
         path, workspace_path, json_mode=json_mode, command="plan"
     )
+
+    if list_plans_mode and select_plan_selector is not None:
+        raise AstaCliError(
+            "Options --list and --select cannot be combined.",
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="invalid_usage",
+            error_code="conflicting_options",
+            command="plan",
+        )
+
+    if list_plans_mode:
+        rows = summarize_project_plans(project, workspace_path)
+        if not json_mode:
+            _render_plan_list(project, rows)
+        finish_command(
+            json_mode=json_mode,
+            command="plan.list",
+            status="ok",
+            exit_code=EXIT_SUCCESS,
+            data={
+                "project_id": project.id,
+                "project_name": project.name,
+                "active_plan_revision": next(
+                    (r["plan_revision"] for r in rows if r["active"]), None
+                ),
+                "count": len(rows),
+                "plans": rows,
+            },
+        )
+        return
+
+    if select_plan_selector is not None:
+        ensure_project_mutable(project, command="plan", action="switch selected plan")
+        old_scope_types = list(project.scope.types)
+        try:
+            selected = project.select_plan(workspace_path, select_plan_selector)
+        except ValueError as exc:
+            raise AstaCliError(
+                str(exc),
+                exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="not_found",
+                error_code="plan_not_found",
+                command="plan",
+            ) from exc
+
+        project.checks_included = [c.capability_id for c in selected.get_included_checks()]
+        project.checks_excluded = [c.capability_id for c in selected.get_excluded_checks()]
+        project.checks_blocked = [c.capability_id for c in selected.get_blocked_checks()]
+        project.checks_unsupported = [c.capability_id for c in selected.get_unsupported_checks()]
+        project.checks_awaiting_authorization = [
+            c.capability_id for c in selected.get_awaiting_authorization_checks()
+        ]
+        project.save(workspace_path)
+        PersistenceManager(workspace_path).sync_project_record(project)
+
+        from asta.capability import CapabilityRegistry
+        from asta.recommendation import RecommendationReviewWorkflow
+
+        wf = RecommendationReviewWorkflow(CapabilityRegistry(), workspace_path)
+        sel_binding = wf.binding_manager.get_binding_for_plan(
+            project.name, selected.plan_revision, selected.content_hash
+        )
+        sel_approved = bool(
+            sel_binding and wf.binding_manager.validate_binding(sel_binding, selected)[0]
+        )
+
+        if old_scope_types != list(selected.scope_types):
+            from asta.audit import AuditFacade
+
+            AuditFacade(workspace_path / ".asta" / "asta.db").scope_modified(
+                actor_id="cli-user",
+                actor_source="cli",
+                plan_id=f"{project.id}:{selected.plan_revision}",
+                old_scope=old_scope_types,
+                new_scope=list(selected.scope_types),
+                reason=f"Switched active plan to revision {selected.plan_revision}.",
+            )
+
+        if not json_mode:
+            label = f" ({selected.plan_name})" if selected.plan_name else ""
+            click.echo(
+                f"Selected Plan Revision {selected.plan_revision}{label} for '{project.name}'."
+            )
+            click.echo(f"  Scope Types: {', '.join(selected.scope_types)}")
+            click.echo(f"  Content Hash: {selected.content_hash[:12]}...")
+            click.echo(f"  Approval Status: {'approved' if sel_approved else 'pending'}")
+
+        finish_command(
+            json_mode=json_mode,
+            command="plan.select",
+            status="selected",
+            exit_code=EXIT_SUCCESS,
+            data={
+                "project_id": project.id,
+                "project_name": project.name,
+                "plan_revision": selected.plan_revision,
+                "plan_name": selected.plan_name,
+                "content_hash": selected.content_hash,
+                "scope_types": list(selected.scope_types),
+                "approved": sel_approved,
+            },
+        )
+        return
+
     ensure_project_mutable(project, command="plan", action="create a new plan revision")
 
     old_scope_types = list(project.scope.types)
@@ -398,8 +615,35 @@ def sta_plan(
         changed_mapping, changed_result = resolve_changed_since(
             Path(project.source_path), changed_since, command="plan"
         )
+    existing_plans = project.list_plans(workspace_path)
+    normalized_plan_name = None
+    if plan_name is not None:
+        try:
+            normalized_plan_name = validate_user_label(
+                plan_name, kind="Plan name", disallow_digits_only=True
+            )
+        except ValueError as exc:
+            raise AstaCliError(
+                str(exc),
+                exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="invalid_usage",
+                error_code="invalid_plan_name",
+                command="plan",
+            ) from exc
+        if any(
+            (p.plan_name or "").lower() == normalized_plan_name.lower() for p in existing_plans
+        ):
+            raise AstaCliError(
+                f"Plan name '{normalized_plan_name}' already exists for project '{project.name}'.",
+                exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="duplicate_plan_name",
+                error_code="duplicate_plan_name",
+                command="plan",
+            )
+
     previous_plan = project.get_current_plan(workspace_path)
-    plan_revision = previous_plan.plan_revision + 1 if previous_plan else 1
+    max_existing_rev = max((p.plan_revision for p in existing_plans), default=0)
+    plan_revision = max_existing_rev + 1
     plan = create_plan(
         project,
         inspection_facts,
@@ -425,31 +669,14 @@ def sta_plan(
         changed_mapping=changed_mapping,
         changed_result=changed_result,
         full_suite=full_suite,
+        plan_name=normalized_plan_name,
     )
 
-    # Persist selected scope and the exact plan that will be reviewed.
+    # Persist selected scope, active revision selection, and the exact plan to review.
+    project.selected_plan_revision = plan.plan_revision
     project.save(workspace_path)
     PersistenceManager(workspace_path).sync_project_record(project)
     plan.save(workspace_path, project.id)
-
-    # Invalidate any prior approval binding if the plan materially changed.
-    if previous_plan is not None:
-        from asta.capability import CapabilityRegistry
-        from asta.planner import PlanChangeDetector
-        from asta.recommendation import RecommendationReviewWorkflow
-
-        if (
-            previous_plan.content_hash != plan.content_hash
-            or PlanChangeDetector.is_material_change(previous_plan, plan)
-        ):
-            workflow = RecommendationReviewWorkflow(CapabilityRegistry(), workspace_path)
-            latest_binding = workflow.binding_manager.get_latest_binding(project.name)
-            if latest_binding and latest_binding.valid:
-                workflow.binding_manager.invalidate_binding(
-                    latest_binding.binding_id,
-                    f"Plan updated to revision {plan.plan_revision} ({plan.content_hash[:12]}...)",
-                )
-                workflow._save_to_workspace()
 
     from asta.audit import AuditActorType, AuditEventType, AuditFacade, AuditSeverity
 
@@ -486,6 +713,8 @@ def sta_plan(
         click.echo("--- Testing Plan ---")
         click.echo(f"Project: {plan.project_name}")
         click.echo(f"Plan Revision: {plan.plan_revision}")
+        if plan.plan_name:
+            click.echo(f"Plan Name: {plan.plan_name}")
         click.echo(f"Content Hash: {plan.content_hash[:12]}...")
         click.echo(f"Generated: {plan.generated_at}")
         click.echo(f"Scope Types: {', '.join(plan.scope_types)}")
@@ -543,6 +772,7 @@ def sta_plan(
         "project_id": project.id,
         "project_name": plan.project_name,
         "plan_revision": plan.plan_revision,
+        "plan_name": plan.plan_name,
         "content_hash": plan.content_hash,
         "generated_at": plan.generated_at,
         "scope_types": list(plan.scope_types),

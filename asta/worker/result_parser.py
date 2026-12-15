@@ -99,6 +99,7 @@ class RunExecutionSummary:
     coverage: dict[str, Any] | None = None
     quality_gates: dict[str, Any] | None = None
     security_findings: list[dict[str, Any]] = field(default_factory=list)
+    run_name: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

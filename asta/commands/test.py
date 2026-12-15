@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import click
 
@@ -16,7 +17,7 @@ from asta.commands.common import (
     resolve_project_for_cli,
 )
 from asta.inspection import inspect_project
-from asta.models import resolve_workspace_path
+from asta.models import resolve_workspace_path, validate_run_name_available
 from asta.scope import normalize_scope_types
 
 
@@ -47,6 +48,13 @@ from asta.scope import normalize_scope_types
     help="Confirm project ownership/authorization when auto-initializing an unregistered folder.",
 )
 @click.option("--verbose", "-v", is_flag=True, help="Verbose output")
+@click.option(
+    "--name",
+    "--run-name",
+    "run_name",
+    default=None,
+    help="Optional unique label for this run (used with 'asta diff' / 'asta report').",
+)
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON")
 def sta_test(
     path: str | None,
@@ -66,6 +74,7 @@ def sta_test(
     keep_artifacts_on_fail: bool,
     confirm_ownership: bool,
     verbose: bool,
+    run_name: str | None,
     json_mode: bool,
 ) -> None:
     """Run tests with a single command: inspect → plan → approve → run."""
@@ -219,7 +228,8 @@ def sta_test(
         plan_revision = plan.plan_revision
     else:
         # Create new plan
-        plan_revision = existing_plan.plan_revision + 1 if existing_plan else 1
+        existing_plans = project.list_plans(workspace_path)
+        plan_revision = max((p.plan_revision for p in existing_plans), default=0) + 1
 
         plan = create_plan(
             project=project,
@@ -233,6 +243,7 @@ def sta_test(
         )
 
     # Save project scope and plan
+    project.selected_plan_revision = plan.plan_revision
     persistence = PersistenceManager(workspace_path)
     project.save(workspace_path)
     persistence.sync_project_record(project)
@@ -282,19 +293,34 @@ def sta_test(
     from asta.commands.common import prepare_run_scope
     selected_types = prepare_run_scope(project, resolved_path, tuple(test_types), command="test")
 
+    if run_name is not None:
+        try:
+            validate_run_name_available(workspace_path, project, run_name)
+        except ValueError as exc:
+            raise AstaCliError(
+                str(exc),
+                exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="invalid_usage",
+                error_code="invalid_run_name",
+                command="test",
+            ) from exc
+
     from asta.worker.runner import BlockedExecutionError, PreflightError, WorkerRunner
     runner = WorkerRunner(workspace_path)
     progress = None if json_mode else (lambda msg: click.echo(f"  {msg}"))
 
     try:
-        summary = runner.execute_run(
-            project=project,
-            selected_types=selected_types,
-            progress_cb=progress,
-            fail_fast=fail_fast,
-            timeout_override=timeout,
-            keep_artifacts_on_fail=keep_artifacts_on_fail,
-        )
+        run_kwargs: dict[str, Any] = {
+            "project": project,
+            "selected_types": selected_types,
+            "progress_cb": progress,
+            "fail_fast": fail_fast,
+            "timeout_override": timeout,
+            "keep_artifacts_on_fail": keep_artifacts_on_fail,
+        }
+        if run_name is not None:
+            run_kwargs["run_name"] = run_name
+        summary = runner.execute_run(**run_kwargs)
     except PreflightError as exc:
         raise AstaCliError(
             str(exc),
@@ -325,10 +351,14 @@ def sta_test(
     if not json_mode:
         click.echo()
         click.echo("=== Test Summary ===")
+        if summary.run_name:
+            click.echo(f"  Run Name: {summary.run_name}")
         click.echo(f"  Run ID: {summary.run_id}")
         click.echo(f"  Status: {summary.status}")
         click.echo(f"  Verdict: {summary.verdict}")
         click.echo(f"  Counts: total={summary.checks_total}, passed={summary.passed_count}, failed={summary.failed_count}, flaky={summary.flaky_count}")
+        run_ref = summary.run_name or summary.run_id
+        click.echo(f"  Inspect/Diff: asta report --run-id {run_ref} | asta diff <baseline> {run_ref}")
 
     from asta.commands.common import run_summary_outcome
 
@@ -338,7 +368,12 @@ def sta_test(
         command="test",
         status=status,
         exit_code=exit_code,
-        data={"run_id": summary.run_id, "verdict": summary.verdict, "exit_code": exit_code},
+        data={
+            "run_id": summary.run_id,
+            "run_name": summary.run_name,
+            "verdict": summary.verdict,
+            "exit_code": exit_code,
+        },
         error_message=error_message if json_mode else None,
         error_code=error_code,
     )

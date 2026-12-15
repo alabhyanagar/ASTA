@@ -19,7 +19,9 @@ from asta.reporting import ReportComposer, ReportError
 @click.command("report", help="Generate Markdown and versioned JSON reports from a saved run")
 @click.argument("path", required=False, type=str)
 @click.option(
-    "--run-id", default=None, help="Report a specific saved run (default: latest matching run)."
+    "--run-id",
+    default=None,
+    help="Target run ID, prefix, or run name (default: latest matching run).",
 )
 @click.option(
     "--format",
@@ -71,7 +73,17 @@ def sta_report(
         project_arg = Path(resolved.source_path)
 
     composer = ReportComposer(workspace_path)
-    selected = composer.select_run(run_id=run_id, project_path=project_arg)
+    try:
+        selected = composer.select_run(run_id=run_id, project_path=project_arg)
+    except ReportError as exc:
+        raise AstaCliError(
+            str(exc),
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="ambiguous",
+            error_code="ambiguous_run_reference",
+            data={"run_id": run_id},
+            command="report",
+        ) from exc
     if selected is None:
         if run_id:
             raise AstaCliError(

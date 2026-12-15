@@ -12,13 +12,71 @@ from asta.commands.common import (
     resolve_project_for_cli,
 )
 from asta.models import Project, resolve_workspace_path
+from asta.reporting import ReportComposer
 from asta.state_machine import RunStateMachine
+
+
+def _render_runs_table(rows: list[dict]) -> None:
+    import io
+    import sys
+
+    from rich.console import Console
+    from rich.table import Table
+
+    table = Table(
+        title=f"ASTA Runs ({len(rows)})",
+        show_header=True,
+        header_style="bold cyan",
+    )
+    table.add_column("Run Name", overflow="fold")
+    table.add_column("Run ID", overflow="fold", no_wrap=True)
+    table.add_column("Project", overflow="fold")
+    table.add_column("Plan", justify="right")
+    table.add_column("Status")
+    table.add_column("Verdict", overflow="fold")
+    table.add_column("Coverage")
+    table.add_column("Started")
+
+    for row in rows:
+        cov = row.get("coverage")
+        if isinstance(cov, dict) and cov.get("line_rate") is not None:
+            cov_str = f"{float(cov['line_rate']) * 100:.1f}%"
+        else:
+            cov_str = "not measured"
+        table.add_row(
+            row.get("run_name") or "-",
+            str(row.get("run_id") or ""),
+            str(row.get("project_name") or row.get("project_id") or ""),
+            f"rev {row['plan_revision']}" if row.get("plan_revision") is not None else "-",
+            str(row.get("status") or ""),
+            str(row.get("verdict") or "-"),
+            cov_str,
+            str(row.get("started_at") or "-"),
+        )
+
+    buf = io.StringIO()
+    is_tty = sys.stdout.isatty()
+    console = Console(file=buf, force_terminal=is_tty, no_color=not is_tty, width=160)
+    console.print(table)
+    click.echo(buf.getvalue().rstrip())
 
 
 @click.command("status", help="Show run state")
 @click.argument("path", type=str, required=False)
+@click.option(
+    "--list",
+    "--all",
+    "list_runs_mode",
+    is_flag=True,
+    default=False,
+    help="List saved runs with run names, IDs, plans, verdicts, and coverage.",
+)
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON.")
-def sta_status(path: str | None = None, json_mode: bool = False) -> None:
+def sta_status(
+    path: str | None = None,
+    list_runs_mode: bool = False,
+    json_mode: bool = False,
+) -> None:
     """Show current persisted run, check, and attempt state."""
     workspace_path = resolve_workspace_path()
     target_project = None
@@ -26,6 +84,57 @@ def sta_status(path: str | None = None, json_mode: bool = False) -> None:
         target_project, _ = resolve_project_for_cli(
             path, workspace_path, json_mode=json_mode, command="status"
         )
+
+    if list_runs_mode:
+        discovered = ReportComposer(workspace_path).discover_runs()
+        if target_project is not None:
+            discovered = [
+                item
+                for item in discovered
+                if str(item[0].get("project_id") or "") == target_project.id
+            ]
+        discovered.sort(
+            key=lambda item: str(
+                item[0].get("started_at")
+                or item[0].get("started")
+                or item[0].get("completed_at")
+                or ""
+            ),
+            reverse=True,
+        )
+        run_rows = [
+            {
+                "run_id": summary.get("run_id", summary.get("id")),
+                "run_name": summary.get("run_name"),
+                "project_id": summary.get("project_id"),
+                "project_name": summary.get("project_name") or proj.get("name"),
+                "plan_revision": summary.get("plan_revision"),
+                "status": summary.get("status"),
+                "verdict": summary.get("verdict"),
+                "quality_disposition": summary.get("quality_disposition"),
+                "coverage": summary.get("coverage"),
+                "started_at": summary.get("started_at") or summary.get("started"),
+                "completed_at": summary.get("completed_at") or summary.get("completed"),
+            }
+            for summary, proj, _ in discovered
+        ]
+        if not json_mode:
+            if not run_rows:
+                click.echo("No saved runs found in workspace.")
+            else:
+                _render_runs_table(run_rows)
+        finish_command(
+            json_mode=json_mode,
+            command="status.list",
+            status="ok",
+            exit_code=EXIT_SUCCESS,
+            data={
+                "project_id": target_project.id if target_project is not None else None,
+                "count": len(run_rows),
+                "runs": run_rows,
+            },
+        )
+        return
 
     runs = Project.get_runs(workspace_path)
     if target_project is not None:
@@ -53,6 +162,7 @@ def sta_status(path: str | None = None, json_mode: bool = False) -> None:
 
         data = {
             "run_id": run_id,
+            "run_name": latest_run.get("run_name"),
             "project_id": latest_run.get("project_id"),
             "project_name": latest_run.get("project_name"),
             "project_status": getattr(target_project, "status", None),
@@ -83,6 +193,8 @@ def sta_status(path: str | None = None, json_mode: bool = False) -> None:
         }
         if not json_mode:
             click.echo("--- Run State ---")
+            if latest_run.get("run_name"):
+                click.echo(f"  Run Name: {latest_run['run_name']}")
             click.echo(f"  Run ID: {run_id}")
             click.echo(f"  Status: {status_val}")
             if (
@@ -134,6 +246,7 @@ def sta_status(path: str | None = None, json_mode: bool = False) -> None:
     if latest_db_run:
         data = {
             "run_id": latest_db_run["run_id"],
+            "run_name": latest_db_run.get("run_name"),
             "project_id": latest_db_run.get("project_id"),
             "project_status": getattr(target_project, "status", None),
             "status": latest_db_run["state"],
@@ -152,6 +265,8 @@ def sta_status(path: str | None = None, json_mode: bool = False) -> None:
         }
         if not json_mode:
             click.echo("--- Run State ---")
+            if latest_db_run.get("run_name"):
+                click.echo(f"  Run Name: {latest_db_run['run_name']}")
             click.echo(f"  Run ID: {latest_db_run['run_id']}")
             click.echo(f"  Status: {latest_db_run['state']}")
             if latest_db_run.get("partial_reason"):

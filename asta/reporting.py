@@ -631,6 +631,9 @@ class ReportComposer:
                 partial_reason = (
                     run_row["partial_reason"] if "partial_reason" in run_row.keys() else None
                 )
+                run_name_val = (
+                    run_row["run_name"] if "run_name" in run_row.keys() else None
+                )
                 run_status = str(run_row["state"])
                 disposition = (
                     "Rejected"
@@ -647,6 +650,7 @@ class ReportComposer:
                     (
                         {
                             "run_id": run_id,
+                            "run_name": run_name_val,
                             "project_id": project_id,
                             "project_name": project.get("name", "unknown"),
                             "plan_revision": plan_rev,
@@ -675,6 +679,7 @@ class ReportComposer:
     def select_run(
         self, run_id: str | None = None, project_path: str | Path | None = None
     ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """Select latest run or resolve a single run by exact run_id, run_name, or run_id prefix."""
         records = self.discover_runs()
         if project_path is not None:
             requested = os.path.normcase(os.path.normpath(str(Path(project_path).resolve())))
@@ -684,19 +689,62 @@ class ReportComposer:
                 if os.path.normcase(os.path.normpath(str(item[1].get("source_path", ""))))
                 == requested
             ]
-        if run_id is not None:
-            records = [item for item in records if str(item[0].get("run_id", "")) == run_id]
-        if not records:
-            return None
-        records.sort(
-            key=lambda item: str(
+
+        def _sort_key(item: tuple[dict[str, Any], dict[str, Any], Path]) -> str:
+            return str(
                 item[0].get("completed_at")
                 or item[0].get("completed")
                 or item[0].get("started_at")
                 or item[0].get("started")
                 or ""
             )
-        )
+
+        if not records:
+            return None
+
+        if run_id is not None:
+            token = str(run_id).strip()
+            if not token:
+                return None
+
+            exact_id = [item for item in records if str(item[0].get("run_id", "")) == token]
+            if exact_id:
+                exact_id.sort(key=_sort_key)
+                return exact_id[-1][0], exact_id[-1][1]
+
+            exact_name = [
+                item for item in records if str(item[0].get("run_name") or "").strip() == token
+            ]
+            if not exact_name:
+                lowered = token.lower()
+                exact_name = [
+                    item
+                    for item in records
+                    if str(item[0].get("run_name") or "").strip().lower() == lowered
+                ]
+            if len(exact_name) == 1:
+                return exact_name[0][0], exact_name[0][1]
+            if len(exact_name) > 1:
+                proj_names = sorted({str(p.get("name") or p.get("id") or "unknown") for _, p, _ in exact_name})
+                raise ReportError(
+                    f"Run name '{token}' matched multiple runs across projects ({', '.join(proj_names)}). "
+                    "Pass --project or use the exact run_id."
+                )
+
+            prefix_matches = [
+                item for item in records if str(item[0].get("run_id", "")).startswith(token)
+            ]
+            if len(prefix_matches) == 1:
+                return prefix_matches[0][0], prefix_matches[0][1]
+            if len(prefix_matches) > 1:
+                ids = ", ".join(str(s.get("run_id", "")) for s, _, _ in prefix_matches[:5])
+                raise ReportError(
+                    f"Run selector '{token}' matched multiple runs ({ids}). "
+                    "Use a longer prefix, exact run_id, or run_name."
+                )
+            return None
+
+        records.sort(key=_sort_key)
         summary, project, _ = records[-1]
         return summary, project
 

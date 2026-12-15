@@ -8,7 +8,12 @@ from asta.commands.inspect import sta_inspect
 from asta.commands.mcp import sta_mcp
 from asta.commands.plan import sta_plan
 from asta.commands.project_add import project_add
-from asta.commands.project_lifecycle import project_archive, project_delete, project_update
+from asta.commands.project_lifecycle import (
+    project_archive,
+    project_delete,
+    project_list,
+    project_update,
+)
 from asta.commands.report import sta_report
 from asta.commands.rerun import sta_rerun
 from asta.commands.run import sta_run
@@ -18,6 +23,7 @@ from asta.commands.test import sta_init, sta_test
 
 __all__ = [
     "project_add",
+    "project_list",
     "project_update",
     "project_archive",
     "project_delete",

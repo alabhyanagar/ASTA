@@ -14,7 +14,7 @@ from asta.commands.common import (
     resolve_project_for_cli,
 )
 from asta.models import resolve_workspace_path
-from asta.reporting import ReportComposer
+from asta.reporting import ReportComposer, ReportError
 
 
 @click.command("diff", help="Compare two runs to show regressions, fixed tests, and duration deltas")
@@ -28,26 +28,35 @@ def sta_diff(run_a: str, run_b: str, project_path: str | None, json_mode: bool) 
 
     composer = ReportComposer(workspace_path)
 
-    if project_path:
-        project, _ = resolve_project_for_cli(
-            project_path, workspace_path, json_mode=json_mode, command="diff"
-        )
-        run_a_data = _load_run(composer, run_a, project.source_path)
-        run_b_data = _load_run(composer, run_b, project.source_path)
-        project_name = project.name
-    else:
-        run_a_data, project_a = _load_run_with_project(composer, run_a)
-        if not run_a_data:
-            raise AstaCliError(
-                f"Run {run_a} not found. Specify --project if needed.",
-                exit_code=EXIT_BLOCKED_OR_INVALID,
-                status="not_found",
-                error_code="run_not_found",
-                command="diff",
+    try:
+        if project_path:
+            project, _ = resolve_project_for_cli(
+                project_path, workspace_path, json_mode=json_mode, command="diff"
             )
-        project_source = project_a.get("source_path")
-        project_name = project_a.get("name", "unknown")
-        run_b_data = _load_run(composer, run_b, project_source)
+            run_a_data = _load_run(composer, run_a, project.source_path)
+            run_b_data = _load_run(composer, run_b, project.source_path)
+            project_name = project.name
+        else:
+            run_a_data, project_a = _load_run_with_project(composer, run_a)
+            if not run_a_data:
+                raise AstaCliError(
+                    f"Run {run_a} not found. Specify --project or run 'asta status --list'.",
+                    exit_code=EXIT_BLOCKED_OR_INVALID,
+                    status="not_found",
+                    error_code="run_not_found",
+                    command="diff",
+                )
+            project_source = project_a.get("source_path")
+            project_name = project_a.get("name", "unknown")
+            run_b_data = _load_run(composer, run_b, project_source)
+    except ReportError as exc:
+        raise AstaCliError(
+            str(exc),
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="ambiguous",
+            error_code="ambiguous_run_reference",
+            command="diff",
+        ) from exc
 
     if not run_a_data:
         raise AstaCliError(
@@ -81,7 +90,17 @@ def sta_diff(run_a: str, run_b: str, project_path: str | None, json_mode: bool) 
         return
 
     # Human-readable output
-    click.echo(f"Run Comparison: {run_a} → {run_b}")
+    label_a = (
+        f"{run_a_data['run_name']} ({run_a_data.get('run_id', run_a)})"
+        if run_a_data.get("run_name")
+        else str(run_a_data.get("run_id", run_a))
+    )
+    label_b = (
+        f"{run_b_data['run_name']} ({run_b_data.get('run_id', run_b)})"
+        if run_b_data.get("run_name")
+        else str(run_b_data.get("run_id", run_b))
+    )
+    click.echo(f"Run Comparison: {label_a} → {label_b}")
     click.echo(f"Project: {project_name}")
     click.echo()
 
@@ -141,28 +160,20 @@ def sta_diff(run_a: str, run_b: str, project_path: str | None, json_mode: bool) 
 def _load_run_with_project(
     composer: ReportComposer, run_id: str
 ) -> tuple[dict | None, dict | None]:
-    """Find a run by exact or prefix match across all projects."""
+    """Find a run by exact run_id, exact run_name, or run_id prefix across projects."""
     selected = composer.select_run(run_id=run_id)
     if selected is not None:
         return selected
-    for summary, project, _ in composer.discover_runs():
-        if str(summary.get("run_id", "")).startswith(run_id):
-            return summary, project
     return None, None
 
 
 def _load_run(
     composer: ReportComposer, run_id: str, project_source: str | Path | None
 ) -> dict | None:
-    """Load run data from ReportComposer (supports exact or prefix run_id)."""
+    """Load run data from ReportComposer (supports exact run_id, run_name, or run_id prefix)."""
     selected = composer.select_run(run_id=run_id, project_path=project_source)
     if selected is not None:
         return selected[0]
-    for summary, project, _ in composer.discover_runs():
-        if project_source and Path(project.get("source_path", "")).resolve() != Path(project_source).resolve():
-            continue
-        if str(summary.get("run_id", "")).startswith(run_id):
-            return summary
     return None
 
 

@@ -174,6 +174,85 @@ class ProjectProfile:
         )
 
 
+NAME_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def validate_user_label(
+    value: str | None,
+    *,
+    kind: str = "Name",
+    disallow_digits_only: bool = False,
+) -> str | None:
+    """Validate optional user-supplied plan/run name labels safely."""
+    if value is None:
+        return None
+    normalized = str(value).strip()
+    if not normalized:
+        raise ValueError(f"{kind} cannot be empty.")
+    if not NAME_SLUG_RE.match(normalized):
+        raise ValueError(
+            f"Invalid {kind.lower()} {value!r}. Must start with an alphanumeric character "
+            "and use 1-64 characters from [A-Za-z0-9._-] (no spaces or slashes)."
+        )
+    if disallow_digits_only and normalized.isdigit():
+        raise ValueError(
+            f"{kind} {normalized!r} cannot be purely numeric; include at least one non-digit character."
+        )
+    return normalized
+
+
+def validate_run_name_available(
+    workspace_path: Path,
+    project: "Project",
+    run_name: str | None,
+) -> str | None:
+    """Validate optional run_name format and ensure it is unused within this project."""
+    normalized = validate_user_label(run_name, kind="Run name", disallow_digits_only=False)
+    if normalized is None:
+        return None
+
+    lowered = normalized.lower()
+    runs_dir = project.get_runs_dir(workspace_path)
+    if runs_dir.exists():
+        for run_file in sorted(runs_dir.glob("run_*.json")):
+            try:
+                data = json.loads(run_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            existing_name = str(data.get("run_name") or "").strip()
+            if existing_name and existing_name.lower() == lowered:
+                raise ValueError(
+                    f"Run name '{normalized}' already exists for project '{project.name}' "
+                    f"(run_id={data.get('run_id', 'unknown')}). Choose a unique --name."
+                )
+
+    db_path = workspace_path / ".asta" / "asta.db"
+    if db_path.is_file():
+        import sqlite3
+        from contextlib import closing
+
+        try:
+            with closing(sqlite3.connect(db_path)) as conn:
+                cols = {
+                    row[1]
+                    for row in conn.execute("PRAGMA table_info(run_state_machine)").fetchall()
+                }
+                if "run_name" in cols:
+                    row = conn.execute(
+                        "SELECT run_id FROM run_state_machine WHERE project_id = ? AND LOWER(run_name) = ? LIMIT 1",
+                        (project.id, lowered),
+                    ).fetchone()
+                    if row is not None:
+                        raise ValueError(
+                            f"Run name '{normalized}' already exists for project '{project.name}' "
+                            f"(run_id={row[0]}). Choose a unique --name."
+                        )
+        except sqlite3.Error:
+            pass
+
+    return normalized
+
+
 @dataclass
 class Project:
     """ASTA Project - core entity for testing."""
@@ -199,6 +278,7 @@ class Project:
     archived_at: str | None = None
     intake_mode: str = "local"
     target_url: str | None = None
+    selected_plan_revision: int | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -223,6 +303,7 @@ class Project:
             "archived_at": self.archived_at,
             "intake_mode": self.intake_mode,
             "target_url": self.target_url,
+            "selected_plan_revision": self.selected_plan_revision,
         }
 
     @classmethod
@@ -249,6 +330,7 @@ class Project:
             archived_at=data.get("archived_at"),
             intake_mode=data.get("intake_mode", "local"),
             target_url=data.get("target_url"),
+            selected_plan_revision=data.get("selected_plan_revision"),
         )
 
     def save(self, workspace_path: Path) -> None:
@@ -412,13 +494,112 @@ class Project:
         """Get project approvals directory."""
         return self.get_workspace(workspace_path) / "approvals"
 
+    @classmethod
+    def list_all(
+        cls,
+        workspace_path: Path,
+        status_filter: str | None = None,
+    ) -> list["Project"]:
+        """List persisted projects in workspace, optionally filtered by status."""
+        projects_dir = workspace_path / ".asta" / "projects"
+        if not projects_dir.exists():
+            return []
+
+        normalized_filter = status_filter.strip().lower() if status_filter else None
+        if normalized_filter == "all":
+            normalized_filter = None
+
+        projects: list[Project] = []
+        for project_dir in sorted(projects_dir.iterdir()):
+            if not project_dir.is_dir():
+                continue
+            project_file = project_dir / "project.json"
+            if not project_file.exists():
+                continue
+            try:
+                data = json.loads(project_file.read_text(encoding="utf-8"))
+                project = cls.from_dict(data)
+            except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+                continue
+            if normalized_filter and project.status != normalized_filter:
+                continue
+            projects.append(project)
+
+        projects.sort(key=lambda p: (0 if p.status == "active" else 1, p.name.lower(), p.id))
+        return projects
+
+    def list_plans(self, workspace_path: Path) -> list["Plan"]:
+        """List all persisted plan revisions for this project in ascending order."""
+        from .planner import Plan
+
+        runs_dir = self.get_runs_dir(workspace_path)
+        if not runs_dir.exists():
+            return []
+
+        items: list[tuple[int, Plan]] = []
+        for path in runs_dir.glob("plan_*.json"):
+            suffix = path.stem.rsplit("_", 1)[-1]
+            if not suffix.isdigit():
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                plan = Plan.from_dict(data)
+                items.append((plan.plan_revision, plan))
+            except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+                continue
+
+        items.sort(key=lambda pair: pair[0])
+        return [plan for _, plan in items]
+
+    def get_plan(self, workspace_path: Path, selector: int | str | None = None) -> Optional["Plan"]:
+        """Resolve a plan by revision number or plan_name (defaults to current plan)."""
+        if selector is None:
+            return self.get_current_plan(workspace_path)
+
+        plans = self.list_plans(workspace_path)
+        if not plans:
+            return None
+
+        if isinstance(selector, int) and not isinstance(selector, bool):
+            for plan in plans:
+                if plan.plan_revision == selector:
+                    return plan
+            return None
+
+        raw = str(selector).strip()
+        if not raw:
+            return None
+
+        if raw.isdigit():
+            target_rev = int(raw)
+            for plan in plans:
+                if plan.plan_revision == target_rev:
+                    return plan
+
+        for plan in plans:
+            if plan.plan_name and plan.plan_name == raw:
+                return plan
+
+        lowered = raw.lower()
+        for plan in plans:
+            if plan.plan_name and plan.plan_name.lower() == lowered:
+                return plan
+
+        return None
+
     def get_current_plan(self, workspace_path: Path) -> Optional["Plan"]:
-        """Get the current plan for this project."""
+        """Get the active selected plan (or highest revision when unselected)."""
         from .planner import Plan
 
         runs_dir = self.get_runs_dir(workspace_path)
         if not runs_dir.exists():
             return None
+
+        if self.selected_plan_revision is not None:
+            selected_file = runs_dir / f"plan_{self.selected_plan_revision}.json"
+            if selected_file.exists():
+                data = json.loads(selected_file.read_text(encoding="utf-8"))
+                return Plan.from_dict(data)
 
         plan_files = list(runs_dir.glob("plan_*.json"))
         if not plan_files:
@@ -433,6 +614,19 @@ class Project:
         latest_plan = max(plan_files, key=revision)
         data = json.loads(latest_plan.read_text(encoding="utf-8"))
         return Plan.from_dict(data)
+
+    def select_plan(self, workspace_path: Path, selector: int | str) -> "Plan":
+        """Switch active selected plan revision and sync project scope to that plan."""
+        plan = self.get_plan(workspace_path, selector)
+        if plan is None:
+            raise ValueError(f"Plan '{selector}' not found for project '{self.name}'.")
+
+        self.selected_plan_revision = plan.plan_revision
+        self.scope.types = list(plan.scope_types)
+        self.scope.risk_approval = plan.risk_approval
+        self.updated_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        self.save(workspace_path)
+        return plan
 
 
 # ==============================================================================

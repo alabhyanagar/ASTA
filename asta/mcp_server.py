@@ -98,6 +98,7 @@ class AstaMCPService:
         openapi_spec: str | None = None,
         changed_since: str | None = None,
         full_suite: bool = False,
+        plan_name: str | None = None,
     ) -> dict[str, Any]:
         """Generate and persist a content-hashed test plan via DeterministicPlanner."""
         project = Project.load(path_or_url, self.workspace_path)
@@ -174,8 +175,28 @@ class AstaMCPService:
             "quality_gates": config_data.get("quality_gates") or {},
         }
 
+        existing_plans = project.list_plans(self.workspace_path)
+        if plan_name is not None:
+            from asta.models import validate_user_label
+
+            try:
+                norm_name = validate_user_label(
+                    plan_name, kind="Plan name", disallow_digits_only=True
+                )
+            except ValueError as exc:
+                return {"ok": False, "status": "invalid_usage", "error": str(exc)}
+            if norm_name and any(
+                (p.plan_name or "").lower() == norm_name.lower() for p in existing_plans
+            ):
+                return {
+                    "ok": False,
+                    "status": "duplicate_plan_name",
+                    "error": f"Plan name '{norm_name}' already exists for project '{project.name}'.",
+                }
+            plan_name = norm_name
+
         prev = project.get_current_plan(self.workspace_path)
-        rev = prev.plan_revision + 1 if prev else 1
+        rev = max((p.plan_revision for p in existing_plans), default=0) + 1
         plan = create_plan(
             project,
             inspection_facts,
@@ -186,8 +207,10 @@ class AstaMCPService:
             changed_mapping=changed_mapping,
             changed_result=changed_result,
             full_suite=full_suite,
+            plan_name=plan_name,
         )
         plan.save(self.workspace_path, project.id)
+        project.selected_plan_revision = plan.plan_revision
         project.save(self.workspace_path)
         PersistenceManager(self.workspace_path).sync_project_record(project)
 
@@ -209,6 +232,7 @@ class AstaMCPService:
             "project_id": project.id,
             "project_name": project.name,
             "plan_revision": plan.plan_revision,
+            "plan_name": plan.plan_name,
             "content_hash": plan.content_hash,
             "scope_types": list(plan.scope_types),
             "ai_off": plan.ai_off,
@@ -220,6 +244,58 @@ class AstaMCPService:
             ],
         }
 
+    def list_plans(self, path_or_url: str) -> dict[str, Any]:
+        """List saved plan revisions and approval statuses for a project."""
+        from asta.commands.plan import summarize_project_plans
+
+        project = Project.load(path_or_url, self.workspace_path)
+        if project is None:
+            return {
+                "ok": False,
+                "status": "not_found",
+                "error": "Project not found. Register it first with 'asta project add'.",
+            }
+        rows = summarize_project_plans(project, self.workspace_path)
+        return {
+            "ok": True,
+            "status": "ok",
+            "project_id": project.id,
+            "project_name": project.name,
+            "count": len(rows),
+            "plans": rows,
+        }
+
+    def select_plan(self, path_or_url: str, plan_selector: str) -> dict[str, Any]:
+        """Switch active selected plan revision and project scope."""
+        project = Project.load(path_or_url, self.workspace_path)
+        if project is None:
+            return {
+                "ok": False,
+                "status": "not_found",
+                "error": "Project not found. Register it first with 'asta project add'.",
+            }
+        if getattr(project, "status", "active") == "archived":
+            return {
+                "ok": False,
+                "status": "blocked",
+                "error": f"Project '{project.name}' is archived and read-only.",
+            }
+        try:
+            selected = project.select_plan(self.workspace_path, plan_selector)
+        except ValueError as exc:
+            return {"ok": False, "status": "not_found", "error": str(exc)}
+        PersistenceManager(self.workspace_path).sync_project_record(project)
+        return {
+            "ok": True,
+            "status": "selected",
+            "project_id": project.id,
+            "project_name": project.name,
+            "plan_revision": selected.plan_revision,
+            "plan_name": selected.plan_name,
+            "content_hash": selected.content_hash,
+            "scope_types": list(selected.scope_types),
+        }
+
     def approve(
         self,
         path_or_url: str,
@@ -227,6 +303,7 @@ class AstaMCPService:
         *,
         confirm_human_approval: bool = False,
         exclude_checks: list[str] | None = None,
+        plan_selector: str | None = None,
     ) -> dict[str, Any]:
         """Record an ApprovalBinding only when explicit human confirmation + exact plan_hash match."""
         project = Project.load(path_or_url, self.workspace_path)
@@ -236,12 +313,16 @@ class AstaMCPService:
                 "status": "not_found",
                 "error": "Project not found. Register it first with 'asta project add'.",
             }
-        plan = project.get_current_plan(self.workspace_path)
+        plan = project.get_plan(self.workspace_path, plan_selector)
         if plan is None:
             return {
                 "ok": False,
                 "status": "not_found",
-                "error": "No saved plan found. Run asta_plan first.",
+                "error": (
+                    f"Plan '{plan_selector}' not found."
+                    if plan_selector is not None
+                    else "No saved plan found. Run asta_plan first."
+                ),
             }
         if plan.content_hash != plan_hash:
             return {
@@ -271,6 +352,7 @@ class AstaMCPService:
             exclude_checks=exclude_checks or [],
             non_interactive=True,
             quiet=True,
+            plan_selector=plan_selector,
         )
         return dict(res)
 
@@ -281,6 +363,8 @@ class AstaMCPService:
         types: list[str] | None = None,
         fail_fast: bool = False,
         timeout_override: int | None = None,
+        plan_selector: str | None = None,
+        run_name: str | None = None,
     ) -> dict[str, Any]:
         """Execute approved checks exclusively through WorkerRunner + DockerSandbox."""
         project = Project.load(path_or_url, self.workspace_path)
@@ -290,7 +374,19 @@ class AstaMCPService:
                 "status": "not_found",
                 "error": "Project not found. Run 'asta project add' first.",
             }
-        selected_types = normalize_scope_types(types) if types else list(project.scope.types)
+        target_plan = project.get_plan(self.workspace_path, plan_selector)
+        if plan_selector is not None and target_plan is None:
+            return {
+                "ok": False,
+                "status": "not_found",
+                "error": f"Plan '{plan_selector}' not found.",
+            }
+        fallback_scope = (
+            list(target_plan.scope_types)
+            if target_plan is not None
+            else list(project.scope.types)
+        )
+        selected_types = normalize_scope_types(types) if types else fallback_scope
         if not selected_types:
             return {
                 "ok": False,
@@ -299,12 +395,17 @@ class AstaMCPService:
             }
         runner = WorkerRunner(self.workspace_path)
         try:
-            summary = runner.execute_run(
-                project=project,
-                selected_types=selected_types,
-                fail_fast=fail_fast,
-                timeout_override=timeout_override,
-            )
+            run_kwargs: dict[str, Any] = {
+                "project": project,
+                "selected_types": selected_types,
+                "fail_fast": fail_fast,
+                "timeout_override": timeout_override,
+            }
+            if plan_selector is not None:
+                run_kwargs["plan_selector"] = plan_selector
+            if run_name is not None:
+                run_kwargs["run_name"] = run_name
+            summary = runner.execute_run(**run_kwargs)
         except PreflightError as exc:
             return {
                 "ok": False,
@@ -398,7 +499,10 @@ class AstaMCPService:
             project_arg = Path(proj.source_path)
 
         composer = ReportComposer(self.workspace_path)
-        selected = composer.select_run(run_id=run_id, project_path=project_arg)
+        try:
+            selected = composer.select_run(run_id=run_id, project_path=project_arg)
+        except ReportError as exc:
+            return {"ok": False, "status": "ambiguous", "error": str(exc)}
         if selected is None:
             return {"ok": False, "status": "not_found", "error": "No saved run found."}
         summary, project = selected
@@ -429,12 +533,15 @@ class AstaMCPService:
                 return {"ok": False, "status": "not_found", "error": "Project not found."}
             project_arg = Path(proj.source_path)
 
-        data_a = _load_run(composer, run_a, project_arg)
-        if data_a is None:
-            data_a, _ = _load_run_with_project(composer, run_a)
-        data_b = _load_run(composer, run_b, project_arg)
-        if data_b is None:
-            data_b, _ = _load_run_with_project(composer, run_b)
+        try:
+            data_a = _load_run(composer, run_a, project_arg)
+            if data_a is None:
+                data_a, _ = _load_run_with_project(composer, run_a)
+            data_b = _load_run(composer, run_b, project_arg)
+            if data_b is None:
+                data_b, _ = _load_run_with_project(composer, run_b)
+        except ReportError as exc:
+            return {"ok": False, "status": "ambiguous", "error": str(exc)}
         if data_a is None or data_b is None:
             return {"ok": False, "status": "not_found", "error": "One or both run IDs were not found."}
         return {"ok": True, "status": "ok", **_diff_runs(data_a, data_b)}
@@ -467,6 +574,7 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
         openapi_spec: str | None = None,
         changed_since: str | None = None,
         full_suite: bool = False,
+        plan_name: str | None = None,
     ) -> dict[str, Any]:
         """Create and persist a deterministic content-hashed test plan."""
         return service.plan(
@@ -478,7 +586,18 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
             openapi_spec=openapi_spec,
             changed_since=changed_since,
             full_suite=full_suite,
+            plan_name=plan_name,
         )
+
+    @mcp.tool()
+    def asta_list_plans(path_or_url: str) -> dict[str, Any]:
+        """List saved plan revisions and approval status for a project."""
+        return service.list_plans(path_or_url)
+
+    @mcp.tool()
+    def asta_select_plan(path_or_url: str, plan_selector: str) -> dict[str, Any]:
+        """Switch active selected plan revision or plan name for a project."""
+        return service.select_plan(path_or_url, plan_selector)
 
     @mcp.tool()
     def asta_approve(
@@ -486,6 +605,7 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
         plan_hash: str,
         confirm_human_approval: bool = False,
         exclude_checks: list[str] | None = None,
+        plan_selector: str | None = None,
     ) -> dict[str, Any]:
         """Approve a specific plan_hash; refuses silently bypassing human confirmation."""
         return service.approve(
@@ -493,6 +613,7 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
             plan_hash,
             confirm_human_approval=confirm_human_approval,
             exclude_checks=exclude_checks,
+            plan_selector=plan_selector,
         )
 
     @mcp.tool()
@@ -501,6 +622,8 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
         types: list[str] | None = None,
         fail_fast: bool = False,
         timeout_override: int | None = None,
+        plan_selector: str | None = None,
+        run_name: str | None = None,
     ) -> dict[str, Any]:
         """Execute approved checks exclusively inside isolated DockerSandbox containers."""
         return service.run(
@@ -508,6 +631,8 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
             types=types,
             fail_fast=fail_fast,
             timeout_override=timeout_override,
+            plan_selector=plan_selector,
+            run_name=run_name,
         )
 
     @mcp.tool()

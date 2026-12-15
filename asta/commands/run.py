@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import click
 
@@ -31,6 +32,19 @@ from asta.worker.runner import BlockedExecutionError, PreflightError, WorkerRunn
 @click.option("--timeout", type=int, help="Override timeout in seconds.")
 @click.option("--keep-artifacts-on-fail", is_flag=True, help="Preserve artifacts on failure.")
 @click.option("--ci-mode", is_flag=True, help="CI/CD mode: threshold-based exit codes, PR summaries.")
+@click.option(
+    "--plan",
+    "plan_selector",
+    default=None,
+    help="Target plan revision number or plan name (defaults to active selected plan).",
+)
+@click.option(
+    "--name",
+    "--run-name",
+    "run_name",
+    default=None,
+    help="Optional unique label for this run (used with 'asta diff' / 'asta report').",
+)
 def sta_run(
     path: str | None,
     types: tuple[str, ...],
@@ -39,6 +53,8 @@ def sta_run(
     timeout: int | None,
     keep_artifacts_on_fail: bool,
     ci_mode: bool,
+    plan_selector: str | None,
+    run_name: str | None,
 ) -> None:
     """Validate plan, approval, scope, and worker isolation, then execute approved checks."""
     workspace_path = resolve_workspace_path()
@@ -46,19 +62,42 @@ def sta_run(
         path, workspace_path, json_mode=json_mode, command="run"
     )
     ensure_project_mutable(project, command="run", action="execute checks")
-    selected_types = prepare_run_scope(project, resolved_path, types, command="run")
+    default_scope: list[str] | None = None
+    if plan_selector is not None:
+        target_plan = project.get_plan(workspace_path, plan_selector)
+        if target_plan is None:
+            raise AstaCliError(
+                f"Plan '{plan_selector}' not found for project '{project.name}'. Run 'asta plan --list' to inspect plans.",
+                exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="not_found",
+                error_code="plan_not_found",
+                command="run",
+            )
+        default_scope = list(target_plan.scope_types)
+    selected_types = prepare_run_scope(
+        project,
+        resolved_path,
+        types,
+        command="run",
+        default_scope_types=default_scope,
+    )
 
     runner = WorkerRunner(workspace_path)
     progress = None if json_mode else (lambda msg: click.echo(f"  {msg}"))
     try:
-        summary = runner.execute_run(
-            project=project,
-            selected_types=selected_types,
-            progress_cb=progress,
-            fail_fast=fail_fast,
-            timeout_override=timeout,
-            keep_artifacts_on_fail=keep_artifacts_on_fail,
-        )
+        run_kwargs: dict[str, Any] = {
+            "project": project,
+            "selected_types": selected_types,
+            "progress_cb": progress,
+            "fail_fast": fail_fast,
+            "timeout_override": timeout,
+            "keep_artifacts_on_fail": keep_artifacts_on_fail,
+        }
+        if plan_selector is not None:
+            run_kwargs["plan_selector"] = plan_selector
+        if run_name is not None:
+            run_kwargs["run_name"] = run_name
+        summary = runner.execute_run(**run_kwargs)
     except PreflightError as exc:
         raise AstaCliError(
             str(exc),
@@ -96,6 +135,8 @@ def sta_run(
 
     if not json_mode:
         click.echo("--- Execution Summary ---")
+        if summary.run_name:
+            click.echo(f"  Run Name: {summary.run_name}")
         click.echo(f"  Run ID: {summary.run_id}")
         click.echo(f"  Project: {summary.project_name}")
         click.echo(f"  Status: {summary.status}")
@@ -132,6 +173,8 @@ def sta_run(
             )
         for chk in summary.checks:
             click.echo(f"  - {chk['capability_id']}: {chk['status']} ({chk['reason']})")
+        run_ref = summary.run_name or summary.run_id
+        click.echo(f"  Inspect/Diff: asta report --run-id {run_ref} | asta diff <baseline> {run_ref}")
 
     # CI/CD mode: threshold-based exit codes
     if ci_mode:

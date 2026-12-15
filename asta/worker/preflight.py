@@ -46,6 +46,7 @@ def validate_approval_and_execution_bindings(
     binding: ApprovalBinding | None,
     selected_types: list[str],
     adapter_registry: AdapterRegistry,
+    plan_override_explicit: bool = False,
 ) -> list[PlanCheck]:
     """Verify exact plan, approval binding, execution specs, and scope before any worker starts."""
     if getattr(project, "status", "active") == "archived":
@@ -58,12 +59,13 @@ def validate_approval_and_execution_bindings(
             "Project ownership/authorization is not confirmed. Run 'asta project add' first."
         )
 
-    if list(plan.scope_types) != list(project.scope.types):
+    if not plan_override_explicit and list(plan.scope_types) != list(project.scope.types):
         raise PreflightError(
             "Saved plan scope is stale relative to project scope. Regenerate with 'asta plan' and re-approve."
         )
 
-    outside_scope = sorted(set(selected_types) - set(project.scope.types))
+    active_scope_types = plan.scope_types if plan_override_explicit else project.scope.types
+    outside_scope = sorted(set(selected_types) - set(active_scope_types))
     if outside_scope:
         raise PreflightError(
             "Requested types are outside the saved project scope: "

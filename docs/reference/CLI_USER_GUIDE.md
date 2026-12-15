@@ -1,7 +1,7 @@
 # ASTA CLI User Guide & Command Manual
 
-**Latest ASTA Version:** `v1.3.0` *(Package metadata: `asta 1.3.0` · Milestone baseline: `M1 + M2a + M2b + M2c`)*  
-**CLI Entrypoints:** `asta` (alias: `sta`)  
+**Latest ASTA Version:** `v1.3.1` *(Package metadata: `asta 1.3.1` · Milestone baseline: `M1 + M2a + M2b + M2c`)*  
+**CLI Entrypoints:** `asta` (`python -m asta.cli`)  
 **Required Runtime:** Python `>= 3.12`, Docker Desktop / Linux Docker Engine (for isolated test execution)
 
 ---
@@ -13,10 +13,11 @@
 3. [Common End-to-End Workflows](#3-common-end-to-end-workflows)
 4. [Global Behavior, Exit Codes & `--json` Contract](#4-global-behavior-exit-codes--json-contract)
 5. [Root Entrypoint & Group Commands](#5-root-entrypoint--group-commands)
-   - [`asta` / `sta`](#asta--sta)
+   - [`asta` & `asta ui`](#asta--asta-ui)
    - [`asta project`](#asta-project)
 6. [Project Lifecycle Commands](#6-project-lifecycle-commands)
    - [`asta project add`](#asta-project-add)
+   - [`asta project list`](#asta-project-list)
    - [`asta project update`](#asta-project-update)
    - [`asta project archive`](#asta-project-archive)
    - [`asta project delete`](#asta-project-delete)
@@ -66,7 +67,9 @@ ASTA (**Autonomous Software Testing Platform**) is a local-first CLI tool that i
 
 | Goal | Command to Run | Notes |
 |---|---|---|
-| Show CLI help | `asta --help` or `sta -h` | Works on every command/subcommand. |
+| Launch interactive terminal shell (TUI) | `asta` (in TTY) or `asta ui [path]` | Interactive slash commands (`/projects`, `/plans`, `/runs`, `/diff`), autocomplete, and live status bar. |
+| Show CLI help | `asta --help` or `asta -h` | Works on every command/subcommand. |
+| List all registered projects | `asta project list` | Shows project ID, status, mode, active plan revision, and run count. |
 | Quick all-in-one local test run | `asta test <path>` | Inspects, auto-registers (with ownership confirmation), plans, approves, runs, and reports. |
 | Register a repository explicitly | `asta project add <path>` | Required before step-by-step `plan` / `approve` / `run`. |
 | Inspect detected stack/frameworks without registering | `asta inspect <path>` | Deterministic, fast, read-only check of languages & manifests. |
@@ -78,7 +81,7 @@ ASTA (**Autonomous Software Testing Platform**) is a local-first CLI tool that i
 | Execute the currently approved plan | `asta run <path>` | Runs approved checks inside Docker containers and generates reports. |
 | Execute checks with CI exit thresholds & PR summary | `asta run <path> --ci-mode` | Writes `pr_summary.json` / `pr_summary.md` and `failure_bundle.json` on failures. |
 | Re-run a project or quarantine flaky checks | `asta rerun <path>` | Preserves prior run history; add `--flake-check` to re-run only flaky checks. |
-| Check latest or active run status | `asta status [path]` | Reads persisted SQLite + JSON state without starting a worker. |
+| Check latest run or list run history | `asta status [path] [--list]` | Reads persisted SQLite + JSON state; `--list` displays Run Names and Run IDs. |
 | Stop an active run cleanly | `asta cancel [path]` | Stops container, marks unstarted checks `Skipped`, verifies cleanup. |
 | Export or replay run reports (`markdown`, `json`, `html`, `junit`, `sarif`, `csv`, `pdf`) | `asta report [path]` | Add `--replay --run-id <id>` to rebuild reports & verify stored evidence. |
 | Compare two runs for regressions or speed changes | `asta diff <run_a> <run_b>` | Highlights regressions, fixed checks, new/resolved flaky tests, and duration deltas. |
@@ -205,22 +208,23 @@ On failure, `"error"` contains `{"code": "<error_code>", "message": "<details>"}
 
 ## 5. Root Entrypoint & Group Commands
 
-### `asta` / `sta`
+### `asta` & `asta ui`
 
-Root CLI group (`ASTA - Autonomous Software Testing Platform`). Both `asta` and `sta` invoke the identical command group (`asta.cli:cli`).
+Root CLI group (`ASTA - Autonomous Software Testing Platform`). Running `asta` with no subcommand inside an interactive terminal (TTY) launches ASTA's Antigravity / Claude Code-inspired interactive terminal UI (`asta ui`); in non-TTY / scripted environments or with `--help`, it prints standard CLI help.
 
-- **When to use:** Check available top-level commands and global help.
+- **Interactive UI Slash Commands:** `/projects`, `/add`, `/inspect`, `/plans`, `/plan`, `/approve`, `/run`, `/rerun`, `/test`, `/runs`, `/status`, `/diff`, `/report`, `/cancel`, `/suggest`, `/draft`, `/clear`, `/help`, `/exit`
 - **Syntax:**
   ```text
   asta [COMMAND] [ARGS]...
-  sta  [COMMAND] [ARGS]...
+  asta ui [PROJECT_PATH]
   ```
 - **Options:**
   - `-h`, `--help` — Show root help text listing all subcommands and exit.
 - **Examples:**
   ```powershell
+  asta
+  asta ui D:\repos\my-app
   asta --help
-  sta --help
   ```
 
 ---
@@ -229,12 +233,12 @@ Root CLI group (`ASTA - Autonomous Software Testing Platform`). Both `asta` and 
 
 Command group for managing project registrations and lifecycle state inside ASTA's workspace database.
 
-- **When to use:** When creating, updating, archiving, or deleting an ASTA project entry (without running tests directly).
+- **When to use:** When creating, listing, updating, archiving, or deleting an ASTA project entry (without running tests directly).
 - **Syntax:**
   ```text
   asta project <subcommand> [ARGS]...
   ```
-- **Subcommands:** `add`, `update`, `archive`, `delete`
+- **Subcommands:** `add`, `list`, `update`, `archive`, `delete`
 - **Options:**
   - `-h`, `--help` — Show `project` group help.
 
@@ -270,6 +274,26 @@ Command group for managing project registrations and lifecycle state inside ASTA
 
   # URL-only black-box intake (M2c)
   asta project add https://staging.example.com --black-box --confirm-ownership --types api --json
+  ```
+
+---
+
+### `asta project list`
+
+**Purpose:** List all ASTA projects registered in the current workspace along with their IDs, lifecycle status (`active`/`archived`), intake mode, active plan revision, and saved run counts.
+
+- **Syntax:**
+  ```text
+  asta project list [OPTIONS]
+  ```
+- **Options:**
+  - `--status [active|archived|all]` *(default: `all`)* — Filter listed projects by lifecycle status.
+  - `--json` *(flag)* — Emit structured JSON (`command: "project.list"`).
+  - `-h`, `--help` — Show command help.
+- **Examples:**
+  ```powershell
+  asta project list
+  asta project list --status active --json
   ```
 
 ---
@@ -485,12 +509,19 @@ Command group for managing project registrations and lifecycle state inside ASTA
   - `--service-sidecar TEXT` *(repeatable)* — Ephemeral infrastructure sidecar(s) to start for `integration` / `system` / API checks: `postgres`, `redis`, `mysql`, `kafka` (repeatable or comma-separated).
   - `--nl TEXT` *(M2c)* — Natural-language test scope description normalized via deterministic rules first (and optional `[ai]` fallback) into proposed test types (requires confirmation).
   - `--confirm-scope` *(flag, M2c)* — Confirm the `--nl` scope proposal without interactive prompting (**required** with `--nl --json`).
-  - `--json` *(flag)* — Emit structured JSON (`command: "plan"`, `status: "created"`).
+  - `--name TEXT` — Optional human-readable label for the new plan revision (e.g., `smoke-unit`, `full-pr`).
+  - `--list` *(flag)* — List all saved plan revisions, names, scopes, hashes, and approval status without creating a plan.
+  - `--select TEXT` — Switch the active selected plan revision (by integer revision or `--name` label) and synchronize project scope.
+  - `--json` *(flag)* — Emit structured JSON (`command: "plan"`, `"plan.list"`, or `"plan.select"`).
   - `-h`, `--help` — Show command help.
 - **Examples:**
   ```powershell
-  # Standard unit + integration plan
-  asta plan D:\repos\my-app --types unit,integration
+  # Standard unit + integration named plan
+  asta plan D:\repos\my-app --types unit,integration --name full-pr
+
+  # Inspect saved plans and switch back to an earlier approved revision
+  asta plan D:\repos\my-app --list
+  asta plan D:\repos\my-app --select smoke-unit
 
   # API contract + sidecar + Postgres & Redis
   asta plan D:\repos\api --types unit,integration,api --openapi-spec openapi.yaml --sidecar --start-cmd "uvicorn app:app --host 0.0.0.0 --port 8000" --health-url /health --service-sidecar postgres,redis
@@ -513,6 +544,7 @@ Command group for managing project registrations and lifecycle state inside ASTA
   - `--confirm-all` *(flag)* — Approve all eligible included checks without per-check interactive prompts.
   - `--show-plan` *(flag)* — Display the plan checks, commands, limits, and network policies without prompting or recording an approval (preview-only).
   - `--exclude TEXT` *(repeatable)* — Exclude a check ID or canonical check key (e.g., `--exclude playwright_ui`) from approval and execution.
+  - `--plan TEXT` — Target a specific plan revision number or plan name (defaults to active selected plan).
   - `--json` *(flag)* — Non-interactive JSON output (`command: "approve"`). Note: in `--json` mode, also pass `--confirm-all` (or `--show-plan`) because interactive prompting is disabled.
   - `-h`, `--help` — Show command help.
 - **Examples:**
@@ -557,6 +589,7 @@ Command group for managing project registrations and lifecycle state inside ASTA
   - `--keep-artifacts-on-fail` *(flag)* — Preserve worker artifacts on failed attempts for debugging.
   - `--confirm-ownership` *(flag)* — Confirm ownership/authorization non-interactively if the folder is not registered yet (required when auto-initializing with `--json`).
   - `-v`, `--verbose` *(flag)* — Print detected high-confidence inspection facts during Step 1.
+  - `--name`, `--run-name TEXT` — Assign a memorable unique label to this run (usable directly with `asta diff` and `asta report --run-id`).
   - `--json` *(flag)* — Emit structured JSON (`command: "test"`, `status: "completed"` or `"plan_created"` in `--dry-run`).
   - `-h`, `--help` — Show command help.
 - **Examples:**
@@ -590,6 +623,8 @@ Command group for managing project registrations and lifecycle state inside ASTA
   - `--timeout INTEGER` — Override per-check timeout in seconds (bounded by adapter limit).
   - `--keep-artifacts-on-fail` *(flag)* — Preserve container scratch/diagnostic artifacts on failure.
   - `--ci-mode` *(flag)* — CI/CD mode: also generates `pr_summary.json` and `pr_summary.md` under `reports/<run_id>/`, plus `failure_bundle.json` / `.b64` whenever any check fails or errors.
+  - `--plan TEXT` — Target a specific plan revision number or plan name (defaults to active selected plan).
+  - `--name`, `--run-name TEXT` — Assign a memorable unique label to this run (usable directly in `asta diff`, `asta status --list`, and `asta report`).
   - `--json` *(flag)* — Emit structured JSON summary (`command: "run"`).
   - `-h`, `--help` — Show command help.
 - **Artifacts Generated Automatically:**
@@ -622,6 +657,8 @@ Command group for managing project registrations and lifecycle state inside ASTA
 - **Options:**
   - `--types TEXT` *(repeatable)* — Select types from the saved project scope.
   - `--flake-check` *(flag)* — Quarantine flaky tests: only rerun checks classified as `Flaky` in the prior run.
+  - `--plan TEXT` — Target a specific plan revision number or plan name.
+  - `--name`, `--run-name TEXT` — Assign a unique memorable label to this rerun.
   - `--json` *(flag)* — Emit structured JSON (`command: "rerun"`, includes `prior_run_id` and `flake_check`).
   - `-h`, `--help` — Show command help.
 - **Examples:**
@@ -644,11 +681,13 @@ Command group for managing project registrations and lifecycle state inside ASTA
 - **Arguments:**
   - `PATH` *(optional, text)* — Filter to a specific registered project. If omitted, inspects the latest persisted run across the current workspace (works with or without `--json`).
 - **Options:**
-  - `--json` *(flag)* — Emit structured JSON (`command: "status"`, `status: "ok"` or `"not_found"` with exit code `2` if no runs exist).
+  - `--list`, `--all` *(flag)* — List all saved runs (including Run Name, Run ID, Plan revision, Verdict, and Coverage) instead of just the latest run.
+  - `--json` *(flag)* — Emit structured JSON (`command: "status"` or `"status.list"`).
   - `-h`, `--help` — Show command help.
 - **Examples:**
   ```powershell
   asta status
+  asta status --list
   asta status D:\repos\my-app --json
   ```
 
@@ -693,7 +732,7 @@ Command group for managing project registrations and lifecycle state inside ASTA
 - **Arguments:**
   - `PATH` *(optional, text)* — Registered project path (may be `archived` or `active`). If omitted, selects across all runs in the workspace (use `--run-id` to target a specific run).
 - **Options:**
-  - `--run-id TEXT` — Target a specific saved run ID (defaults to latest matching run; **required** when `--replay` is passed).
+  - `--run-id TEXT` — Target run ID, prefix, or user-assigned `--name` label (defaults to latest matching run; **required** when `--replay` is passed).
   - `--format TEXT` *(default: `all`)* — Output format(s): `all`, `markdown`, `json`, `html`, `junit`, `sarif`, `csv`, `pdf` (comma-separated list allowed, e.g., `--format markdown,sarif,junit`).
   - `--output-dir PATH` — Directory to write generated reports (defaults to `reports/<run_id>/` inside workspace).
   - `--replay` *(flag)* — Rebuild reports from saved results and verify stored evidence integrity; never starts a worker (**requires `--run-id`**).
@@ -723,15 +762,15 @@ Command group for managing project registrations and lifecycle state inside ASTA
   asta diff RUN_A RUN_B [OPTIONS]
   ```
 - **Arguments:**
-  - `RUN_A` *(required, text)* — Baseline run ID (exact match or unique prefix, e.g., `run_12ab`).
-  - `RUN_B` *(required, text)* — Comparison run ID (exact match or unique prefix).
+  - `RUN_A` *(required, text)* — Baseline run name (`--name`), exact run ID, or unique prefix (e.g., `baseline` or `run_12ab`).
+  - `RUN_B` *(required, text)* — Comparison run name (`--name`), exact run ID, or unique prefix.
 - **Options:**
   - `--project TEXT` — Optional project path to scope run lookup. If omitted, ASTA searches saved runs across all projects in the workspace starting from `RUN_A`.
   - `--json` *(flag)* — Emit structured JSON comparison (`command: "diff"`, `status: "completed"`).
   - `-h`, `--help` — Show command help.
 - **Examples:**
   ```powershell
-  asta diff run_a1b2c3d4 run_e5f6g7h8
+  asta diff baseline after-fix
   asta diff run_a1b2 run_e5f6 --project D:\repos\my-app --json
   ```
 
@@ -741,7 +780,7 @@ Command group for managing project registrations and lifecycle state inside ASTA
 
 **Purpose:** Launch the Phase 2 Model Context Protocol (MCP) stdio server (`IF-MCP-001`) built on the official MIT-licensed `mcp` Python SDK (`asta.mcp_server` / `apps/mcp/server.py`).
 
-- **Exposed MCP Tools:** `asta_inspect`, `asta_plan`, `asta_approve`, `asta_run`, `asta_status`, `asta_cancel`, `asta_report`, `asta_diff`.
+- **Exposed MCP Tools:** `asta_inspect`, `asta_plan`, `asta_list_plans`, `asta_select_plan`, `asta_approve`, `asta_run`, `asta_status`, `asta_cancel`, `asta_report`, `asta_diff`.
 - **Safety Guarantees:** Shares the exact core engine and `ApprovalBinding` checks with the CLI; `asta_approve` refuses unconfirmed automatic approvals (`confirm_human_approval=false`) and directs the host back to human CLI confirmation when needed.
 - **Examples:**
   ```powershell

@@ -259,7 +259,8 @@ class StateMachineEngine:
                     updated_at TEXT NOT NULL,
                     worker_id TEXT,  -- Which worker owns this run
                     metadata_json TEXT,
-                    partial_reason TEXT
+                    partial_reason TEXT,
+                    run_name TEXT
                 )
             """)
             cols = {
@@ -267,6 +268,15 @@ class StateMachineEngine:
             }
             if "partial_reason" not in cols:
                 conn.execute("ALTER TABLE run_state_machine ADD COLUMN partial_reason TEXT")
+            if "run_name" not in cols:
+                conn.execute("ALTER TABLE run_state_machine ADD COLUMN run_name TEXT")
+            try:
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_run_state_machine_project_name "
+                    "ON run_state_machine(project_id, run_name)"
+                )
+            except sqlite3.Error:
+                pass
 
             # Check state tracking
             conn.execute("""
@@ -393,6 +403,7 @@ class StateMachineEngine:
         scope_types: list[str],
         risk_approval: str,
         checks_total: int,
+        run_name: str | None = None,
     ) -> bool:
         """Create a new run in PENDING state."""
         with self._lock, self._db_transaction() as conn:
@@ -408,8 +419,8 @@ class StateMachineEngine:
                 """
                 INSERT INTO run_state_machine
                 (run_id, project_id, plan_revision, content_hash, state, scope_types_json,
-                 risk_approval, checks_total, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 risk_approval, checks_total, created_at, updated_at, run_name)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
                 (
                     run_id,
@@ -422,6 +433,7 @@ class StateMachineEngine:
                     checks_total,
                     now,
                     now,
+                    run_name,
                 ),
             )
 
@@ -439,6 +451,7 @@ class StateMachineEngine:
         scope_types: list[str],
         risk_approval: str,
         checks: list[dict],
+        run_name: str | None = None,
     ) -> bool:
         """Persist a run and its complete check snapshot in one transaction."""
         with self._lock, self._db_transaction() as conn:
@@ -448,7 +461,7 @@ class StateMachineEngine:
                 return False
             now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
             conn.execute(
-                "INSERT INTO run_state_machine (run_id, project_id, plan_revision, content_hash, state, scope_types_json, risk_approval, checks_total, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO run_state_machine (run_id, project_id, plan_revision, content_hash, state, scope_types_json, risk_approval, checks_total, created_at, updated_at, run_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     run_id,
                     project_id,
@@ -460,6 +473,7 @@ class StateMachineEngine:
                     len(checks),
                     now,
                     now,
+                    run_name,
                 ),
             )
             self._log_transition(
@@ -1360,10 +1374,18 @@ class RunStateMachine:
         scope_types: list[str],
         risk_approval: str,
         checks: list[dict],
+        run_name: str | None = None,
     ) -> bool:
         """Start a new run."""
         return self.engine.create_run_with_checks(
-            run_id, project_id, plan_revision, content_hash, scope_types, risk_approval, checks
+            run_id,
+            project_id,
+            plan_revision,
+            content_hash,
+            scope_types,
+            risk_approval,
+            checks,
+            run_name=run_name,
         )
 
     def start_worker(self, run_id: str, worker_id: str) -> tuple[bool, str]:
