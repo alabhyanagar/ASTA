@@ -1,0 +1,634 @@
+================================================================================
+ASTA COMPLETE CLI COMMANDS, OPTIONS & USAGE REFERENCE
+================================================================================
+Version       : v1.3.0 (M1 + M2a + M2b + M2c)
+Entrypoints   : asta (alias: sta), python -m asta.cli, python -m apps.mcp.server
+Requirements  : Python >= 3.12, Docker Desktop / Linux Docker Engine (for workers)
+================================================================================
+
+
+TABLE OF CONTENTS
+--------------------------------------------------------------------------------
+1. Global Behavior, Help, Exit Codes & --json Envelope
+2. Complete Command Index
+3. Root & Group Commands
+   - asta / sta
+   - asta project
+   - asta mcp
+4. Project Lifecycle Commands
+   - asta project add
+   - asta project update
+   - asta project archive
+   - asta project delete
+5. Inspection, Configuration & Gap Analysis Commands
+   - asta inspect
+   - asta init
+   - asta suggest
+   - asta draft
+6. Planning & Approval Commands
+   - asta plan
+   - asta approve
+7. Execution & Control Commands
+   - asta test
+   - asta run
+   - asta rerun
+   - asta status
+   - asta cancel
+8. Reporting, Comparison & MCP Server Commands
+   - asta report
+   - asta diff
+   - asta mcp serve
+9. End-to-End Workflows & Worker / Config Quick Reference
+
+
+================================================================================
+1. GLOBAL BEHAVIOR, HELP, EXIT CODES & --json ENVELOPE
+================================================================================
+- Workspace Directory vs. Target Source:
+  Run all commands for a workflow from the SAME working directory (CWD). ASTA
+  stores SQLite state (.asta/asta.db), projects, plans, approvals, dependency
+  caches (.asta/env_cache/), and reports (reports/<run_id>/) under CWD/.asta/
+  and CWD/reports/. Target source folders are always mounted read-only inside
+  Docker workers (/workspace/source:ro) and are never mutated.
+
+- Global Help Flags (accepted by root, every group, and every command):
+  -h, --help    Show command syntax, arguments, options, and exit (code 0).
+
+- Canonical Exit Codes:
+  0  Success             All executed checks passed, or non-run command succeeded.
+  1  Test failures       One or more checks failed, or [quality_gates] breached.
+  2  Blocked / Invalid   Missing project/plan/approval, stale plan, unconfirmed
+                         ownership/scope, archived project mutation, invalid CLI
+                         flags/spec, Docker worker unavailable, or no active run.
+  3  Cancelled           Run cancelled via `asta cancel` (or --ci-mode condition).
+  4  Internal error      Unexpected unhandled exception during CLI dispatch.
+
+- Structured JSON Output (--json):
+  Emits exactly one JSON object to stdout and disables interactive prompts:
+  {
+    "schema_version": "1.0.0",
+    "command": "<command_name>",
+    "status": "<status_string>",
+    "exit_code": <int>,
+    "data": { ... },
+    "error": null | { "code": "<error_code>", "message": "<details>" }
+  }
+
+
+================================================================================
+2. COMPLETE COMMAND INDEX
+================================================================================
+Root / Groups:
+  asta [COMMAND] / sta [COMMAND]     Unified CLI entrypoint
+  asta project <SUBCOMMAND>          Project lifecycle group
+  asta mcp <SUBCOMMAND>              Phase 2 MCP server group
+
+Project Lifecycle:
+  asta project add PATH              Register local project folder or --black-box URL
+  asta project update [PATH]         Update name, types, risk ceiling, timeout, workers, status
+  asta project archive [PATH]        Set project read-only ('archived')
+  asta project delete [PATH]         Delete ASTA metadata/reports only (never source files)
+
+Discovery & Drafting:
+  asta inspect [PATH]                Inspect repo profile, --context AST, --spec oracles, --crawl DOM
+  asta init [PATH]                   Generate validated schema-v1 asta.toml starter config
+  asta suggest [PATH]                List static coverage gaps and recommended test types
+  asta draft [PATH]                  Write starter/requirement-oracle test drafts to .asta/drafts
+
+Planning & Approval:
+  asta plan [PATH]                   Generate revisioned, content-hashed deterministic plan
+  asta approve [PATH]                Review plan and record hash-bound ApprovalBinding
+
+Execution & Control:
+  asta test [PATH]                   One-shot: auto-add -> inspect -> plan -> approve -> run -> report
+  asta run [PATH]                    Execute approved checks inside DockerSandbox workers
+  asta rerun [PATH]                  Rerun checks (or flaky checks only) preserving prior evidence
+  asta status [PATH]                 Show latest persisted run, check counts, and cleanup state
+  asta cancel [PATH]                 Stop active run and clean up Docker containers/networks
+
+Reporting & Agent Integration:
+  asta report [PATH]                 Render Markdown/JSON/HTML/JUnit/SARIF/CSV/PDF or --replay
+  asta diff RUN_A RUN_B              Compare two runs (regressions, fixes, durations, coverage delta)
+  asta mcp serve                     Start Phase 2 Model Context Protocol (MCP) stdio server
+
+
+================================================================================
+3. ROOT & GROUP COMMANDS
+================================================================================
+
+--------------------------------------------------------------------------------
+COMMAND: asta / sta
+--------------------------------------------------------------------------------
+Purpose : Root CLI entrypoint ("ASTA - Autonomous Software Testing Platform").
+          `asta` and `sta` invoke the identical CLI group.
+Usage   :
+  asta [OPTIONS] COMMAND [ARGS]...
+  sta  [OPTIONS] COMMAND [ARGS]...
+Options :
+  -h, --help      Show help listing all commands and exit.
+Examples:
+  asta --help
+  sta status --json
+
+--------------------------------------------------------------------------------
+COMMAND: asta project
+--------------------------------------------------------------------------------
+Purpose : Command group for project registration and lifecycle operations.
+Usage   :
+  asta project [OPTIONS] COMMAND [ARGS]...
+Subcommands:
+  add, update, archive, delete
+Options :
+  -h, --help      Show project subcommands and exit.
+Example :
+  asta project --help
+
+--------------------------------------------------------------------------------
+COMMAND: asta mcp
+--------------------------------------------------------------------------------
+Purpose : Command group for Phase 2 Model Context Protocol (MCP) server tooling.
+Usage   :
+  asta mcp [OPTIONS] COMMAND [ARGS]...
+Subcommands:
+  serve
+Options :
+  -h, --help      Show MCP subcommands and exit.
+Example :
+  asta mcp --help
+
+
+================================================================================
+4. PROJECT LIFECYCLE COMMANDS
+================================================================================
+
+--------------------------------------------------------------------------------
+COMMAND: asta project add
+--------------------------------------------------------------------------------
+Purpose : Validate ownership, register a local folder OR authorized HTTP(S)
+          --black-box target URL, and persist optional initial test scope.
+When    : First step of the audited workflow (`add -> plan -> approve -> run`).
+          Do not pass SSH/Git URLs or archives (.zip/.tar); HTTP(S) URLs are
+          accepted ONLY when `--black-box` is explicitly supplied.
+Usage   :
+  asta project add PATH [OPTIONS]
+Arguments:
+  PATH                   [required, STRING] Local directory path OR HTTP(S) URL
+                         (when --black-box is enabled).
+Options :
+  --black-box            [FLAG, default: False] Register an authorized HTTP(S)
+                         target URL without local source code (non-executing;
+                         does not send live browser traffic during registration).
+  --risk-approval CHOICE [low | medium | high | critical] Set allowed risk ceiling.
+  --types TEXT           [MULTI] Initial scope test types (repeatable or comma-
+                         separated, e.g. unit,integration,api,security,ui).
+  --confirm-ownership    [FLAG] Confirm ownership/authorization without prompting
+                         (required in --json / non-interactive mode).
+  --json                 [FLAG] Emit structured JSON (command="project.add").
+  -h, --help             Show help.
+Examples:
+  asta project add D:\repos\my-app --types unit,integration --confirm-ownership
+  asta project add D:\repos\my-app --types unit,security --risk-approval high --confirm-ownership --json
+  asta project add https://staging.example.com --black-box --confirm-ownership --types api --json
+
+--------------------------------------------------------------------------------
+COMMAND: asta project update
+--------------------------------------------------------------------------------
+Purpose : Modify a registered project's display name, scope types, risk ceiling,
+          timeout, max workers, or lifecycle status ('active' / 'archived').
+When    : Changing scope or settings without losing history, or reactivating an
+          archived project (`--status active`). Changing `--types` or
+          `--risk-approval` invalidates prior approvals until replanned/reapproved.
+Usage   :
+  asta project update [PATH] [OPTIONS]
+Arguments:
+  PATH                   [optional, STRING] Registered path, URL, or project ID.
+                         Prompts interactively if omitted (required with --json).
+Options :
+  --name TEXT            New project display name.
+  --types TEXT           [MULTI] Replace project scope test types (repeat or CSV).
+  --risk-approval CHOICE [low | medium | high | critical] New risk approval level.
+  --timeout-seconds INT  New default execution timeout in seconds (> 0).
+  --max-workers INT      Maximum worker count (> 0; M1-M2c schema enforces 1).
+  --status CHOICE        [active | archived] Set project lifecycle status.
+  --json                 [FLAG] Emit structured JSON (command="project.update").
+  -h, --help             Show help.
+Examples:
+  asta project update D:\repos\my-app --types unit,integration,api --risk-approval medium
+  asta project update D:\repos\my-app --timeout-seconds 180
+  asta project update D:\repos\my-app --status active
+
+--------------------------------------------------------------------------------
+COMMAND: asta project archive
+--------------------------------------------------------------------------------
+Purpose : Mark a registered project 'archived' (read-only historical preservation).
+When    : Freezing an old repo while keeping runs/reports readable via `status`,
+          `report`, and `diff`. Blocked (exit 2) if a run is currently active.
+Usage   :
+  asta project archive [PATH] [OPTIONS]
+Arguments:
+  PATH                   [optional, STRING] Registered path, URL, or project ID.
+Options :
+  --json                 [FLAG] Emit structured JSON (command="project.archive").
+  -h, --help             Show help.
+Examples:
+  asta project archive D:\repos\my-app
+  asta project archive D:\repos\my-app --json
+
+--------------------------------------------------------------------------------
+COMMAND: asta project delete
+--------------------------------------------------------------------------------
+Purpose : Delete ASTA workspace metadata, SQLite records, and reports for a
+          project WITHOUT ever modifying or deleting target source files.
+When    : Cleaning up ASTA workspace data cleanly. Blocked if a run is active.
+Usage   :
+  asta project delete [PATH] [OPTIONS]
+Arguments:
+  PATH                   [optional, STRING] Registered path, URL, or project ID.
+Options :
+  --confirm-delete,
+  --confirm              [FLAG] Confirm deletion of ASTA state without prompting
+                         (required when --json is used).
+  --json                 [FLAG] Emit structured JSON (command="project.delete").
+  -h, --help             Show help.
+Examples:
+  asta project delete D:\repos\my-app
+  asta project delete D:\repos\my-app --confirm-delete --json
+
+
+================================================================================
+5. INSPECTION, CONFIGURATION & GAP ANALYSIS COMMANDS
+================================================================================
+
+--------------------------------------------------------------------------------
+COMMAND: asta inspect
+--------------------------------------------------------------------------------
+Purpose : Inspect a repository profile safely (never imports/executes project
+          modules). Optionally extract bounded AST/symbol context (--context),
+          ingest PRD/story/Jira specs into RequirementOracles (--spec), or
+          crawl a registered --black-box web URL inside Docker Playwright (--crawl).
+When    : Before planning, or anytime you want symbol/spec/DOM discovery.
+Usage   :
+  asta inspect [PATH] [OPTIONS]
+Arguments:
+  PATH                   [optional, STRING] Local project folder, registered
+                         --black-box URL, or project ID.
+Options :
+  --spec FILE            [MULTI, PATH (existing file)] PRD, Markdown/text user
+                         story, YAML, or Jira/GitHub JSON spec file to parse
+                         into RequirementOracles (repeatable). Persists into
+                         .asta/projects/<id>/oracles/ when project is registered.
+  --context              [FLAG, default: False] Extract bounded SymbolContextExtractor
+                         summary (functions, routes, Pydantic/TS/Go schemas,
+                         1-hop imports, nearest test snippet) under char budget.
+  --crawl                [FLAG, default: False] Crawl a registered --black-box
+                         target URL strictly inside asta-worker-playwright:1.1
+                         (collects PageContext routes, forms, ARIA & errors).
+  --max-pages INT        [default: 15] Max same-origin pages visited when --crawl.
+  --max-depth INT        [default: 2] Max BFS link traversal depth when --crawl.
+  --json                 [FLAG] Emit structured JSON (command="inspect").
+  -h, --help             Show help.
+Examples:
+  asta inspect D:\repos\my-app
+  asta inspect D:\repos\my-app --context --json
+  asta inspect D:\repos\my-app --spec docs\PRD.md --spec jira.json --json
+  asta inspect https://staging.example.com --crawl --max-pages 10 --max-depth 2 --json
+
+--------------------------------------------------------------------------------
+COMMAND: asta init
+--------------------------------------------------------------------------------
+Purpose : Inspect a folder and write a validated schema-v1 `asta.toml` starter
+          file (or legacy YAML/JSON format) without modifying application code.
+When    : Bootstrapping repeatable configuration in a repository root.
+Usage   :
+  asta init [PATH] [OPTIONS]
+Arguments:
+  PATH                   [optional, STRING, default: '.'] Target project directory.
+Options :
+  -o, --output PATH      Output file path (default: <PATH>/asta.toml, or
+                         asta.yaml / asta.json depending on --format).
+  --format CHOICE        [toml | yaml | json, default: 'toml'] Output format.
+  --json                 [FLAG] Emit structured JSON (command="init").
+  -h, --help             Show help.
+Examples:
+  asta init
+  asta init D:\repos\my-app --output D:\repos\my-app\asta.toml
+  asta init D:\repos\my-app --format yaml --json
+
+--------------------------------------------------------------------------------
+COMMAND: asta suggest
+--------------------------------------------------------------------------------
+Purpose : Run AI-free static gap analysis on a registered project and list
+          uncovered test layers and severity-ranked recommendations.
+When    : Deciding what tests to add before writing test drafts.
+Usage   :
+  asta suggest [PATH] [OPTIONS]
+Arguments:
+  PATH                   [optional, STRING] Registered path, URL, or project ID.
+Options :
+  --json                 [FLAG] Emit structured JSON (command="suggest").
+  -h, --help             Show help.
+Examples:
+  asta suggest D:\repos\my-app
+  asta suggest D:\repos\my-app --json
+
+--------------------------------------------------------------------------------
+COMMAND: asta draft
+--------------------------------------------------------------------------------
+Purpose : Generate starter/acceptance test draft files from static gap analysis
+          (and optional/saved RequirementOracle specs) for human review.
+When    : Creating starter unit/integration/API/requirement stub test files under
+          .asta/drafts/ without altering source test suites automatically.
+Usage   :
+  asta draft [PATH] [OPTIONS]
+Arguments:
+  PATH                   [optional, STRING] Registered path, URL, or project ID.
+Options :
+  -o, --output-dir DIR   Custom output directory (default: <project>/.asta/drafts).
+  --spec FILE            [MULTI, PATH (existing file)] PRD, story, YAML, or Jira
+                         JSON spec file(s) to extract RequirementOracles and
+                         emit acceptance test stubs under tests/requirements/.
+  --json                 [FLAG] Emit structured JSON (command="draft").
+  -h, --help             Show help.
+Examples:
+  asta draft D:\repos\my-app
+  asta draft D:\repos\my-app --spec docs\PRD.md -o D:\tmp\drafts --json
+
+
+================================================================================
+6. PLANNING & APPROVAL COMMANDS
+================================================================================
+
+--------------------------------------------------------------------------------
+COMMAND: asta plan
+--------------------------------------------------------------------------------
+Purpose : Build and save a deterministic, content-hashed test plan resolving
+          applicable adapters, selectors, limits, network policies, sidecars,
+          auth references, security scanners, and changed-since narrowing.
+When    : After `asta project add` (before `asta approve` and `asta run`), or
+          after changing scope, asta.toml, target URLs, specs, or sidecars.
+Usage   :
+  asta plan [PATH] [OPTIONS]
+Arguments:
+  PATH                   [optional, STRING] Registered active path, URL, or ID.
+Options :
+  --risk-approval CHOICE [low | medium | high | critical] Override risk ceiling.
+  --types TEXT           [MULTI] Test scope types (repeat or CSV: e.g.
+                         unit,integration,api,security,ui,accessibility).
+  --nl TEXT              Natural-language scope request normalized via rules
+                         (plus optional enabled AI fallback) into proposed types.
+  --confirm-scope        [FLAG, default: False] Confirm --nl scope proposal
+                         non-interactively (required with `--nl --json`).
+  --target-url TEXT      Explicitly authorize an HTTP(S) base URL for API/UI
+                         checks (no embedded creds/query/fragment). Defaults to
+                         project.target_url automatically for --black-box apps.
+  --openapi-spec TEXT    Relative path (<=2 MiB) to OpenAPI JSON/YAML inside source.
+  --sidecar              [FLAG, default: False] Launch an app sidecar container
+                         for API/system tests (requires --start-cmd).
+  --start-cmd TEXT       Shell-free command to boot the app sidecar service.
+  --health-url TEXT      Health endpoint path/URL for app sidecar readiness.
+  --sidecar-port INT     [default: 8000] TCP port exposed by app sidecar (1-65535).
+  --service-sidecar TEXT [MULTI] Ephemeral infra container(s): postgres, redis,
+                         mysql, kafka (repeatable or comma-separated).
+  --changed-since REF    Scope selectors to impacted tests since <git-ref>
+                         (e.g. HEAD~1, main), falling back safely when uncertain.
+  --full-suite           [FLAG, default: False] Override --changed-since narrowing.
+  --shard TEXT           Playwright shard slice in form current/total (e.g. 1/4).
+  --json                 [FLAG] Emit structured JSON (command="plan").
+  -h, --help             Show help.
+Examples:
+  asta plan D:\repos\my-app --types unit,integration,security
+  asta plan D:\repos\my-app --nl "run unit tests and security scan" --confirm-scope --json
+  asta plan D:\repos\api --types api --openapi-spec openapi.yaml --sidecar --start-cmd "uvicorn app:app --host 0.0.0.0 --port 8000" --health-url /health --service-sidecar postgres,redis
+  asta plan D:\repos\my-app --types unit --changed-since main
+
+--------------------------------------------------------------------------------
+COMMAND: asta approve
+--------------------------------------------------------------------------------
+Purpose : Review the saved plan and create a cryptographic-hash ApprovalBinding
+          required before `asta run` or `asta rerun` can start workers.
+When    : After every `asta plan` revision and before `asta run`.
+Usage   :
+  asta approve [PATH] [OPTIONS]
+Arguments:
+  PATH                   [optional, STRING] Registered path, URL, or project ID.
+Options :
+  --confirm-all          [FLAG] Approve all eligible included checks at once
+                         (required in --json mode unless --show-plan is used).
+  --show-plan            [FLAG] Preview plan checks/limits/policies without approving.
+  --exclude TEXT         [MULTI] Exclude check ID or canonical key from execution.
+  --json                 [FLAG] Emit structured JSON (command="approve").
+  -h, --help             Show help.
+Examples:
+  asta approve D:\repos\my-app --show-plan
+  asta approve D:\repos\my-app
+  asta approve D:\repos\my-app --confirm-all --exclude security_gitleaks --json
+
+
+================================================================================
+7. EXECUTION & CONTROL COMMANDS
+================================================================================
+
+--------------------------------------------------------------------------------
+COMMAND: asta test
+--------------------------------------------------------------------------------
+Purpose : One-shot inner-loop runner combining auto-add (if unregistered) ->
+          inspect -> plan -> approve (--confirm-all) -> run -> report generation.
+          Returns real run_summary_outcome exit code (0 pass / 1 fail / 2 blocked).
+When    : Fast local runs or CI jobs that do not need separate manual `plan` and
+          `approve` commands.
+Usage   :
+  asta test [PATH] [OPTIONS]
+Arguments:
+  PATH                   [optional, STRING] Project path (defaults to '.' in CWD).
+Options :
+  --types TEXT           [MULTI] Scope types (repeat or CSV; defaults to
+                         unit,integration if neither --types nor --level given).
+  --level CHOICE         [unit | integration | regression | system | api | ui |
+                         accessibility] Add/select a single test level.
+  --changed-since REF    Run tests impacted by changes since git ref (e.g. main).
+  --full-suite           [FLAG, default: False] Override --changed-since narrowing.
+  --shard TEXT           Playwright shard slice in form current/total (e.g. 1/4).
+  --sidecar /
+  --no-sidecar           [FLAG, default: False] Start app sidecar container
+                         (auto-enabled if --start-cmd provided).
+  --start-cmd TEXT       Command to start app sidecar service.
+  --health-url TEXT      Health check URL/path for sidecar readiness (/health).
+  --sidecar-port INT     [default: 8000] Container TCP port exposed by sidecar.
+  --service-sidecar TEXT [MULTI] Infra sidecar(s): postgres, redis, mysql, kafka.
+  --dry-run              [FLAG] Inspect and save plan only without approving/running.
+  --fail-fast            [FLAG] Stop on first check failure.
+  --timeout INT          Override check timeout in seconds.
+  --keep-artifacts-on-fail [FLAG] Preserve worker scratch artifacts on failure.
+  --confirm-ownership    [FLAG] Non-interactive ownership confirmation if project
+                         is not yet registered (required in --json mode).
+  -v, --verbose          [FLAG] Print high-confidence inspection facts & progress.
+  --json                 [FLAG] Emit structured JSON (command="test").
+  -h, --help             Show help.
+Examples:
+  asta test D:\repos\my-app --types unit,integration --confirm-ownership
+  asta test D:\repos\my-app --types unit,security --changed-since HEAD~1 --fail-fast
+  asta test D:\repos\my-app --types unit --dry-run --json
+
+--------------------------------------------------------------------------------
+COMMAND: asta run
+--------------------------------------------------------------------------------
+Purpose : Validate plan + ApprovalBinding + prerequisites and execute approved
+          checks exclusively inside DockerSandbox workers, then compose reports.
+When    : Main execution step of the controlled workflow (`plan -> approve -> run`).
+Usage   :
+  asta run [PATH] [OPTIONS]
+Arguments:
+  PATH                   [optional, STRING] Registered path, URL, or project ID.
+Options :
+  --types TEXT           [MULTI] Run a subset of types from saved project scope.
+  --fail-fast            [FLAG] Stop after first failing check.
+  --timeout INT          Override check timeout in seconds.
+  --keep-artifacts-on-fail [FLAG] Retain worker scratch artifacts when checks fail.
+  --ci-mode              [FLAG] Generate CI PR summaries (pr_summary.json/.md) and
+                         failure reproduction bundles on failure; map exit codes.
+  --json                 [FLAG] Emit structured JSON (command="run").
+  -h, --help             Show help.
+Examples:
+  asta run D:\repos\my-app
+  asta run D:\repos\my-app --types unit --fail-fast --timeout 120
+  asta run D:\repos\my-app --ci-mode --keep-artifacts-on-fail --json
+
+--------------------------------------------------------------------------------
+COMMAND: asta rerun
+--------------------------------------------------------------------------------
+Purpose : Re-execute checks from an approved plan while keeping all previous
+          run/attempt SQLite records and artifacts intact.
+When    : Re-verifying after a fix or quarantining flaky checks (`--flake-check`).
+Usage   :
+  asta rerun [PATH] [OPTIONS]
+Arguments:
+  PATH                   [optional, STRING] Registered path, URL, or project ID.
+Options :
+  --types TEXT           [MULTI] Select types from saved project scope.
+  --flake-check          [FLAG] Run only checks marked Flaky in the prior run.
+  --json                 [FLAG] Emit structured JSON (command="rerun").
+  -h, --help             Show help.
+Examples:
+  asta rerun D:\repos\my-app
+  asta rerun D:\repos\my-app --flake-check --json
+
+--------------------------------------------------------------------------------
+COMMAND: asta status
+--------------------------------------------------------------------------------
+Purpose : Display latest persisted run status, verdict, quality disposition,
+          check counts, partial/excluded reasons, and cleanup status. Never runs code.
+Usage   :
+  asta status [PATH] [OPTIONS]
+Arguments:
+  PATH                   [optional, STRING] Filter by project path, URL, or ID.
+Options :
+  --json                 [FLAG] Emit structured JSON (command="status").
+  -h, --help             Show help.
+Examples:
+  asta status
+  asta status D:\repos\my-app --json
+
+--------------------------------------------------------------------------------
+COMMAND: asta cancel
+--------------------------------------------------------------------------------
+Purpose : Cancel the active non-terminal test run, stop running Docker workers/
+          networks, verify cleanup, preserve partial evidence, and log audit event.
+Usage   :
+  asta cancel [PATH] [OPTIONS]
+Arguments:
+  PATH                   [optional, STRING] Target project path, URL, or ID.
+Options :
+  --json                 [FLAG] Emit structured JSON (command="cancel").
+  -h, --help             Show help.
+Examples:
+  asta cancel
+  asta cancel D:\repos\my-app --json
+
+
+================================================================================
+8. REPORTING, COMPARISON & MCP SERVER COMMANDS
+================================================================================
+
+--------------------------------------------------------------------------------
+COMMAND: asta report
+--------------------------------------------------------------------------------
+Purpose : Generate deterministic multi-format reports from a saved run without
+          rerunning code, or verify stored artifact SHA-256 hashes (`--replay`).
+Usage   :
+  asta report [PATH] [OPTIONS]
+Arguments:
+  PATH                   [optional, STRING] Filter latest run by project.
+Options :
+  --run-id TEXT          Specific run ID (required when --replay is passed).
+  --format TEXT          [default: 'all'] Output format(s), comma-separated allowed:
+                         all, markdown, json, html, junit, sarif, csv, pdf.
+  --output-dir DIR       Custom directory to write generated report files.
+  --replay               [FLAG] Rebuild report from persisted results and verify
+                         every stored artifact integrity hash; never starts worker.
+  --json                 [FLAG] Emit structured JSON (command="report").
+  -h, --help             Show help.
+Examples:
+  asta report D:\repos\my-app --format all
+  asta report --run-id run_abc123 --format sarif,junit
+  asta report --run-id run_abc123 --replay --json
+
+--------------------------------------------------------------------------------
+COMMAND: asta diff
+--------------------------------------------------------------------------------
+Purpose : Compare two saved runs to report regressions (passed->failed), fixes
+          (failed->passed), flaky shifts, new/removed tests, duration deltas,
+          and measured line/branch coverage deltas.
+Usage   :
+  asta diff RUN_A RUN_B [OPTIONS]
+Arguments:
+  RUN_A                  [required, STRING] Baseline run ID (full or prefix).
+  RUN_B                  [required, STRING] Target run ID (full or prefix).
+Options :
+  --project TEXT         Optional project path/filter for disambiguation.
+  --json                 [FLAG] Emit structured JSON (command="diff").
+  -h, --help             Show help.
+Examples:
+  asta diff run_a1b2c3d4 run_e5f6g7h8
+  asta diff run_a1b2 run_e5f6 --project D:\repos\my-app --json
+
+--------------------------------------------------------------------------------
+COMMAND: asta mcp serve
+--------------------------------------------------------------------------------
+Purpose : Launch the Phase 2 Model Context Protocol (MCP) stdio server
+          (also runnable via `python -m apps.mcp.server`), backed by official
+          MIT-licensed `mcp==2.3.0`.
+Usage   :
+  asta mcp serve [OPTIONS]
+Options :
+  -h, --help             Show help.
+Exposed MCP Tools:
+  - asta_inspect(path_or_url, spec_files, include_context)
+  - asta_plan(path_or_url, scope_types, nl_request, confirm_nl_scope,
+              target_url, openapi_spec, changed_since, full_suite)
+  - asta_approve(path_or_url, plan_hash, confirm_human_approval, exclude_checks)
+  - asta_run(path_or_url, types, fail_fast, timeout_override)
+  - asta_status(path_or_url)
+  - asta_cancel(path_or_url)
+  - asta_report(path_or_url, run_id, report_format, replay)
+  - asta_diff(run_a, run_b, path_or_url)
+Example :
+  asta mcp serve
+
+
+================================================================================
+9. QUICK REFERENCE: config sections (asta.toml) & worker images
+================================================================================
+Schema-v1 asta.toml sections:
+  Required : [project], [scope], [execution]
+  Optional : [dependencies], [credentials], [quality_gates], [security],
+             [auth], [api], [ai]
+
+Docker Worker Images:
+  asta-worker:1.0             Python (pytest, schemathesis, httpx)
+  asta-worker-node:1.1        JavaScript / TypeScript (Jest, Vitest)
+  asta-worker-go:1.1          Go (go test)
+  asta-worker-playwright:1.1  Playwright browser UI, axe-core, black-box --crawl
+  asta-worker-java:1.1        Java (Maven / Gradle / JUnit)
+  asta-worker-dotnet:1.1      .NET (dotnet test)
+  asta-worker-security:1.1    Semgrep, Bandit, Gitleaks, pip-audit, OSV-Scanner
+================================================================================
