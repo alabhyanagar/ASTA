@@ -70,6 +70,7 @@ _VALUE_OPTIONS: dict[str, frozenset[str]] = {
             "--nl",
             "--name",
             "--select",
+            "--import-spec",
         }
     ),
     "approve": frozenset({"--exclude", "--plan"}),
@@ -92,7 +93,7 @@ _VALUE_OPTIONS: dict[str, frozenset[str]] = {
     ),
     "report": frozenset({"--run-id", "--format", "--output-dir"}),
     "diff": frozenset({"--project"}),
-    "draft": frozenset({"--goal"}),
+    "draft": frozenset({"--output-dir", "-o", "--spec", "--import-spec"}),
     "init": frozenset({"--types", "--risk-approval"}),
 }
 

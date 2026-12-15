@@ -1,6 +1,6 @@
 # ASTA CLI User Guide & Command Manual
 
-**Latest ASTA Version:** `v1.3.1` *(Package metadata: `asta 1.3.1` · Milestone baseline: `M1 + M2a + M2b + M2c`)*  
+**Latest ASTA Version:** `v1.3.2` *(Package metadata: `asta 1.3.2` · Milestone baseline: `M1 + M2a + M2b + M2c + Interactive UX & Black-Box Execution`)*  
 **CLI Entrypoints:** `asta` (`python -m asta.cli`)  
 **Required Runtime:** Python `>= 3.12`, Docker Desktop / Linux Docker Engine (for isolated test execution)
 
@@ -39,9 +39,12 @@
     - [`asta report`](#asta-report)
     - [`asta diff`](#asta-diff)
     - [`asta mcp serve`](#asta-mcp-serve)
-11. [Appendix A: `asta.toml` Configuration Reference](#11-appendix-a-astatoml-configuration-reference)
-12. [Appendix B: Supported Docker Worker Images & Sidecars](#12-appendix-b-supported-docker-worker-images--sidecars)
-13. [Appendix C: Troubleshooting](#13-appendix-c-troubleshooting)
+11. [Black-Box Web/API & Manual Web-Page Testing Guide (`v1.3.2`)](#11-black-box-webapi--manual-web-page-testing-guide-v132)
+    - [Testing `polycalc` End-to-End (Live API + React UI)](#testing-polycalc-end-to-end-live-api--react-ui)
+    - [Testing Any Web Page with Manual Playwright Scripts (`codegen` -> `--import-spec`)](#testing-any-web-page-with-manual-playwright-scripts-codegen----import-spec)
+12. [Appendix A: `asta.toml` Configuration Reference](#12-appendix-a-astatoml-configuration-reference)
+13. [Appendix B: Supported Docker Worker Images & Sidecars](#13-appendix-b-supported-docker-worker-images--sidecars)
+14. [Appendix C: Troubleshooting](#14-appendix-c-troubleshooting)
 
 ---
 
@@ -469,13 +472,16 @@ Command group for managing project registrations and lifecycle state inside ASTA
 - **Arguments:**
   - `PATH` *(optional, text)* — Registered project path. Prompts if omitted unless `--json` is set.
 - **Options:**
-  - `-o`, `--output-dir PATH` — Output directory for generated drafts (default: `<resolved_project_path>/.asta/drafts`).
+  - `-o`, `--output-dir PATH` — Output directory for generated drafts (default: `<resolved_project_path>/.asta/drafts`). For `--black-box` URL projects, drafts are written under `<workspace>/.asta/projects/<id>/drafts/`.
   - `--spec PATH` *(repeatable, M2c)* — Extract `RequirementOracle` gaps from PRDs/stories/Jira JSON and emit acceptance stub drafts under `tests/requirements/`.
+  - `--import-spec PATH` *(repeatable, `v1.3.2`)* — Import external/recorded Playwright `.spec.ts`/`.spec.js`/`.spec.mjs` files (e.g., from `npx playwright codegen`) into `.asta/projects/<id>/specs/` for sandboxed black-box execution.
   - `--json` *(flag)* — Emit structured JSON (`command: "draft"`, `status: "completed"`).
   - `-h`, `--help` — Show command help.
+- **Note (`v1.3.2` Crawl-to-Draft):** When `context/page_contexts.json` exists from `asta inspect <url> --crawl`, `asta draft` automatically emits `tests/e2e/crawled_web.spec.ts` covering the discovered routes, forms, and buttons.
 - **Examples:**
   ```powershell
   asta draft D:\repos\my-app --spec PRD.md
+  asta draft http://localhost:3000 --import-spec .\calculator.spec.ts
   asta draft D:\repos\my-app -o D:\tmp\review-drafts --json
   ```
 
@@ -500,8 +506,9 @@ Command group for managing project registrations and lifecycle state inside ASTA
 - **Options:**
   - `--risk-approval [low|medium|high|critical]` — Override configured risk approval ceiling for this plan revision.
   - `--types TEXT` *(repeatable)* — Select or replace test scope (repeatable or comma-separated, e.g., `--types unit,integration,api`). Falls back to `[scope].types` in `asta.toml` or the saved project scope.
-  - `--target-url TEXT` — Explicitly authorize an HTTP(S) base URL (without credentials, query string, or fragment) for `api` checks.
-  - `--openapi-spec TEXT` — Path to a valid OpenAPI `3.0.x` / `3.1.x` `.json`, `.yaml`, or `.yml` file (max 2 MiB) resolved inside the project source tree.
+  - `--target-url TEXT` — Explicitly authorize an HTTP(S) base URL (without credentials, query string, or fragment) for `api`, `ui`, or `accessibility` checks. Loopback targets (`localhost`, `127.0.0.1`, `[::1]`) are automatically routed via `host.docker.internal` inside Docker workers while keeping host metadata IPs blocked.
+  - `--openapi-spec TEXT` — OpenAPI `3.0.x` / `3.1.x` `.json`/`.yaml`/`.yml` spec (max 2 MiB): a relative path inside source, an `http(s)://...` URL (same-origin when `--target-url` is set), or `auto` to probe `/openapi.json`, `/openapi.yaml`, `/swagger.json`, `/v3/api-docs` on `--target-url` and cache a SHA-256 snapshot for `schemathesis_api`.
+  - `--import-spec PATH` *(repeatable, `v1.3.2`)* — Import external Playwright spec files (`.spec.ts`/`.spec.js`/`.spec.mjs`, max 512 KiB each) into `.asta/projects/<id>/specs/` with content hashes verified before Docker execution.
   - `--sidecar` *(flag)* — Start an application sidecar container alongside worker execution for local API/system tests (**requires `--start-cmd`**). Automatically sets `target_url` to `http://sidecar:<sidecar-port>/` if `--target-url` is not specified.
   - `--start-cmd TEXT` — Command used to start the app sidecar service container.
   - `--health-url TEXT` — Health check endpoint path/URL for sidecar readiness (defaults to `/health` when `--sidecar` is enabled).
@@ -791,7 +798,63 @@ Command group for managing project registrations and lifecycle state inside ASTA
 
 ---
 
-## 11. Appendix A: `asta.toml` Configuration Reference
+## 11. Black-Box Web/API & Manual Web-Page Testing Guide (`v1.3.2`)
+
+ASTA `v1.3.2` supports live black-box testing against running local (`localhost` / `127.0.0.1`) or authorized staging HTTP(S) servers without modifying the target repository, alongside manual Playwright script recording and Dockerized replay.
+
+### Testing `polycalc` End-to-End (Live API + React UI)
+
+`polycalc` ships a FastAPI backend (`http://localhost:8000`, OpenAPI at `/openapi.json`) and a Vite/React frontend (`http://localhost:3000`). Keeping `polycalc/asta.toml` untouched for white-box unit tests, run black-box tests in separate terminals:
+
+```powershell
+# Terminal 1: Start PolyCalc FastAPI backend
+cd D:\Alabhya\ASTA\polycalc\backend
+..\..\.venv\Scripts\python.exe -m uvicorn app:app --host 0.0.0.0 --port 8000
+
+# Terminal 2: Start PolyCalc React frontend
+cd D:\Alabhya\ASTA\polycalc\frontend
+npm run dev -- --host 0.0.0.0 --port 3000
+
+# Terminal 3 (ASTA workspace, e.g. D:\Alabhya\ASTA):
+# A) Black-box OpenAPI contract test against backend (:8000)
+.\.venv\Scripts\python.exe -m asta.cli project add http://localhost:8000 --black-box --confirm-ownership --types api
+.\.venv\Scripts\python.exe -m asta.cli plan http://localhost:8000 --types api --openapi-spec auto --name polycalc-api
+.\.venv\Scripts\python.exe -m asta.cli approve http://localhost:8000 --confirm-all
+.\.venv\Scripts\python.exe -m asta.cli run http://localhost:8000 --name api-smoke
+.\.venv\Scripts\python.exe -m asta.cli report http://localhost:8000 --run-id api-smoke --format markdown,json
+
+# B) Black-box browser UI + axe-core WCAG crawl/audit against frontend (:3000)
+.\.venv\Scripts\python.exe -m asta.cli project add http://localhost:3000 --black-box --confirm-ownership --types ui,accessibility
+.\.venv\Scripts\python.exe -m asta.cli inspect http://localhost:3000 --crawl --max-pages 5
+.\.venv\Scripts\python.exe -m asta.cli draft http://localhost:3000
+.\.venv\Scripts\python.exe -m asta.cli plan http://localhost:3000 --types ui,accessibility --name polycalc-ui
+.\.venv\Scripts\python.exe -m asta.cli approve http://localhost:3000 --confirm-all
+.\.venv\Scripts\python.exe -m asta.cli run http://localhost:3000 --name ui-smoke
+.\.venv\Scripts\python.exe -m asta.cli report http://localhost:3000 --run-id ui-smoke --format markdown,json
+```
+
+> **Note:** Build/update `asta-worker-playwright:1.1` before running black-box browser checks (`docker build -t asta-worker-playwright:1.1 -f asta/worker/Dockerfile.playwright .`).
+
+### Testing Any Web Page with Manual Playwright Scripts (`codegen` -> `--import-spec`)
+
+To perform interactive exploratory testing in your browser and have ASTA execute the recorded assertions deterministically inside Docker:
+
+```powershell
+# 1. Record clicks, form fills, and assertions visually in Playwright Codegen
+npx playwright codegen http://localhost:3000 -o calculator.spec.ts
+
+# 2. Import the recorded spec and generate a crawl-backed plan (UI + accessibility)
+asta project add http://localhost:3000 --black-box --confirm-ownership --types ui,accessibility
+asta inspect http://localhost:3000 --crawl --max-pages 5
+asta plan http://localhost:3000 --types ui,accessibility --import-spec .\calculator.spec.ts --name manual-e2e
+asta approve http://localhost:3000 --confirm-all
+asta run http://localhost:3000 --name manual-run
+asta report http://localhost:3000 --run-id manual-run --format html,junit,json
+```
+
+---
+
+## 12. Appendix A: `asta.toml` Configuration Reference
 
 Generate a starter file with `asta init`. Schema version `1` uses `[project]`, `[scope]`, `[execution]`, and optional `[api]`:
 
@@ -853,13 +916,13 @@ max_workers = 1         # must be > 0
 
 > **Security rule:** Never place plaintext API keys or passwords inside `asta.toml`. Always use `credential_reference` / `credential_ref` pointing to an OS keyring entry or environment variable reference.
 
-**M2c notes (`v1.3.0`):**
+**M2c / Black-Box Execution notes (`v1.3.0` – `v1.3.2`):**
 
 - **Context Extractor (ASTA-220):** `asta inspect <dir> --context` extracts bounded AST/route/schema slices (`ModuleContext` / `ContextBundle`) under character budgets without importing target code.
 - **Tiered LLM Gateway (ASTA-221):** `[ai]` defaults to `enabled = false` and Ollama-first; remote providers require `allow_remote = true`, payload preview confirmation, secret scrubbing (`SecretRedactor`), and `AuditFacade.ai_model_invoked()` logging.
 - **Requirement Oracles (ASTA-225):** `asta inspect|draft --spec <file>` ingests Markdown PRDs, user stories, YAML, or Jira JSON exports into `RequirementOracle` records (`user_criteria`).
 - **NL Scope Normalization (ASTA-222):** `asta plan <path> --nl "..." --confirm-scope` maps natural language via deterministic rules (plus optional enabled AI fallback) and always requires explicit confirmation.
-- **Black-Box URL Intake & Crawler (ASTA-224):** `asta project add <url> --black-box --confirm-ownership` registers authorized URLs non-executing; `asta inspect <url> --crawl` runs the read-only Playwright crawler inside `asta-worker-playwright:1.1`.
+- **Black-Box URL Intake, Crawler & Execution (`v1.3.0` / `v1.3.2`):** `asta project add <url> --black-box --confirm-ownership` registers authorized URLs non-executing; `asta inspect <url> --crawl` crawls into `.asta/projects/<id>/context/page_contexts.json`; `asta draft <url>` emits `tests/e2e/crawled_web.spec.ts`; `asta plan <url> --openapi-spec auto` caches OpenAPI JSON specs; `asta plan <url> --import-spec <file>` binds external Playwright specs for deterministic Docker replay (`host.docker.internal` enabled automatically for explicitly authorized loopback targets).
 - **Phase 2 MCP Server (ASTA-223):** `asta mcp serve` exposes ASTA's core workflow over stdio MCP cleanly without bypassing human approvals or Docker isolation.
 
 **M2b notes:**
@@ -871,7 +934,7 @@ max_workers = 1         # must be > 0
 
 ---
 
-## 12. Appendix B: Supported Docker Worker Images & Sidecars
+## 13. Appendix B: Supported Docker Worker Images & Sidecars
 
 Worker containers run as non-root `1000:1000` with read-only rootfs, `--cap-drop=ALL`, `no-new-privileges:true`, `/workspace/source:ro`, and deny-by-default networking (`--network none` unless scoped API/Playwright egress is explicitly planned).
 
@@ -891,12 +954,12 @@ Worker containers run as non-root `1000:1000` with read-only rootfs, `--cap-drop
 
 ---
 
-## 13. Appendix C: Troubleshooting
+## 14. Appendix C: Troubleshooting
 
 - **`Project not found. Run 'asta project add' first.` (Exit code `2`)**  
   Make sure you are in the **same working directory** where you originally ran `asta project add` (workspace metadata is stored in `./.asta/`), or run `asta project add <path> --confirm-ownership` (or use `asta test <path>`).
 - **`Docker worker unavailable ... image 'asta-worker...' missing` (Exit code `2`)**  
-  Ensure Docker Desktop is running with the **Linux containers (WSL2)** engine, and build the required worker image(s) listed in [Appendix B](#12-appendix-b-supported-docker-worker-images--sidecars).
+  Ensure Docker Desktop is running with the **Linux containers (WSL2)** engine, and build the required worker image(s) listed in [Appendix B](#13-appendix-b-supported-docker-worker-images--sidecars).
 - **`Approval missing` / `Plan updated... invalidated` (Exit code `2`)**  
   Your scope, `asta.toml`, or plan changed since your last approval. Re-run `asta plan <path>` (if config changed) and `asta approve <path> --confirm-all`.
 - **`Project '<name>' is archived and read-only` (Exit code `2`)**  

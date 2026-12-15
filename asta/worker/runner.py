@@ -921,6 +921,7 @@ class WorkerRunner:
                             image_prov=image_prov,
                             explicit_timeout_assertion=explicit_timeout_assertion,
                             cancel_check=_is_cancel_requested,
+                            project_id=project.id,
                             credential=credential,
                             auth_material=auth_material,
                             timeout_override=timeout_override,
@@ -1599,6 +1600,7 @@ class WorkerRunner:
                     image_prov=image_prov,
                     explicit_timeout_assertion=False,
                     cancel_check=_is_cancel_requested,
+                    project_id=project.id,
                     reuse_attempt_id=pending_att["attempt_id"] if pending_att else None,
                 )
                 cleanup_reports.append(c_rep)
@@ -1774,6 +1776,7 @@ class WorkerRunner:
                 attachable=False,
                 labels={"asta.managed": "true", "asta.run_id": run_id, "asta.type": "playwright-egress"},
             )
+            allow_loopback = bool(network_cfg.get("allow_loopback_targets", False))
             req = ExecutionRequest(
                 command=[
                     "python",
@@ -1785,9 +1788,10 @@ class WorkerRunner:
                 workdir="/workspace/outputs",
                 env={},
                 resource_limits=ResourceLimits(cpu_cores=0.5, memory_mb=256, disk_mb=64, max_processes=32),
-                network_policy=NetworkPolicy(enabled=True),
+                network_policy=NetworkPolicy(enabled=True, allow_loopback_targets=allow_loopback),
                 mounts=[],
                 timeout_seconds=300,
+                extra_hosts={"host.docker.internal": "host-gateway"} if allow_loopback else None,
             )
             proxy_sandbox._network_name = egress_net_name
             proxy_sandbox._docker_mounts = proxy_sandbox._prepare_mounts([])
@@ -1797,7 +1801,8 @@ class WorkerRunner:
                     {
                         "allowed_targets": list(network_cfg.get("allowed_targets") or []),
                         "allow_private_targets": bool(network_cfg.get("allow_private_targets", False)),
-                        "allow_loopback_targets": bool(network_cfg.get("allow_loopback_targets", False)),
+                        "allow_loopback_targets": allow_loopback,
+                        "translate_loopback_to_host_gateway": allow_loopback,
                     }
                 ),
                 encoding="utf-8",
@@ -1840,6 +1845,7 @@ class WorkerRunner:
         image_prov: dict[str, Any],
         explicit_timeout_assertion: bool,
         cancel_check: Callable[[], bool],
+        project_id: str | None = None,
         credential: str | None = None,
         auth_material: Any = None,
         reuse_attempt_id: str | None = None,
@@ -1914,8 +1920,15 @@ class WorkerRunner:
                 else "/opt/asta-vuln/osv-home"
             )
 
+        allow_loopback = bool(network_cfg.get("allow_loopback_targets", False))
+        if is_api_check and allow_loopback:
+            req_env["ASTA_HOST_GATEWAY"] = "host.docker.internal"
+
         workdir = str(spec.get("workdir") or "/workspace/source")
-        if not workdir.startswith("/workspace/source") or ".." in Path(workdir).parts:
+        if (
+            not workdir.startswith(("/workspace/source", "/workspace/outputs"))
+            or ".." in Path(workdir).parts
+        ):
             workdir = "/workspace/source"
 
         req = ExecutionRequest(
@@ -1929,6 +1942,7 @@ class WorkerRunner:
                     allowed_hosts=list(network_cfg.get("allowed_hosts", [])),
                     allow_dns=True,
                     scoped_api_egress=True,
+                    allow_loopback_targets=allow_loopback,
                 )
                 if (is_api_check or is_playwright)
                 else NetworkPolicy(enabled=False, allowed_hosts=[], allow_dns=False)
@@ -1936,6 +1950,11 @@ class WorkerRunner:
             mounts=mounts,
             timeout_seconds=effective_timeout,
             output_format="json" if is_api_check else None,
+            extra_hosts=(
+                {"host.docker.internal": "host-gateway"}
+                if (is_api_check and allow_loopback)
+                else None
+            ),
         )
 
         sandbox_error: str | None = None
@@ -1954,7 +1973,8 @@ class WorkerRunner:
                 proxy_url = proxy_state[4]
                 req_env["HTTP_PROXY"] = proxy_url
                 req_env["HTTPS_PROXY"] = proxy_url
-                req_env["NO_PROXY"] = "localhost,127.0.0.1"
+                if not allow_loopback:
+                    req_env["NO_PROXY"] = "localhost,127.0.0.1"
             except Exception as exc:
                 sandbox_error = f"Playwright egress proxy setup failed: {exc}"
 
@@ -1999,6 +2019,33 @@ class WorkerRunner:
                 scratch_dir = sandbox.scratch_dir
                 if scratch_dir is None:
                     raise RuntimeError("API worker has no isolated output workspace")
+                cached_spec_name = spec.get("openapi_cached_file")
+                if cached_spec_name:
+                    if not project_id:
+                        raise RuntimeError("Project ID is required to stage cached OpenAPI spec.")
+                    spec_name = str(cached_spec_name)
+                    if "/" in spec_name or "\\" in spec_name or ".." in spec_name:
+                        raise SecurityIntegrityError(
+                            f"Unsafe cached OpenAPI snapshot filename: {spec_name!r}"
+                        )
+                    cached_src = (
+                        self.workspace_path
+                        / ".asta"
+                        / "projects"
+                        / project_id
+                        / "runs"
+                        / spec_name
+                    )
+                    if not cached_src.is_file():
+                        raise RuntimeError(
+                            f"Bound OpenAPI snapshot '{spec_name}' is missing; regenerate plan."
+                        )
+                    cached_raw = cached_src.read_bytes()
+                    if hashlib.sha256(cached_raw).hexdigest() != spec.get("openapi_sha256"):
+                        raise SecurityIntegrityError(
+                            f"Bound OpenAPI snapshot '{spec_name}' hash mismatch; regenerate plan."
+                        )
+                    (scratch_dir / "openapi_cached.json").write_bytes(cached_raw)
                 api_input = scratch_dir / "api_input.json"
                 api_input.write_text(
                     json.dumps({"spec": spec}, sort_keys=True, separators=(",", ":")),
@@ -2008,6 +2055,25 @@ class WorkerRunner:
                     os.chmod(api_input, 0o600)
                 except OSError:
                     pass
+            elif is_playwright and spec.get("execution_mode") == "black_box_web":
+                scratch_dir = sandbox.scratch_dir
+                if scratch_dir is None:
+                    raise RuntimeError("Black-box Playwright worker has no isolated output workspace")
+                from asta.worker.black_box_web_worker import stage_black_box_web_inputs
+
+                if not project_id:
+                    raise RuntimeError("Project ID is required to stage black-box Playwright inputs.")
+                stage_black_box_web_inputs(
+                    scratch_dir=scratch_dir,
+                    workspace_path=self.workspace_path,
+                    project_id=project_id,
+                    spec=spec,
+                    storage_state_container_path=(
+                        STORAGE_STATE_CONTAINER_PATH
+                        if (auth_material is not None and getattr(auth_material, "storage_state", None))
+                        else None
+                    ),
+                )
             exec_result = sandbox.execute(req)
             if storage_state_scratch is not None:
                 # Session material dies with the attempt: unlink before any

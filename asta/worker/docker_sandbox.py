@@ -849,9 +849,20 @@ class DockerSandbox(BaseSandbox):
             "--input",
             "/workspace/outputs/api_input.json",
         ]
+        blackbox_web_argv = [
+            "python",
+            "-m",
+            "asta.worker.black_box_web_worker",
+            "--input",
+            "/workspace/outputs/blackbox_input.json",
+        ]
+        blackbox_node_argv = [
+            "node",
+            "/workspace/outputs/asta_blackbox_audit.mjs",
+        ]
         is_playwright_cmd = len(command) >= 3 and command[:3] == ["npx", "playwright", "test"]
         if policy.scoped_api_egress and (
-            (command != api_worker_argv and not is_playwright_cmd)
+            (command not in (api_worker_argv, blackbox_web_argv, blackbox_node_argv) and not is_playwright_cmd)
             or not policy.allowed_hosts
             or not policy.allow_dns
         ):
@@ -909,21 +920,25 @@ class DockerSandbox(BaseSandbox):
         cpu_period = 100000
         tmp_cap_mb = min(64, max(16, limits.memory_mb // 2))
 
-        return self._client.api.create_host_config(
-            cpu_quota=cpu_quota,
-            cpu_period=cpu_period,
-            mem_limit=f"{limits.memory_mb}m",
-            memswap_limit=f"{limits.memory_mb}m",
-            pids_limit=limits.max_processes,
-            tmpfs={"/tmp": f"size={tmp_cap_mb}m,mode=1777,nosuid,nodev"},
-            network_mode=self._network_name or "none",
-            binds=self._docker_mounts,
-            read_only=True,
-            cap_drop=["ALL"],
-            cap_add=[],
-            security_opt=["no-new-privileges:true"],
-            privileged=False,
-        )
+        host_cfg_kwargs: dict[str, Any] = {
+            "cpu_quota": cpu_quota,
+            "cpu_period": cpu_period,
+            "mem_limit": f"{limits.memory_mb}m",
+            "memswap_limit": f"{limits.memory_mb}m",
+            "pids_limit": limits.max_processes,
+            "tmpfs": {"/tmp": f"size={tmp_cap_mb}m,mode=1777,nosuid,nodev"},
+            "network_mode": self._network_name or "none",
+            "binds": self._docker_mounts,
+            "read_only": True,
+            "cap_drop": ["ALL"],
+            "cap_add": [],
+            "security_opt": ["no-new-privileges:true"],
+            "privileged": False,
+        }
+        if request.extra_hosts:
+            host_cfg_kwargs["extra_hosts"] = dict(request.extra_hosts)
+
+        return self._client.api.create_host_config(**host_cfg_kwargs)
 
     def _scratch_disk_bytes(self) -> int:
         """Compute current bytes written to disposable /workspace/outputs bind mount."""

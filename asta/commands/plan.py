@@ -4,6 +4,7 @@
 import hashlib
 import json
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 import click
@@ -73,17 +74,37 @@ def _resolve_auth_plan_inputs(config_auth: dict, api_config: dict) -> dict | Non
     return {k: v for k, v in result.items() if v is not None}
 
 
+def _reject_openapi_remote_refs(value: Any) -> None:
+    if isinstance(value, dict):
+        ref = value.get("$ref")
+        if isinstance(ref, str) and not ref.startswith("#/"):
+            raise click.ClickException(
+                "Remote and external OpenAPI $ref references are not allowed."
+            )
+        for child in value.values():
+            _reject_openapi_remote_refs(child)
+    elif isinstance(value, list):
+        for child in value:
+            _reject_openapi_remote_refs(child)
+
+
 def _resolve_api_plan_inputs(
     source_root: Path,
     api_config: dict,
     target_option: str | None,
     spec_option: str | None,
+    *,
+    project_runs_dir: Path | None = None,
+    black_box_mode: bool = False,
 ) -> tuple[dict, list[dict]]:
     """Resolve and validate API target/spec inputs without changing the source tree."""
+    from asta.worker.egress import EgressPolicyValidator, NetworkPhase, TargetPolicy
+
     target_url = target_option or api_config.get("target_url")
     openapi_value = spec_option or api_config.get("openapi_spec")
     normalized_target = None
     allowed_targets: list[str] = []
+    parsed_host = ""
     if target_url:
         parsed = urlsplit(target_url)
         if (
@@ -102,6 +123,7 @@ def _resolve_api_plan_inputs(
         except ValueError as exc:
             raise click.ClickException(f"Invalid API target port: {exc}") from exc
         hostname = parsed.hostname.encode("idna").decode("ascii").lower()
+        parsed_host = hostname
         host_display = f"[{hostname}]" if ":" in hostname else hostname
         default_port = 443 if parsed.scheme == "https" else 80
         netloc = host_display if not port or port == default_port else f"{host_display}:{port}"
@@ -109,63 +131,202 @@ def _resolve_api_plan_inputs(
         normalized_target = f"{parsed.scheme}://{netloc}{path}"
         allowed_targets = [f"{parsed.scheme}://{netloc}"]
 
+    is_loopback_target = parsed_host in {"localhost", "127.0.0.1", "::1", "host.docker.internal"}
+    default_loopback = bool(is_loopback_target and (black_box_mode or target_option is not None))
+    allow_loopback = bool(api_config.get("allow_loopback_targets", default_loopback))
+    allow_private = bool(
+        api_config.get("allow_private_targets", parsed_host == "host.docker.internal")
+    )
+
     resolved_spec = None
+    cached_spec_file = None
     spec_hash = None
     fact_list: list[dict] = []
     if openapi_value:
-        source = Path(source_root).resolve(strict=True)
-        requested = Path(openapi_value).expanduser()
-        candidate = requested if requested.is_absolute() else source / requested
-        try:
-            resolved = candidate.resolve(strict=True)
-            relative = resolved.relative_to(source).as_posix()
-        except (OSError, ValueError) as exc:
-            raise click.ClickException(
-                "OpenAPI specification must resolve to a readable file inside the project source directory."
-            ) from exc
-        if not resolved.is_file() or resolved.suffix.lower() not in {".json", ".yaml", ".yml"}:
-            raise click.ClickException(
-                "OpenAPI specification must be a .json, .yaml, or .yml file."
-            )
-        raw = resolved.read_bytes()
-        if not raw or len(raw) > MAX_OPENAPI_BYTES:
-            raise click.ClickException(
-                "OpenAPI specification must be non-empty and no larger than 2 MiB."
-            )
-        try:
-            document = (
-                yaml.safe_load(raw)
-                if resolved.suffix.lower() in {".yaml", ".yml"}
-                else json.loads(raw)
-            )
-        except (yaml.YAMLError, json.JSONDecodeError) as exc:
-            raise click.ClickException(f"OpenAPI specification is invalid: {exc}") from exc
-        if not isinstance(document, dict) or not str(document.get("openapi", "")).startswith(
-            ("3.0.", "3.1.")
-        ):
-            raise click.ClickException(
-                "Only valid OpenAPI 3.0.x and 3.1.x object documents are supported."
-            )
-        resolved_spec = relative
-        spec_hash = hashlib.sha256(raw).hexdigest()
-        fact_list.append(
-            {
-                "category": "api_spec",
-                "name": "openapi_spec",
-                "value": f"OpenAPI {document.get('openapi', 'unknown')}",
-                "evidence": [relative],
-            }
+        spec_str = str(openapi_value).strip()
+        is_remote_or_auto = spec_str.lower() == "auto" or spec_str.startswith(
+            ("http://", "https://")
         )
+        if is_remote_or_auto:
+            is_auto = spec_str.lower() == "auto"
+            if is_auto:
+                if not normalized_target:
+                    raise click.ClickException(
+                        "--openapi-spec auto requires --target-url or a registered --black-box URL."
+                    )
+                base_origin = allowed_targets[0].rstrip("/")
+                candidate_urls = [
+                    base_origin + p
+                    for p in ("/openapi.json", "/openapi.yaml", "/swagger.json", "/v3/api-docs")
+                ]
+            else:
+                parsed_spec = urlsplit(spec_str)
+                if (
+                    parsed_spec.scheme not in {"http", "https"}
+                    or not parsed_spec.hostname
+                    or parsed_spec.username
+                    or parsed_spec.password
+                ):
+                    raise click.ClickException(
+                        "Remote OpenAPI URL must be an HTTP(S) URL without credentials."
+                    )
+                if not allowed_targets:
+                    spec_port = parsed_spec.port
+                    spec_def_port = 443 if parsed_spec.scheme == "https" else 80
+                    spec_netloc = (
+                        f"{parsed_spec.hostname.lower()}:{spec_port}"
+                        if spec_port and spec_port != spec_def_port
+                        else parsed_spec.hostname.lower()
+                    )
+                    allowed_targets = [f"{parsed_spec.scheme}://{spec_netloc}"]
+                candidate_urls = [spec_str]
+
+            for url_item in candidate_urls:
+                spec_origin = f"{urlsplit(url_item).scheme}://{urlsplit(url_item).netloc}".lower()
+                target_origins = {t.lower() for t in allowed_targets}
+                if target_origins and spec_origin not in target_origins:
+                    raise click.ClickException(
+                        f"Remote OpenAPI URL origin '{spec_origin}' must match the authorized target origin."
+                    )
+            if project_runs_dir is None:
+                raise click.ClickException(
+                    "Project runs directory is required to cache remote OpenAPI specs."
+                )
+            validator = EgressPolicyValidator(
+                TargetPolicy(
+                    phase=NetworkPhase.EXECUTION,
+                    network_enabled=True,
+                    allowed_targets=tuple(allowed_targets),
+                    allow_private_targets=allow_private,
+                    allow_loopback_targets=allow_loopback,
+                    allow_metadata_endpoints=False,
+                    max_redirects=3,
+                )
+            )
+            resp = None
+            spec_url = candidate_urls[0]
+            last_error: str | None = None
+            for cand_url in candidate_urls:
+                try:
+                    cand_resp = validator.request_http_checked(
+                        cand_url, timeout=10.0, max_response_bytes=MAX_OPENAPI_BYTES
+                    )
+                except Exception as exc:
+                    last_error = f"{cand_url}: {exc}"
+                    if not is_auto:
+                        raise click.ClickException(
+                            f"Failed to fetch OpenAPI specification from {cand_url}: {exc}"
+                        ) from exc
+                    continue
+                if 200 <= cand_resp.status_code < 300 and cand_resp.body:
+                    resp = cand_resp
+                    spec_url = cand_url
+                    break
+                last_error = f"{cand_url}: HTTP {cand_resp.status_code}"
+                if not is_auto:
+                    if cand_resp.status_code < 200 or cand_resp.status_code >= 300:
+                        raise click.ClickException(
+                            f"Fetching OpenAPI specification from {cand_url} returned HTTP {cand_resp.status_code}."
+                        )
+                    break
+
+            if resp is None:
+                raise click.ClickException(
+                    f"Failed to fetch OpenAPI specification ({last_error or spec_url})."
+                )
+            raw = resp.body
+            if not raw or len(raw) > MAX_OPENAPI_BYTES:
+                raise click.ClickException(
+                    "Fetched OpenAPI specification is empty or exceeds 2 MiB."
+                )
+            try:
+                if spec_url.lower().endswith((".yaml", ".yml")):
+                    document = yaml.safe_load(raw)
+                else:
+                    try:
+                        document = json.loads(raw)
+                    except json.JSONDecodeError:
+                        document = yaml.safe_load(raw)
+            except (yaml.YAMLError, json.JSONDecodeError) as exc:
+                raise click.ClickException(
+                    f"Fetched OpenAPI specification is invalid: {exc}"
+                ) from exc
+            if not isinstance(document, dict) or not str(document.get("openapi", "")).startswith(
+                ("3.0.", "3.1.")
+            ):
+                raise click.ClickException(
+                    "Only valid OpenAPI 3.0.x and 3.1.x object documents are supported."
+                )
+            _reject_openapi_remote_refs(document)
+            canonical_raw = json.dumps(document, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            spec_hash = hashlib.sha256(canonical_raw).hexdigest()
+            project_runs_dir.mkdir(parents=True, exist_ok=True)
+            cached_spec_file = f"openapi_cached_{spec_hash[:12]}.json"
+            (project_runs_dir / cached_spec_file).write_bytes(canonical_raw)
+            resolved_spec = spec_url
+            fact_list.append(
+                {
+                    "category": "api_spec",
+                    "name": "openapi_spec",
+                    "value": f"OpenAPI {document.get('openapi', 'unknown')}",
+                    "evidence": [spec_url],
+                }
+            )
+        else:
+            source = Path(source_root).resolve(strict=True)
+            requested = Path(spec_str).expanduser()
+            candidate = requested if requested.is_absolute() else source / requested
+            try:
+                resolved = candidate.resolve(strict=True)
+                relative = resolved.relative_to(source).as_posix()
+            except (OSError, ValueError) as exc:
+                raise click.ClickException(
+                    "OpenAPI specification must resolve to a readable file inside the project source directory."
+                ) from exc
+            if not resolved.is_file() or resolved.suffix.lower() not in {".json", ".yaml", ".yml"}:
+                raise click.ClickException(
+                    "OpenAPI specification must be a .json, .yaml, or .yml file."
+                )
+            raw = resolved.read_bytes()
+            if not raw or len(raw) > MAX_OPENAPI_BYTES:
+                raise click.ClickException(
+                    "OpenAPI specification must be non-empty and no larger than 2 MiB."
+                )
+            try:
+                document = (
+                    yaml.safe_load(raw)
+                    if resolved.suffix.lower() in {".yaml", ".yml"}
+                    else json.loads(raw)
+                )
+            except (yaml.YAMLError, json.JSONDecodeError) as exc:
+                raise click.ClickException(f"OpenAPI specification is invalid: {exc}") from exc
+            if not isinstance(document, dict) or not str(document.get("openapi", "")).startswith(
+                ("3.0.", "3.1.")
+            ):
+                raise click.ClickException(
+                    "Only valid OpenAPI 3.0.x and 3.1.x object documents are supported."
+                )
+            resolved_spec = relative
+            spec_hash = hashlib.sha256(raw).hexdigest()
+            fact_list.append(
+                {
+                    "category": "api_spec",
+                    "name": "openapi_spec",
+                    "value": f"OpenAPI {document.get('openapi', 'unknown')}",
+                    "evidence": [relative],
+                }
+            )
 
     api_execution = {
         "target_url": normalized_target,
         "allowed_targets": allowed_targets,
         "allowed_hosts": allowed_targets,
         "openapi_spec": resolved_spec,
+        "openapi_cached_file": cached_spec_file,
         "openapi_sha256": spec_hash,
         "assertions": api_config.get("assertions", []),
-        "allow_private_targets": bool(api_config.get("allow_private_targets", False)),
-        "allow_loopback_targets": bool(api_config.get("allow_loopback_targets", False)),
+        "allow_private_targets": allow_private,
+        "allow_loopback_targets": allow_loopback,
         "max_operations": api_config.get("max_operations", 20),
         "credential_reference": api_config.get("credential_reference"),
         "credential_header": api_config.get("credential_header", "Authorization"),
@@ -353,6 +514,13 @@ def _render_plan_list(project, rows: list[dict]) -> None:
     default=None,
     help="Switch active plan selection to an existing revision number or plan name.",
 )
+@click.option(
+    "--import-spec",
+    "import_specs",
+    multiple=True,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Import manual/codegen Playwright .spec.ts/.spec.js file(s) into workspace black-box specs (repeatable).",
+)
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON.")
 def sta_plan(
     path: str | None,
@@ -373,6 +541,7 @@ def sta_plan(
     plan_name: str | None,
     list_plans_mode: bool,
     select_plan_selector: str | None,
+    import_specs: tuple[Path, ...],
     json_mode: bool,
 ) -> None:
     """Create and persist a versioned plan from the explicit project scope."""
@@ -568,7 +737,12 @@ def sta_plan(
         project.target_url if getattr(project, "intake_mode", "local") == "black_box" else None
     )
     api_execution, api_facts = _resolve_api_plan_inputs(
-        Path(project.source_path), config_data.get("api", {}), effective_target_url, openapi_spec
+        Path(project.source_path),
+        config_data.get("api", {}),
+        effective_target_url,
+        openapi_spec,
+        project_runs_dir=project.get_runs_dir(workspace_path),
+        black_box_mode=(getattr(project, "intake_mode", "local") == "black_box"),
     )
 
     # Add sidecar and service-sidecar configuration
@@ -603,7 +777,28 @@ def sta_plan(
             api_execution["allowed_hosts"] = [origin]
             api_execution["allow_private_targets"] = True
 
-    inspection_facts = list(facts.to_dict()["facts"]) + api_facts
+    from asta.adapters.playwright_crawler import (
+        import_workspace_playwright_specs,
+        prepare_black_box_plan_inputs,
+    )
+
+    if import_specs:
+        try:
+            import_workspace_playwright_specs(workspace_path, project.id, import_specs)
+        except ValueError as exc:
+            raise AstaCliError(
+                str(exc),
+                exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="invalid_usage",
+                error_code="invalid_playwright_spec",
+                command="plan",
+            ) from exc
+
+    bb_facts, bb_execution_cfg = prepare_black_box_plan_inputs(
+        workspace_path, project, api_execution.get("target_url")
+    )
+
+    inspection_facts = list(facts.to_dict()["facts"]) + api_facts + bb_facts
     # --full-suite takes precedence over --changed-since when both are given.
     changed_mapping, changed_result = (None, None)
     if changed_since and not full_suite:
@@ -653,6 +848,7 @@ def sta_plan(
             "authorized_risks": [],
             "api_assertions": api_execution["assertions"],
             "api_execution": api_execution,
+            "black_box_execution": bb_execution_cfg,
             "service_sidecars": resolved_service_sidecars,
             "security_tools": (config_data.get("security") or {}).get("tools"),
             "security_fail_on_severity": (config_data.get("security") or {}).get(

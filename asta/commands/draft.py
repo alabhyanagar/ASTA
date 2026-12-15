@@ -27,11 +27,19 @@ from asta.models import resolve_workspace_path
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
     help="Requirements, PRD, user-story, or Jira JSON spec file(s) to extract RequirementOracles from (repeatable).",
 )
+@click.option(
+    "--import-spec",
+    "import_specs",
+    multiple=True,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Import manual/codegen Playwright .spec.ts/.spec.js file(s) into workspace specs (repeatable).",
+)
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON")
 def sta_draft(
     path: str | None,
     output_dir: Path | None,
     spec_files: tuple[Path, ...],
+    import_specs: tuple[Path, ...],
     json_mode: bool,
 ) -> None:
     """Generate test drafts from gap analysis for review and approval."""
@@ -63,12 +71,41 @@ def sta_draft(
         if existing_bundle is not None:
             oracles = existing_bundle.oracles
 
+    from asta.adapters.playwright_crawler import (
+        import_workspace_playwright_specs,
+        load_page_contexts,
+    )
+
+    imported_specs: list[str] = []
+    if import_specs:
+        try:
+            imported_specs = import_workspace_playwright_specs(
+                workspace_path, project.id, import_specs
+            )
+        except ValueError as exc:
+            raise AstaCliError(
+                str(exc),
+                exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="invalid_usage",
+                error_code="invalid_playwright_spec",
+                command="draft",
+            ) from exc
+
+    page_contexts = load_page_contexts(workspace_path, project.id)
+    default_out = (
+        Path(workspace_path) / ".asta" / "projects" / project.id / "drafts"
+        if getattr(project, "intake_mode", "local") == "black_box"
+        else Path(resolved_path) / ".asta" / "drafts"
+    )
+    effective_out = output_dir or default_out
+
     # Run gap analysis and generate drafts
     try:
         gap_analysis, draft_result = analyze_and_draft(
             str(resolved_path),
-            str(output_dir) if output_dir else None,
+            str(effective_out),
             oracles=oracles,
+            page_contexts=page_contexts,
         )
     except Exception as exc:
         raise AstaCliError(
@@ -89,13 +126,17 @@ def sta_draft(
                 "gap_analysis": gap_analysis.to_dict(),
                 "drafts": draft_result.to_dict(),
                 "oracles_count": len(oracles),
+                "page_contexts_count": len(page_contexts),
+                "imported_specs": imported_specs,
             },
         )
         return
 
-    output_path = output_dir or (resolved_path / ".asta" / "drafts")
+    output_path = effective_out
     click.echo(f"Test Draft Generation for {resolved_path}")
     click.echo(f"Output directory: {output_path}")
+    if imported_specs:
+        click.echo(f"Imported workspace Playwright spec(s): {', '.join(imported_specs)}")
     click.echo()
 
     if not draft_result.drafts:

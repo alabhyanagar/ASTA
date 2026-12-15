@@ -6,10 +6,13 @@ LABEL org.opencontainers.image.title="asta-worker-playwright" \
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
+    PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
+    NODE_PATH=/usr/lib/node_modules
 
 RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
+    && npm install -g @playwright/test axe-core \
+    && npm cache clean --force \
     && ln -sf /usr/bin/python3 /usr/local/bin/python \
     && groupadd -o -g 1000 asta \
     && useradd -o -u 1000 -g 1000 -m -d /home/asta -s /bin/sh asta \

@@ -168,6 +168,7 @@ def bind_execution_specs(
                 "target": target_url,
                 "target_url": target_url,
                 "openapi_spec": api.get("openapi_spec"),
+                "openapi_cached_file": api.get("openapi_cached_file"),
                 "openapi_sha256": api.get("openapi_sha256"),
                 "assertions": (
                     api.get("assertions", []) if check.adapter_id == "httpx_adapter" else []
@@ -628,6 +629,77 @@ def bind_execution_specs(
             pw_rel = resolve_subproject_dir(
                 source_path, ("playwright.config.ts", "playwright.config.js", "playwright.config.mjs")
             )
+            has_repo_pw = any(
+                (source_path / pw_rel / cfg_name).exists()
+                for cfg_name in ("playwright.config.ts", "playwright.config.js", "playwright.config.mjs")
+            )
+            bb_exec = authorization_manifest.get("black_box_execution") or {}
+            use_black_box_web = not has_repo_pw and (
+                getattr(project, "intake_mode", "local") == "black_box"
+                or bool(bb_exec.get("workspace_specs"))
+            )
+            if use_black_box_web:
+                from asta.worker.black_box_web_worker import BLACKBOX_WORKER_ARGV
+
+                limits_dict = _limits_from_manifest(
+                    PLAYWRIGHT_ADAPTER_MANIFEST,
+                    min(timeout_ceiling, PLAYWRIGHT_ADAPTER_MANIFEST.limits.timeout_seconds),
+                )
+                bb_urls = list(bb_exec.get("urls") or [target_url])
+                ws_specs = list(bb_exec.get("workspace_specs") or [])
+                ws_specs_hash = bb_exec.get("workspace_specs_sha256")
+                check.target = target_url
+                check.limits = dict(limits_dict)
+                spec_payload = {
+                    "schema_version": "1.0",
+                    "execution_mode": "black_box_web",
+                    "adapter_id": PLAYWRIGHT_ADAPTER_MANIFEST.adapter_id,
+                    "adapter_version": PLAYWRIGHT_ADAPTER_MANIFEST.adapter_version,
+                    "tool_name": "playwright",
+                    "tool_versions": {"playwright": PLAYWRIGHT_ADAPTER_MANIFEST.tool_version},
+                    "command_argv": list(BLACKBOX_WORKER_ARGV),
+                    "selectors": [target_url],
+                    "ignore_paths": [],
+                    "workdir": "/workspace/outputs",
+                    "package_dir": ".",
+                    "source_path": resolved_source,
+                    "target": target_url,
+                    "target_url": target_url,
+                    "black_box_urls": bb_urls,
+                    "accessibility": check.capability_id == "playwright_accessibility",
+                    "workspace_specs": ws_specs,
+                    "workspace_specs_sha256": ws_specs_hash,
+                    "network_policy": {
+                        "enabled": True,
+                        "allowed_targets": allowed_targets,
+                        "allowed_hosts": list(api.get("allowed_hosts") or []),
+                        "allow_dns": True,
+                        "allow_private_targets": bool(api.get("allow_private_targets", False)),
+                        "allow_loopback_targets": bool(api.get("allow_loopback_targets", False)),
+                    },
+                    "limits": limits_dict,
+                    "expectation_source": "user_criteria",
+                    "evidence_requirements": [
+                        "exit_code",
+                        "stdout",
+                        "stderr",
+                        "junit_xml",
+                        *(["axe_results"] if check.capability_id == "playwright_accessibility" else []),
+                    ],
+                }
+                _pw_auth = authorization_manifest.get("auth_session")
+                if isinstance(_pw_auth, dict) and _pw_auth.get("mode"):
+                    bound_auth = dict(_pw_auth)
+                    if bound_auth.get("mode") == "storage_state":
+                        bound_auth["storage_state_path"] = "/workspace/outputs/storageState.json"
+                    spec_payload["auth_session"] = bound_auth
+                if sidecar_cfg.get("enabled"):
+                    spec_payload["sidecar"] = sidecar_cfg
+                if service_sidecars:
+                    spec_payload["service_sidecars"] = service_sidecars
+                check.execution_spec = spec_payload
+                continue
+
             pw_selectors = ["."]
             pw_scoping_spec = None
             if scoping_active and not scoping_uncertain:

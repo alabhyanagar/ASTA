@@ -44,6 +44,7 @@ async function main() {
   const launchOpts = { headless: true };
   if (process.env.HTTP_PROXY || process.env.HTTPS_PROXY) {
     launchOpts.proxy = { server: process.env.HTTPS_PROXY || process.env.HTTP_PROXY };
+    launchOpts.args = ['--proxy-bypass-list=<-loopback>'];
   }
   const browser = await chromium.launch(launchOpts);
   const ctxOpts = { ignoreHTTPSErrors: true };
@@ -273,6 +274,140 @@ def save_page_contexts(workspace_path: Path, project_id: str, pages: list[PageCo
     return target
 
 
+def load_page_contexts(workspace_path: Path, project_id: str) -> list[PageContext]:
+    """Load previously persisted PageContext records for a project, if available."""
+    target = Path(workspace_path) / ".asta" / "projects" / project_id / "context" / "page_contexts.json"
+    if not target.is_file():
+        return []
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    raw_pages = data.get("pages") if isinstance(data, dict) else None
+    if not isinstance(raw_pages, list):
+        return []
+    return parse_crawl_result_bytes(json.dumps({"pages": raw_pages}).encode("utf-8"))
+
+
+def collect_black_box_urls(
+    workspace_path: Path, project_id: str, target_url: str | None, *, max_urls: int = 25
+) -> list[str]:
+    """Return deduplicated target URL plus same-origin crawled page URLs."""
+    urls: list[str] = []
+    seen: set[str] = set()
+    origin: str | None = None
+    if target_url:
+        norm_root = normalize_black_box_url(target_url)
+        origin = _origin_for_url(norm_root)
+        urls.append(norm_root)
+        seen.add(norm_root.rstrip("/"))
+    for page in load_page_contexts(workspace_path, project_id):
+        if len(urls) >= max_urls:
+            break
+        raw = str(page.url or "").strip()
+        if not raw:
+            continue
+        try:
+            norm = normalize_black_box_url(raw)
+        except ValueError:
+            continue
+        if origin is not None and _origin_for_url(norm) != origin:
+            continue
+        key = norm.rstrip("/")
+        if key not in seen:
+            seen.add(key)
+            urls.append(norm)
+    return urls
+
+
+def get_workspace_specs_dir(workspace_path: Path, project_id: str) -> Path:
+    """Return workspace directory storing manual/codegen Playwright specs for a project."""
+    return Path(workspace_path) / ".asta" / "projects" / project_id / "specs"
+
+
+def list_workspace_playwright_specs(workspace_path: Path, project_id: str) -> tuple[list[str], str | None]:
+    """Return sorted workspace spec filenames and combined SHA-256 digest."""
+    import hashlib
+
+    specs_dir = get_workspace_specs_dir(workspace_path, project_id)
+    if not specs_dir.is_dir():
+        return [], None
+    names = sorted(
+        p.name
+        for p in specs_dir.iterdir()
+        if p.is_file() and p.name.endswith((".spec.ts", ".spec.js", ".spec.mjs"))
+    )
+    if not names:
+        return [], None
+    hasher = hashlib.sha256()
+    for name in names:
+        hasher.update(name.encode("utf-8"))
+        hasher.update(b"\x00")
+        hasher.update((specs_dir / name).read_bytes())
+        hasher.update(b"\x00")
+    return names, hasher.hexdigest()
+
+
+def import_workspace_playwright_specs(
+    workspace_path: Path, project_id: str, spec_files: list[Path] | tuple[Path, ...]
+) -> list[str]:
+    """Validate and copy user/codegen Playwright specs into .asta/projects/<id>/specs/."""
+    import shutil
+
+    MAX_SPEC_FILE_BYTES = 512 * 1024
+    specs_dir = get_workspace_specs_dir(workspace_path, project_id)
+    specs_dir.mkdir(parents=True, exist_ok=True)
+    imported: list[str] = []
+    for raw_path in spec_files:
+        src = Path(raw_path).resolve()
+        if not src.is_file():
+            raise ValueError(f"Spec file not found: {raw_path}")
+        if not src.name.endswith((".spec.ts", ".spec.js", ".spec.mjs")):
+            raise ValueError(
+                f"Playwright spec '{src.name}' must end with .spec.ts, .spec.js, or .spec.mjs."
+            )
+        if "/" in src.name or "\\" in src.name or ".." in src.name:
+            raise ValueError(f"Unsafe Playwright spec filename: {src.name!r}")
+        if src.stat().st_size == 0 or src.stat().st_size > MAX_SPEC_FILE_BYTES:
+            raise ValueError(f"Playwright spec '{src.name}' must be 1 byte..512 KiB.")
+        dest = specs_dir / src.name
+        shutil.copyfile(src, dest)
+        imported.append(src.name)
+    return imported
+
+
+def prepare_black_box_plan_inputs(
+    workspace_path: Path, project: Any, target_url: str | None
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Build deterministic inspection facts and execution config for black-box/workspace Playwright."""
+    ws_specs, ws_specs_hash = list_workspace_playwright_specs(workspace_path, project.id)
+    bb_urls = collect_black_box_urls(workspace_path, project.id, target_url)
+    bb_facts: list[dict[str, Any]] = []
+    if getattr(project, "intake_mode", "local") == "black_box" and target_url:
+        bb_facts.append(
+            {
+                "category": "intake",
+                "name": "black_box_url",
+                "value": target_url,
+                "evidence": bb_urls,
+            }
+        )
+    if ws_specs:
+        bb_facts.append(
+            {
+                "category": "playwright_blackbox",
+                "name": "workspace_specs",
+                "value": str(len(ws_specs)),
+                "evidence": list(ws_specs),
+            }
+        )
+    return bb_facts, {
+        "urls": bb_urls,
+        "workspace_specs": ws_specs,
+        "workspace_specs_sha256": ws_specs_hash,
+    }
+
+
 def crawl_black_box_target(
     *,
     workspace_path: Path,
@@ -370,6 +505,7 @@ def crawl_black_box_target(
                 allowed_hosts=[origin, *list(config.allowed_hosts)],
                 allow_dns=True,
                 scoped_api_egress=True,
+                allow_loopback_targets=config.allow_loopback_targets,
             ),
             mounts=[],
             timeout_seconds=config.timeout_seconds,

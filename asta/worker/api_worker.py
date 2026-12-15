@@ -31,7 +31,25 @@ def _reject_remote_refs(value: Any) -> None:
             _reject_remote_refs(child)
 
 
-def _load_spec(spec_path: str, expected_hash: str) -> dict[str, Any]:
+def _load_spec(
+    spec_path: str, expected_hash: str, *, cached_file: str | None = None
+) -> dict[str, Any]:
+    if cached_file:
+        outputs_dir = Path("/workspace/outputs").resolve()
+        candidate = (outputs_dir / "openapi_cached.json").resolve()
+        if candidate.parent != outputs_dir or not candidate.is_file():
+            raise ValueError("Cached OpenAPI specification is missing from worker outputs")
+        raw = candidate.read_bytes()
+        if not raw or len(raw) > MAX_SPEC_BYTES:
+            raise ValueError("OpenAPI specification is empty or exceeds 2 MiB")
+        if hashlib.sha256(raw).hexdigest() != expected_hash:
+            raise ValueError("OpenAPI specification hash differs from the approved plan")
+        document = json.loads(raw)
+        if not isinstance(document, dict):
+            raise ValueError("OpenAPI document must contain a mapping/object")
+        _reject_remote_refs(document)
+        return document
+
     source = Path("/workspace/source").resolve()
     candidate = (source / spec_path).resolve()
     if source not in candidate.parents or not candidate.is_file():
@@ -171,6 +189,9 @@ def run_payload(payload: dict[str, Any], credential: str | None = None) -> dict[
         allow_private_targets=bool(policy.get("allow_private_targets", False)),
         allow_loopback_targets=bool(policy.get("allow_loopback_targets", False)),
         allow_metadata_endpoints=False,
+        translate_loopback_to_host_gateway=bool(
+            policy.get("allow_loopback_targets", False) and os.environ.get("ASTA_HOST_GATEWAY")
+        ),
         max_redirects=3,
     )
     egress = EgressPolicyValidator(target_policy)
@@ -226,7 +247,11 @@ def run_payload(payload: dict[str, Any], credential: str | None = None) -> dict[
                 credential_prefix=credential_prefix,
             )
         elif adapter_id == "schemathesis_adapter":
-            schema = _load_spec(spec.get("openapi_spec", ""), spec.get("openapi_sha256", ""))
+            schema = _load_spec(
+                spec.get("openapi_spec", ""),
+                spec.get("openapi_sha256", ""),
+                cached_file=spec.get("openapi_cached_file"),
+            )
             output = SchemathesisAdapter().execute(
                 target_url=target,
                 schema=schema,

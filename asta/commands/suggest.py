@@ -25,9 +25,13 @@ def sta_suggest(path: str | None, json_mode: bool) -> None:
         path, workspace_path, json_mode=json_mode, command="suggest"
     )
 
+    from asta.adapters.playwright_crawler import load_page_contexts
+
+    page_contexts = load_page_contexts(workspace_path, project.id)
+
     # Run gap analysis
     try:
-        result = analyze_test_gaps(str(resolved_path))
+        result = analyze_test_gaps(str(resolved_path), page_contexts=page_contexts)
     except Exception as exc:
         raise AstaCliError(
             f"Gap analysis failed: {exc}",

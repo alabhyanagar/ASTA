@@ -51,6 +51,7 @@ class NetworkPolicy:
     allowed_hosts: list[str] = field(default_factory=list)  # Explicit allowlist (host:port or CIDR)
     allow_dns: bool = False  # Allow DNS resolution
     scoped_api_egress: bool = False  # Only the fixed ASTA API worker may use its checked transport
+    allow_loopback_targets: bool = False  # Permit host-gateway / loopback targets when authorized
 
 
 @dataclass(frozen=True)
@@ -76,6 +77,7 @@ class ExecutionRequest:
     timeout_seconds: int  # Per-command timeout (≤ wall_clock_seconds)
     stdin_input: str | None = None
     output_format: str | None = None  # "json" enables syntax-preserving secret redaction
+    extra_hosts: dict[str, str] | None = None  # Explicit container /etc/hosts entries (e.g. host-gateway)
 
 
 @dataclass(frozen=True)

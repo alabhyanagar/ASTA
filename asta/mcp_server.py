@@ -152,9 +152,19 @@ class AstaMCPService:
             project.target_url if getattr(project, "intake_mode", "local") == "black_box" else None
         )
         api_execution, api_facts = _resolve_api_plan_inputs(
-            Path(project.source_path), config_data.get("api") or {}, eff_target, openapi_spec
+            Path(project.source_path),
+            config_data.get("api") or {},
+            eff_target,
+            openapi_spec,
+            project_runs_dir=project.get_runs_dir(self.workspace_path),
+            black_box_mode=(getattr(project, "intake_mode", "local") == "black_box"),
         )
-        inspection_facts = list(facts.to_dict()["facts"]) + api_facts
+        from asta.adapters.playwright_crawler import prepare_black_box_plan_inputs
+
+        bb_facts, bb_execution_cfg = prepare_black_box_plan_inputs(
+            self.workspace_path, project, api_execution.get("target_url")
+        )
+        inspection_facts = list(facts.to_dict()["facts"]) + api_facts + bb_facts
 
         changed_mapping, changed_result = (None, None)
         if changed_since:
@@ -167,6 +177,7 @@ class AstaMCPService:
         auth_manifest = {
             "allowed_targets": list(api_execution.get("allowed_targets") or []),
             "api_execution": api_execution,
+            "black_box_execution": bb_execution_cfg,
             "security_tools": sec_cfg.get("tools"),
             "security_fail_on_severity": sec_cfg.get("fail_on_severity", "high"),
             "auth_session": _resolve_auth_plan_inputs(

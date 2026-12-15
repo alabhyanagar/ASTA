@@ -59,6 +59,7 @@ class TargetPolicy:
     allow_private_targets: bool = False
     allow_loopback_targets: bool = False
     allow_metadata_endpoints: bool = False
+    translate_loopback_to_host_gateway: bool = False
     max_redirects: int = 5
 
 
@@ -192,7 +193,23 @@ def _unwrap_ip(addr_str: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
     return ip
 
 
-def check_ip_allowed(addr_str: str, policy: TargetPolicy) -> tuple[bool, str]:
+def _resolve_connect_host(host: str, policy: TargetPolicy) -> str:
+    """Route authorized localhost targets to host.docker.internal inside Docker containers."""
+    if (
+        policy.allow_loopback_targets
+        and policy.translate_loopback_to_host_gateway
+        and host.lower() in {"localhost", "127.0.0.1", "::1"}
+    ):
+        return "host.docker.internal"
+    return host
+
+
+def check_ip_allowed(
+    addr_str: str,
+    policy: TargetPolicy,
+    *,
+    allow_private_gateway: bool = False,
+) -> tuple[bool, str]:
     """Validate whether an IP address is permitted by the TargetPolicy."""
     try:
         ip = _unwrap_ip(addr_str)
@@ -223,7 +240,7 @@ def check_ip_allowed(addr_str: str, policy: TargetPolicy) -> tuple[bool, str]:
             return False, f"Shared/CGNAT IP '{ip}' is denied"
 
     if ip.is_private:
-        if policy.allow_private_targets:
+        if policy.allow_private_targets or allow_private_gateway:
             return True, "Private IP explicitly authorized"
         return False, f"Private network IP '{ip}' is denied"
 
@@ -334,8 +351,13 @@ class EgressPolicyValidator:
                 port=parsed.port,
             )
 
+        connect_host = _resolve_connect_host(parsed.host, self.policy)
+        gateway_bridge = connect_host != parsed.host or (
+            parsed.host == "host.docker.internal" and self.policy.allow_loopback_targets
+        )
+
         try:
-            literal_ip = ipaddress.ip_address(parsed.host)
+            literal_ip = ipaddress.ip_address(connect_host)
         except ValueError:
             literal_ip = None
 
@@ -343,9 +365,9 @@ class EgressPolicyValidator:
             resolved = [str(literal_ip)]
         else:
             try:
-                resolved = self.resolver(parsed.host, parsed.port)
+                resolved = self.resolver(connect_host, parsed.port)
             except OSError as exc:
-                reason = f"DNS resolution failed for '{parsed.host}': {exc}"
+                reason = f"DNS resolution failed for '{connect_host}': {exc}"
                 self._audit_denied(parsed.normalized_url, parsed.scheme, reason)
                 return EgressDecision(
                     allowed=False,
@@ -356,7 +378,7 @@ class EgressPolicyValidator:
                 )
 
         if not resolved:
-            reason = f"DNS resolution returned no addresses for '{parsed.host}'"
+            reason = f"DNS resolution returned no addresses for '{connect_host}'"
             self._audit_denied(parsed.normalized_url, parsed.scheme, reason)
             return EgressDecision(
                 allowed=False,
@@ -367,7 +389,9 @@ class EgressPolicyValidator:
             )
 
         for ip_str in resolved:
-            ok, ip_reason = check_ip_allowed(ip_str, self.policy)
+            ok, ip_reason = check_ip_allowed(
+                ip_str, self.policy, allow_private_gateway=gateway_bridge
+            )
             if not ok:
                 self._audit_denied(parsed.normalized_url, parsed.scheme, ip_reason)
                 return EgressDecision(
@@ -599,12 +623,12 @@ def run_allowlisted_proxy_server(policy: TargetPolicy, host: str = "0.0.0.0", po
         def do_CONNECT(self) -> None:  # noqa: N802
             target = f"https://{self.path}"
             decision = controller.validate_url(target)
-            if not decision.allowed or not decision.resolved_ips or not decision.parsed:
+            if not decision.allowed or not decision.resolved_ips or not decision.port:
                 self._deny(403, decision.reason or "CONNECT target denied by egress policy")
                 return
             try:
                 upstream = socket.create_connection(
-                    (decision.resolved_ips[0], decision.parsed.port), timeout=15
+                    (decision.resolved_ips[0], decision.port), timeout=15
                 )
             except OSError as exc:
                 self._deny(502, f"Upstream connection failed: {exc}")
@@ -656,6 +680,18 @@ def run_allowlisted_proxy_server(policy: TargetPolicy, host: str = "0.0.0.0", po
         def do_POST(self) -> None:  # noqa: N802
             self._forward_http()
 
+        def do_PUT(self) -> None:  # noqa: N802
+            self._forward_http()
+
+        def do_PATCH(self) -> None:  # noqa: N802
+            self._forward_http()
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            self._forward_http()
+
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            self._forward_http()
+
     class _ThreadedProxyServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         daemon_threads = True
 
@@ -683,6 +719,9 @@ if __name__ == "__main__":
             allowed_targets=tuple(cfg.get("allowed_targets") or ()),
             allow_private_targets=bool(cfg.get("allow_private_targets", False)),
             allow_loopback_targets=bool(cfg.get("allow_loopback_targets", False)),
+            translate_loopback_to_host_gateway=bool(
+                cfg.get("translate_loopback_to_host_gateway", False)
+            ),
         ),
         host=args.host,
         port=args.port,

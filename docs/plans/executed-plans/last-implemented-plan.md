@@ -1,7 +1,8 @@
-# Last Implemented Plan
+# Last Executed Plan — Black-Box Web/API Execution, Loopback Host Reachability & Manual Spec Import (`v1.3.2`)
 
-See [m2c-ux-plan.md](file:///D:/Alabhya/ASTA/docs/plans/executed-plans/m2c-ux-plan.md) for the executed `v1.3.1` Interactive CLI UI, Multi-Plan Selection, `asta project list`, Named Runs, and `sta` Removal plan.
+**Status:** Executed & Verified  
+**Archived Copy:** [m2d-blackbox-plan.md](file:///D:/Alabhya/ASTA/docs/plans/executed-plans/m2d-blackbox-plan.md)  
+**Baseline Version:** `v1.3.2`  
+**Date:** 2026-12-15
 
-- **Release:** `v1.3.1` (Interactive CLI / UX upgrade on `M2c` baseline)
-- **Date:** 2026-12-15
-- **Verification:** `uv lock --check` clean, `ruff check` clean, UX/UI/CLI/MCP targeted run `28 passed`, full suite `466 passed, 22 skipped` (Docker-gated & OS-specific skips unverified in non-daemon test run).
+Implemented live black-box web UI, OpenAPI (`auto` / HTTP(S) URL), accessibility (`axe-core`), and manual Playwright `codegen` (`--import-spec`) planning and isolated Docker execution with `host.docker.internal` loopback gateway support, crawl-to-draft generation (`context/page_contexts.json` -> `tests/e2e/crawled_web.spec.ts`), updated docs including `polycalc` end-to-end recipes, and full verification (`475 passed, 22 skipped` in pytest, `ruff check` and `uv lock --check` clean).

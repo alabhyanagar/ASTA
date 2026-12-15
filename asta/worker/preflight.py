@@ -222,7 +222,27 @@ def validate_approval_and_execution_bindings(
                 raise PreflightError(
                     f"Playwright check '{check.capability_id}' lacks an explicit target-scoped network policy."
                 )
-            validate_command_args(manifest, list(spec.get("command_argv", [])))
+            if spec.get("execution_mode") == "black_box_web":
+                from asta.worker.black_box_web_worker import BLACKBOX_WORKER_ARGV
+
+                if list(spec.get("command_argv", [])) != BLACKBOX_WORKER_ARGV:
+                    raise PreflightError(
+                        f"Playwright black-box check '{check.capability_id}' uses an unapproved worker command."
+                    )
+                for ws_name in spec.get("workspace_specs") or []:
+                    if not isinstance(ws_name, str) or "/" in ws_name or "\\" in ws_name or ".." in ws_name:
+                        raise PreflightError(
+                            f"Playwright black-box check '{check.capability_id}' references an unsafe spec filename."
+                        )
+                if spec.get("workspace_specs") and (
+                    not isinstance(spec.get("workspace_specs_sha256"), str)
+                    or len(str(spec.get("workspace_specs_sha256"))) != 64
+                ):
+                    raise PreflightError(
+                        f"Playwright black-box check '{check.capability_id}' workspace specs lack valid SHA-256 binding."
+                    )
+            else:
+                validate_command_args(manifest, list(spec.get("command_argv", [])))
             _pw_auth = spec.get("auth_session")
             if isinstance(_pw_auth, dict) and _pw_auth.get("mode"):
                 if _pw_auth.get("mode") not in {"header_token", "token_exchange", "storage_state"}:
@@ -305,7 +325,23 @@ def validate_approval_and_execution_bindings(
                     raise PreflightError(f"Invalid bound HTTPX assertions: {exc}") from exc
             if check.adapter_id == "schemathesis_adapter":
                 spec_path = spec.get("openapi_spec")
-                if (
+                cached_file = spec.get("openapi_cached_file")
+                if cached_file is not None:
+                    if (
+                        not isinstance(cached_file, str)
+                        or not cached_file.startswith("openapi_cached_")
+                        or "/" in cached_file
+                        or "\\" in cached_file
+                        or ".." in cached_file
+                    ):
+                        raise PreflightError(
+                            "Cached OpenAPI specification reference is invalid or unsafe."
+                        )
+                    if not isinstance(spec_path, str) or not spec_path.startswith(("http://", "https://")):
+                        raise PreflightError(
+                            "Remote cached OpenAPI specification requires an HTTP(S) source URL."
+                        )
+                elif (
                     not isinstance(spec_path, str)
                     or Path(spec_path).is_absolute()
                     or ".." in Path(spec_path).parts
@@ -402,6 +438,10 @@ def check_target_prerequisites(project: Project, checks: list[PlanCheck]) -> str
         if check.state == "blocked":
             return check.reason or f"Check '{check.capability_id}' is blocked"
         spec = check.execution_spec or {}
+        if spec.get("execution_mode") == "black_box_web":
+            if not spec.get("target_url"):
+                return f"Black-box web check '{check.capability_id}' is missing target_url"
+            continue
         pkg_dir = str(spec.get("package_dir") or ".").strip("/") or "."
         check_root = source_root if pkg_dir == "." else (source_root / pkg_dir)
         for sel in spec.get("selectors", []):

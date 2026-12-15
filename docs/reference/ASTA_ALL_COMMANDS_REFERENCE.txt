@@ -1,7 +1,7 @@
 ================================================================================
 ASTA COMPLETE CLI COMMANDS, OPTIONS & USAGE REFERENCE
 ================================================================================
-Version       : v1.3.1 (M1 + M2a + M2b + M2c + Interactive UX)
+Version       : v1.3.2 (M1 + M2a + M2b + M2c + Interactive UX & Black-Box Execution)
 Entrypoints   : asta, python -m asta.cli, python -m apps.mcp.server
 Requirements  : Python >= 3.12, Docker Desktop / Linux Docker Engine (for workers)
 ================================================================================
@@ -397,15 +397,20 @@ Usage   :
 Arguments:
   PATH                   [optional, STRING] Registered path, URL, or project ID.
 Options :
-  -o, --output-dir DIR   Custom output directory (default: <project>/.asta/drafts).
+  -o, --output-dir DIR   Custom output directory (default: <project>/.asta/drafts,
+                         or .asta/projects/<id>/drafts for --black-box URLs).
   --spec FILE            [MULTI, PATH (existing file)] PRD, story, YAML, or Jira
                          JSON spec file(s) to extract RequirementOracles and
                          emit acceptance test stubs under tests/requirements/.
+  --import-spec FILE     [MULTI, PATH (existing file)] Import recorded/manual
+                         Playwright .spec.ts/.spec.js/.spec.mjs scripts
+                         into .asta/projects/<id>/specs/ for Docker replay.
   --json                 [FLAG] Emit structured JSON (command="draft").
   -h, --help             Show help.
 Examples:
   asta draft D:\repos\my-app
   asta draft D:\repos\my-app --spec docs\PRD.md -o D:\tmp\drafts --json
+  asta draft http://localhost:3000 --import-spec .\calculator.spec.ts
 
 
 ================================================================================
@@ -439,7 +444,13 @@ Options :
   --target-url TEXT      Explicitly authorize an HTTP(S) base URL for API/UI
                          checks (no embedded creds/query/fragment). Defaults to
                          project.target_url automatically for --black-box apps.
-  --openapi-spec TEXT    Relative path (<=2 MiB) to OpenAPI JSON/YAML inside source.
+                         Loopback targets route safely via host.docker.internal.
+  --openapi-spec TEXT    OpenAPI JSON/YAML spec (<=2 MiB): relative path in
+                         source, http(s):// URL (same-origin if --target-url),
+                         or `auto` to probe/cache /openapi.json on target-url.
+  --import-spec FILE     [MULTI, PATH (existing file)] Import external Playwright
+                         .spec.ts/.spec.js/.spec.mjs files into
+                         .asta/projects/<id>/specs/ for sandboxed UI replay.
   --sidecar              [FLAG, default: False] Launch an app sidecar container
                          for API/system tests (requires --start-cmd).
   --start-cmd TEXT       Shell-free command to boot the app sidecar service.
@@ -466,6 +477,8 @@ Examples:
   asta plan D:\repos\my-app --select 1 --json
   asta plan D:\repos\my-app --nl "run unit tests and security scan" --confirm-scope --json
   asta plan D:\repos\api --types api --openapi-spec openapi.yaml --sidecar --start-cmd "uvicorn app:app --host 0.0.0.0 --port 8000" --health-url /health --service-sidecar postgres,redis
+  asta plan http://localhost:8000 --types api --openapi-spec auto --name polycalc-api
+  asta plan http://localhost:3000 --types ui,accessibility --import-spec .\calculator.spec.ts --name manual-ui
   asta plan D:\repos\my-app --types unit --changed-since main
 
 --------------------------------------------------------------------------------
@@ -769,6 +782,22 @@ Multi-Plan + Named-Run Workflow Example:
   asta status --list
   asta diff baseline after-fix --project D:\repos\my-app
   asta report D:\repos\my-app --run-id after-fix --format markdown,json
+
+Black-Box PolyCalc & Manual Playwright Recording Workflow (v1.3.2):
+  # Live PolyCalc API (:8000) OpenAPI auto-discovery + Schemathesis
+  asta project add http://localhost:8000 --black-box --confirm-ownership --types api
+  asta plan http://localhost:8000 --types api --openapi-spec auto --name polycalc-api
+  asta approve http://localhost:8000 --confirm-all
+  asta run http://localhost:8000 --name polycalc-api-run
+
+  # Live PolyCalc Frontend (:3000) crawl + optional manual codegen replay + axe-core
+  npx playwright codegen http://localhost:3000 -o calculator.spec.ts
+  asta project add http://localhost:3000 --black-box --confirm-ownership --types ui,accessibility
+  asta inspect http://localhost:3000 --crawl --max-pages 5
+  asta draft http://localhost:3000
+  asta plan http://localhost:3000 --types ui,accessibility --import-spec .\calculator.spec.ts --name polycalc-ui
+  asta approve http://localhost:3000 --confirm-all
+  asta run http://localhost:3000 --name polycalc-ui-run
 
 Schema-v1 asta.toml sections:
   Required : [project], [scope], [execution]

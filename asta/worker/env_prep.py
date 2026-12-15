@@ -66,6 +66,8 @@ def prepare_adapter_environments(
             continue
         adapter_id = check.adapter_id
         spec = check.execution_spec or {}
+        if spec.get("execution_mode") == "black_box_web":
+            continue
         pkg_dir = str(spec.get("package_dir") or ".").strip("/") or "."
         adapter_pkg_dirs.setdefault(adapter_id, pkg_dir)
         bucket = adapter_lockfiles.setdefault(adapter_id, [])

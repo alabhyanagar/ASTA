@@ -829,6 +829,17 @@ class ApplicabilityEvaluator:
             evidence=evidence,
         )
 
+    @staticmethod
+    def _has_black_box_web_mode(facts_by_category: dict) -> bool:
+        has_bb_url = any(
+            f.get("name") == "black_box_url" for f in facts_by_category.get("intake", [])
+        )
+        has_ws_specs = any(
+            f.get("name") == "workspace_specs"
+            for f in facts_by_category.get("playwright_blackbox", [])
+        )
+        return has_bb_url or has_ws_specs
+
     def _check_signal(
         self,
         signal: CapabilitySignal,
@@ -976,7 +987,7 @@ class ApplicabilityEvaluator:
                     name = str(fact.get("name", "")).lower()
                     if "playwright.config" in name or name == "playwright":
                         return True
-            return False
+            return self._has_black_box_web_mode(facts_by_category)
 
         elif signal.name == "ui_test_files":
             for fact in facts_by_category.get("test_file", []):
@@ -984,7 +995,7 @@ class ApplicabilityEvaluator:
                     evidence_blob = " ".join(str(e).lower() for e in fact.get("evidence", []))
                     if ".spec." in evidence_blob or "e2e" in evidence_blob or "playwright" in evidence_blob:
                         return True
-            return False
+            return self._has_black_box_web_mode(facts_by_category)
 
         elif signal.name == "ui_target_authorized":
             api_exec = authorization_manifest.get("api_execution") or {}
@@ -1074,6 +1085,8 @@ class ApplicabilityEvaluator:
             )
 
         if "no playwright configuration" in condition_lower:
+            if self._has_black_box_web_mode(facts_by_category):
+                return False
             for cat in ("tool", "framework", "dependency", "manifest"):
                 for fact in facts_by_category.get(cat, []):
                     name = str(fact.get("name", "")).lower()
@@ -1082,6 +1095,8 @@ class ApplicabilityEvaluator:
             return True
 
         if "no playwright test files" in condition_lower:
+            if self._has_black_box_web_mode(facts_by_category):
+                return False
             for fact in facts_by_category.get("test_file", []):
                 if str(fact.get("name", "")).lower() == "javascript test files":
                     evidence_blob = " ".join(str(e).lower() for e in fact.get("evidence", []))

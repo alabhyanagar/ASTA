@@ -41,10 +41,75 @@ class DraftResult:
         }
 
 
+def _suggest_crawl_playwright_draft(page_contexts: list[Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build a gap record and starter Playwright .spec.ts from crawled PageContext records."""
+    import json as _json
+
+    urls: list[str] = []
+    form_count = 0
+    control_checks: list[str] = []
+    for raw in page_contexts[:15]:
+        data = raw.model_dump() if hasattr(raw, "model_dump") else dict(raw)
+        url = str(data.get("url") or "").strip()
+        if url:
+            urls.append(url)
+        forms = list(data.get("forms") or [])
+        form_count += len(forms)
+        for form in forms[:3]:
+            for field in (form.get("fields") or [])[:5]:
+                name = field.get("name")
+                if name:
+                    sel = f'[name="{name}"]'
+                    control_checks.append(
+                        f"  await expect(page.locator({_json.dumps(sel)}).first()).toBeVisible();"
+                    )
+
+    if not urls:
+        urls = ["/"]
+    unique_urls = list(dict.fromkeys(urls))
+    control_snippet = "\n".join(control_checks[:8])
+    tests_blocks = []
+    for idx, page_url in enumerate(unique_urls, start=1):
+        extra = f"\n{control_snippet}" if idx == 1 and control_snippet else ""
+        tests_blocks.append(
+            f"test('crawled page {idx}: loads cleanly without runtime errors', async ({{ page }}) => {{\n"
+            f"  const errors: string[] = [];\n"
+            f"  page.on('pageerror', (err) => errors.push(String(err)));\n"
+            f"  page.on('console', (msg) => {{ if (msg.type() === 'error') errors.push(msg.text()); }});\n"
+            f"  const response = await page.goto({_json.dumps(page_url)}, {{ waitUntil: 'domcontentloaded' }});\n"
+            f"  expect(response?.status() ?? 0).toBeLessThan(400);\n"
+            f"  expect(errors).toEqual([]);{extra}\n"
+            f"}});\n"
+        )
+
+    content = (
+        "// Auto-generated from ASTA --crawl PageContext discoveries for human review\n"
+        "import { test, expect } from '@playwright/test';\n\n"
+        + "\n".join(tests_blocks)
+    )
+    gap = {
+        "type": "web_crawl_coverage",
+        "stack": "playwright",
+        "severity": "medium",
+        "description": (
+            f"Crawled {len(page_contexts)} live web page(s) ({form_count} form(s)) missing Playwright E2E/a11y specs."
+        ),
+        "expectation_source": "crawled_dom_context",
+    }
+    suggestion = {
+        "type": "ui",
+        "file": "tests/e2e/crawled_web.spec.ts",
+        "content": content,
+        "description": f"Playwright E2E draft generated from {len(unique_urls)} crawled web route(s)",
+    }
+    return gap, suggestion
+
+
 def analyze_test_gaps(
     project_path: str,
     *,
     oracles: list[Any] | None = None,
+    page_contexts: list[Any] | None = None,
 ) -> GapAnalysisResult:
     """
     Analyze test gaps in a project without AI.
@@ -115,6 +180,11 @@ def analyze_test_gaps(
                 "description": f"Requirement oracle test draft for '{title}'",
             }
         )
+
+    if page_contexts:
+        bb_gap, bb_suggestion = _suggest_crawl_playwright_draft(page_contexts)
+        gaps.append(bb_gap)
+        suggested_checks.append(bb_suggestion)
 
     return GapAnalysisResult(
         project_path=str(project_root),
@@ -419,6 +489,7 @@ def analyze_and_draft(
     output_dir: str | None = None,
     *,
     oracles: list[Any] | None = None,
+    page_contexts: list[Any] | None = None,
 ) -> tuple[GapAnalysisResult, DraftResult]:
     """
     Run complete gap analysis and generate drafts.
@@ -427,12 +498,15 @@ def analyze_and_draft(
         project_path: Path to project root
         output_dir: Optional directory to write drafts (defaults to .asta/drafts)
         oracles: Optional RequirementOracle records from spec ingestion (ASTA-225)
+        page_contexts: Optional PageContext crawl records for Playwright draft generation
 
     Returns:
         Tuple of (GapAnalysisResult, DraftResult)
     """
     project_root = Path(project_path).resolve()
-    gap_analysis = analyze_test_gaps(str(project_root), oracles=oracles)
+    gap_analysis = analyze_test_gaps(
+        str(project_root), oracles=oracles, page_contexts=page_contexts
+    )
     draft_result = generate_test_drafts(str(project_root), gap_analysis)
 
     # Write drafts if output_dir specified
