@@ -113,6 +113,92 @@ def utc_now_iso() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
+_VITEST_RO_PRELOAD = """\
+import fs, { mkdirSync, existsSync, promises as fsp } from 'node:fs';
+import { register } from 'node:module';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const cfgDir = '/workspace/outputs/.asta-vite-cfg';
+const cacheDir = '/workspace/outputs/.asta-vite-cache';
+mkdirSync(cfgDir, { recursive: true });
+mkdirSync(cacheDir, { recursive: true });
+
+const toPathStr = (p) => {
+  if (typeof p === 'string') return p;
+  if (p instanceof URL && p.protocol === 'file:') {
+    try { return fileURLToPath(p); } catch { return null; }
+  }
+  return null;
+};
+
+const remapPath = (p) => {
+  const s = toPathStr(p);
+  if (!s || !s.startsWith('/workspace/source/')) return null;
+  if (/\\.timestamp-.*\\.mjs$/.test(s)) {
+    return `${cfgDir}/${s.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+  }
+  if (s.includes('/node_modules/.vite')) {
+    return `${cacheDir}/${s.slice('/workspace/source/'.length)}`;
+  }
+  return null;
+};
+
+const origFsp = {
+  writeFile: fsp.writeFile.bind(fsp),
+  mkdir: fsp.mkdir.bind(fsp),
+  readFile: fsp.readFile.bind(fsp),
+  stat: fsp.stat.bind(fsp),
+  unlink: fsp.unlink.bind(fsp),
+};
+fsp.writeFile = (file, data, opts) => origFsp.writeFile(remapPath(file) ?? file, data, opts);
+fsp.mkdir = (dir, opts) => origFsp.mkdir(remapPath(dir) ?? dir, opts);
+fsp.readFile = (file, opts) => origFsp.readFile(remapPath(file) ?? file, opts);
+fsp.stat = (file, opts) => origFsp.stat(remapPath(file) ?? file, opts);
+fsp.unlink = (file) => origFsp.unlink(remapPath(file) ?? file);
+
+const origExistsSync = fs.existsSync.bind(fs);
+const origMkdirSync = fs.mkdirSync.bind(fs);
+const origUnlink = fs.unlink.bind(fs);
+const origUnlinkSync = fs.unlinkSync.bind(fs);
+fs.existsSync = (file) => origExistsSync(remapPath(file) ?? file);
+fs.mkdirSync = (dir, opts) => origMkdirSync(remapPath(dir) ?? dir, opts);
+fs.unlink = (file, cb) => origUnlink(remapPath(file) ?? file, cb);
+fs.unlinkSync = (file) => origUnlinkSync(remapPath(file) ?? file);
+
+const loaderSrc = `
+import { existsSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+export async function resolve(specifier, context, nextResolve) {
+  if (specifier.startsWith('file:///workspace/source/') && /\\\\.timestamp-.*\\\\.mjs$/.test(specifier)) {
+    const rawPath = decodeURIComponent(new URL(specifier).pathname);
+    const alt = '/workspace/outputs/.asta-vite-cfg/' + rawPath.replace(/[^a-zA-Z0-9._-]/g, '_');
+    if (existsSync(alt)) return nextResolve(pathToFileURL(alt).href, context);
+  }
+  return nextResolve(specifier, context);
+}
+`;
+register(`data:text/javascript,${encodeURIComponent(loaderSrc)}`, import.meta.url);
+"""
+
+
+def _stage_vitest_ro_preload(scratch_dir: Path) -> Path:
+    """Write a Node `--import` preload in writable scratch so Vitest never writes to `:ro` source."""
+    for sub in (".asta-vite-cfg", ".asta-vite-cache"):
+        d = scratch_dir / sub
+        d.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(d, 0o777)
+        except OSError:
+            pass
+    preload_path = scratch_dir / ".asta-vitest-ro.mjs"
+    preload_path.write_text(_VITEST_RO_PRELOAD, encoding="utf-8")
+    try:
+        os.chmod(preload_path, 0o644)
+    except OSError:
+        pass
+    return preload_path
+
+
 def compute_source_tree_hash(source_path: Path) -> str:
     """Compute a deterministic SHA-256 hash of the target source tree without modifying files."""
     root = Path(source_path).resolve()
@@ -1926,6 +2012,15 @@ class WorkerRunner:
             # compiled Go test binaries and build cache inside writable outputs.
             req_env.setdefault("GOCACHE", "/workspace/outputs/.gocache")
             req_env["GOTMPDIR"] = "/workspace/outputs/.gotmp"
+        if plan_check.adapter_id == "jest_adapter" and spec.get("runner") == "vitest":
+            # Vite writes bundled config temp files (`vitest.config.ts.timestamp-*.mjs`)
+            # and cache files under `/workspace/source/...`; redirect those writes into
+            # writable `/workspace/outputs/` so `/workspace/source` remains strictly `:ro`.
+            existing_node_opts = req_env.get("NODE_OPTIONS", "").strip()
+            import_flag = "--import=/workspace/outputs/.asta-vitest-ro.mjs"
+            req_env["NODE_OPTIONS"] = (
+                f"{existing_node_opts} {import_flag}".strip() if existing_node_opts else import_flag
+            )
         if auth_material is not None and getattr(auth_material, "storage_state", None):
             # Path only — the session contents travel in the 0o600 scratch
             # file written below, never in env values or the spec (ASTA-214).
@@ -2097,6 +2192,12 @@ class WorkerRunner:
             elif plan_check.adapter_id == "go_test_adapter" and getattr(sandbox, "scratch_dir", None):
                 (Path(sandbox.scratch_dir) / ".gotmp").mkdir(parents=True, exist_ok=True)
                 (Path(sandbox.scratch_dir) / ".gocache").mkdir(parents=True, exist_ok=True)
+            elif (
+                plan_check.adapter_id == "jest_adapter"
+                and spec.get("runner") == "vitest"
+                and getattr(sandbox, "scratch_dir", None)
+            ):
+                _stage_vitest_ro_preload(Path(sandbox.scratch_dir))
             exec_result = sandbox.execute(req)
             if storage_state_scratch is not None:
                 # Session material dies with the attempt: unlink before any

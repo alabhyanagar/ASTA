@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import click
 
@@ -69,13 +70,35 @@ def sta_inspect(
                 error_code="missing_argument",
                 command="inspect",
             )
-        path = click.prompt("Project path or URL", type=str)
+        path = click.prompt("Project path or URL", type=str).strip()
+        if len(path) >= 2 and path[0] == path[-1] and path[0] in ("'", '"'):
+            path = path[1:-1].strip()
 
     workspace_path = resolve_workspace_path()
     registered = Project.load(path, workspace_path)
 
     if registered is not None and registered.intake_mode == "black_box":
         path_obj = Path(registered.source_path)
+    elif path.lower().startswith(("http://", "https://")):
+        parsed_req = urlsplit(path)
+        registered_all = Project.list_all(workspace_path)
+        candidates = [p.target_url for p in registered_all if p.intake_mode == "black_box" and p.target_url]
+        hint = ""
+        if parsed_req.hostname in {"localhost", "127.0.0.1", "::1"} and candidates:
+            same_port = [
+                u for u in candidates if urlsplit(u).port == parsed_req.port
+            ]
+            if same_port:
+                hint = f" Registered black-box target on port {parsed_req.port}: {', '.join(same_port)}."
+        raise AstaCliError(
+            f"Black-box URL '{path}' is not registered in this workspace.{hint} "
+            "Run 'asta project add <url> --black-box --confirm-ownership' first.",
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="not_found",
+            error_code="project_not_found",
+            data={"project_path": str(path)},
+            command="inspect",
+        )
     else:
         path_obj = Path(path)
         if not path_obj.exists() or not path_obj.is_dir():
@@ -149,8 +172,6 @@ def sta_inspect(
                 error_code="black_box_required",
                 command="inspect",
             )
-        from urllib.parse import urlsplit
-
         from asta.adapters.playwright_crawler import BlackBoxCrawlConfig, crawl_black_box_target
         from asta.configuration import load_project_configuration
 
@@ -173,6 +194,16 @@ def sta_inspect(
                 ),
             )
             data["pages"] = [p.model_dump() for p in pages]
+            failed_pages = [p for p in pages if p.status_code is None or p.status_code >= 500]
+            if failed_pages:
+                sample = failed_pages[0]
+                err_hint = (
+                    f" ({sample.console_errors[0]})" if sample.console_errors else ""
+                )
+                data["crawl_warnings"] = [
+                    f"{len(failed_pages)}/{len(pages)} crawled page(s) failed with HTTP "
+                    f"{sample.status_code or 'error'}{err_hint}."
+                ]
         except Exception as exc:
             raise AstaCliError(
                 f"Sandboxed Playwright crawl failed: {exc}",
@@ -215,6 +246,8 @@ def sta_inspect(
             pgs = data["pages"]
             assert isinstance(pgs, list)
             click.echo(f"Crawled pages: {len(pgs)}")
+            for warning in data.get("crawl_warnings") or []:
+                click.echo(f"Warning: {warning}")
         for fact in lang_facts:
             if fact.name == "primary":
                 click.echo(f"Confidence: {fact.confidence.value}")

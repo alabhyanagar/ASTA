@@ -616,3 +616,119 @@ def test_worker_runner_orchestrates_service_sidecars_zookeeper_reset_and_ro_cach
     assert recorded_env.get("KAFKA_BOOTSTRAP_SERVERS") == "kafka:9092"
     assert recorded_env.get("PYTHONPATH") == "/workspace/env_cache/py:/workspace/source"
     assert recorded_req.env == {}  # Scrubbed in runner finally block
+
+
+def test_vitest_readonly_preload_staged_and_allowed(tmp_path: Path) -> None:
+    from asta.worker.runner import _stage_vitest_ro_preload
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    preload = _stage_vitest_ro_preload(scratch)
+    assert preload.is_file()
+    assert (scratch / ".asta-vite-cfg").is_dir()
+    assert (scratch / ".asta-vite-cache").is_dir()
+    src = preload.read_text(encoding="utf-8")
+    assert ".timestamp-" in src
+    assert "node_modules/.vite" in src
+
+    ws = tmp_path / "ws_vitest"
+    ws.mkdir()
+    src_dir = tmp_path / "js_src"
+    src_dir.mkdir()
+    captured: list[tuple[dict[str, str], set[str] | frozenset[str] | None, Path]] = []
+
+    class _FakeVitestSandbox:
+        def __init__(self, *, run_id: str, extra_allowed_env_keys=None, **_kwargs):
+            self._scratch = tmp_path / "runner-scratch"
+            self._allowed = extra_allowed_env_keys
+            self._last_cleanup_report = {}
+
+        @property
+        def scratch_dir(self) -> Path:
+            return self._scratch
+
+        @property
+        def is_available(self) -> bool:
+            return True
+
+        @property
+        def last_cleanup_report(self) -> dict:
+            return self._last_cleanup_report
+
+        def prepare(self, req) -> None:
+            self._scratch.mkdir(parents=True, exist_ok=True)
+
+        def execute(self, req):
+            captured.append((dict(req.env), self._allowed, self._scratch))
+            junit = (
+                b'<?xml version="1.0" encoding="utf-8"?>'
+                b'<testsuite tests="1" failures="0" errors="0" skipped="0">'
+                b'<testcase classname="Calculator" name="renders" time="0.01"/>'
+                b"</testsuite>"
+            )
+            (self._scratch / "junit.xml").write_bytes(junit)
+            return SimpleNamespace(
+                exit_code=0,
+                stdout="",
+                stderr="",
+                timed_out=False,
+                killed=False,
+                cancelled=False,
+                duration_seconds=0.05,
+                resource_usage={},
+                artifacts=["junit.xml"],
+            )
+
+        def read_output_file(self, rel: str, max_bytes: int = 5 * 1024 * 1024):
+            p = self._scratch / rel
+            return p.read_bytes() if p.exists() else None
+
+        def cleanup(self) -> None:
+            self._last_cleanup_report = {"cleanup_ok": True}
+
+    from asta.planner import PlanCheck
+
+    wr = WorkerRunner(ws, sandbox_factory=_FakeVitestSandbox)
+    chk = PlanCheck(
+        key="Check(test_level=unit, capability=jest_unit)",
+        title="JS Unit",
+        description="Vitest unit check",
+        capability_id="jest_unit",
+        test_type="unit",
+        adapter_id="jest_adapter",
+        execution_spec={
+            "adapter_id": "jest_adapter",
+            "runner": "vitest",
+            "command_argv": ["npx", "vitest", "run", "--reporter=junit", "--outputFile=/workspace/outputs/junit.xml", "."],
+            "workdir": "/workspace/source/frontend",
+            "limits": {"timeout_seconds": 60, "memory_mb": 1024},
+            "network_policy": {"enabled": False},
+            "expectation_source": "existing_test",
+        },
+    )
+    wr.state_machine.engine.create_run_with_checks(
+        run_id="run_vt",
+        project_id="proj_vt",
+        plan_revision=1,
+        content_hash="abc123",
+        scope_types=["unit"],
+        risk_approval="low",
+        checks=[{"check_id": "chk_vt", "check_key": chk.key, "capability_id": "jest_unit"}],
+    )
+    ev, _rec, _cln = wr._execute_single_attempt(
+        run_id="run_vt",
+        worker_id="w_1",
+        check_id="chk_vt",
+        attempt_num=1,
+        plan_check=chk,
+        source_path=src_dir,
+        image_prov={"image": "asta-worker-node:1.1"},
+        explicit_timeout_assertion=False,
+        cancel_check=lambda: False,
+    )
+    assert ev.status.value == "Passed"
+    assert len(captured) == 1
+    env, allowed_keys, scratch_used = captured[0]
+    assert "--import=/workspace/outputs/.asta-vitest-ro.mjs" in env["NODE_OPTIONS"]
+    assert allowed_keys is not None and "NODE_OPTIONS" in allowed_keys
+    assert (scratch_used / ".asta-vitest-ro.mjs").is_file()

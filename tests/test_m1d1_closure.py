@@ -730,6 +730,21 @@ def test_skipped_noop():
     assert ext_analysis.status == "uncertain"
     assert ext_analysis.needs_review is True
 
+    # 3b) Subproject pytest layout (e.g. backend/tests/unit/test_calc.py) resolves cleanly
+    subproj = tmp_path / "poly_sub"
+    (subproj / "backend" / "tests" / "unit").mkdir(parents=True)
+    (subproj / "backend" / "requirements.txt").write_text("pytest\n", encoding="utf-8")
+    (subproj / "backend" / "tests" / "unit" / "test_calc.py").write_text(
+        "class TestCalculator:\n    def test_add(self):\n        assert 2 + 3 == 5\n",
+        encoding="utf-8",
+    )
+    sub_analysis = analyze_executed_pytest_assertions(
+        subproj,
+        [{"classname": "tests.unit.test_calc.TestCalculator", "name": "test_add", "outcome": "passed"}],
+    )
+    assert sub_analysis.status == "verified"
+    assert sub_analysis.needs_review is False
+
     # 4) End-to-end CLI check on assertion-free test suite -> exit 0, Verdict Passed, Quality Needs review
     workspace = tmp_path / "ws_ast"
     workspace.mkdir()
