@@ -217,3 +217,73 @@ def test_slash_completer_suggests_commands_plans_and_runs(tmp_path: Path, monkey
 
     diff_args = [c.text for c in completer.get_completions(Document("/diff al"), CompleteEvent())]
     assert "alpha-run" in diff_args
+
+
+def test_shell_windows_tokens_approve_and_inspect_options(tmp_path: Path, monkeypatch) -> None:
+    import os
+
+    from asta.models import Project
+    from asta.ui.shell import _split_shell_tokens
+
+    monkeypatch.setattr(os, "name", "nt")
+    tokens = _split_shell_tokens(r"/add D:\Alabhya\ASTA\polycalc --types unit")
+    assert tokens == ["/add", r"D:\Alabhya\ASTA\polycalc", "--types", "unit"]
+    quoted = _split_shell_tokens(r"/add 'D:\Alabhya\My App' --confirm-ownership")
+    assert quoted == ["/add", r"D:\Alabhya\My App", "--confirm-ownership"]
+
+    workspace = tmp_path / "ws_ux"
+    workspace.mkdir()
+    repo = _make_sample_project(tmp_path, "ux_app")
+    monkeypatch.chdir(workspace)
+    runner = CliRunner()
+    assert (
+        runner.invoke(
+            cli, ["project", "add", str(repo), "--types", "unit", "--confirm-ownership", "--json"]
+        ).exit_code
+        == 0
+    )
+    assert (
+        runner.invoke(
+            cli, ["plan", str(repo), "--types", "unit", "--name", "unit-test-plan-1", "--json"]
+        ).exit_code
+        == 0
+    )
+    assert (
+        runner.invoke(
+            cli,
+            [
+                "project",
+                "add",
+                "http://127.0.0.1:3000",
+                "--black-box",
+                "--confirm-ownership",
+                "--types",
+                "ui",
+                "--json",
+            ],
+        ).exit_code
+        == 0
+    )
+
+    out = io.StringIO()
+    shell = AstaInteractiveShell(
+        workspace_path=workspace,
+        console=Console(file=out, force_terminal=False, no_color=True),
+    )
+    shell.active_project_id = Project.load(str(repo), workspace).id
+    # Approve active project's named plan via positional shorthand
+    injected_approve = shell._inject_project_if_missing("approve", ["unit-test-plan-1", "--confirm-all"])
+    assert injected_approve[0] == "approve"
+    assert "--plan" in injected_approve
+    assert "unit-test-plan-1" in injected_approve
+
+    # `--max-pages 15` must not fool positional path detection on /inspect
+    shell.active_project_id = Project.load("http://127.0.0.1:3000", workspace).id
+    injected_inspect = shell._inject_project_if_missing("inspect", ["--crawl", "--max-pages", "15"])
+    assert injected_inspect[:2] == ["inspect", "http://127.0.0.1:3000"]
+
+    # Unregistered loopback alias URL fails cleanly with port hint, not "directory does not exist"
+    bad_inspect = runner.invoke(cli, ["inspect", "http://localhost:3000", "--crawl"])
+    assert bad_inspect.exit_code != 0
+    assert "not registered" in bad_inspect.output
+    assert "http://127.0.0.1:3000" in bad_inspect.output

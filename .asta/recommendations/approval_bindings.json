@@ -450,5 +450,1035 @@
         ]
       }
     }
+  },
+  {
+    "binding_id": "bind_8e97c78ac089",
+    "plan_content_hash": "36954231b904af3505965b48a9af6cd44f11ac98417d0106efd2bc1006526a5f",
+    "plan_revision": 1,
+    "project_name": "polycalc",
+    "scope_types": [
+      "unit"
+    ],
+    "risk_approval": "low",
+    "policy_version": "1.0",
+    "approved_checks": [
+      "pytest_unit",
+      "jest_unit",
+      "go_unit"
+    ],
+    "excluded_checks": [
+      "pytest_integration",
+      "schemathesis_api",
+      "httpx_api_assert",
+      "jest_integration",
+      "playwright_ui",
+      "playwright_accessibility",
+      "security_sast",
+      "security_bandit",
+      "security_secrets",
+      "security_sca",
+      "security_osv"
+    ],
+    "approved_recommendations": [],
+    "declined_recommendations": [],
+    "deferred_recommendations": [],
+    "approved_at": "2026-12-15T09:13:56.319094Z",
+    "approved_by": "cli-user",
+    "valid": true,
+    "invalidation_reason": null,
+    "invalidated_at": null,
+    "source_path": "D:\\Alabhya\\ASTA\\polycalc",
+    "execution_bindings": {
+      "pytest_unit": {
+        "schema_version": "1.0",
+        "adapter_id": "pytest_adapter",
+        "adapter_version": "1.0.0",
+        "tool_name": "pytest",
+        "tool_versions": {
+          "pytest": ">=8.2.0",
+          "python": "python>=3.12"
+        },
+        "command_argv": [
+          "python",
+          "-m",
+          "pytest",
+          "-q",
+          "--tb=short",
+          "--junitxml=/workspace/outputs/junit.xml",
+          "--basetemp=/workspace/outputs/pytest_tmp",
+          "-o",
+          "cache_dir=/workspace/outputs/.pytest_cache",
+          "--cov=.",
+          "--cov-report=json:/workspace/outputs/coverage.json",
+          "-m",
+          "unit",
+          "backend/tests/unit/test_calc.py"
+        ],
+        "selectors": [
+          "backend/tests/unit/test_calc.py"
+        ],
+        "ignore_paths": [],
+        "source_path": "D:\\Alabhya\\ASTA\\polycalc",
+        "target": "local",
+        "network_policy": {
+          "enabled": false,
+          "allowed_hosts": [],
+          "allow_dns": false
+        },
+        "limits": {
+          "timeout_seconds": 300,
+          "cpu_cores": 2.0,
+          "memory_mb": 2048,
+          "disk_mb": 512,
+          "max_processes": 50,
+          "output_mb": 5
+        },
+        "expectation_source": "existing_test",
+        "evidence_requirements": [
+          "exit_code",
+          "stdout",
+          "stderr",
+          "junit_xml",
+          "pytest_version"
+        ]
+      },
+      "jest_unit": {
+        "schema_version": "1.0",
+        "adapter_id": "jest_adapter",
+        "adapter_version": "1.0.0",
+        "tool_name": "vitest",
+        "runner": "vitest",
+        "tool_versions": {
+          "vitest": ">=9.0.0"
+        },
+        "command_argv": [
+          "npx",
+          "vitest",
+          "run",
+          "--reporter=junit",
+          "--outputFile=/workspace/outputs/junit.xml",
+          "tests/unit/Calculator.test.tsx"
+        ],
+        "selectors": [
+          "tests/unit/Calculator.test.tsx"
+        ],
+        "ignore_paths": [],
+        "workdir": "/workspace/source/frontend",
+        "package_dir": "frontend",
+        "source_path": "D:\\Alabhya\\ASTA\\polycalc",
+        "target": "local",
+        "network_policy": {
+          "enabled": false,
+          "allowed_hosts": [],
+          "allow_dns": false
+        },
+        "limits": {
+          "timeout_seconds": 300,
+          "cpu_cores": 2.0,
+          "memory_mb": 2048,
+          "disk_mb": 512,
+          "max_processes": 50,
+          "output_mb": 5
+        },
+        "expectation_source": "existing_test",
+        "evidence_requirements": [
+          "exit_code",
+          "stdout",
+          "stderr",
+          "junit_xml"
+        ]
+      },
+      "go_unit": {
+        "schema_version": "1.0",
+        "adapter_id": "go_test_adapter",
+        "adapter_version": "1.0.0",
+        "tool_name": "go",
+        "tool_versions": {
+          "go": ">=1.21.0"
+        },
+        "command_argv": [
+          "go",
+          "test",
+          "-json",
+          "-coverprofile=/workspace/outputs/coverage.out",
+          "./..."
+        ],
+        "selectors": [
+          "./..."
+        ],
+        "ignore_paths": [],
+        "workdir": "/workspace/source/calculator",
+        "package_dir": "calculator",
+        "source_path": "D:\\Alabhya\\ASTA\\polycalc",
+        "target": "local",
+        "network_policy": {
+          "enabled": false,
+          "allowed_hosts": [],
+          "allow_dns": false
+        },
+        "limits": {
+          "timeout_seconds": 300,
+          "cpu_cores": 2.0,
+          "memory_mb": 2048,
+          "disk_mb": 512,
+          "max_processes": 50,
+          "output_mb": 5
+        },
+        "expectation_source": "existing_test",
+        "evidence_requirements": [
+          "exit_code",
+          "stdout",
+          "stderr"
+        ]
+      }
+    }
+  },
+  {
+    "binding_id": "bind_a77acc1fb9d0",
+    "plan_content_hash": "ab13bda53726577a6c7e87f2ad4856c1fc516bb8fdc521fbcbe57086997b724c",
+    "plan_revision": 2,
+    "project_name": "polycalc",
+    "scope_types": [
+      "integration"
+    ],
+    "risk_approval": "low",
+    "policy_version": "1.0",
+    "approved_checks": [
+      "pytest_integration",
+      "jest_integration"
+    ],
+    "excluded_checks": [
+      "pytest_unit",
+      "schemathesis_api",
+      "httpx_api_assert",
+      "jest_unit",
+      "go_unit",
+      "junit_unit",
+      "dotnet_unit",
+      "playwright_ui",
+      "playwright_accessibility",
+      "security_sast",
+      "security_bandit",
+      "security_secrets",
+      "security_sca",
+      "security_osv"
+    ],
+    "approved_recommendations": [],
+    "declined_recommendations": [],
+    "deferred_recommendations": [],
+    "approved_at": "2026-12-15T09:19:20.811052Z",
+    "approved_by": "cli-user",
+    "valid": true,
+    "invalidation_reason": null,
+    "invalidated_at": null,
+    "source_path": "D:\\Alabhya\\ASTA\\polycalc",
+    "execution_bindings": {
+      "pytest_integration": {
+        "schema_version": "1.0",
+        "adapter_id": "pytest_adapter",
+        "adapter_version": "1.0.0",
+        "tool_name": "pytest",
+        "tool_versions": {
+          "pytest": ">=8.2.0",
+          "python": "python>=3.12"
+        },
+        "command_argv": [
+          "python",
+          "-m",
+          "pytest",
+          "-q",
+          "--tb=short",
+          "--junitxml=/workspace/outputs/junit.xml",
+          "--basetemp=/workspace/outputs/pytest_tmp",
+          "-o",
+          "cache_dir=/workspace/outputs/.pytest_cache",
+          "--cov=.",
+          "--cov-report=json:/workspace/outputs/coverage.json",
+          "-m",
+          "integration",
+          "backend/tests/integration/test_api_integration.py"
+        ],
+        "selectors": [
+          "backend/tests/integration/test_api_integration.py"
+        ],
+        "ignore_paths": [],
+        "source_path": "D:\\Alabhya\\ASTA\\polycalc",
+        "target": "local",
+        "network_policy": {
+          "enabled": false,
+          "allowed_hosts": [],
+          "allow_dns": false
+        },
+        "limits": {
+          "timeout_seconds": 300,
+          "cpu_cores": 2.0,
+          "memory_mb": 2048,
+          "disk_mb": 512,
+          "max_processes": 50,
+          "output_mb": 5
+        },
+        "expectation_source": "existing_test",
+        "evidence_requirements": [
+          "exit_code",
+          "stdout",
+          "stderr",
+          "junit_xml",
+          "pytest_version"
+        ]
+      },
+      "jest_integration": {
+        "schema_version": "1.0",
+        "adapter_id": "jest_adapter",
+        "adapter_version": "1.0.0",
+        "tool_name": "vitest",
+        "runner": "vitest",
+        "tool_versions": {
+          "vitest": ">=9.0.0"
+        },
+        "command_argv": [
+          "npx",
+          "vitest",
+          "run",
+          "--reporter=junit",
+          "--outputFile=/workspace/outputs/junit.xml",
+          "tests/integration/api.test.ts"
+        ],
+        "selectors": [
+          "tests/integration/api.test.ts"
+        ],
+        "ignore_paths": [],
+        "workdir": "/workspace/source/frontend",
+        "package_dir": "frontend",
+        "source_path": "D:\\Alabhya\\ASTA\\polycalc",
+        "target": "local",
+        "network_policy": {
+          "enabled": false,
+          "allowed_hosts": [],
+          "allow_dns": false
+        },
+        "limits": {
+          "timeout_seconds": 300,
+          "cpu_cores": 2.0,
+          "memory_mb": 2048,
+          "disk_mb": 512,
+          "max_processes": 50,
+          "output_mb": 5
+        },
+        "expectation_source": "existing_test",
+        "evidence_requirements": [
+          "exit_code",
+          "stdout",
+          "stderr",
+          "junit_xml"
+        ]
+      }
+    }
+  },
+  {
+    "binding_id": "bind_c9ce375ba8ea",
+    "plan_content_hash": "d8749502e5959cd336d197b45ef47c0a3048e1cecccab8d824e7d1ef25f74052",
+    "plan_revision": 3,
+    "project_name": "polycalc",
+    "scope_types": [
+      "security"
+    ],
+    "risk_approval": "low",
+    "policy_version": "1.0",
+    "approved_checks": [
+      "security_sast",
+      "security_bandit",
+      "security_secrets",
+      "security_sca"
+    ],
+    "excluded_checks": [
+      "pytest_unit",
+      "pytest_integration",
+      "schemathesis_api",
+      "httpx_api_assert",
+      "jest_unit",
+      "jest_integration",
+      "go_unit",
+      "junit_unit",
+      "dotnet_unit",
+      "playwright_ui",
+      "playwright_accessibility"
+    ],
+    "approved_recommendations": [],
+    "declined_recommendations": [],
+    "deferred_recommendations": [],
+    "approved_at": "2026-12-15T09:21:35.528195Z",
+    "approved_by": "cli-user",
+    "valid": true,
+    "invalidation_reason": null,
+    "invalidated_at": null,
+    "source_path": "D:\\Alabhya\\ASTA\\polycalc",
+    "execution_bindings": {
+      "security_sast": {
+        "schema_version": "1.0",
+        "adapter_id": "security_adapter",
+        "adapter_version": "1.0.0",
+        "tool_name": "security",
+        "tool": "semgrep",
+        "tool_versions": {
+          "semgrep": "1.1.0"
+        },
+        "command_argv": [
+          "semgrep",
+          "scan",
+          "--json",
+          "--metrics=off",
+          "--config=/opt/asta-security/rules.yml",
+          "--output=/workspace/outputs/scan_semgrep.json",
+          "/workspace/source"
+        ],
+        "selectors": [
+          "."
+        ],
+        "ignore_paths": [],
+        "source_path": "D:\\Alabhya\\ASTA\\polycalc",
+        "target": "local",
+        "output_path": "/workspace/outputs/scan_semgrep.json",
+        "fail_on_severity": "high",
+        "network_policy": {
+          "enabled": false,
+          "allowed_hosts": [],
+          "allow_dns": false
+        },
+        "limits": {
+          "timeout_seconds": 300,
+          "cpu_cores": 2.0,
+          "memory_mb": 4096,
+          "disk_mb": 2048,
+          "max_processes": 50,
+          "output_mb": 10
+        },
+        "expectation_source": "existing_test",
+        "evidence_requirements": [
+          "exit_code",
+          "stdout",
+          "stderr",
+          "scan_report"
+        ]
+      },
+      "security_bandit": {
+        "schema_version": "1.0",
+        "adapter_id": "security_adapter",
+        "adapter_version": "1.0.0",
+        "tool_name": "security",
+        "tool": "bandit",
+        "tool_versions": {
+          "bandit": "1.1.0"
+        },
+        "command_argv": [
+          "bandit",
+          "-r",
+          "/workspace/source",
+          "-f",
+          "json",
+          "-o",
+          "/workspace/outputs/scan_bandit.json",
+          "-q"
+        ],
+        "selectors": [
+          "."
+        ],
+        "ignore_paths": [],
+        "source_path": "D:\\Alabhya\\ASTA\\polycalc",
+        "target": "local",
+        "output_path": "/workspace/outputs/scan_bandit.json",
+        "fail_on_severity": "high",
+        "network_policy": {
+          "enabled": false,
+          "allowed_hosts": [],
+          "allow_dns": false
+        },
+        "limits": {
+          "timeout_seconds": 300,
+          "cpu_cores": 2.0,
+          "memory_mb": 4096,
+          "disk_mb": 2048,
+          "max_processes": 50,
+          "output_mb": 10
+        },
+        "expectation_source": "existing_test",
+        "evidence_requirements": [
+          "exit_code",
+          "stdout",
+          "stderr",
+          "scan_report"
+        ]
+      },
+      "security_secrets": {
+        "schema_version": "1.0",
+        "adapter_id": "security_adapter",
+        "adapter_version": "1.0.0",
+        "tool_name": "security",
+        "tool": "gitleaks",
+        "tool_versions": {
+          "gitleaks": "1.1.0"
+        },
+        "command_argv": [
+          "gitleaks",
+          "detect",
+          "--source=/workspace/source",
+          "--no-git",
+          "--report-format=json",
+          "--report-path=/workspace/outputs/scan_gitleaks.json",
+          "--no-banner",
+          "--redact=100"
+        ],
+        "selectors": [
+          "."
+        ],
+        "ignore_paths": [],
+        "source_path": "D:\\Alabhya\\ASTA\\polycalc",
+        "target": "local",
+        "output_path": "/workspace/outputs/scan_gitleaks.json",
+        "fail_on_severity": "high",
+        "network_policy": {
+          "enabled": false,
+          "allowed_hosts": [],
+          "allow_dns": false
+        },
+        "limits": {
+          "timeout_seconds": 300,
+          "cpu_cores": 2.0,
+          "memory_mb": 4096,
+          "disk_mb": 2048,
+          "max_processes": 50,
+          "output_mb": 10
+        },
+        "expectation_source": "existing_test",
+        "evidence_requirements": [
+          "exit_code",
+          "stdout",
+          "stderr",
+          "scan_report"
+        ]
+      },
+      "security_sca": {
+        "schema_version": "1.0",
+        "adapter_id": "security_adapter",
+        "adapter_version": "1.0.0",
+        "tool_name": "security",
+        "tool": "pip-audit",
+        "tool_versions": {
+          "pip-audit": "1.1.0"
+        },
+        "command_argv": [
+          "pip-audit",
+          "--format=json",
+          "--output=/workspace/outputs/scan_pip_audit.json",
+          "--cache-dir=/workspace/env_cache/vuln_db/pip-audit",
+          "--disable-pip",
+          "--no-deps",
+          "--requirement=/workspace/source/requirements.txt"
+        ],
+        "selectors": [
+          "."
+        ],
+        "ignore_paths": [],
+        "source_path": "D:\\Alabhya\\ASTA\\polycalc",
+        "target": "local",
+        "output_path": "/workspace/outputs/scan_pip_audit.json",
+        "fail_on_severity": "high",
+        "network_policy": {
+          "enabled": false,
+          "allowed_hosts": [],
+          "allow_dns": false
+        },
+        "limits": {
+          "timeout_seconds": 300,
+          "cpu_cores": 2.0,
+          "memory_mb": 4096,
+          "disk_mb": 2048,
+          "max_processes": 50,
+          "output_mb": 10
+        },
+        "expectation_source": "existing_test",
+        "evidence_requirements": [
+          "exit_code",
+          "stdout",
+          "stderr",
+          "scan_report"
+        ]
+      }
+    }
+  },
+  {
+    "binding_id": "bind_671aa89b8391",
+    "plan_content_hash": "3b43f07c37729bb2a5dc7c77ac0c5c4cca3e1ff87f8f38ff5783bfdc2cd792ad",
+    "plan_revision": 4,
+    "project_name": "polycalc",
+    "scope_types": [
+      "api"
+    ],
+    "risk_approval": "medium",
+    "policy_version": "1.0",
+    "approved_checks": [
+      "schemathesis_api"
+    ],
+    "excluded_checks": [
+      "pytest_unit",
+      "pytest_integration",
+      "jest_unit",
+      "jest_integration",
+      "go_unit",
+      "junit_unit",
+      "dotnet_unit",
+      "playwright_ui",
+      "playwright_accessibility",
+      "security_sast",
+      "security_bandit",
+      "security_secrets",
+      "security_sca",
+      "security_osv"
+    ],
+    "approved_recommendations": [],
+    "declined_recommendations": [],
+    "deferred_recommendations": [],
+    "approved_at": "2026-12-15T10:11:58.771149Z",
+    "approved_by": "cli-user",
+    "valid": true,
+    "invalidation_reason": null,
+    "invalidated_at": null,
+    "source_path": "D:\\Alabhya\\ASTA\\polycalc",
+    "execution_bindings": {
+      "schemathesis_api": {
+        "schema_version": "1.0",
+        "adapter_id": "schemathesis_adapter",
+        "adapter_version": "1.0.0",
+        "tool_name": "schemathesis",
+        "tool_versions": {
+          "schemathesis": "4.34.2",
+          "httpx": "0.28.1",
+          "python": "python>=3.12"
+        },
+        "command_argv": [
+          "python",
+          "-m",
+          "asta.worker.api_worker",
+          "--input",
+          "/workspace/outputs/api_input.json"
+        ],
+        "source_path": "D:\\Alabhya\\ASTA\\polycalc",
+        "target": "http://127.0.0.1:8000/",
+        "target_url": "http://127.0.0.1:8000/",
+        "openapi_spec": "http://127.0.0.1:8000/openapi.json",
+        "openapi_cached_file": "openapi_cached_4aa9b4bcdabf.json",
+        "openapi_sha256": "4aa9b4bcdabff9f78fb4bfeefab39beac162550f8d6fd536e997522affbda3b3",
+        "assertions": [],
+        "max_operations": 20,
+        "credential_reference": null,
+        "credential_settings": {
+          "header": "Authorization",
+          "prefix": "Bearer "
+        },
+        "network_policy": {
+          "enabled": true,
+          "allowed_targets": [
+            "http://127.0.0.1:8000"
+          ],
+          "allowed_hosts": [
+            "http://127.0.0.1:8000"
+          ],
+          "allow_dns": true,
+          "allow_private_targets": false,
+          "allow_loopback_targets": true
+        },
+        "limits": {
+          "timeout_seconds": 120,
+          "cpu_cores": 1.0,
+          "memory_mb": 1024,
+          "disk_mb": 128,
+          "max_processes": 20,
+          "output_mb": 3
+        },
+        "expectation_source": "formal_specification",
+        "evidence_requirements": [
+          "adapter_output",
+          "request_response_evidence"
+        ]
+      }
+    }
+  },
+  {
+    "binding_id": "bind_a488eaa26610",
+    "plan_content_hash": "693e91db2c8e249fe7146b6296df6294889f18b24a0280bbd18dfd3fcfab9f56",
+    "plan_revision": 1,
+    "project_name": "127.0.0.1:3000",
+    "scope_types": [
+      "ui"
+    ],
+    "risk_approval": "high",
+    "policy_version": "1.0",
+    "approved_checks": [
+      "playwright_ui"
+    ],
+    "excluded_checks": [
+      "pytest_unit",
+      "pytest_integration",
+      "schemathesis_api",
+      "httpx_api_assert",
+      "jest_unit",
+      "jest_integration",
+      "go_unit",
+      "junit_unit",
+      "dotnet_unit",
+      "playwright_accessibility",
+      "security_sast",
+      "security_bandit",
+      "security_secrets",
+      "security_sca",
+      "security_osv"
+    ],
+    "approved_recommendations": [],
+    "declined_recommendations": [],
+    "deferred_recommendations": [],
+    "approved_at": "2026-12-15T10:32:17.148970Z",
+    "approved_by": "cli-user",
+    "valid": true,
+    "invalidation_reason": null,
+    "invalidated_at": null,
+    "source_path": "D:\\Alabhya\\ASTA\\.asta\\projects\\proj_039867371988\\black_box",
+    "execution_bindings": {
+      "playwright_ui": {
+        "schema_version": "1.0",
+        "execution_mode": "black_box_web",
+        "adapter_id": "playwright_adapter",
+        "adapter_version": "1.0.0",
+        "tool_name": "playwright",
+        "tool_versions": {
+          "playwright": ">=1.40.0"
+        },
+        "command_argv": [
+          "node",
+          "/workspace/outputs/asta_blackbox_audit.mjs"
+        ],
+        "selectors": [
+          "http://127.0.0.1:3000/"
+        ],
+        "ignore_paths": [],
+        "workdir": "/workspace/outputs",
+        "package_dir": ".",
+        "source_path": "D:\\Alabhya\\ASTA\\.asta\\projects\\proj_039867371988\\black_box",
+        "target": "http://127.0.0.1:3000/",
+        "target_url": "http://127.0.0.1:3000/",
+        "black_box_urls": [
+          "http://127.0.0.1:3000"
+        ],
+        "accessibility": false,
+        "workspace_specs": [],
+        "workspace_specs_sha256": null,
+        "network_policy": {
+          "enabled": true,
+          "allowed_targets": [
+            "http://127.0.0.1:3000"
+          ],
+          "allowed_hosts": [
+            "http://127.0.0.1:3000"
+          ],
+          "allow_dns": true,
+          "allow_private_targets": false,
+          "allow_loopback_targets": true
+        },
+        "limits": {
+          "timeout_seconds": 300,
+          "cpu_cores": 2.0,
+          "memory_mb": 4096,
+          "disk_mb": 2048,
+          "max_processes": 256,
+          "output_mb": 50
+        },
+        "expectation_source": "user_criteria",
+        "evidence_requirements": [
+          "exit_code",
+          "stdout",
+          "stderr",
+          "junit_xml"
+        ]
+      }
+    }
+  },
+  {
+    "binding_id": "bind_719bc3e6e34a",
+    "plan_content_hash": "0e11f7733e993bd57c60eb6b1f9f5aca7735c8e9712430ff5e57d43c07c61f47",
+    "plan_revision": 2,
+    "project_name": "127.0.0.1:3000",
+    "scope_types": [
+      "accessibility"
+    ],
+    "risk_approval": "high",
+    "policy_version": "1.0",
+    "approved_checks": [
+      "playwright_accessibility"
+    ],
+    "excluded_checks": [
+      "pytest_unit",
+      "pytest_integration",
+      "schemathesis_api",
+      "httpx_api_assert",
+      "jest_unit",
+      "jest_integration",
+      "go_unit",
+      "junit_unit",
+      "dotnet_unit",
+      "playwright_ui",
+      "security_sast",
+      "security_bandit",
+      "security_secrets",
+      "security_sca",
+      "security_osv"
+    ],
+    "approved_recommendations": [],
+    "declined_recommendations": [],
+    "deferred_recommendations": [],
+    "approved_at": "2026-12-15T10:32:34.326265Z",
+    "approved_by": "cli-user",
+    "valid": true,
+    "invalidation_reason": null,
+    "invalidated_at": null,
+    "source_path": "D:\\Alabhya\\ASTA\\.asta\\projects\\proj_039867371988\\black_box",
+    "execution_bindings": {
+      "playwright_accessibility": {
+        "schema_version": "1.0",
+        "execution_mode": "black_box_web",
+        "adapter_id": "playwright_adapter",
+        "adapter_version": "1.0.0",
+        "tool_name": "playwright",
+        "tool_versions": {
+          "playwright": ">=1.40.0"
+        },
+        "command_argv": [
+          "node",
+          "/workspace/outputs/asta_blackbox_audit.mjs"
+        ],
+        "selectors": [
+          "http://127.0.0.1:3000/"
+        ],
+        "ignore_paths": [],
+        "workdir": "/workspace/outputs",
+        "package_dir": ".",
+        "source_path": "D:\\Alabhya\\ASTA\\.asta\\projects\\proj_039867371988\\black_box",
+        "target": "http://127.0.0.1:3000/",
+        "target_url": "http://127.0.0.1:3000/",
+        "black_box_urls": [
+          "http://127.0.0.1:3000"
+        ],
+        "accessibility": true,
+        "workspace_specs": [],
+        "workspace_specs_sha256": null,
+        "network_policy": {
+          "enabled": true,
+          "allowed_targets": [
+            "http://127.0.0.1:3000"
+          ],
+          "allowed_hosts": [
+            "http://127.0.0.1:3000"
+          ],
+          "allow_dns": true,
+          "allow_private_targets": false,
+          "allow_loopback_targets": true
+        },
+        "limits": {
+          "timeout_seconds": 300,
+          "cpu_cores": 2.0,
+          "memory_mb": 4096,
+          "disk_mb": 2048,
+          "max_processes": 256,
+          "output_mb": 50
+        },
+        "expectation_source": "user_criteria",
+        "evidence_requirements": [
+          "exit_code",
+          "stdout",
+          "stderr",
+          "junit_xml",
+          "axe_results"
+        ]
+      }
+    }
+  },
+  {
+    "binding_id": "bind_9746dac3bdcf",
+    "plan_content_hash": "466eee70f74210c194301a0fb4e59111b4a0ccc68b251ebab36c372d2c22123c",
+    "plan_revision": 5,
+    "project_name": "polycalc",
+    "scope_types": [
+      "unit"
+    ],
+    "risk_approval": "low",
+    "policy_version": "1.0",
+    "approved_checks": [
+      "pytest_unit",
+      "jest_unit",
+      "go_unit"
+    ],
+    "excluded_checks": [
+      "pytest_integration",
+      "schemathesis_api",
+      "httpx_api_assert",
+      "jest_integration",
+      "playwright_ui",
+      "playwright_accessibility",
+      "security_sast",
+      "security_bandit",
+      "security_secrets",
+      "security_sca",
+      "security_osv"
+    ],
+    "approved_recommendations": [],
+    "declined_recommendations": [],
+    "deferred_recommendations": [],
+    "approved_at": "2026-12-15T10:34:05.378491Z",
+    "approved_by": "cli-user",
+    "valid": true,
+    "invalidation_reason": null,
+    "invalidated_at": null,
+    "source_path": "D:\\Alabhya\\ASTA\\polycalc",
+    "execution_bindings": {
+      "pytest_unit": {
+        "schema_version": "1.0",
+        "adapter_id": "pytest_adapter",
+        "adapter_version": "1.0.0",
+        "tool_name": "pytest",
+        "tool_versions": {
+          "pytest": ">=8.2.0",
+          "python": "python>=3.12"
+        },
+        "command_argv": [
+          "python",
+          "-m",
+          "pytest",
+          "-q",
+          "--tb=short",
+          "--junitxml=/workspace/outputs/junit.xml",
+          "--basetemp=/workspace/outputs/pytest_tmp",
+          "-o",
+          "cache_dir=/workspace/outputs/.pytest_cache",
+          "--cov=.",
+          "--cov-report=json:/workspace/outputs/coverage.json",
+          "-m",
+          "unit",
+          "backend/tests/unit/test_calc.py"
+        ],
+        "selectors": [
+          "backend/tests/unit/test_calc.py"
+        ],
+        "ignore_paths": [],
+        "source_path": "D:\\Alabhya\\ASTA\\polycalc",
+        "target": "local",
+        "network_policy": {
+          "enabled": false,
+          "allowed_hosts": [],
+          "allow_dns": false
+        },
+        "limits": {
+          "timeout_seconds": 300,
+          "cpu_cores": 2.0,
+          "memory_mb": 2048,
+          "disk_mb": 512,
+          "max_processes": 50,
+          "output_mb": 5
+        },
+        "expectation_source": "existing_test",
+        "evidence_requirements": [
+          "exit_code",
+          "stdout",
+          "stderr",
+          "junit_xml",
+          "pytest_version"
+        ]
+      },
+      "jest_unit": {
+        "schema_version": "1.0",
+        "adapter_id": "jest_adapter",
+        "adapter_version": "1.0.0",
+        "tool_name": "vitest",
+        "runner": "vitest",
+        "tool_versions": {
+          "vitest": ">=9.0.0"
+        },
+        "command_argv": [
+          "npx",
+          "vitest",
+          "run",
+          "--reporter=junit",
+          "--outputFile=/workspace/outputs/junit.xml",
+          "tests/unit/Calculator.test.tsx"
+        ],
+        "selectors": [
+          "tests/unit/Calculator.test.tsx"
+        ],
+        "ignore_paths": [],
+        "workdir": "/workspace/source/frontend",
+        "package_dir": "frontend",
+        "source_path": "D:\\Alabhya\\ASTA\\polycalc",
+        "target": "local",
+        "network_policy": {
+          "enabled": false,
+          "allowed_hosts": [],
+          "allow_dns": false
+        },
+        "limits": {
+          "timeout_seconds": 300,
+          "cpu_cores": 2.0,
+          "memory_mb": 2048,
+          "disk_mb": 512,
+          "max_processes": 50,
+          "output_mb": 5
+        },
+        "expectation_source": "existing_test",
+        "evidence_requirements": [
+          "exit_code",
+          "stdout",
+          "stderr",
+          "junit_xml"
+        ]
+      },
+      "go_unit": {
+        "schema_version": "1.0",
+        "adapter_id": "go_test_adapter",
+        "adapter_version": "1.0.0",
+        "tool_name": "go",
+        "tool_versions": {
+          "go": ">=1.21.0"
+        },
+        "command_argv": [
+          "go",
+          "test",
+          "-json",
+          "-coverprofile=/workspace/outputs/coverage.out",
+          "./..."
+        ],
+        "selectors": [
+          "./..."
+        ],
+        "ignore_paths": [],
+        "workdir": "/workspace/source/calculator",
+        "package_dir": "calculator",
+        "source_path": "D:\\Alabhya\\ASTA\\polycalc",
+        "target": "local",
+        "network_policy": {
+          "enabled": false,
+          "allowed_hosts": [],
+          "allow_dns": false
+        },
+        "limits": {
+          "timeout_seconds": 300,
+          "cpu_cores": 2.0,
+          "memory_mb": 2048,
+          "disk_mb": 512,
+          "max_processes": 192,
+          "output_mb": 5
+        },
+        "expectation_source": "existing_test",
+        "evidence_requirements": [
+          "exit_code",
+          "stdout",
+          "stderr"
+        ]
+      }
+    }
   }
 ]

@@ -371,21 +371,56 @@ def _classify_function_assertions(
     return "uncertain" if has_unresolved_call else "assertion_free"
 
 
-def _resolve_case_module(source_root: Path, classname: str) -> tuple[Path | None, list[str]]:
+_IGNORED_SUBROOT_DIRS = frozenset(
+    {".git", ".venv", "venv", "node_modules", ".asta", "__pycache__", "dist", "build", ".pytest_cache", "reports", ".tox"}
+)
+_PYTHON_SUBROOT_MARKERS = ("pyproject.toml", "pytest.ini", "setup.py", "setup.cfg", "requirements.txt")
+
+
+def _discover_python_subroots(source_root: Path) -> list[Path]:
+    """Return deterministic candidate subproject roots (depth <= 2) inside source_root."""
+    subroots: list[Path] = []
+    if not source_root.is_dir():
+        return subroots
+    try:
+        children = sorted(p for p in source_root.iterdir() if p.is_dir() and p.name not in _IGNORED_SUBROOT_DIRS)
+    except OSError:
+        return subroots
+    candidates: list[Path] = list(children)
+    for child in children:
+        try:
+            grandchildren = sorted(p for p in child.iterdir() if p.is_dir() and p.name not in _IGNORED_SUBROOT_DIRS)
+        except OSError:
+            continue
+        candidates.extend(grandchildren)
+    for directory in candidates:
+        if any((directory / marker).exists() for marker in _PYTHON_SUBROOT_MARKERS) or (directory / "tests").is_dir():
+            subroots.append(directory)
+    return subroots
+
+
+def _resolve_case_module(
+    source_root: Path,
+    classname: str,
+    *,
+    extra_roots: Sequence[Path] = (),
+) -> tuple[Path | None, list[str]]:
     parts = [part for part in (classname or "").split(".") if part]
-    for split_idx in range(len(parts), 0, -1):
-        mod_parts = parts[:split_idx]
-        class_parts = parts[split_idx:]
-        for candidate in (
-            source_root / Path(*mod_parts).with_suffix(".py"),
-            source_root / Path(*mod_parts) / "__init__.py",
-        ):
-            try:
-                resolved = candidate.resolve(strict=True)
-            except OSError:
-                continue
-            if resolved.is_relative_to(source_root) and resolved.is_file():
-                return resolved, class_parts
+    candidate_roots = [source_root, *(r for r in extra_roots if r != source_root)]
+    for base_root in candidate_roots:
+        for split_idx in range(len(parts), 0, -1):
+            mod_parts = parts[:split_idx]
+            class_parts = parts[split_idx:]
+            for candidate in (
+                base_root / Path(*mod_parts).with_suffix(".py"),
+                base_root / Path(*mod_parts) / "__init__.py",
+            ):
+                try:
+                    resolved = candidate.resolve(strict=True)
+                except OSError:
+                    continue
+                if resolved.is_relative_to(source_root) and resolved.is_file():
+                    return resolved, class_parts
     return None, []
 
 
@@ -444,6 +479,7 @@ def analyze_executed_pytest_assertions(
         )
 
     root = Path(source_path).resolve()
+    extra_roots = _discover_python_subroots(root)
     parsed_cache: dict[Path, tuple[ast.Module, set[str], set[str], set[str]]] = {}
     verified_count = 0
     assertion_free: list[str] = []
@@ -455,7 +491,7 @@ def analyze_executed_pytest_assertions(
         func_name = raw_name.split("[", 1)[0].split("::", 1)[-1]
         case_label = f"{classname}::{raw_name}" if classname else raw_name
 
-        module_path, class_parts = _resolve_case_module(root, classname)
+        module_path, class_parts = _resolve_case_module(root, classname, extra_roots=extra_roots)
         if module_path is None or not func_name:
             uncertain.append(case_label)
             continue

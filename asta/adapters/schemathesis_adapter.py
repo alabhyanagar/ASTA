@@ -6,12 +6,14 @@ import json
 import time
 from collections.abc import Callable
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
 import jsonschema
 import requests
 import schemathesis
+from urllib3._collections import HTTPHeaderDict
 
 from asta.adapters.httpx_adapter import (
     HTTPX_ADAPTER_OUTPUT_SCHEMA,
@@ -201,6 +203,10 @@ class SchemathesisAdapter:
                     response = requests.Response()
                     response.status_code = response_data.status_code
                     response.headers.update(response_data.headers)
+                    response.raw = SimpleNamespace(
+                        headers=HTTPHeaderDict(response_data.headers),
+                        version=11,
+                    )
                     response._content = response_data.content
                     response.url = url
                     response.elapsed = timedelta(seconds=response_data.elapsed_seconds)

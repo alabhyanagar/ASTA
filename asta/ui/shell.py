@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import html
 import io
+import os
 import shlex
 import sys
 from collections.abc import Callable
@@ -54,7 +55,7 @@ SLASH_COMMANDS: tuple[tuple[str, str, str], ...] = (
 # Options that consume one following token (used so `asta <cmd> --opt val` detects missing positional PATH).
 _VALUE_OPTIONS: dict[str, frozenset[str]] = {
     "add": frozenset({"--name", "--types", "--risk-approval"}),
-    "inspect": frozenset({"--spec"}),
+    "inspect": frozenset({"--spec", "--max-pages", "--max-depth"}),
     "plan": frozenset(
         {
             "--risk-approval",
@@ -94,8 +95,21 @@ _VALUE_OPTIONS: dict[str, frozenset[str]] = {
     "report": frozenset({"--run-id", "--format", "--output-dir"}),
     "diff": frozenset({"--project"}),
     "draft": frozenset({"--output-dir", "-o", "--spec", "--import-spec"}),
-    "init": frozenset({"--types", "--risk-approval"}),
+    "init": frozenset({"--types", "--risk-approval", "--output", "-o", "--format"}),
 }
+
+
+def _split_shell_tokens(raw: str) -> list[str]:
+    """Tokenize interactive input while preserving Windows backslash paths."""
+    tokens = shlex.split(raw, posix=(os.name != "nt"))
+    if os.name == "nt":
+        cleaned: list[str] = []
+        for tok in tokens:
+            if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("'", '"'):
+                tok = tok[1:-1]
+            cleaned.append(tok)
+        return cleaned
+    return tokens
 
 
 def _args_have_positional(cmd: str, args: list[str]) -> bool:
@@ -395,7 +409,41 @@ class AstaInteractiveShell:
             return proj.target_url
         return proj.source_path
 
+    def _normalize_approve_args(self, args: list[str]) -> list[str]:
+        """Convert `/approve <plan_name_or_rev>` to `--plan <...>` when active project matches."""
+        if any(a == "--plan" or a.startswith("--plan=") for a in args):
+            return args
+        proj = self.get_active_project()
+        if proj is None:
+            return args
+        value_opts = _VALUE_OPTIONS.get("approve", frozenset())
+        positional_indices: list[int] = []
+        skip_next = False
+        for idx, token in enumerate(args):
+            if skip_next:
+                skip_next = False
+                continue
+            if token.startswith("-"):
+                opt_name = token.split("=", 1)[0]
+                if "=" not in token and opt_name in value_opts:
+                    skip_next = True
+                continue
+            positional_indices.append(idx)
+        if len(positional_indices) != 1:
+            return args
+        pos = args[positional_indices[0]]
+        if pos.startswith((".", "/", "\\", "http://", "https://")) or pos.startswith("proj_"):
+            return args
+        if Project.load(pos, self.workspace_path) is not None:
+            return args
+        if Path(pos).exists():
+            return args
+        rewritten = [*args[: positional_indices[0]], "--plan", pos, *args[positional_indices[0] + 1 :]]
+        return rewritten
+
     def _inject_project_if_missing(self, cmd: str, args: list[str]) -> list[str]:
+        if cmd == "approve":
+            args = self._normalize_approve_args(args)
         if cmd in {"inspect", "plan", "approve", "run", "rerun", "report", "status", "cancel", "suggest", "draft", "test"}:
             if not _args_have_positional(cmd, args):
                 target = self._target_for_active_project()
@@ -674,7 +722,7 @@ class AstaInteractiveShell:
             return True
 
         try:
-            tokens = shlex.split(raw)
+            tokens = _split_shell_tokens(raw)
         except ValueError as exc:
             self.console.print(f"[red]Parse error: {exc}[/red]")
             return True
@@ -723,7 +771,13 @@ class AstaInteractiveShell:
 
             cmd_name = slash[1:]
             if cmd_name in KNOWN_TOP_LEVEL_COMMANDS:
-                self._invoke_cli(self._inject_project_if_missing(cmd_name, args))
+                code = self._invoke_cli(self._inject_project_if_missing(cmd_name, args))
+                if cmd_name == "project" and code == 0 and args and args[0] == "add":
+                    added = next((a for a in args[1:] if not a.startswith("-")), None)
+                    if added:
+                        loaded = Project.load(added, self.workspace_path)
+                        if loaded is not None:
+                            self.active_project_id = loaded.id
                 return True
 
             self.console.print(f"[red]Unknown slash command '{head}'. Type /help for available commands.[/red]")

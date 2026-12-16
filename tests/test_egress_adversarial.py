@@ -198,3 +198,22 @@ class TestEgressAdversarialSSRFAndObfuscation:
         finally:
             server.shutdown()
             server.server_close()
+
+
+def test_egress_connect_error_preserves_ipv4_refused_over_ipv6_unreachable() -> None:
+    import errno
+
+    from asta.worker.egress import _select_connect_error
+
+    err = _select_connect_error(
+        "127.0.0.1",
+        3000,
+        [
+            ("192.168.65.254", ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")),
+            ("fdc4:f303:9324::254", OSError(errno.ENETUNREACH, "Network is unreachable")),
+        ],
+        loopback_translated=True,
+    )
+    assert isinstance(err, ConnectionRefusedError)
+    assert "192.168.65.254:3000" in str(err)
+    assert "IPv4 127.0.0.1" in str(err)

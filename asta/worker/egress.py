@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import http.client
 import ipaddress
 import re
@@ -191,6 +192,30 @@ def _unwrap_ip(addr_str: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         return ip.ipv4_mapped
     return ip
+
+
+def _select_connect_error(
+    host: str,
+    port: int,
+    failures: list[tuple[str, OSError]],
+    *,
+    loopback_translated: bool = False,
+) -> OSError:
+    """Pick the most informative connection error (preferring non-ENETUNREACH IPv4 errors)."""
+    concrete = [
+        (ip, err) for ip, err in failures if getattr(err, "errno", None) != errno.ENETUNREACH
+    ]
+    chosen_ip, chosen_err = concrete[0] if concrete else failures[-1]
+    detail = str(chosen_err)
+    if loopback_translated and isinstance(chosen_err, ConnectionRefusedError):
+        detail = (
+            f"Connection refused reaching host loopback target at {chosen_ip}:{port} via {host} "
+            "(ensure the host server is running and listening on IPv4 127.0.0.1 or 0.0.0.0, not IPv6 ::1 only)"
+        )
+    elif concrete and len(failures) > len(concrete):
+        detail = f"{chosen_err} (target {chosen_ip}:{port})"
+    err_no = getattr(chosen_err, "errno", None)
+    return type(chosen_err)(err_no, detail) if err_no is not None else type(chosen_err)(detail)
 
 
 def _resolve_connect_host(host: str, policy: TargetPolicy) -> str:
@@ -519,7 +544,7 @@ class EgressPolicyValidator:
 
             parsed = parse_and_normalize_url(rechecked.normalized_url)
             conn = None
-            last_conn_err: OSError | None = None
+            conn_errors: list[tuple[str, OSError]] = []
             for pinned_ip in rechecked.resolved_ips:
                 candidate_conn = (
                     _PinnedHTTPSConnection(parsed.host, pinned_ip, parsed.port, timeout)
@@ -531,14 +556,21 @@ class EgressPolicyValidator:
                     conn = candidate_conn
                     break
                 except OSError as exc:
-                    last_conn_err = exc
+                    conn_errors.append((pinned_ip, exc))
                     try:
                         candidate_conn.close()
                     except Exception:
                         pass
             if conn is None:
-                assert last_conn_err is not None
-                raise last_conn_err
+                assert conn_errors
+                raise _select_connect_error(
+                    parsed.host,
+                    parsed.port,
+                    conn_errors,
+                    loopback_translated=(
+                        _resolve_connect_host(parsed.host, self.policy) != parsed.host
+                    ),
+                )
             try:
                 path_and_query = parsed.path
                 raw_q = urlparse(rechecked.normalized_url).query
@@ -643,15 +675,23 @@ def run_allowlisted_proxy_server(policy: TargetPolicy, host: str = "0.0.0.0", po
                 self._deny(403, decision.reason or "CONNECT target denied by egress policy")
                 return
             upstream = None
-            last_upstream_err: OSError | None = None
+            connect_errors: list[tuple[str, OSError]] = []
             for ip_addr in decision.resolved_ips:
                 try:
                     upstream = socket.create_connection((ip_addr, decision.port), timeout=15)
                     break
                 except OSError as exc:
-                    last_upstream_err = exc
+                    connect_errors.append((ip_addr, exc))
             if upstream is None:
-                self._deny(502, f"Upstream connection failed: {last_upstream_err}")
+                chosen = _select_connect_error(
+                    decision.host,
+                    decision.port,
+                    connect_errors,
+                    loopback_translated=(
+                        _resolve_connect_host(decision.host, controller.policy) != decision.host
+                    ),
+                )
+                self._deny(502, f"Upstream connection failed: {chosen}")
                 return
             self.send_response(200, "Connection Established")
             self.end_headers()

@@ -282,3 +282,40 @@ def test_api_plan_binds_target_assertions_and_openapi_hash(tmp_path: Path, monke
     assert specs["httpx_api_assert"]["assertions"] == [
         {"id": "health", "path": "/health", "expected_status": 200}
     ]
+
+
+def test_schemathesis_preserves_lowercase_content_type_header() -> None:
+    adapter = SchemathesisAdapter()
+    spec = {
+        "openapi": "3.1.0",
+        "info": {"title": "Health API", "version": "1.0.0"},
+        "paths": {
+            "/health": {
+                "get": {
+                    "responses": {
+                        "200": {
+                            "description": "OK",
+                            "content": {"application/json": {"schema": {"type": "object"}}},
+                        }
+                    }
+                }
+            }
+        },
+    }
+
+    def _fake_request(url: str, method: str, _headers: dict[str, str], _body: bytes | None, _timeout: float) -> CheckedResponse:
+        return CheckedResponse(
+            status_code=200,
+            headers={"content-type": "application/json"},
+            content=b'{"status":"healthy"}',
+            elapsed_seconds=0.01,
+        )
+
+    out = adapter.execute(
+        target_url="http://127.0.0.1:8000",
+        schema=spec,
+        request_fn=_fake_request,
+    )
+    assert out["raw_outcome"] == "passed", out
+    assert out["failed_count"] == 0
+    assert out["passed_count"] == 1
