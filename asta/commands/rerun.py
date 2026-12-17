@@ -26,6 +26,9 @@ from asta.worker.runner import BlockedExecutionError, PreflightError, WorkerRunn
 @click.option("--types", multiple=True, help="Select types from the saved project scope.")
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON.")
 @click.option("--flake-check", is_flag=True, help="Quarantine flaky tests: only rerun flaky checks from prior run.")
+@click.option("--fail-fast", is_flag=True, help="Stop execution on first failure.")
+@click.option("--timeout", type=int, help="Override timeout in seconds.")
+@click.option("--keep-artifacts-on-fail", is_flag=True, help="Preserve artifacts on failure.")
 @click.option(
     "--plan",
     "plan_selector",
@@ -44,6 +47,9 @@ def sta_rerun(
     types: tuple[str, ...],
     json_mode: bool,
     flake_check: bool,
+    fail_fast: bool,
+    timeout: int | None,
+    keep_artifacts_on_fail: bool,
     plan_selector: str | None,
     run_name: str | None,
 ) -> None:
@@ -125,6 +131,12 @@ def sta_rerun(
             "progress_cb": progress,
             "flake_check": flake_check,
         }
+        if fail_fast:
+            rerun_kwargs["fail_fast"] = fail_fast
+        if timeout is not None:
+            rerun_kwargs["timeout_override"] = timeout
+        if keep_artifacts_on_fail:
+            rerun_kwargs["keep_artifacts_on_fail"] = keep_artifacts_on_fail
         if plan_selector is not None:
             rerun_kwargs["plan_selector"] = plan_selector
         if run_name is not None:

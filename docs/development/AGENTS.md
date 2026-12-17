@@ -1,7 +1,7 @@
 # AGENTS.md — ASTA Development & Environment Guide
 
-## Project Overview
-ASTA (Autonomous Software Testing Platform) is a local-first software testing platform that inspects codebases, generates deterministic reviewable test plans, executes tests in isolated workers, and produces consolidated evidence-backed reports.
+## Project Overview (`v1.3.2`)
+ASTA (Autonomous Software Testing Platform) is a local-first software testing platform (M1–M2c implemented, M3 next) that inspects codebases, generates deterministic reviewable test plans, executes tests in isolated Docker workers, and produces consolidated evidence-backed reports. See root [CLAUDE.md](../../CLAUDE.md) and [AGENTS.md](../../AGENTS.md) for the full canonical specification.
 
 ---
 
@@ -31,25 +31,23 @@ Always invoke the virtualenv binary directly to ensure reproducible execution ac
 
 ### 1. Running Tests
 ```powershell
-# Run all tests using venv
-.\.venv\Scripts\python.exe -m pytest
+# Full verification suite (avoids cache/basetemp collisions)
+$testBase = Join-Path $env:TEMP ("asta-tests-" + [guid]::NewGuid().ToString("N"))
+.\.venv\Scripts\python.exe -m pytest -q -o addopts= -p no:cacheprovider --basetemp $testBase
 
-# Run with concise output
-.\.venv\Scripts\python.exe -m pytest -q
+# Lint and lockfile checks
+uv run --no-sync ruff check asta/ tests/
+uv lock --check
 
 # Run specific test file
-.\.venv\Scripts\python.exe -m pytest tests/test_planner.py -v
+.\.venv\Scripts\python.exe -m pytest tests/test_planner.py -q -o addopts= -p no:cacheprovider --basetemp $env:TEMP\asta-t-1
 ```
 
 ### 2. Installing / Updating Dependencies
 ```powershell
-# Using uv (fastest)
-uv pip install -e .
-uv pip install -r requirements.txt
-
+uv sync --locked
 # Or using venv directly
-.\.venv\Scripts\python.exe -m pip install -e .
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
 ```
 
 ### 3. Running ASTA CLI

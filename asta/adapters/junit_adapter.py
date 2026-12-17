@@ -282,6 +282,11 @@ JUNIT_ADAPTER_MANIFEST = validate_manifest(
                 "-Dtest.exclude=",
                 "-DfailIfNoTests=false",
                 "-DtrimStackTrace=false",
+                "-Dmaven.test.redirectTestOutputToFile=true",
+                "-DreportsDirectory=",
+                "-Dproject.build.directory=",
+                "--no-daemon",
+                "--project-cache-dir=",
             ],
             "allow_shell": False,
         },
@@ -293,6 +298,7 @@ JUNIT_ADAPTER_MANIFEST = validate_manifest(
                 "ignore_paths": {"type": "array", "items": {"type": "string"}},
                 "marker": {"type": ["string", "null"]},
                 "flags": {"type": "array", "items": {"type": "string"}},
+                "build_tool": {"type": "string", "enum": ["mvn", "gradle"]},
                 "junit_xml_path": {"type": "string", "const": "/workspace/outputs/junit.xml"},
             },
             "additionalProperties": False,
@@ -341,8 +347,8 @@ JUNIT_ADAPTER_MANIFEST = validate_manifest(
             "cpu_cores": 2.0,
             "memory_mb": 2048,
             "disk_mb": 512,
-            "max_processes": 50,
-            "output_mb": 5,
+            "max_processes": 192,
+            "output_mb": 10,
             "junit_max_bytes": 5 * 1024 * 1024,
         },
         "unsupported_conditions": (
@@ -390,6 +396,7 @@ class JUnitAdapter(BaseAdapter):
         ignore_paths: list[str] | None = None,
         marker: str | None = None,
         flags: list[str] | None = None,
+        build_tool: str = "mvn",
     ) -> dict[str, Any]:
         """Validate and normalize structured adapter inputs."""
         if not selectors:
@@ -404,6 +411,7 @@ class JUnitAdapter(BaseAdapter):
             "ignore_paths": checked_ignores,
             "marker": checked_marker,
             "flags": checked_flags,
+            "build_tool": build_tool,
             "junit_xml_path": "/workspace/outputs/junit.xml",
         }
         try:
@@ -418,6 +426,7 @@ class JUnitAdapter(BaseAdapter):
         ignore_paths: list[str] | None = None,
         marker: str | None = None,
         flags: list[str] | None = None,
+        build_tool: str = "mvn",
     ) -> list[str]:
         """Build an allowlisted argv command (never shell strings)."""
         validated = self.build_input(
@@ -425,17 +434,32 @@ class JUnitAdapter(BaseAdapter):
             ignore_paths=ignore_paths,
             marker=marker,
             flags=flags,
+            build_tool=build_tool,
         )
-        argv = [
-            self.manifest.command_template.executable,
-            *self.manifest.command_template.base_args,
-            *validated["flags"],
-        ]
-        for rel in validated["ignore_paths"]:
-            argv.append(f"-Dtest.exclude={rel}")
-        if validated["marker"]:
-            argv.append(f"-Dtest={validated['marker']}")
-        argv.extend(validated["selectors"])
+        if validated["build_tool"] == "gradle":
+            argv = [
+                "gradle",
+                "test",
+                *validated["flags"],
+                "--no-daemon",
+                "--project-cache-dir=/workspace/outputs/.gradle-cache",
+            ]
+        else:
+            argv = [
+                self.manifest.command_template.executable,
+                *self.manifest.command_template.base_args,
+                *validated["flags"],
+                "-Dmaven.test.redirectTestOutputToFile=true",
+                "-DreportsDirectory=/workspace/outputs/surefire-reports",
+                "-Dproject.build.directory=/workspace/outputs/target",
+            ]
+            for rel in validated["ignore_paths"]:
+                argv.append(f"-Dtest.exclude={rel}")
+            if validated["marker"]:
+                argv.append(f"-Dtest={validated['marker']}")
+            specific = [sel for sel in validated["selectors"] if sel not in {".", "src/test", "src/test/java"}]
+            if specific:
+                argv.append(f"-Dtest={','.join(specific)}")
         return validate_command_args(self.manifest, argv)
 
     def extract_tool_version(
@@ -447,7 +471,7 @@ class JUnitAdapter(BaseAdapter):
         if worker_meta_bytes:
             try:
                 meta = json.loads(worker_meta_bytes.decode("utf-8"))
-                ver = meta.get("maven_version") or meta.get("gradle_version")
+                ver = meta.get("maven_version") or meta.get("mvn_version") or meta.get("gradle_version")
                 if isinstance(ver, str) and ver.strip():
                     return ver.strip()
             except (UnicodeDecodeError, json.JSONDecodeError):

@@ -116,15 +116,17 @@ def sta_run(
             command="run",
         ) from exc
 
-    # Auto-generate reports at end of run
+    # Auto-generate reports at end of run (runner.py._finalize_execution_summary already generates them with full project + canaries)
+    # Only generate if runner didn't already (e.g., when json_mode and not ci_mode)
     if not json_mode or ci_mode:
         try:
             persistence = PersistenceManager(workspace_path)
             composer = ReportComposer(workspace_path)
             composer.generate(
                 summary=summary.to_dict(),
-                project={"name": project.name, "id": project.id},
+                project=project.to_dict(),
                 report_format="all",
+                extra_canaries=tuple(getattr(summary, "canaries", [])),
             )
             # Generate failure reproduction bundle if any failures
             if summary.failed_count > 0 or summary.error_count > 0:
@@ -171,24 +173,35 @@ def sta_run(
                 f"  Unmeasured: coverage={summary.unmeasured.get('coverage')}, "
                 f"mutation_score={summary.unmeasured.get('mutation_score')}"
             )
+        if isinstance(getattr(summary, "quality_gates", None), dict):
+            for _detail in summary.quality_gates.get("details") or []:
+                if isinstance(_detail, dict) and _detail.get("warning"):
+                    click.echo(f"  Warning ({_detail.get('gate', 'gate')}): {_detail['warning']}")
         for chk in summary.checks:
             click.echo(f"  - {chk['capability_id']}: {chk['status']} ({chk['reason']})")
         run_ref = summary.run_name or summary.run_id
         click.echo(f"  Inspect/Diff: asta report --run-id {run_ref} | asta diff <baseline> {run_ref}")
 
-    # CI/CD mode: threshold-based exit codes
+    # CI/CD mode: threshold-based exit codes (preserve ci_mode exit_code, don't let run_summary_outcome overwrite)
+    ci_exit_code = 0
     if ci_mode:
-        exit_code = 0
         if summary.failed_count > 0:
-            exit_code = 1
+            ci_exit_code = 1
         elif summary.flaky_count > 0 or summary.error_count > 0:
-            exit_code = 2
+            ci_exit_code = 2
         elif summary.blocked_count > 0 or summary.unsupported_count > 0:
-            exit_code = 3
+            ci_exit_code = 3
+        # Quality gate breach also forces exit 1 (handled by runner summary.exit_code)
+        if getattr(summary, "exit_code", 0) == 1:
+            ci_exit_code = 1
         # Generate PR summary
         _generate_pr_summary(summary, workspace_path)
 
-    status, exit_code, error_message, error_code = run_summary_outcome(summary)
+    status, outcome_exit_code, error_message, error_code = run_summary_outcome(summary)
+    if ci_mode:
+        exit_code = ci_exit_code
+    else:
+        exit_code = outcome_exit_code
     finish_command(
         json_mode=json_mode,
         command="run",

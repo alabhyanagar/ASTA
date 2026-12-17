@@ -15,6 +15,7 @@ ALLOWED_EXECUTABLES = frozenset({
     "python",
     "python3",
     "mvn",
+    "gradle",
     "npx",
     "go",
     "dotnet",
@@ -204,6 +205,8 @@ def validate_command_args(manifest: Any, argv: list[str]) -> list[str]:
     valid_prefixes = [expected_prefix]
     if getattr(manifest, "adapter_id", None) == "jest_adapter":
         valid_prefixes.append(["npx", "vitest", "run"])
+    elif getattr(manifest, "adapter_id", None) == "junit_adapter":
+        valid_prefixes.append(["gradle", "test"])
 
     matched_prefix = next((p for p in valid_prefixes if argv[: len(p)] == p), None)
     if matched_prefix is None:
@@ -221,6 +224,11 @@ def validate_command_args(manifest: Any, argv: list[str]) -> list[str]:
         "--coverageDirectory=",
         "--trace-dir=",
         "-coverprofile=",
+        "-DreportsDirectory=",
+        "-Dproject.build.directory=",
+        "--project-cache-dir=",
+        "-p:BaseIntermediateOutputPath=",
+        "-p:OutputPath=",
     )
     idx = len(matched_prefix)
     while idx < len(argv):

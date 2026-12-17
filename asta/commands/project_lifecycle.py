@@ -241,6 +241,12 @@ def project_list(status_filter: str = "all", json_mode: bool = False) -> None:
     default=None,
     help="Set lifecycle status ('active' or 'archived').",
 )
+@click.option(
+    "--storage-state-ref",
+    type=str,
+    default=None,
+    help="Credential reference (env:NAME or os-keyring:SERVICE:ACCOUNT) for Playwright storageState auth.",
+)
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON.")
 def project_update(
     path: str | None,
@@ -250,6 +256,7 @@ def project_update(
     timeout_seconds: int | None,
     max_workers: int | None,
     new_status: str | None,
+    storage_state_ref: str | None,
     json_mode: bool,
 ) -> None:
     """Update project configuration, scope, or lifecycle status."""
@@ -265,9 +272,10 @@ def project_update(
         and timeout_seconds is None
         and max_workers is None
         and new_status is None
+        and storage_state_ref is None
     ):
         raise AstaCliError(
-            "Specify at least one field to update (--name, --types, --risk-approval, --timeout-seconds, --max-workers, --status).",
+            "Specify at least one field to update (--name, --types, --risk-approval, --timeout-seconds, --max-workers, --status, --storage-state-ref).",
             exit_code=EXIT_BLOCKED_OR_INVALID,
             status="invalid_usage",
             error_code="missing_update_fields",
@@ -361,6 +369,22 @@ def project_update(
             if requested_status == "archived"
             else None
         )
+
+    if storage_state_ref is not None:
+        from asta.models import save_project_storage_state_ref
+
+        try:
+            save_project_storage_state_ref(project, storage_state_ref)
+        except ValueError as exc:
+            raise AstaCliError(
+                str(exc),
+                exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="invalid_usage",
+                error_code="invalid_config",
+                command="project.update",
+            ) from exc
+        changes["storage_state_ref"] = {"new": storage_state_ref}
+        scope_changed = True
 
     if scope_changed:
         from asta.capability import CapabilityRegistry
@@ -490,6 +514,77 @@ def project_archive(path: str | None, json_mode: bool) -> None:
     )
 
 
+def delete_project_state(
+    project: Project,
+    workspace_path: Path,
+    *,
+    actor_id: str = "cli-user",
+    actor_source: str = "cli",
+) -> dict[str, Any]:
+    """Delete ASTA-owned DB records, workspace artifacts, reports, and bindings for a project."""
+    pm = PersistenceManager(workspace_path)
+    project_dir = workspace_path / ".asta" / "projects" / project.id
+    extra_run_ids, extra_attempt_ids = _collect_project_run_and_attempt_ids(project_dir)
+
+    if pm.has_active_run_for_project(project.id, extra_run_ids=sorted(extra_run_ids)):
+        raise RuntimeError(
+            f"Cannot delete project '{project.name}' while an active run is still executing."
+        )
+
+    db_summary = pm.delete_project_data(
+        project.id,
+        extra_run_ids=sorted(extra_run_ids),
+        extra_attempt_ids=sorted(extra_attempt_ids),
+    )
+
+    all_run_ids = set(db_summary["deleted_run_ids"]) | extra_run_ids
+    reports_root = (workspace_path / "reports").resolve()
+    removed_report_dirs: list[str] = []
+    for rid in sorted(all_run_ids):
+        candidate = (reports_root / rid).resolve()
+        if candidate.is_relative_to(reports_root) and candidate.is_dir():
+            shutil.rmtree(candidate)
+            removed_report_dirs.append(str(candidate))
+
+    if project_dir.is_dir():
+        shutil.rmtree(project_dir)
+
+    pruned_bindings = _prune_approval_bindings_for_project(
+        workspace_path, project.name, project.source_path
+    )
+
+    AuditFacade(pm.db_path).logger.log_event(
+        event_type=AuditEventType.PROJECT_DELETED,
+        severity=AuditSeverity.WARNING,
+        actor_type=AuditActorType.USER,
+        actor_id=actor_id,
+        actor_source=actor_source,
+        entity_type="project",
+        entity_id=project.id,
+        action="delete_project",
+        reason="Deleted ASTA-owned project data without modifying target source tree.",
+        metadata={
+            "project_name": project.name,
+            "deleted_run_ids": sorted(all_run_ids),
+            "removed_artifact_hashes": db_summary["removed_artifact_hashes"],
+            "retained_shared_hashes": db_summary["retained_shared_hashes"],
+            "pruned_bindings": pruned_bindings,
+        },
+    )
+
+    return {
+        "project_id": project.id,
+        "name": project.name,
+        "source_path": project.source_path,
+        "deleted_run_ids": sorted(all_run_ids),
+        "removed_artifact_hashes": db_summary["removed_artifact_hashes"],
+        "retained_shared_hashes": db_summary["retained_shared_hashes"],
+        "removed_report_dirs": removed_report_dirs,
+        "pruned_bindings": pruned_bindings,
+        "target_source_untouched": True,
+    }
+
+
 @click.command("delete")
 @click.argument("path", type=str, required=False)
 @click.option(
@@ -508,7 +603,7 @@ def project_delete(path: str | None, confirm_delete: bool, json_mode: bool) -> N
     )
     pm = PersistenceManager(workspace_path)
     project_dir = workspace_path / ".asta" / "projects" / project.id
-    extra_run_ids, extra_attempt_ids = _collect_project_run_and_attempt_ids(project_dir)
+    extra_run_ids, _ = _collect_project_run_and_attempt_ids(project_dir)
 
     if pm.has_active_run_for_project(project.id, extra_run_ids=sorted(extra_run_ids)):
         raise AstaCliError(
@@ -545,11 +640,7 @@ def project_delete(path: str | None, confirm_delete: bool, json_mode: bool) -> N
             )
 
     try:
-        db_summary = pm.delete_project_data(
-            project.id,
-            extra_run_ids=sorted(extra_run_ids),
-            extra_attempt_ids=sorted(extra_attempt_ids),
-        )
+        data = delete_project_state(project, workspace_path)
     except RuntimeError as exc:
         raise AstaCliError(
             str(exc),
@@ -560,52 +651,6 @@ def project_delete(path: str | None, confirm_delete: bool, json_mode: bool) -> N
             command="project.delete",
         ) from exc
 
-    all_run_ids = set(db_summary["deleted_run_ids"]) | extra_run_ids
-    reports_root = (workspace_path / "reports").resolve()
-    removed_report_dirs: list[str] = []
-    for rid in sorted(all_run_ids):
-        candidate = (reports_root / rid).resolve()
-        if candidate.is_relative_to(reports_root) and candidate.is_dir():
-            shutil.rmtree(candidate)
-            removed_report_dirs.append(str(candidate))
-
-    if project_dir.is_dir():
-        shutil.rmtree(project_dir)
-
-    pruned_bindings = _prune_approval_bindings_for_project(
-        workspace_path, project.name, project.source_path
-    )
-
-    AuditFacade(pm.db_path).logger.log_event(
-        event_type=AuditEventType.PROJECT_DELETED,
-        severity=AuditSeverity.WARNING,
-        actor_type=AuditActorType.USER,
-        actor_id="cli-user",
-        actor_source="cli",
-        entity_type="project",
-        entity_id=project.id,
-        action="delete_project",
-        reason="Deleted ASTA-owned project data without modifying target source tree.",
-        metadata={
-            "project_name": project.name,
-            "deleted_run_ids": sorted(all_run_ids),
-            "removed_artifact_hashes": db_summary["removed_artifact_hashes"],
-            "retained_shared_hashes": db_summary["retained_shared_hashes"],
-            "pruned_bindings": pruned_bindings,
-        },
-    )
-
-    data = {
-        "project_id": project.id,
-        "name": project.name,
-        "source_path": project.source_path,
-        "deleted_run_ids": sorted(all_run_ids),
-        "removed_artifact_hashes": db_summary["removed_artifact_hashes"],
-        "retained_shared_hashes": db_summary["retained_shared_hashes"],
-        "removed_report_dirs": removed_report_dirs,
-        "pruned_bindings": pruned_bindings,
-        "target_source_untouched": True,
-    }
     if not json_mode:
         click.echo(f"Deleted ASTA project data for '{project.name}' ({project.id}).")
         click.echo(f"  Target source untouched: {project.source_path}")

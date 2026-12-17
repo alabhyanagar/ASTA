@@ -8,6 +8,7 @@ navigation, secret redaction, and bounded BFS limits.
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -26,6 +27,7 @@ from asta.worker.runner import WorkerRunner
 from asta.worker.sandbox import ExecutionRequest, NetworkPolicy, ResourceLimits
 
 PLAYWRIGHT_IMAGE = "asta-worker-playwright:1.1"
+logger = logging.getLogger(__name__)
 
 _NODE_CRAWLER_SCRIPT = r"""
 import fs from 'fs';
@@ -137,11 +139,15 @@ async function main() {
             ariaIssues.push('Missing <main> or [role="main"] landmark');
           }
           document.querySelectorAll('img:not([alt])').forEach(() => ariaIssues.push('Image missing alt attribute'));
-          document.querySelectorAll('input:not([type="hidden"]):not([aria-label])').forEach((inp) => {
+          document.querySelectorAll('input, select, textarea').forEach((inp) => {
+            const t = (inp.getAttribute('type') || '').toLowerCase();
+            if (t === 'hidden' || t === 'submit' || t === 'button' || t === 'reset') return;
+            const aria = (inp.getAttribute('aria-label') || inp.getAttribute('aria-labelledby') || '').trim();
+            if (aria) return;
             const id = inp.getAttribute('id');
             const hasLabel = id && document.querySelector(`label[for="${CSS.escape(id)}"]`);
             if (!hasLabel && !inp.closest('label')) {
-              ariaIssues.push(`Input missing accessible label: ${inp.getAttribute('name') || inp.type || 'input'}`);
+              ariaIssues.push(`Form control missing accessible label: ${inp.getAttribute('name') || inp.getAttribute('type') || inp.tagName.toLowerCase()}`);
             }
           });
           return {
@@ -271,6 +277,7 @@ def parse_crawl_result_bytes(raw: bytes, *, extra_canaries: list[str] | tuple[st
                 aria_landmarks=list(item.get("aria_landmarks") or []),
                 aria_issues=list(item.get("aria_issues") or []),
                 console_errors=list(item.get("console_errors") or []),
+                **({"captured_at": str(item["captured_at"])} if item.get("captured_at") else {}),
             )
         )
     return pages
@@ -287,7 +294,7 @@ def save_page_contexts(workspace_path: Path, project_id: str, pages: list[PageCo
 
 
 def load_page_contexts(workspace_path: Path, project_id: str) -> list[PageContext]:
-    """Load previously persisted PageContext records for a project, if available."""
+    """Load previously persisted PageContext records for a project without overwriting timestamps."""
     target = Path(workspace_path) / ".asta" / "projects" / project_id / "context" / "page_contexts.json"
     if not target.is_file():
         return []
@@ -557,8 +564,13 @@ def crawl_black_box_target(
             proxy_container, _, internal_net, egress_net, _, proxy_sb = proxy_tuple
             for obj in (proxy_container, internal_net, egress_net):
                 if obj is not None:
+                    if hasattr(obj, "kill"):
+                        try:
+                            obj.kill()
+                        except Exception as exc:
+                            logger.warning("Playwright crawl proxy container kill failed: %s", exc)
                     try:
                         obj.remove(force=True) if hasattr(obj, "kill") else obj.remove()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.warning("Playwright crawl resource cleanup failed: %s", exc)
             proxy_sb.cleanup()

@@ -781,6 +781,7 @@ def sta_plan(
         import_workspace_playwright_specs,
         prepare_black_box_plan_inputs,
     )
+    from asta.oracle_extractor import load_project_oracles
 
     if import_specs:
         try:
@@ -797,6 +798,8 @@ def sta_plan(
     bb_facts, bb_execution_cfg = prepare_black_box_plan_inputs(
         workspace_path, project, api_execution.get("target_url")
     )
+    oracle_bundle = load_project_oracles(workspace_path, project.id)
+    has_requirement_oracles = bool(oracle_bundle and oracle_bundle.oracles)
 
     inspection_facts = list(facts.to_dict()["facts"]) + api_facts + bb_facts
     # --full-suite takes precedence over --changed-since when both are given.
@@ -859,6 +862,7 @@ def sta_plan(
             ),
             "quality_gates": config_data.get("quality_gates") or {},
             "playwright_shard": shard,
+            "has_requirement_oracles": has_requirement_oracles,
         },
         plan_revision=plan_revision,
         previous_plan_hash=previous_plan.content_hash if previous_plan else None,

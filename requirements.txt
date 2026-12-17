@@ -14,9 +14,6 @@ rich>=13.7.0
 prompt-toolkit>=3.0.48
 mcp>=1.2.0
 
-# Database / Persistence
-sqlite3-to-mysql>=2.1.0; extra == "db"
-
 # Development & Test Tooling
 pytest-cov>=4.1.0
 ruff>=0.1.0

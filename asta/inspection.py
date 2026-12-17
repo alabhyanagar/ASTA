@@ -1316,12 +1316,37 @@ def extract_project_context(
     target_files: list[str] | None = None,
     char_budget: int = 16_000,
     project_id: str | None = None,
+    pages: list[Any] | None = None,
 ) -> Any:
     """Extract deterministic bounded SymbolContextExtractor slices without importing code."""
     from asta.context_extractor import SymbolContextExtractor
 
     extractor = SymbolContextExtractor(Path(project_path), char_budget=char_budget)
-    return extractor.extract_bundle(target_files=target_files, project_id=project_id)
+    return extractor.extract_bundle(target_files=target_files, project_id=project_id, pages=pages)
+
+
+def save_project_context(workspace_path: Path, project_id: str, bundle: Any) -> Path:
+    """Persist redacted ContextBundle under .asta/projects/<id>/context/symbol_context.json."""
+    target_dir = Path(workspace_path) / ".asta" / "projects" / project_id / "context"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / "symbol_context.json"
+    if hasattr(bundle, "project_id"):
+        bundle.project_id = project_id
+    target.write_text(bundle.model_dump_json(indent=2), encoding="utf-8")
+    return target
+
+
+def load_project_context(workspace_path: Path, project_id: str) -> Any | None:
+    """Load persisted ContextBundle from .asta/projects/<id>/context/symbol_context.json."""
+    from asta.context_extractor import ContextBundle
+
+    target = Path(workspace_path) / ".asta" / "projects" / project_id / "context" / "symbol_context.json"
+    if not target.is_file():
+        return None
+    try:
+        return ContextBundle.model_validate_json(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
 
 
 # ==============================================================================

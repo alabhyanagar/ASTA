@@ -100,6 +100,8 @@ class RunExecutionSummary:
     quality_gates: dict[str, Any] | None = None
     security_findings: list[dict[str, Any]] = field(default_factory=list)
     run_name: str | None = None
+    prior_run_id: str | None = None
+    flake_check: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -183,6 +185,7 @@ def parse_non_api_adapter_output(
     artifact_refs: dict[str, Any],
     axe_json_bytes: bytes | None = None,
     scan_json_bytes: bytes | None = None,
+    jest_json_bytes: bytes | None = None,
 ) -> Any:
     """Dispatch raw execution evidence to the approved non-API language/security adapter."""
     adapter_id = plan_check.adapter_id
@@ -196,6 +199,7 @@ def parse_non_api_adapter_output(
             stdout=stdout,
             stderr=stderr,
             junit_xml_bytes=junit_xml_bytes,
+            jest_json_bytes=jest_json_bytes,
             timed_out=timed_out,
             killed=killed,
             cancelled=cancelled,

@@ -113,3 +113,76 @@ def test_inspect_cli_context_flag_outputs_bundle(tmp_path: Path, monkeypatch) ->
     data = json.loads(res.output)["data"]
     assert "context_bundle" in data
     assert data["context_bundle"]["modules"][0]["symbols"][0]["name"] == "add"
+
+
+def test_java_and_csharp_context_extraction_and_persistence(tmp_path: Path, monkeypatch) -> None:
+    """SymbolContextExtractor covers Java and C# excluding test files, and inspect persists context."""
+    from asta.adapters.playwright_crawler import save_page_contexts
+    from asta.context_extractor import PageContext
+    from asta.inspection import load_project_context
+
+    repo = tmp_path / "poly_jvm_clr"
+    (repo / "src" / "main" / "java").mkdir(parents=True)
+    (repo / "src" / "test" / "java").mkdir(parents=True)
+    (repo / "src" / "App").mkdir(parents=True)
+    (repo / "tests").mkdir(parents=True)
+
+    (repo / "src" / "main" / "java" / "CalcController.java").write_text(
+        """
+public class CalcController {
+    @GetMapping("/api/calc")
+    public int add(int a, int b) {
+        return a + b;
+    }
+}
+""",
+        encoding="utf-8",
+    )
+    (repo / "src" / "test" / "java" / "CalcControllerTest.java").write_text(
+        "class CalcControllerTest { void testAdd() {} }\n", encoding="utf-8"
+    )
+    (repo / "src" / "App" / "OrderService.cs").write_text(
+        """
+public class OrderService {
+    [HttpPost("/orders")]
+    public string CreateOrder(string item) {
+        return item;
+    }
+}
+""",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "OrderServiceTests.cs").write_text(
+        "public class OrderServiceTests {}\n", encoding="utf-8"
+    )
+
+    bundle = SymbolContextExtractor(repo, char_budget=16_000).extract_bundle()
+    langs = {m.language for m in bundle.modules}
+    assert {"java", "csharp"}.issubset(langs)
+    files = {m.file_path for m in bundle.modules}
+    assert "src/test/java/CalcControllerTest.java" not in files
+    assert "tests/OrderServiceTests.cs" not in files
+    java_mod = next(m for m in bundle.modules if m.language == "java")
+    assert java_mod.nearest_test_file == "src/test/java/CalcControllerTest.java"
+    assert any(r.method == "GET" and r.path == "/api/calc" for r in java_mod.routes)
+    cs_mod = next(m for m in bundle.modules if m.language == "csharp")
+    assert cs_mod.nearest_test_file == "tests/OrderServiceTests.cs"
+    assert any(r.method == "POST" and r.path == "/orders" for r in cs_mod.routes)
+
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+    add_res = runner.invoke(
+        cli, ["project", "add", str(repo), "--confirm-ownership", "--types", "unit", "--json"]
+    )
+    assert add_res.exit_code == 0, add_res.output
+    import json
+
+    proj_id = json.loads(add_res.output)["data"]["project_id"]
+    save_page_contexts(tmp_path, proj_id, [PageContext(url="http://localhost:8080/", title="Home", status_code=200)])
+
+    insp = runner.invoke(cli, ["inspect", str(repo), "--context", "--json"])
+    assert insp.exit_code == 0, insp.output
+    persisted = load_project_context(tmp_path, proj_id)
+    assert persisted is not None
+    assert len(persisted.pages) == 1
+    assert persisted.pages[0].url == "http://localhost:8080/"

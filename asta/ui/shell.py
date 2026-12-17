@@ -54,7 +54,8 @@ SLASH_COMMANDS: tuple[tuple[str, str, str], ...] = (
 
 # Options that consume one following token (used so `asta <cmd> --opt val` detects missing positional PATH).
 _VALUE_OPTIONS: dict[str, frozenset[str]] = {
-    "add": frozenset({"--name", "--types", "--risk-approval"}),
+    "project": frozenset({"--name", "--types", "--risk-approval", "--timeout-seconds", "--max-workers", "--status", "--storage-state-ref"}),
+    "add": frozenset({"--types", "--risk-approval", "--storage-state-ref"}),
     "inspect": frozenset({"--spec", "--max-pages", "--max-depth"}),
     "plan": frozenset(
         {
@@ -76,7 +77,7 @@ _VALUE_OPTIONS: dict[str, frozenset[str]] = {
     ),
     "approve": frozenset({"--exclude", "--plan"}),
     "run": frozenset({"--types", "--timeout", "--plan", "--name", "--run-name"}),
-    "rerun": frozenset({"--types", "--plan", "--name", "--run-name"}),
+    "rerun": frozenset({"--types", "--plan", "--name", "--run-name", "--timeout"}),
     "test": frozenset(
         {
             "--types",
@@ -95,7 +96,10 @@ _VALUE_OPTIONS: dict[str, frozenset[str]] = {
     "report": frozenset({"--run-id", "--format", "--output-dir"}),
     "diff": frozenset({"--project"}),
     "draft": frozenset({"--output-dir", "-o", "--spec", "--import-spec"}),
-    "init": frozenset({"--types", "--risk-approval", "--output", "-o", "--format"}),
+    "init": frozenset({"--output", "-o", "--format"}),
+    "mcp": frozenset({"--workspace"}),
+    "cancel": frozenset({"--run-id"}),
+    "status": frozenset({"--run-id"}),
 }
 
 
@@ -444,7 +448,34 @@ class AstaInteractiveShell:
     def _inject_project_if_missing(self, cmd: str, args: list[str]) -> list[str]:
         if cmd == "approve":
             args = self._normalize_approve_args(args)
-        if cmd in {"inspect", "plan", "approve", "run", "rerun", "report", "status", "cancel", "suggest", "draft", "test"}:
+        if cmd in {"inspect", "plan", "approve", "run", "rerun", "suggest", "draft", "test"}:
+            if not _args_have_positional(cmd, args):
+                target = self._target_for_active_project()
+                if target is not None:
+                    return [cmd, target, *args]
+        if cmd in {"report", "status", "cancel"}:
+            # Don't inject project if --run-id, --list, or --all is present (allows cross-project queries)
+            value_opts = _VALUE_OPTIONS.get(cmd, frozenset())
+            has_special_flag = any(
+                arg in ("--run-id", "--list", "--all") or (arg.startswith("--run-id=") or arg.startswith("--format="))
+                for arg in args
+            )
+            # Also check for value options
+            skip_next = False
+            for token in args:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if token.startswith("-"):
+                    opt_name = token.split("=", 1)[0]
+                    if "=" not in token and opt_name in value_opts:
+                        skip_next = True
+                    if opt_name in {"--run-id", "--list", "--all"}:
+                        has_special_flag = True
+                    continue
+                has_special_flag = True
+            if has_special_flag:
+                return [cmd, *args]
             if not _args_have_positional(cmd, args):
                 target = self._target_for_active_project()
                 if target is not None:
@@ -603,10 +634,34 @@ class AstaInteractiveShell:
     def _handle_diff(self, args: list[str]) -> None:
         proj = self.get_active_project()
         target = self._target_for_active_project()
-        if len(args) >= 2:
-            cli_args = ["diff", args[0], args[1], *args[2:]]
-            if target is not None and "--project" not in args:
+        # Parse args to extract --project value and positional run_a/run_b
+        positional = []
+        skip_next = False
+        project_value = None
+        for token in args:
+            if skip_next:
+                skip_next = False
+                continue
+            if token.startswith("--project="):
+                project_value = token.split("=", 1)[1]
+                continue
+            if token == "--project":
+                skip_next = True
+                continue
+            if token.startswith("-"):
+                # It's an option like --json, skip
+                continue
+            positional.append(token)
+        if len(positional) >= 2:
+            cli_args = ["diff", positional[0], positional[1]]
+            if target is not None and project_value is None:
                 cli_args.extend(["--project", target])
+            elif project_value is not None:
+                cli_args.extend(["--project", project_value])
+            # Add remaining options
+            for token in args:
+                if token.startswith("-"):
+                    cli_args.append(token)
             self._invoke_cli(cli_args)
             return
 
@@ -656,6 +711,12 @@ class AstaInteractiveShell:
 
     def _handle_run_or_rerun(self, cmd: str, args: list[str]) -> None:
         proj = self.get_active_project()
+        # Skip prompting for run name when --json, --help, or -h is present
+        if any(a in ("--json", "--help", "-h") for a in args):
+            argv = self._inject_project_if_missing(cmd, args)
+            self._invoke_cli(argv)
+            return
+
         has_name_flag = any(
             a == "--name" or a == "--run-name" or a.startswith(("--name=", "--run-name="))
             for a in args
@@ -792,6 +853,11 @@ class AstaInteractiveShell:
             self._invoke_cli(self._inject_project_if_missing(head, args))
             return True
 
+        # Also treat bare plan/run names as CLI commands (e.g. "plan_name" or "run_name")
+        if len(args) == 0 and self._looks_like_saved_name(head):
+            self._invoke_cli(self._inject_project_if_missing("plan", ["--select", head]))
+            return True
+
         self._handle_natural_language(raw)
         return True
 
@@ -809,6 +875,19 @@ class AstaInteractiveShell:
             target = args[0]
             if target.startswith((".", "/", "\\", "http://", "https://")) or Path(target).exists():
                 return True
+        return False
+
+    def _looks_like_saved_name(self, name: str) -> bool:
+        """Check if name matches a saved plan or run name for the active project."""
+        proj = self.get_active_project()
+        if not proj:
+            return False
+        plans = proj.list_plans(self.workspace_path)
+        if any(p.plan_name == name for p in plans if p.plan_name):
+            return True
+        runs = self.discover_project_runs(project_only=True)
+        if any(r[0].get("run_name") == name for r in runs):
+            return True
         return False
 
     def run(self) -> int:

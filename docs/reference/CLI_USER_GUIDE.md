@@ -182,10 +182,10 @@ asta diff run_abc123 run_def456 --project D:\path\to\repo
 | `0` | Success | Command completed and all executed checks passed (or metadata/report command succeeded). |
 | `1` | Test failures | Run completed with failed checks or error/partial failure outcomes. |
 | `2` | Blocked / Invalid usage / Not found | Missing project (`asta project add` needed), missing path, unconfirmed ownership in `--json` mode, stale or unapproved plan, archived project write attempt, invalid flags, no active run to cancel, or Docker/selector preflight failure. |
-| `3` | Cancelled | Run stopped via `asta cancel` (or cancelled in `--ci-mode` when blocked/unsupported conditions apply — see below). |
+| `3` | Cancelled | Run stopped via `asta cancel` (or blocked/unsupported conditions under `asta run --ci-mode`). |
 | `4` | Internal error | Unexpected unhandled runtime exception inside CLI dispatch. |
 
-> **Note on `asta run --ci-mode`:** In addition to writing `pr_summary.json` and `pr_summary.md` under `reports/<run_id>/`, final command exit status is mapped through `run_summary_outcome(summary)` so passed runs exit `0`, failed runs exit `1`, and blocked/invalid states exit `2`.
+> **Note on `asta run --ci-mode`:** In addition to writing `pr_summary.json` and `pr_summary.md` under `reports/<run_id>/`, `--ci-mode` maps exit codes as `0` (all passed), `1` (failed check or `[quality_gates]` breach), `2` (flaky or error checks), or `3` (blocked or unsupported checks).
 
 ### Structured `--json` Envelope
 
@@ -265,6 +265,7 @@ Command group for managing project registrations and lifecycle state inside ASTA
   - `--risk-approval [low|medium|high|critical]` — Set the project's allowed check risk ceiling (defaults to config/`low` if unset).
   - `--types TEXT` *(repeatable)* — Select initial scope types (repeatable or comma-separated, e.g., `--types unit,integration` or `--types unit --types api`). Valid taxonomy types include `unit`, `integration`, `api`, `regression`, `system`, `ui`, `accessibility`, `security`, etc.
   - `--confirm-ownership` *(flag)* — Explicitly confirm you own or are authorized to test the target repository/URL without interactive prompting (**required** when `--json` is used).
+  - `--storage-state-ref TEXT` — Credential reference (`env:NAME` or `os-keyring:SERVICE:ACCOUNT`) for Playwright `storageState` auth (stored under `[auth]` in the project's `asta.toml`, never literal secrets).
   - `--json` *(flag)* — Emit structured JSON (`command: "project.add"`, `status: "created"`).
   - `-h`, `--help` — Show command help.
 - **Examples:**
@@ -322,6 +323,7 @@ Command group for managing project registrations and lifecycle state inside ASTA
   - `--timeout-seconds INTEGER` — Update default execution timeout in seconds (must be `> 0`).
   - `--max-workers INTEGER` — Update maximum worker count (must be `> 0`).
   - `--status [active|archived]` — Set lifecycle status (`active` or `archived`).
+  - `--storage-state-ref TEXT` — Credential reference (`env:NAME` or `os-keyring:SERVICE:ACCOUNT`) for Playwright `storageState` auth (invalidates prior approval bindings until replanned).
   - `--json` *(flag)* — Emit structured JSON (`command: "project.update"`, `status: "updated"`).
   - `-h`, `--help` — Show command help.
 - **Examples:**
@@ -394,11 +396,12 @@ Command group for managing project registrations and lifecycle state inside ASTA
 - **Arguments:**
   - `PATH` *(optional, text)* — Path to any local project folder OR registered `--black-box` URL / project ID. Prompts interactively if omitted unless `--json` is enabled.
 - **Options:**
-  - `--context` *(flag, M2c)* — Extract bounded `SymbolContextExtractor` summary (functions, routes, Pydantic/TS/Go schemas, nearest test snippets).
+  - `--context` *(flag, M2c)* — Extract bounded `SymbolContextExtractor` summary (functions, routes, Pydantic/TS/Go/Java/C# schemas, nearest test snippets, and stored crawled pages) and persist `symbol_context.json` when registered.
   - `--spec PATH` *(repeatable, M2c)* — Extract structured `RequirementOracle` entries from PRDs, Markdown/text user stories, YAML, or Jira/GitHub JSON exports.
   - `--crawl` *(flag, M2c)* — Run the isolated `asta-worker-playwright:1.1` DOM/form/ARIA crawler against a registered `--black-box` project URL.
   - `--max-pages INTEGER` *(default: `15`, M2c)* — Max same-origin pages visited during `--crawl`.
   - `--max-depth INTEGER` *(default: `2`, M2c)* — Max BFS crawl depth during `--crawl`.
+  - `--ai` *(flag)* — Opt in to AI normalization when extracting `--spec` oracles (requires `[ai].enabled = true` in `asta.toml`; deterministically falls back on error).
   - `--json` *(flag)* — Emit structured JSON (`command: "inspect"`, `status: "ok"`).
   - `-h`, `--help` — Show command help.
 - **Examples:**
@@ -475,6 +478,7 @@ Command group for managing project registrations and lifecycle state inside ASTA
   - `-o`, `--output-dir PATH` — Output directory for generated drafts (default: `<resolved_project_path>/.asta/drafts`). For `--black-box` URL projects, drafts are written under `<workspace>/.asta/projects/<id>/drafts/`.
   - `--spec PATH` *(repeatable, M2c)* — Extract `RequirementOracle` gaps from PRDs/stories/Jira JSON and emit acceptance stub drafts under `tests/requirements/`.
   - `--import-spec PATH` *(repeatable, `v1.3.2`)* — Import external/recorded Playwright `.spec.ts`/`.spec.js`/`.spec.mjs` files (e.g., from `npx playwright codegen`) into `.asta/projects/<id>/specs/` for sandboxed black-box execution.
+  - `--ai` *(flag)* — Opt in to AI spec normalization and AI-enhanced gap/draft generation (requires `[ai].enabled = true` in `asta.toml`; preserves deterministic drafts on fallback).
   - `--json` *(flag)* — Emit structured JSON (`command: "draft"`, `status: "completed"`).
   - `-h`, `--help` — Show command help.
 - **Note (`v1.3.2` Crawl-to-Draft):** When `context/page_contexts.json` exists from `asta inspect <url> --crawl`, `asta draft` automatically emits `tests/e2e/crawled_web.spec.ts` covering the discovered routes, forms, and buttons.
@@ -585,6 +589,8 @@ Command group for managing project registrations and lifecycle state inside ASTA
   - `--types TEXT` *(repeatable)* — Test types to run (repeatable or comma-separated, e.g., `--types unit,integration`; defaults to `unit,integration` if neither `--types` nor `--level` is supplied).
   - `--level [unit|integration|regression|system|api|ui|accessibility]` — Add/run a single named test level.
   - `--changed-since TEXT` — Run tests affected by changes since a Git reference (e.g., `main`).
+  - `--full-suite` *(flag)* — Override `--changed-since` scoping and run the full selected suite.
+  - `--shard TEXT` — Playwright shard slice in `current/total` form (e.g., `1/4`).
   - `--sidecar / --no-sidecar` *(default: `--no-sidecar`)* — Start an application sidecar service for API/system tests (implicitly enabled if `--start-cmd` is provided; `--sidecar` requires `--start-cmd`).
   - `--start-cmd TEXT` — Command to start the sidecar service.
   - `--health-url TEXT` — Health check URL/path for sidecar readiness (defaults to `/health`).
@@ -689,6 +695,7 @@ Command group for managing project registrations and lifecycle state inside ASTA
   - `PATH` *(optional, text)* — Filter to a specific registered project. If omitted, inspects the latest persisted run across the current workspace (works with or without `--json`).
 - **Options:**
   - `--list`, `--all` *(flag)* — List all saved runs (including Run Name, Run ID, Plan revision, Verdict, and Coverage) instead of just the latest run.
+  - `--run-id TEXT` — Show status for a specific run by Run ID, unique prefix, or `--name` label (cannot combine with `--list`).
   - `--json` *(flag)* — Emit structured JSON (`command: "status"` or `"status.list"`).
   - `-h`, `--help` — Show command help.
 - **Examples:**
@@ -713,6 +720,7 @@ Command group for managing project registrations and lifecycle state inside ASTA
 - **Arguments:**
   - `PATH` *(optional, text)* — Target a specific registered project's active run. If omitted, cancels the latest active run in the workspace.
 - **Options:**
+  - `--run-id TEXT` — Target a specific run by Run ID, unique prefix, or `--name` label instead of cancelling the latest active run.
   - `--json` *(flag)* — Emit structured JSON (`command: "cancel"`, `status: "cancelled"` or `"no_active_run"` / `"not_found"`).
   - `-h`, `--help` — Show command help.
 - **Examples:**
@@ -870,8 +878,8 @@ types = ["unit", "integration"]
 risk_approval = "low"   # low | medium | high | critical
 
 [execution]
-timeout_seconds = 300   # must be > 0
-max_workers = 1         # must be > 0
+timeout_seconds = 300   # integer 1..300
+max_workers = 1         # must be 1 (schema v1 enforces single worker)
 
 [api]
 # target_url = "https://staging.example.com/"

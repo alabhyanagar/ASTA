@@ -627,3 +627,179 @@ def test_black_box_web_run_with_mocked_sandbox_parses_junit_and_axe(
     )
     assert fail_summary.verdict == "Failures found"
     assert any(c["status"] == AttemptStatus.FAILED.value for c in fail_summary.checks)
+
+
+def test_wave4_gap_analysis_multilang_per_page_controls_and_suggest_oracles(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Black-box gap analysis avoids pytest stubs/local repo heuristics, isolates per-page controls, and wires oracles."""
+    from asta.ai.gap_analysis import analyze_test_gaps
+    from asta.oracle_extractor import OracleBundle, RequirementOracle, save_project_oracles
+
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+    url = "http://localhost:3000"
+    add_res = runner.invoke(
+        cli,
+        ["project", "add", url, "--black-box", "--confirm-ownership", "--types", "ui", "--json"],
+    )
+    assert add_res.exit_code == 0, add_res.output
+    proj_id = json.loads(add_res.output)["data"]["project_id"]
+
+    save_page_contexts(
+        tmp_path,
+        proj_id,
+        [
+            PageContext(
+                url=f"{url}/login",
+                status_code=200,
+                forms=[PageFormInfo(fields=[PageFormField(name="username")])],
+            ),
+            PageContext(
+                url=f"{url}/search",
+                status_code=200,
+                forms=[PageFormInfo(fields=[PageFormField(name="query")])],
+            ),
+        ],
+    )
+    save_project_oracles(
+        tmp_path,
+        proj_id,
+        OracleBundle(
+            project_id=proj_id,
+            oracles=[
+                RequirementOracle(
+                    oracle_id="orc_bb_1",
+                    title="US-99: Login Flow",
+                    description="User signs in",
+                    acceptance_criteria=["POST /session returns 200"],
+                    source_file="story.md",
+                    source_format="markdown",
+                    content_hash="a" * 64,
+                )
+            ],
+        ),
+    )
+
+    sug = runner.invoke(cli, ["suggest", url, "--json"])
+    assert sug.exit_code == 0, sug.output
+    sug_data = json.loads(sug.output)["data"]
+    gap_types = {g["type"] for g in sug_data["gaps"]}
+    assert "requirement_oracle" in gap_types
+    assert not (gap_types & {"no_ci_cd", "no_test_config", "no_test_runner"})
+    for s in sug_data["suggested_checks"]:
+        assert not s["file"].endswith(".py")
+        assert "pytest.skip" not in s["content"]
+
+    crawled_draft = next(s for s in sug_data["suggested_checks"] if s["file"].endswith("crawled_web.spec.ts"))
+    parts = crawled_draft["content"].split("test('crawled page ")
+    page1_block = parts[1]
+    page2_block = parts[2]
+    assert json.dumps('[name="username"]') in page1_block
+    assert json.dumps('[name="query"]') not in page1_block
+    assert json.dumps('[name="query"]') in page2_block
+    assert json.dumps('[name="username"]') not in page2_block
+
+    # Go local project emits Go oracle draft and detects existing *_test.go files
+    go_dir = tmp_path / "go_svc"
+    go_dir.mkdir()
+    (go_dir / "go.mod").write_text("module example.com/svc\n\ngo 1.22\n", encoding="utf-8")
+    (go_dir / "main.go").write_text("package main\nfunc main() {}\n", encoding="utf-8")
+    (go_dir / "main_test.go").write_text("package main\n", encoding="utf-8")
+    go_gaps = analyze_test_gaps(
+        str(go_dir),
+        oracles=[
+            RequirementOracle(
+                oracle_id="orc_go_1",
+                title="FR-1: Go Health",
+                description="Health endpoint",
+                acceptance_criteria=["GET /healthz ok"],
+                source_file="spec.md",
+                source_format="markdown",
+                content_hash="b" * 64,
+            )
+        ],
+    )
+    assert go_gaps.existing_coverage["unit"] == 1
+    assert not any(g["type"] == "missing_unit_tests" for g in go_gaps.gaps)
+    assert go_gaps.suggested_checks[0]["file"].endswith("_test.go")
+
+
+def test_wave4_import_spec_with_repo_pw_shard_and_worker_config(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """`--import-spec` is not dropped when repo has playwright.config.ts, `--shard` forwards, and worker merges specs XML."""
+    from asta.worker.black_box_web_worker import _NODE_BLACKBOX_AUDIT_SCRIPT
+
+    monkeypatch.chdir(tmp_path)
+    repo = tmp_path / "hybrid_app"
+    repo.mkdir()
+    (repo / "package.json").write_text('{"name":"hybrid","version":"1.0.0"}', encoding="utf-8")
+    (repo / "playwright.config.ts").write_text("export default {};\n", encoding="utf-8")
+    (repo / "e2e").mkdir()
+    (repo / "e2e" / "home.spec.ts").write_text("test('home', async () => {});\n", encoding="utf-8")
+
+    manual = tmp_path / "imported_flow.spec.ts"
+    manual.write_text("test('imported', async ({ page }) => { await page.goto('/'); });\n", encoding="utf-8")
+
+    runner = CliRunner()
+    add_res = runner.invoke(
+        cli, ["project", "add", str(repo), "--confirm-ownership", "--types", "ui", "--json"]
+    )
+    assert add_res.exit_code == 0, add_res.output
+    proj_id = json.loads(add_res.output)["data"]["project_id"]
+
+    plan_res = runner.invoke(
+        cli,
+        [
+            "plan",
+            str(repo),
+            "--types",
+            "ui",
+            "--target-url",
+            "http://127.0.0.1:3000",
+            "--import-spec",
+            str(manual),
+            "--shard",
+            "1/2",
+            "--json",
+        ],
+    )
+    assert plan_res.exit_code == 0, plan_res.output
+    plan = Workspace(tmp_path).get_project(proj_id).get_current_plan(tmp_path)
+    ui_check = next(c for c in plan.get_included_checks() if c.capability_id == "playwright_ui")
+    assert ui_check.execution_spec["execution_mode"] == "black_box_web"
+    assert ui_check.execution_spec["workspace_specs"] == ["imported_flow.spec.ts"]
+    assert ui_check.execution_spec["shard"] == "1/2"
+    assert ui_check.execution_spec["expectation_source"] == "user_criteria"
+
+    scratch = tmp_path / "bb_stage"
+    scratch.mkdir()
+    stage_black_box_web_inputs(
+        scratch_dir=scratch,
+        workspace_path=tmp_path,
+        project_id=proj_id,
+        spec=ui_check.execution_spec,
+    )
+    staged_cfg = json.loads((scratch / "blackbox_input.json").read_text(encoding="utf-8"))
+    assert staged_cfg["shard"] == "1/2"
+    assert "'--disable-dev-shm-usage'" in _NODE_BLACKBOX_AUDIT_SCRIPT
+    assert "parseJunitTestCases" in _NODE_BLACKBOX_AUDIT_SCRIPT
+
+    # Black-box plan without imported specs or oracles reports defined_universal_check honestly
+    from asta.models import Project
+
+    bb_url = "http://127.0.0.1:4111"
+    assert (
+        runner.invoke(
+            cli, ["project", "add", bb_url, "--black-box", "--confirm-ownership", "--types", "ui", "--json"]
+        ).exit_code
+        == 0
+    )
+    bb_plan_res = runner.invoke(cli, ["plan", bb_url, "--types", "ui", "--json"])
+    assert bb_plan_res.exit_code == 0, bb_plan_res.output
+    bb_proj = Project.load(bb_url, tmp_path)
+    assert bb_proj is not None
+    bb_plan = bb_proj.get_current_plan(tmp_path)
+    bb_ui = next(c for c in bb_plan.get_included_checks() if c.capability_id == "playwright_ui")
+    assert bb_ui.execution_spec["expectation_source"] == "defined_universal_check"

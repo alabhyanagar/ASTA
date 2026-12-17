@@ -199,6 +199,8 @@ def prepare_run_scope(
     default_scope_types: list[str] | None = None,
 ) -> list[str]:
     """Validate project configuration consistency and requested run scope types."""
+    import hashlib
+
     from asta.configuration import ProjectConfigurationError, load_project_configuration
     from asta.scope import normalize_scope_types
 
@@ -213,6 +215,11 @@ def prepare_run_scope(
             command=command,
         ) from exc
 
+    # Compute config digest for stale config detection
+    config_digest = hashlib.sha256(
+        json.dumps(config_data, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest() if config_data else None
+
     if config_data:
         configured_timeout = config_data.get("execution", {}).get("timeout_seconds")
         if configured_timeout and configured_timeout != project.config.timeout_seconds:
@@ -224,6 +231,26 @@ def prepare_run_scope(
                 error_code="config_changed",
                 command=command,
             )
+
+        # Check if config digest matches plan provenance (if plan exists)
+        from asta.models import resolve_workspace_path
+
+        plan = project.get_current_plan(resolve_workspace_path())
+        if plan is not None and plan.provenance is not None:
+            stored_digest = (
+                plan.provenance.get("config_digest")
+                if isinstance(plan.provenance, dict)
+                else getattr(plan.provenance, "config_digest", None)
+            )
+            if stored_digest and stored_digest != config_digest:
+                raise AstaCliError(
+                    "Project configuration changed since the plan was created. "
+                    "Regenerate with 'asta plan' and re-approve.",
+                    exit_code=EXIT_BLOCKED_OR_INVALID,
+                    status="stale_plan",
+                    error_code="config_changed",
+                    command=command,
+                )
 
     try:
         fallback_types = (
@@ -302,6 +329,8 @@ def _infer_command_name(raw_args: list[str]) -> str:
     first = tokens[0]
     if first == "project" and len(tokens) >= 2 and tokens[1] in KNOWN_PROJECT_SUBCOMMANDS:
         return f"project.{tokens[1]}"
+    if first == "mcp" and len(tokens) >= 2:
+        return f"mcp.{tokens[1]}"
     if first in KNOWN_TOP_LEVEL_COMMANDS:
         return first
     return "cli"
@@ -419,3 +448,58 @@ class AstaGroup(click.Group):
             if standalone_mode:
                 sys.exit(EXIT_INTERNAL_ERROR)
             raise
+
+
+def maybe_init_llm_client(
+    workspace_path: Path,
+    project_path: Path,
+    *,
+    ai_enabled: bool,
+    json_mode: bool = False,
+    purpose: str = "AI enhancement",
+) -> tuple[Any | None, bool]:
+    """Initialize LLMClient only when both ``--ai`` and ``[ai].enabled = true`` opt in."""
+    if not ai_enabled:
+        return None, False
+    from asta.configuration import load_project_configuration
+
+    try:
+        config_data = load_project_configuration(project_path) or {}
+    except Exception as exc:
+        if not json_mode:
+            click.echo(f"Warning: Failed to load asta.toml for {purpose}: {exc}. Skipping AI.")
+        return None, False
+
+    ai_config = config_data.get("ai") or {}
+    if not ai_config.get("enabled", False):
+        if not json_mode:
+            click.echo(
+                f"Warning: --ai flag used but [ai].enabled is not set to true in asta.toml. Skipping {purpose}."
+            )
+        return None, False
+
+    try:
+        from asta.ai.provider import AIConfig, LLMClient
+        from asta.audit import AuditFacade
+
+        ai_config_obj = AIConfig.from_project_config(config_data)
+        if not ai_config_obj.enabled:
+            if not json_mode:
+                click.echo(
+                    f"Warning: [ai].enabled is true but LLMClient could not be initialized. Skipping {purpose}."
+                )
+            return None, False
+        db_path = workspace_path / ".asta" / "asta.db"
+        audit = AuditFacade(db_path)
+        return (
+            LLMClient(
+                config=ai_config_obj,
+                db_path=db_path,
+                audit=audit,
+            ),
+            True,
+        )
+    except Exception as exc:
+        if not json_mode:
+            click.echo(f"Warning: Failed to initialize LLMClient: {exc}. Skipping {purpose}.")
+        return None, False

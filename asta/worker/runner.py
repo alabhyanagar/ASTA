@@ -9,7 +9,9 @@ import hashlib
 import json
 import logging
 import os
+import re
 import uuid
+import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -37,8 +39,11 @@ from asta.recommendation import ApprovalBinding, RecommendationReviewWorkflow
 from asta.reporting import ReportComposer
 from asta.state_machine import AttemptState, CheckState, RunState, RunStateMachine
 from asta.worker.auth_session import (
+    AUTH_HEADERS_CONTAINER_PATH,
+    AUTH_HEADERS_FILENAME,
     STORAGE_STATE_CONTAINER_PATH,
     STORAGE_STATE_FILENAME,
+    build_playwright_auth_headers_payload,
 )
 from asta.worker.auth_session import (
     contains_any_canary as _contains_any_canary,
@@ -254,11 +259,12 @@ class WorkerRunner:
         try:
             scratch_root = self.persistence.artifacts_dir / "worker_scratch"
             if scratch_root.is_dir():
-                for stale in scratch_root.rglob(STORAGE_STATE_FILENAME):
-                    try:
-                        stale.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                for fname in (STORAGE_STATE_FILENAME, AUTH_HEADERS_FILENAME):
+                    for stale in scratch_root.rglob(fname):
+                        try:
+                            stale.unlink(missing_ok=True)
+                        except OSError:
+                            pass
         except OSError:
             pass
         self.adapter_registry = adapter_registry or AdapterRegistry()
@@ -384,6 +390,7 @@ class WorkerRunner:
         source_path: Path,
         sidecar_config: dict[str, Any],
         progress_cb: Callable[[str], None] | None = None,
+        service_env: dict[str, str] | None = None,
     ) -> tuple:
         """Start an isolated app sidecar container reachable at alias 'sidecar' on an internal bridge."""
         start_cmd = sidecar_config.get("start_cmd")
@@ -422,7 +429,7 @@ class WorkerRunner:
             req = ExecutionRequest(
                 command=start_argv,
                 workdir="/workspace/source",
-                env={},
+                env=service_env or {},
                 resource_limits=limits,
                 network_policy=NetworkPolicy(
                     enabled=True,
@@ -446,7 +453,7 @@ class WorkerRunner:
                 image=sandbox._image,
                 command=start_argv,
                 working_dir=req.workdir,
-                environment={},
+                environment=service_env or {},
                 host_config=host_config,
                 user="1000:1000",
                 stdin_open=False,
@@ -476,14 +483,23 @@ class WorkerRunner:
         timeout: int = 60,
         interval: float = 2.0,
     ) -> None:
-        """Poll app sidecar readiness from inside the container network (internal=True safe)."""
+        """Poll app sidecar readiness from inside the container network (internal=True safe).
+
+        Uses POSIX shell (curl/wget) or a tiny helper container to avoid requiring
+        Python inside the target app container image.
+        """
+        import shlex
         import time
 
         container = getattr(self, "_sidecar_container", None)
+        quoted_url = shlex.quote(health_url)
         probe_script = (
-            "import sys, urllib.request; "
-            f"r = urllib.request.urlopen({health_url!r}, timeout=3); "
-            "sys.exit(0 if 200 <= r.status < 400 else 1)"
+            f"if command -v curl >/dev/null 2>&1; then curl -fsS --max-time 3 {quoted_url} >/dev/null; "
+            f"elif command -v wget >/dev/null 2>&1; then wget -q --timeout=3 --spider {quoted_url}; "
+            "elif command -v python3 >/dev/null 2>&1; then "
+            "python3 -c \"import sys, urllib.request; r = urllib.request.urlopen(sys.argv[1], timeout=3); "
+            f"sys.exit(0 if 200 <= r.status < 400 else 1)\" {quoted_url}; "
+            "else exit 1; fi"
         )
         start_time = time.time()
         last_error = None
@@ -491,7 +507,7 @@ class WorkerRunner:
         while time.time() - start_time < timeout:
             if container is not None and hasattr(container, "exec_run"):
                 try:
-                    res = container.exec_run(["python", "-c", probe_script])
+                    res = container.exec_run(["sh", "-c", probe_script])
                     if res.exit_code == 0:
                         return
                     output = res.output.decode("utf-8", errors="replace") if isinstance(res.output, bytes) else str(res.output)
@@ -680,6 +696,73 @@ class WorkerRunner:
         write_run_json_summary(self.workspace_path, project, summary.to_dict())
         return summary
 
+    def _record_flake_check_noop(
+        self,
+        *,
+        project: Project,
+        plan: Plan,
+        binding: ApprovalBinding,
+        selected_types: list[str],
+        prior_run_id: str | None,
+        run_name: str | None,
+    ) -> RunExecutionSummary:
+        """Record a no-op run when flake_check finds no flaky checks to rerun."""
+        run_id = f"run_{uuid.uuid4().hex[:12]}"
+        started_at = utc_now_iso()
+        completed_at = utc_now_iso()
+
+        source_path = Path(project.source_path).resolve()
+        source_hash = compute_source_tree_hash(source_path)
+
+        # Create minimal run in state machine for tracking
+        self.state_machine.start_run(
+            run_id=run_id,
+            project_id=project.id,
+            plan_revision=plan.plan_revision,
+            content_hash=plan.content_hash,
+            scope_types=selected_types,
+            risk_approval=project.scope.risk_approval,
+            checks=[],
+            run_name=run_name,
+        )
+
+        summary = RunExecutionSummary(
+            run_id=run_id,
+            project_id=project.id,
+            project_name=project.name,
+            plan_revision=plan.plan_revision,
+            content_hash=plan.content_hash,
+            binding_id=binding.binding_id,
+            status=RunState.COMPLETED.value,
+            verdict="Passed in tested scope",
+            quality_disposition="Accepted",
+            started_at=started_at,
+            completed_at=completed_at,
+            scope_types=selected_types,
+            checks_total=0,
+            passed_count=0,
+            failed_count=0,
+            flaky_count=0,
+            skipped_count=0,
+            blocked_count=0,
+            unsupported_count=0,
+            inconclusive_count=0,
+            error_count=0,
+            source_hash_before=source_hash,
+            source_hash_after=source_hash,
+            source_unchanged=True,
+            worker_started=False,
+            cleanup={"cleanup_ok": True, "worker_started": False},
+            unmeasured={"coverage": "not measured", "mutation_score": "not measured"},
+            checks=[],
+            exit_code=0,
+            run_name=run_name,
+            prior_run_id=prior_run_id,
+            flake_check=True,
+        )
+        write_run_json_summary(self.workspace_path, project, summary.to_dict())
+        return summary
+
     def execute_run(
         self,
         *,
@@ -692,8 +775,15 @@ class WorkerRunner:
         keep_artifacts_on_fail: bool = False,
         plan_selector: int | str | None = None,
         run_name: str | None = None,
+        explicit_check_keys: set[str] | None = None,
+        prior_run_id: str | None = None,
+        flake_check: bool = False,
     ) -> RunExecutionSummary:
-        """Validate approvals & isolation gate, execute approved checks in Docker, evaluate, and persist."""
+        """Validate approvals & isolation gate, execute approved checks in Docker, evaluate, and persist.
+
+        If explicit_check_keys is provided, only checks with keys in that set will be executed.
+        If flake_check is True, prior_run_id and flake_check are recorded in the run summary.
+        """
         from asta.capability import CapabilityRegistry
 
         try:
@@ -726,6 +816,22 @@ class WorkerRunner:
             plan_override_explicit=plan_selector is not None,
         )
         assert binding is not None
+
+        # Filter checks if explicit_check_keys provided (used for flake_check and resume)
+        if explicit_check_keys is not None:
+            included_checks = [c for c in included_checks if c.key in explicit_check_keys]
+            if not included_checks and flake_check:
+                # No flaky checks to run - return early with clean status
+                if progress_cb:
+                    progress_cb(f"No flaky checks found in prior run {prior_run_id}")
+                return self._record_flake_check_noop(
+                    project=project,
+                    plan=plan,
+                    binding=binding,
+                    selected_types=selected_types,
+                    prior_run_id=prior_run_id,
+                    run_name=normalized_run_name,
+                )
 
         run_id = f"run_{uuid.uuid4().hex[:12]}"
         worker_id = f"worker_{uuid.uuid4().hex[:10]}"
@@ -796,30 +902,10 @@ class WorkerRunner:
             project, included_checks, source_path, progress_cb
         )
 
-        # Phase 1.5: Start app sidecar and infrastructure service sidecars if configured
+        # Phase 1.5: Start infrastructure service sidecars FIRST, then app sidecar
         service_connection_env: dict[str, str] = {}
         try:
-            if self._sidecar_config:
-                if progress_cb:
-                    progress_cb(
-                        f"Starting sidecar: {self._sidecar_config.get('start_cmd', 'unknown')}..."
-                    )
-                self._sidecar_container, self._sidecar_network, self._sidecar_health_url = (
-                    self._start_sidecar(
-                        run_id=run_id,
-                        worker_id=worker_id,
-                        source_path=source_path,
-                        sidecar_config=self._sidecar_config,
-                        progress_cb=progress_cb,
-                    )
-                )
-                self._sidecar_started = True
-                if progress_cb:
-                    progress_cb(
-                        f"Waiting for sidecar health check at {self._sidecar_health_url}..."
-                    )
-                self._wait_for_sidecar_health(self._sidecar_health_url, timeout=60)
-
+            # Start infrastructure service sidecars FIRST (postgres, redis, mysql, kafka)
             if requested_services:
                 from asta.worker.sidecars import SidecarManager
 
@@ -844,6 +930,29 @@ class WorkerRunner:
                         )
                     svc_mgr.run_init_script(svc_name)
                 service_connection_env = svc_mgr.build_connection_env()
+
+            # Start app sidecar SECOND, passing service_connection_env to it
+            if self._sidecar_config:
+                if progress_cb:
+                    progress_cb(
+                        f"Starting sidecar: {self._sidecar_config.get('start_cmd', 'unknown')}..."
+                    )
+                self._sidecar_container, self._sidecar_network, self._sidecar_health_url = (
+                    self._start_sidecar(
+                        run_id=run_id,
+                        worker_id=worker_id,
+                        source_path=source_path,
+                        sidecar_config=self._sidecar_config,
+                        progress_cb=progress_cb,
+                        service_env=service_connection_env,
+                    )
+                )
+                self._sidecar_started = True
+                if progress_cb:
+                    progress_cb(
+                        f"Waiting for sidecar health check at {self._sidecar_health_url}..."
+                    )
+                self._wait_for_sidecar_health(self._sidecar_health_url, timeout=60)
         except Exception:
             if self._service_sidecar_manager is not None:
                 self._service_sidecar_manager.cleanup_all()
@@ -959,13 +1068,25 @@ class WorkerRunner:
                 auth_material = None
                 try:
                     credential_reason = None
-                    if plan_check.adapter_id in {"httpx_adapter", "schemathesis_adapter"}:
+                    _exec_spec = plan_check.execution_spec or {}
+                    _pw_auth_mode = (_exec_spec.get("auth_session") or {}).get("mode")
+                    _is_bb_pw_header_auth = (
+                        plan_check.adapter_id == "playwright_adapter"
+                        and _exec_spec.get("execution_mode") == "black_box_web"
+                        and _pw_auth_mode in {"header_token", "token_exchange"}
+                    )
+                    if plan_check.adapter_id in {"httpx_adapter", "schemathesis_adapter"} or _is_bb_pw_header_auth:
                         credential, credential_reason = self._resolve_api_credential(
                             run_id=run_id,
                             check_id=check_id,
                             worker_id=worker_id,
-                            execution_spec=plan_check.execution_spec or {},
+                            execution_spec=_exec_spec,
                         )
+                        if not credential and not credential_reason and _is_bb_pw_header_auth:
+                            credential_reason = (
+                                f"Playwright '{_pw_auth_mode}' auth requires a resolved credential_reference; "
+                                "check blocked before worker execution."
+                            )
                         if credential:
                             run_canaries.append(credential)
                     if not credential_reason:
@@ -1168,6 +1289,8 @@ class WorkerRunner:
             run_canaries=run_canaries,
             progress_cb=progress_cb,
             run_name=normalized_run_name,
+            prior_run_id=prior_run_id,
+            flake_check=flake_check,
         )
 
     def _analyze_pytest_assertions(
@@ -1199,6 +1322,8 @@ class WorkerRunner:
         run_canaries: list[str] | None = None,
         progress_cb: Callable[[str], None] | None = None,
         run_name: str | None = None,
+        prior_run_id: str | None = None,
+        flake_check: bool = False,
     ) -> RunExecutionSummary:
         """Evaluate check outputs, generate reports atomically, and handle Partial recovery."""
         assertion_analysis = self._analyze_pytest_assertions(
@@ -1295,6 +1420,8 @@ class WorkerRunner:
                 quality_gates=run_eval.quality_gates,
                 security_findings=security_findings,
                 run_name=run_name,
+                prior_run_id=prior_run_id,
+                flake_check=flake_check,
             )
             self.state_machine.snapshot(run_id)
             write_run_json_summary(self.workspace_path, project, summary.to_dict())
@@ -1360,6 +1487,8 @@ class WorkerRunner:
             quality_gates=run_eval.quality_gates,
             security_findings=security_findings,
             run_name=run_name,
+            prior_run_id=prior_run_id,
+            flake_check=flake_check,
         )
         if run_eval.coverage is not None:
             try:
@@ -1458,6 +1587,7 @@ class WorkerRunner:
         flake_check: bool = False,
         plan_selector: int | str | None = None,
         run_name: str | None = None,
+        **kwargs: Any,
     ) -> RunExecutionSummary:
         """Revalidate approvals and rerun a paused or completed project without overwriting prior history.
 
@@ -1550,12 +1680,29 @@ class WorkerRunner:
 
     def _filter_flaky_checks(self, prior_run_id: str, included_checks: list[PlanCheck]) -> list[PlanCheck]:
         """Filter checks to only those that were Flaky in the prior run."""
-        prior_checks = self.state_machine.engine.get_checks_for_run(prior_run_id)
         flaky_check_keys = set()
 
+        # Check SQLite state machine for flaky checks
+        prior_checks = self.state_machine.engine.get_checks_for_run(prior_run_id)
         for check in prior_checks:
             if check.get("state") == "Flaky" or check.get("status") == "Flaky":
                 flaky_check_keys.add(check.get("check_key"))
+
+        # Also check persisted JSON summary for flaky checks (status == "Flaky")
+        runs_dir = self.workspace_path / ".asta" / "projects"
+        for project_dir in runs_dir.iterdir():
+            if not project_dir.is_dir():
+                continue
+            run_file = project_dir / "runs" / f"run_{prior_run_id}.json"
+            if run_file.exists():
+                try:
+                    import json
+                    run_data = json.loads(run_file.read_text())
+                    for check in run_data.get("checks", []):
+                        if check.get("status") == "Flaky":
+                            flaky_check_keys.add(check.get("check_key"))
+                except (OSError, json.JSONDecodeError):
+                    pass
 
         if not flaky_check_keys:
             # No flaky checks found, return empty list
@@ -1584,6 +1731,94 @@ class WorkerRunner:
         if not worker_ok:
             raise BlockedExecutionError(worker_reason, run_id=run_id, exit_code=2)
 
+        # Phase 1: Prepare environment caches (read-write install -> read-only execution)
+        if progress_cb:
+            progress_cb("Preparing test environments (installing dependencies)...")
+
+        prepared_caches = self._prepare_environments(
+            project, included_checks, source_path, progress_cb
+        )
+
+        # Phase 1.5: Start app sidecar and infrastructure service sidecars if configured
+        service_connection_env: dict[str, str] = {}
+        self._sidecar_config = None
+        self._sidecar_container = None
+        self._sidecar_network = None
+        self._sidecar_health_url = None
+        self._sidecar_started = False
+        self._service_sidecar_manager = None
+
+        requested_services: list[str] = []
+        for check in included_checks:
+            spec = check.execution_spec or {}
+            sidecar_block = spec.get("sidecar") or spec.get("api_execution", {}).get("sidecar") or {}
+            if sidecar_block.get("enabled") and self._sidecar_config is None:
+                self._sidecar_config = sidecar_block
+            for svc in spec.get("service_sidecars") or []:
+                svc_name = str(svc).strip().lower()
+                if svc_name and svc_name not in requested_services:
+                    requested_services.append(svc_name)
+        if "kafka" in requested_services and "zookeeper" not in requested_services:
+            requested_services.insert(0, "zookeeper")
+
+        try:
+            # Start infrastructure service sidecars FIRST (postgres, redis, mysql, kafka)
+            if requested_services:
+                from asta.worker.sidecars import SidecarManager
+
+                svc_mgr = SidecarManager(network_name=self._sidecar_network, run_id=run_id)
+                if not self._sidecar_network:
+                    self._sidecar_network = svc_mgr.create_network(
+                        f"asta-sidecar-{run_id}", internal=True
+                    )
+                else:
+                    try:
+                        svc_mgr._network = svc_mgr._client.networks.get(self._sidecar_network)
+                    except Exception:
+                        pass
+                self._service_sidecar_manager = svc_mgr
+                for svc_name in requested_services:
+                    if progress_cb:
+                        progress_cb(f"Starting service sidecar '{svc_name}'...")
+                    svc_mgr.start_sidecar(svc_name)
+                    if not svc_mgr.wait_for_healthy(svc_name, timeout=60):
+                        raise RuntimeError(
+                            f"Service sidecar '{svc_name}' failed to become healthy within 60s"
+                        )
+                    svc_mgr.run_init_script(svc_name)
+                service_connection_env = svc_mgr.build_connection_env()
+
+            # Start app sidecar SECOND, passing service_connection_env to it
+            if self._sidecar_config:
+                if progress_cb:
+                    progress_cb(
+                        f"Starting sidecar: {self._sidecar_config.get('start_cmd', 'unknown')}..."
+                    )
+                self._sidecar_container, self._sidecar_network, self._sidecar_health_url = (
+                    self._start_sidecar(
+                        run_id=run_id,
+                        worker_id="resume_worker",  # placeholder, real worker_id set later
+                        source_path=source_path,
+                        sidecar_config=self._sidecar_config,
+                        progress_cb=progress_cb,
+                        service_env=service_connection_env,
+                    )
+                )
+                self._sidecar_started = True
+                if progress_cb:
+                    progress_cb(
+                        f"Waiting for sidecar health check at {self._sidecar_health_url}..."
+                    )
+                self._wait_for_sidecar_health(self._sidecar_health_url, timeout=60)
+        except Exception:
+            if self._service_sidecar_manager is not None:
+                self._service_sidecar_manager.cleanup_all()
+                self._service_sidecar_manager = None
+            if self._sidecar_started:
+                self._cleanup_sidecar(self._sidecar_container, self._sidecar_network)
+                self._sidecar_started = False
+            raise
+
         worker_id = f"worker_{uuid.uuid4().hex[:10]}"
         ok, msg, _info = self.state_machine.resume(run_id, worker_id)
         if not ok:
@@ -1608,10 +1843,14 @@ class WorkerRunner:
         check_evaluations: list[CheckEvaluation] = []
         check_details: list[dict[str, Any]] = []
         cleanup_reports: list[dict[str, Any]] = []
+        run_canaries: list[str] = []
 
         def _is_cancel_requested() -> bool:
             st = self.state_machine.get_run_status(run_id)
             return bool(st and st.get("state") == RunState.CANCELLED.value)
+
+        run_row = self.state_machine.get_run_status(run_id)
+        prior_run_name = (run_row or {}).get("run_name")
 
         for db_chk in db_checks:
             cid = db_chk["check_id"]
@@ -1676,22 +1915,91 @@ class WorkerRunner:
                 )
                 if progress_cb:
                     progress_cb(f"Rerunning {cap_id} (attempt {next_num})...")
-                ev, rec, c_rep = self._execute_single_attempt(
-                    run_id=run_id,
-                    worker_id=worker_id,
-                    check_id=cid,
-                    attempt_num=next_num,
-                    plan_check=plan_check,
-                    source_path=source_path,
-                    image_prov=image_prov,
-                    explicit_timeout_assertion=False,
-                    cancel_check=_is_cancel_requested,
-                    project_id=project.id,
-                    reuse_attempt_id=pending_att["attempt_id"] if pending_att else None,
-                )
-                cleanup_reports.append(c_rep)
-                prior_evals.append(ev)
-                attempt_records.append(rec)
+                credential = None
+                auth_material = None
+                try:
+                    credential_reason = None
+                    _exec_spec = plan_check.execution_spec or {}
+                    _pw_auth_mode = (_exec_spec.get("auth_session") or {}).get("mode")
+                    _is_bb_pw_header_auth = (
+                        plan_check.adapter_id == "playwright_adapter"
+                        and _exec_spec.get("execution_mode") == "black_box_web"
+                        and _pw_auth_mode in {"header_token", "token_exchange"}
+                    )
+                    if plan_check.adapter_id in {"httpx_adapter", "schemathesis_adapter"} or _is_bb_pw_header_auth:
+                        credential, credential_reason = self._resolve_api_credential(
+                            run_id=run_id,
+                            check_id=cid,
+                            worker_id=worker_id,
+                            execution_spec=_exec_spec,
+                        )
+                        if not credential and not credential_reason and _is_bb_pw_header_auth:
+                            credential_reason = (
+                                f"Playwright '{_pw_auth_mode}' auth requires a resolved credential_reference; "
+                                "check blocked before worker execution."
+                            )
+                        if credential:
+                            run_canaries.append(credential)
+                    if not credential_reason:
+                        auth_material, ss_reason = self._resolve_storage_state_material(
+                            run_id=run_id,
+                            check_id=cid,
+                            worker_id=worker_id,
+                            execution_spec=plan_check.execution_spec or {},
+                        )
+                        if ss_reason:
+                            credential_reason = ss_reason
+                        elif auth_material is not None:
+                            run_canaries.extend(auth_material.canaries)
+                    if credential_reason:
+                        attempt_eval, attempt_rec = self._record_blocked_credential_attempt(
+                            run_id=run_id,
+                            worker_id=worker_id,
+                            check_id=cid,
+                            attempt_num=next_num,
+                            execution_spec=plan_check.execution_spec or {},
+                            reason=credential_reason,
+                        )
+                    else:
+                        cache_entry = prepared_caches.get(plan_check.adapter_id)
+                        check_uses_sidecars = bool(
+                            (plan_check.execution_spec or {}).get("sidecar", {}).get("enabled")
+                            or (plan_check.execution_spec or {}).get("service_sidecars")
+                        )
+                        ev, rec, c_rep = self._execute_single_attempt(
+                            run_id=run_id,
+                            worker_id=worker_id,
+                            check_id=cid,
+                            attempt_num=next_num,
+                            plan_check=plan_check,
+                            source_path=source_path,
+                            image_prov=image_prov,
+                            explicit_timeout_assertion=False,
+                            cancel_check=_is_cancel_requested,
+                            project_id=project.id,
+                            credential=credential,
+                            auth_material=auth_material,
+                            reuse_attempt_id=pending_att["attempt_id"] if pending_att else None,
+                            env_cache_dir=cache_entry[0] if cache_entry else None,
+                            env_cache_vars=cache_entry[1] if cache_entry else None,
+                            service_env=service_connection_env if check_uses_sidecars else None,
+                            shared_network_name=(
+                                self._sidecar_network if check_uses_sidecars else None
+                            ),
+                        )
+                        cleanup_reports.append(c_rep)
+                        prior_evals.append(ev)
+                        attempt_records.append(rec)
+                finally:
+                    self.credential_manager.cleanup_injections(run_id=run_id, check_id=cid)
+                    credential = None
+                    if auth_material is not None:
+                        auth_material.wipe()
+                        auth_material = None
+                    if self._service_sidecar_manager is not None:
+                        for svc_name in (plan_check.execution_spec or {}).get("service_sidecars") or []:
+                            self._service_sidecar_manager.reset_sidecar(svc_name)
+
                 chk_eval = self.evaluator.evaluate_check_attempts(
                     check_id=cid,
                     check_key=plan_check.key,
@@ -1754,7 +2062,9 @@ class WorkerRunner:
             check_details=check_details,
             cleanup_reports=cleanup_reports,
             cancelled=False,
-            run_name=(run_row or {}).get("run_name"),
+            run_canaries=run_canaries,
+            progress_cb=progress_cb,
+            run_name=prior_run_name,
         )
 
     def _preserve_failed_scratch(
@@ -1811,6 +2121,7 @@ class WorkerRunner:
         artifact_refs: dict[str, Any],
         axe_json_bytes: bytes | None = None,
         scan_json_bytes: bytes | None = None,
+        jest_json_bytes: bytes | None = None,
     ) -> Any:
         """Dispatch raw execution evidence to the approved non-API language adapter."""
         return _parse_non_api_adapter_output_fn(
@@ -1828,6 +2139,7 @@ class WorkerRunner:
             artifact_refs=artifact_refs,
             axe_json_bytes=axe_json_bytes,
             scan_json_bytes=scan_json_bytes,
+            jest_json_bytes=jest_json_bytes,
         )
 
     def _start_playwright_egress_proxy(
@@ -1836,24 +2148,49 @@ class WorkerRunner:
         run_id: str,
         attempt_id: str,
         network_cfg: dict[str, Any],
-    ) -> tuple[Any, str, Any, Any, str]:
-        """Start an allowlisted HTTP/CONNECT proxy bridging an internal browser network."""
+        shared_network_name: str | None = None,
+    ) -> tuple[Any, str, Any, Any, str, DockerSandbox]:
+        """Start an allowlisted HTTP/CONNECT proxy bridging an internal browser network.
+
+        If shared_network_name is provided, the proxy will be attached to that network
+        instead of creating a new internal network, allowing Playwright to reach both
+        internal sidecar services and allowlisted external targets.
+        """
         proxy_sandbox = self._create_sandbox(run_id=run_id, image=self.worker_image)
         client = proxy_sandbox._client
         internal_net_name = f"asta-pw-{attempt_id}"
         egress_net_name = f"asta-pw-egress-{attempt_id}"
         internal_net = None
+        attach_net = None
         egress_net = None
         proxy_container = None
         try:
-            internal_net = client.networks.create(
-                name=internal_net_name,
-                driver="bridge",
-                internal=True,
-                enable_ipv6=False,
-                attachable=False,
-                labels={"asta.managed": "true", "asta.run_id": run_id, "asta.type": "playwright-net"},
-            )
+            if shared_network_name:
+                # Borrow the existing run-scoped sidecar network for internal browser <-> proxy/sidecar traffic,
+                # while keeping a dedicated external egress bridge so external targets still resolve.
+                try:
+                    attach_net = client.networks.get(shared_network_name)
+                    internal_net_name = shared_network_name
+                except Exception:
+                    internal_net = client.networks.create(
+                        name=internal_net_name,
+                        driver="bridge",
+                        internal=True,
+                        enable_ipv6=False,
+                        attachable=False,
+                        labels={"asta.managed": "true", "asta.run_id": run_id, "asta.type": "playwright-net"},
+                    )
+                    attach_net = internal_net
+            else:
+                internal_net = client.networks.create(
+                    name=internal_net_name,
+                    driver="bridge",
+                    internal=True,
+                    enable_ipv6=False,
+                    attachable=False,
+                    labels={"asta.managed": "true", "asta.run_id": run_id, "asta.type": "playwright-net"},
+                )
+                attach_net = internal_net
             egress_net = client.networks.create(
                 name=egress_net_name,
                 driver="bridge",
@@ -1886,6 +2223,7 @@ class WorkerRunner:
                 json.dumps(
                     {
                         "allowed_targets": list(network_cfg.get("allowed_targets") or []),
+                        "allowed_hosts": list(network_cfg.get("allowed_hosts") or []),
                         "allow_private_targets": bool(network_cfg.get("allow_private_targets", False)),
                         "allow_loopback_targets": allow_loopback,
                         "translate_loopback_to_host_gateway": allow_loopback,
@@ -1905,13 +2243,14 @@ class WorkerRunner:
                 labels={"asta.managed": "true", "asta.run_id": run_id, "asta.type": "egress-proxy"},
             )
             proxy_container = client.containers.get(created["Id"])
-            internal_net.connect(proxy_container, aliases=["egress-proxy"])
+            assert attach_net is not None
+            attach_net.connect(proxy_container, aliases=["egress-proxy"])
             proxy_container.start()
             # Wait briefly until the proxy listener binds :8888 so fast browser
             # workers do not race container startup with ERR_PROXY_CONNECTION_FAILED.
             import time as _time
 
-            for _ in range(30):
+            for _i in range(30):
                 probe = proxy_container.exec_run(
                     [
                         "python",
@@ -1922,6 +2261,8 @@ class WorkerRunner:
                 if getattr(probe, "exit_code", 1) == 0:
                     break
                 _time.sleep(0.2)
+            else:
+                raise RuntimeError("Playwright egress proxy failed to bind port 8888 within timeout")
             return proxy_container, internal_net_name, internal_net, egress_net, "http://egress-proxy:8888", proxy_sandbox
         except Exception:
             for obj in (proxy_container, internal_net, egress_net):
@@ -1995,7 +2336,7 @@ class WorkerRunner:
             )
 
         req_env: dict[str, str] = {}
-        if credential:
+        if credential and is_api_check:
             req_env["ASTA_API_CREDENTIAL"] = credential
         if env_cache_vars:
             req_env.update(env_cache_vars)
@@ -2012,6 +2353,9 @@ class WorkerRunner:
             # compiled Go test binaries and build cache inside writable outputs.
             req_env.setdefault("GOCACHE", "/workspace/outputs/.gocache")
             req_env["GOTMPDIR"] = "/workspace/outputs/.gotmp"
+        if plan_check.adapter_id == "jest_adapter":
+            req_env["JEST_JUNIT_OUTPUT_DIR"] = "/workspace/outputs"
+            req_env["JEST_JUNIT_OUTPUT_NAME"] = "junit.xml"
         if plan_check.adapter_id == "jest_adapter" and spec.get("runner") == "vitest":
             # Vite writes bundled config temp files (`vitest.config.ts.timestamp-*.mjs`)
             # and cache files under `/workspace/source/...`; redirect those writes into
@@ -2082,7 +2426,10 @@ class WorkerRunner:
         ):
             try:
                 proxy_state = self._start_playwright_egress_proxy(
-                    run_id=run_id, attempt_id=attempt_id, network_cfg=network_cfg
+                    run_id=run_id,
+                    attempt_id=attempt_id,
+                    network_cfg=network_cfg,
+                    shared_network_name=self._sidecar_network if self._sidecar_started else None,
                 )
                 effective_shared_net = proxy_state[1]
                 proxy_url = proxy_state[4]
@@ -2102,6 +2449,7 @@ class WorkerRunner:
             extra_allowed_env_keys=extra_keys or None,
         )
         junit_bytes: bytes | None = None
+        jest_json_bytes: bytes | None = None
         worker_meta_bytes: bytes | None = None
         coverage_bytes: bytes | None = None
         measured_coverage: CoverageReport | None = None
@@ -2109,6 +2457,7 @@ class WorkerRunner:
         axe_bytes: bytes | None = None
         scan_bytes: bytes | None = None
         storage_state_scratch: Path | None = None
+        auth_headers_scratch: Path | None = None
         attempt_canaries: tuple[str, ...] = tuple(
             c
             for c in ([credential] if credential else [])
@@ -2178,6 +2527,16 @@ class WorkerRunner:
 
                 if not project_id:
                     raise RuntimeError("Project ID is required to stage black-box Playwright inputs.")
+                auth_cfg = spec.get("auth_session") if isinstance(spec.get("auth_session"), dict) else {}
+                auth_headers_path_arg: str | None = None
+                if auth_cfg.get("mode") in {"header_token", "token_exchange"} and credential:
+                    auth_payload = build_playwright_auth_headers_payload(auth_cfg, credential)
+                    auth_headers_scratch = Path(scratch_dir) / AUTH_HEADERS_FILENAME
+                    _write_private_file(
+                        auth_headers_scratch,
+                        json.dumps(auth_payload, sort_keys=True, separators=(",", ":")),
+                    )
+                    auth_headers_path_arg = AUTH_HEADERS_CONTAINER_PATH
                 stage_black_box_web_inputs(
                     scratch_dir=scratch_dir,
                     workspace_path=self.workspace_path,
@@ -2188,6 +2547,7 @@ class WorkerRunner:
                         if (auth_material is not None and getattr(auth_material, "storage_state", None))
                         else None
                     ),
+                    auth_headers_container_path=auth_headers_path_arg,
                 )
             elif plan_check.adapter_id == "go_test_adapter" and getattr(sandbox, "scratch_dir", None):
                 (Path(sandbox.scratch_dir) / ".gotmp").mkdir(parents=True, exist_ok=True)
@@ -2199,30 +2559,83 @@ class WorkerRunner:
             ):
                 _stage_vitest_ro_preload(Path(sandbox.scratch_dir))
             exec_result = sandbox.execute(req)
-            if storage_state_scratch is not None:
-                # Session material dies with the attempt: unlink before any
-                # preserve/collect path can see it.
-                try:
-                    storage_state_scratch.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            for _ephemeral in (storage_state_scratch, auth_headers_scratch):
+                if _ephemeral is not None:
+                    # Session material dies with the attempt: unlink before any
+                    # preserve/collect path can see it.
+                    try:
+                        _ephemeral.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             if not is_api_check and plan_check.adapter_id not in {
                 "go_test_adapter",
                 "security_adapter",
             }:
-                try:
-                    if plan_check.adapter_id == "dotnet_test_adapter":
+                if plan_check.adapter_id == "dotnet_test_adapter":
+                    try:
                         trx_name = next(
                             (a for a in (exec_result.artifacts or []) if a.endswith(".trx")),
                             "test_results.trx",
                         )
                         junit_bytes = sandbox.read_output_file(trx_name, max_bytes=10 * 1024 * 1024)
-                    else:
+                    except ValueError as exc:
+                        sandbox_error = str(exc)
+                elif plan_check.adapter_id == "jest_adapter":
+                    try:
                         junit_bytes = sandbox.read_output_file(
                             "junit.xml", max_bytes=10 * 1024 * 1024
                         )
-                except ValueError as exc:
-                    sandbox_error = str(exc)
+                    except ValueError:
+                        junit_bytes = None
+                    try:
+                        jest_json_bytes = sandbox.read_output_file(
+                            "jest_results.json", max_bytes=10 * 1024 * 1024
+                        )
+                    except ValueError as exc:
+                        if junit_bytes is None:
+                            sandbox_error = str(exc)
+                elif plan_check.adapter_id == "junit_adapter":
+                    try:
+                        junit_bytes = sandbox.read_output_file(
+                            "junit.xml", max_bytes=10 * 1024 * 1024
+                        )
+                    except ValueError:
+                        xml_parts: list[str] = []
+                        for rel_art in sorted(exec_result.artifacts or []):
+                            if rel_art.endswith(".xml") and (
+                                rel_art.startswith("surefire-reports/")
+                                or rel_art.startswith("test-results/")
+                            ):
+                                try:
+                                    part_bytes = sandbox.read_output_file(
+                                        rel_art, max_bytes=5 * 1024 * 1024
+                                    )
+                                except ValueError:
+                                    continue
+                                if re.search(rb"<!\s*(DOCTYPE|ENTITY)\b", part_bytes, re.IGNORECASE):
+                                    continue
+                                try:
+                                    elem = ET.fromstring(part_bytes.decode("utf-8"))
+                                except (UnicodeDecodeError, ET.ParseError):
+                                    continue
+                                if elem.tag == "testsuites":
+                                    for child in list(elem):
+                                        xml_parts.append(ET.tostring(child, encoding="unicode"))
+                                elif elem.tag == "testsuite":
+                                    xml_parts.append(ET.tostring(elem, encoding="unicode"))
+                        if xml_parts:
+                            junit_bytes = (
+                                "<testsuites>" + "".join(xml_parts) + "</testsuites>"
+                            ).encode("utf-8")
+                        else:
+                            sandbox_error = "Required output file '/workspace/outputs/junit.xml' not found"
+                else:
+                    try:
+                        junit_bytes = sandbox.read_output_file(
+                            "junit.xml", max_bytes=10 * 1024 * 1024
+                        )
+                    except ValueError as exc:
+                        sandbox_error = str(exc)
             try:
                 worker_meta_bytes = sandbox.read_output_file(
                     "worker_meta.json", max_bytes=64 * 1024
@@ -2289,11 +2702,12 @@ class WorkerRunner:
         except Exception as exc:
             sandbox_error = str(exc)
         finally:
-            if storage_state_scratch is not None:
-                try:
-                    storage_state_scratch.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            for _ephemeral in (storage_state_scratch, auth_headers_scratch):
+                if _ephemeral is not None:
+                    try:
+                        _ephemeral.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             if keep_artifacts_on_fail:
                 failed_exec = (
                     exec_result is None
@@ -2312,13 +2726,16 @@ class WorkerRunner:
             sandbox.cleanup()
             if proxy_state is not None:
                 proxy_container, _, internal_net, egress_net, _, proxy_sandbox = proxy_state
-                for fn in (
+                cleanup_fns = [
                     lambda: proxy_container.kill(signal="SIGTERM"),
                     lambda: proxy_container.remove(v=True, force=True),
-                    lambda: internal_net.remove(),
-                    lambda: egress_net.remove(),
-                    proxy_sandbox.cleanup,
-                ):
+                ]
+                if internal_net is not None:
+                    cleanup_fns.append(lambda: internal_net.remove())
+                if egress_net is not None:
+                    cleanup_fns.append(lambda: egress_net.remove())
+                cleanup_fns.append(proxy_sandbox.cleanup)
+                for fn in cleanup_fns:
                     try:
                         fn()
                     except Exception:
@@ -2367,6 +2784,12 @@ class WorkerRunner:
             redacted_junit, junit_redacted = SecretRedactor.redact_bytes(
                 junit_bytes, extra_canaries=secret_canaries
             )
+        redacted_jest_json: bytes | None = None
+        jest_json_redacted: list[str] = []
+        if jest_json_bytes is not None:
+            redacted_jest_json, jest_json_redacted = SecretRedactor.redact_bytes(
+                jest_json_bytes, extra_canaries=secret_canaries
+            )
 
         artifact_refs: dict[str, Any] = {}
         evidence_persisted = True
@@ -2414,6 +2837,21 @@ class WorkerRunner:
                     "junit_xml",
                     junit_art["content_hash"],
                     junit_art["size_bytes"],
+                )
+            if redacted_jest_json is not None:
+                jest_art = self.persistence.artifact_manager.store_artifact(
+                    attempt_id,
+                    "jest_json",
+                    redacted_jest_json,
+                    redaction_state="redacted" if jest_json_redacted else "checked_clean",
+                )
+                artifact_refs["jest_json"] = jest_art
+                self.audit.artifact_created(
+                    jest_art["artifact_id"],
+                    attempt_id,
+                    "jest_json",
+                    jest_art["content_hash"],
+                    jest_art["size_bytes"],
                 )
             def _redact_json_bytes(raw: bytes) -> bytes:
                 # worker_meta/coverage are target-writable scratch files:
@@ -2577,6 +3015,7 @@ class WorkerRunner:
                     artifact_refs=artifact_refs,
                     axe_json_bytes=axe_bytes,
                     scan_json_bytes=scan_bytes,
+                    jest_json_bytes=redacted_jest_json,
                 )
             attempt_eval = self.evaluator.evaluate_attempt(
                 adapter_output=adapter_output,

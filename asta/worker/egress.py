@@ -56,6 +56,7 @@ class TargetPolicy:
     phase: NetworkPhase = NetworkPhase.EXECUTION
     network_enabled: bool = False
     allowed_targets: tuple[str, ...] = ()
+    allowed_hosts: tuple[str, ...] = ()
     allowed_registries: tuple[str, ...] = ()
     allow_private_targets: bool = False
     allow_loopback_targets: bool = False
@@ -137,8 +138,10 @@ def _has_nonstandard_ip_encoding(host: str) -> bool:
     return False
 
 
-def parse_and_normalize_url(url: str) -> ParsedTarget:
-    """Parse and canonicalize an HTTP/HTTPS URL, rejecting malformed or obfuscated targets."""
+def parse_and_normalize_url(
+    url: str, *, allow_websocket_schemes: bool = False
+) -> ParsedTarget:
+    """Parse and canonicalize an HTTP/HTTPS (or WS/WSS) URL, rejecting malformed or obfuscated targets."""
     if not isinstance(url, str) or not url.strip():
         raise ValueError("Target URL must be a non-empty string")
     raw = url.strip()
@@ -147,8 +150,13 @@ def parse_and_normalize_url(url: str) -> ParsedTarget:
 
     parsed = urlparse(raw)
     scheme = parsed.scheme.lower()
-    if scheme not in ("http", "https"):
-        raise ValueError(f"Unsupported URL scheme '{scheme}'; only http/https are allowed")
+    allowed_schemes = ("http", "https")
+    if allow_websocket_schemes:
+        allowed_schemes += ("ws", "wss")
+    if scheme not in allowed_schemes:
+        raise ValueError(
+            f"Unsupported URL scheme '{scheme}'; only {', '.join(allowed_schemes)} are allowed"
+        )
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("Embedded userinfo credentials in target URL are disallowed")
     if not parsed.hostname:
@@ -358,11 +366,13 @@ class EgressPolicyValidator:
                 port=parsed.port,
             )
 
-        allowlist: Sequence[str] = (
-            self.policy.allowed_registries
-            if self.policy.phase == NetworkPhase.DEPENDENCY_INSTALL
-            else self.policy.allowed_targets
-        )
+        # Build allowlist: for DEPENDENCY_INSTALL phase use registries,
+        # for EXECUTION phase use targets + allowed_hosts (for WebSocket support)
+        if self.policy.phase == NetworkPhase.DEPENDENCY_INSTALL:
+            allowlist = list(self.policy.allowed_registries)
+        else:
+            allowlist = list(self.policy.allowed_targets) + list(self.policy.allowed_hosts)
+
         if not any(_matches_allowlist_entry(parsed, entry) for entry in allowlist):
             reason = (
                 f"Target '{parsed.normalized_url}' is outside {self.policy.phase.value} allowlist"
@@ -669,10 +679,20 @@ def run_allowlisted_proxy_server(policy: TargetPolicy, host: str = "0.0.0.0", po
             self.wfile.write(reason.encode("utf-8", errors="replace"))
 
         def do_CONNECT(self) -> None:  # noqa: N802
-            target = f"https://{self.path}"
-            decision = controller.validate_url(target)
-            if not decision.allowed or not decision.resolved_ips or not decision.port:
-                self._deny(403, decision.reason or "CONNECT target denied by egress policy")
+            # HTTP CONNECT carries host:port only (no scheme). Validate against both
+            # http:// and https:// variants in allowed_targets.
+            host_port = self.path
+            decision = None
+            for scheme in ("https", "http"):
+                try:
+                    decision = controller.validate_url(f"{scheme}://{host_port}")
+                    if decision.allowed:
+                        break
+                except ValueError:
+                    continue
+            if not decision or not decision.allowed or not decision.resolved_ips or not decision.port:
+                reason = decision.reason if decision else f"CONNECT target '{host_port}' denied by egress policy"
+                self._deny(403, reason)
                 return
             upstream = None
             connect_errors: list[tuple[str, OSError]] = []
@@ -732,6 +752,136 @@ def run_allowlisted_proxy_server(policy: TargetPolicy, host: str = "0.0.0.0", po
                         return
                 except ValueError:
                     pass
+
+            # Check for WebSocket upgrade request
+            upgrade_header = self.headers.get("Upgrade", "").strip().lower()
+            connection_header = self.headers.get("Connection", "").strip().lower()
+            is_websocket_upgrade = upgrade_header == "websocket" and "upgrade" in connection_header
+
+            if is_websocket_upgrade:
+                # Validate the target URL for WebSocket upgrade
+                try:
+                    parsed_target = parse_and_normalize_url(
+                        self.path, allow_websocket_schemes=True
+                    )
+                except ValueError as exc:
+                    self._deny(403, f"Invalid WebSocket target: {exc}")
+                    return
+                # Validate against allowlist (matching both http and https schemes)
+                decision = None
+                for scheme in ("https", "http"):
+                    try:
+                        candidate = controller.validate_url(f"{scheme}://{parsed_target.host}:{parsed_target.port}")
+                        if candidate.allowed:
+                            decision = candidate
+                            break
+                    except ValueError:
+                        continue
+                if not decision or not decision.allowed:
+                    self._deny(403, "WebSocket target denied by egress policy")
+                    return
+
+                # Connect to upstream FIRST, then forward client's upgrade request
+                upstream = None
+                connect_errors: list[tuple[str, OSError]] = []
+                for ip_addr in decision.resolved_ips:
+                    try:
+                        upstream = socket.create_connection((ip_addr, decision.port), timeout=15)
+                        break
+                    except OSError as exc:
+                        connect_errors.append((ip_addr, exc))
+                if upstream is None:
+                    chosen = _select_connect_error(
+                        decision.host,
+                        decision.port,
+                        connect_errors,
+                        loopback_translated=(
+                            _resolve_connect_host(decision.host, controller.policy) != decision.host
+                        ),
+                    )
+                    self._deny(502, f"Upstream WebSocket connection failed: {chosen}")
+                    return
+
+                # Forward client's raw HTTP upgrade request to upstream
+                # Build the upgrade request line and headers (use path+query, not full proxy URI)
+                parsed = urlparse(self.path)
+                path_query = parsed.path or "/"
+                if parsed.query:
+                    path_query += f"?{parsed.query}"
+                upgrade_request = f"{self.command} {path_query} HTTP/1.1\r\n"
+                for key, value in self.headers.items():
+                    if key.lower() not in (
+                        "host",
+                        "proxy-connection",
+                        "proxy-authenticate",
+                        "proxy-authorization",
+                        "te",
+                        "trailers",
+                    ):
+                        upgrade_request += f"{key}: {value}\r\n"
+                host_header = (
+                    f"[{decision.host}]"
+                    if ":" in decision.host and not decision.host.startswith("[")
+                    else decision.host
+                )
+                host_port = (
+                    f"{host_header}:{decision.port}"
+                    if decision.port not in (80, 443)
+                    else host_header
+                )
+                upgrade_request += f"Host: {host_port}\r\n"
+                upgrade_request += "\r\n"
+                try:
+                    upstream.sendall(upgrade_request.encode("utf-8"))
+
+                    # Read upstream's HTTP status/headers response (up to 64 KiB)
+                    upstream_response = b""
+                    while b"\r\n\r\n" not in upstream_response and len(upstream_response) < 65536:
+                        chunk = upstream.recv(4096)
+                        if not chunk:
+                            break
+                        upstream_response += chunk
+                except OSError as exc:
+                    upstream.close()
+                    self._deny(502, f"WebSocket upgrade handshake failed: {exc}")
+                    return
+
+                if not upstream_response:
+                    upstream.close()
+                    self._deny(502, "Empty upstream WebSocket upgrade response")
+                    return
+
+                # Relay upstream response back to client
+                self.connection.sendall(upstream_response)
+
+                status_line = upstream_response.split(b"\r\n", 1)[0]
+                status_parts = status_line.split(None, 2)
+                is_101 = (
+                    len(status_parts) >= 2
+                    and status_parts[0].startswith(b"HTTP/1.")
+                    and status_parts[1] == b"101"
+                )
+                if not is_101:
+                    upstream.close()
+                    return
+
+                # Relay data between client and upstream (bidirectional)
+                sockets = [self.connection, upstream]
+                try:
+                    while True:
+                        readable, _, _ = select.select(sockets, [], [], 30)
+                        if not readable:
+                            break
+                        for sock in readable:
+                            data = sock.recv(65536)
+                            if not data:
+                                return
+                            peer = upstream if sock is self.connection else self.connection
+                            peer.sendall(data)
+                finally:
+                    upstream.close()
+                return
+
             hop_headers = {
                 "proxy-connection",
                 "host",
@@ -808,6 +958,7 @@ if __name__ == "__main__":
         TargetPolicy(
             network_enabled=True,
             allowed_targets=tuple(cfg.get("allowed_targets") or ()),
+            allowed_hosts=tuple(cfg.get("allowed_hosts") or ()),
             allow_private_targets=bool(cfg.get("allow_private_targets", False)),
             allow_loopback_targets=bool(cfg.get("allow_loopback_targets", False)),
             translate_loopback_to_host_gateway=bool(

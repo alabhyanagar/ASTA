@@ -26,12 +26,24 @@ def sta_suggest(path: str | None, json_mode: bool) -> None:
     )
 
     from asta.adapters.playwright_crawler import load_page_contexts
+    from asta.inspection import load_project_context
+    from asta.oracle_extractor import load_project_oracles
 
     page_contexts = load_page_contexts(workspace_path, project.id)
+    oracle_bundle = load_project_oracles(workspace_path, project.id)
+    context_bundle = load_project_context(workspace_path, project.id)
+    oracles = oracle_bundle.oracles if oracle_bundle is not None else []
 
     # Run gap analysis
     try:
-        result = analyze_test_gaps(str(resolved_path), page_contexts=page_contexts)
+        result = analyze_test_gaps(
+            str(resolved_path),
+            oracles=oracles,
+            page_contexts=page_contexts,
+            context_bundle=context_bundle,
+            intake_mode=getattr(project, "intake_mode", "local"),
+            target_url=getattr(project, "target_url", None),
+        )
     except Exception as exc:
         raise AstaCliError(
             f"Gap analysis failed: {exc}",

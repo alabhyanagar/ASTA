@@ -1,6 +1,6 @@
 # AGENTS.md — ASTA
 
-Local-first testing platform: inspect a project → reviewable plan → approved checks run in a Docker worker → deterministic evaluation → evidence/reports. Python ≥3.12, Windows-first (verified baseline: Win11 + Docker Desktop/WSL2). No root `README.md` (pyproject references one); canonical docs are `docs/reference/README.md` and `docs/reference/CLI_USER_GUIDE.md`.
+Local-first testing platform (`v1.3.2`, M1–M2c complete): inspect a project → reviewable plan → approved checks run in a Docker worker → deterministic evaluation → evidence/reports. Python ≥3.12, Windows-first (verified baseline: Win11 + Docker Desktop/WSL2). See [README.md](README.md), [CLAUDE.md](CLAUDE.md), [docs/reference/README.md](docs/reference/README.md), and [docs/reference/CLI_USER_GUIDE.md](docs/reference/CLI_USER_GUIDE.md).
 
 ## Commands (repo root, PowerShell)
 
@@ -14,16 +14,16 @@ Local-first testing platform: inspect a project → reviewable plan → approved
 
 ## Docker & tests
 
-- Build the worker before claiming isolation/E2E results: `docker build -t asta-worker:1.0 -f asta/worker/Dockerfile .`
-- Docker-gated suites (`tests/test_gate_c_docker.py`, execution E2E) **skip** when the daemon or `asta-worker:1.0` is missing — a skip means "unverified", not passed.
+- Build workers before claiming isolation/E2E results: base `docker build -t asta-worker:1.0 -f asta/worker/Dockerfile .` plus `:1.1` adapter images (`asta-worker-node:1.1`, `asta-worker-go:1.1`, `asta-worker-playwright:1.1`, `asta-worker-security:1.1`, `asta-worker-java:1.1`, `asta-worker-dotnet:1.1`).
+- Docker-gated suites (`tests/test_gate_c_docker.py`, `tests/test_m2a_docker_e2e.py`, `tests/test_m2b_docker_e2e.py`, execution E2E) **skip** when the daemon or required images are missing — a skip means "unverified", not passed.
 - A few Windows-only skips are expected (e.g. RLIMIT/host-isolation cases in `tests/test_sandbox_adversarial.py`, POSIX permission case in `tests/test_models.py`).
 
 ## Layout — what is real vs placeholder
 
 - `asta/` is the only shipped package (setuptools `include = ["asta*"]`). Entry: `asta/cli.py` registers handlers from `asta/commands/`; core logic in `asta/*.py` (planner, evaluator, persistence, schema, scope, credentials…).
-- `apps/mcp/`, `apps/api/`, `apps/web/` are empty placeholders (docstring-only stubs) — no runtime to extend yet. `apps/cli/main.py` is just a wrapper re-exporting `asta.cli`.
-- `asta/worker/Dockerfile` → `asta-worker:1.0` (verified pytest/Schemathesis path); other `Dockerfile.*` + jest/go/junit/dotnet/playwright adapters are M2a scaffolds — check `asta/adapters/manifest.py` support levels before assuming a language works end-to-end.
-- `polycalc/` and `ASTA_Smoke_Fixtures/` are separate demo/fixture projects with their own configs, not part of the `asta` package. Point ASTA at one fixture project folder (e.g. `ASTA_Smoke_Fixtures/projects/passing_python`), never the parent.
+- `apps/api/`, `apps/web/` are empty Phase-3 placeholders (docstring/minimal stubs) — no runtime to extend yet. `apps/cli/main.py` wraps `asta.cli`, and `apps/mcp/server.py` is the live Phase 2 MCP stdio launcher delegating to `asta/mcp_server.py`.
+- `asta/worker/Dockerfile` → `asta-worker:1.0` (verified pytest/Schemathesis path); M2a–M2c adapter `Dockerfile.*` build `:1.1` images (`asta-worker-node:1.1`, `asta-worker-go:1.1`, `asta-worker-playwright:1.1`, `asta-worker-security:1.1`, `asta-worker-java:1.1`, `asta-worker-dotnet:1.1`) — check `asta/adapters/manifest.py` and `docs/plans/current_plan.md` before assuming every adapter flag is finished.
+- `polycalc/` and `ASTA_Smoke_Fixtures/` are separate demo/fixture projects with their own configs, not part of the `asta` package. **Never modify `polycalc/`** (`polycalc/backend/app.py` keeps intentional OpenAPI schema flaws). Point ASTA at one fixture project folder (e.g. `ASTA_Smoke_Fixtures/projects/passing_python`), never the parent.
 - When searching, exclude local/generated state: `.venv/`, `.asta/`, `reports/`, `dist/`, `__pycache__/`, `work/`, `Other-Older-demo-ref-docs/`.
 
 ## Invariants — do not break
@@ -38,6 +38,6 @@ Local-first testing platform: inspect a project → reviewable plan → approved
 
 ## Docs worth reading before changing behavior
 
-- `docs/reference/README.md` — what M1/M2a actually support, verified environment, CLI workflow.
-- `docs/development/AGENTS.md`, `docs/development/CLAUDE.md`, `docs/reference/CLAUDE.md` — environment and constraint notes (env command advice differs between them; the commands above are the verified ones).
+- `docs/reference/README.md` and `docs/plans/current_plan.md` — current `v1.3.2` status, verified environment, active remediation plan, and CLI workflow.
+- `CLAUDE.md`, `docs/development/AGENTS.md`, `docs/development/CLAUDE.md`, `docs/reference/CLAUDE.md` — aligned environment, editing, and verification rules.
 - `docs/stakeholder/decisions/RISKS_ASSUMPTIONS_OPEN_DECISIONS.md` — open decisions/release blockers; don't redistribute or claim release-ready status against it.

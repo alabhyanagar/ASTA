@@ -49,11 +49,62 @@ function escapeXml(str) {
     .replace(/'/g, '&apos;');
 }
 
-function makeFallbackSpecUrlConfig(cfg, proxyServer, storageStatePath) {
+function unescapeXml(str) {
+  return String(str ?? '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+function parseXmlAttr(attrs, name) {
+  const m = new RegExp(`${name}=(?:"([^"]*)"|'([^']*)')`).exec(attrs);
+  return unescapeXml(m ? (m[1] !== undefined ? m[1] : m[2]) : '');
+}
+
+function parseJunitTestCases(xmlText) {
+  const parsed = [];
+  const tcRe = /<testcase\b([^>]*?)(?:\/>|>([\s\S]*?)<\/testcase>)/g;
+  let m;
+  while ((m = tcRe.exec(xmlText)) !== null) {
+    const attrs = m[1] || '';
+    const body = m[2] || '';
+    const classname = parseXmlAttr(attrs, 'classname') || 'black_box_specs';
+    const name = parseXmlAttr(attrs, 'name') || 'unnamed_spec';
+    const rawTime = Number(parseXmlAttr(attrs, 'time') || 0);
+    const time = Number.isFinite(rawTime) ? rawTime.toFixed(3) : '0.000';
+    let failure = null;
+    let skipped = false;
+    const failMatch = /<(failure|error)\b([^>]*)>([\s\S]*?)<\/\1>/.exec(body) || /<(failure|error)\b([^>]*)\/>/.exec(body);
+    if (failMatch) {
+      const fAttrs = failMatch[2] || '';
+      const fBody = unescapeXml((failMatch[3] || '').trim());
+      const fMsg = parseXmlAttr(fAttrs, 'message');
+      if (fMsg && fBody && fBody !== fMsg) {
+        failure = `${fMsg}\n${fBody}`;
+      } else {
+        failure = fBody || fMsg || `${failMatch[1]} reported in imported Playwright spec`;
+      }
+    } else if (/<skipped\b/.test(body)) {
+      skipped = true;
+    }
+    parsed.push({ classname, name, time, failure, skipped });
+  }
+  return parsed;
+}
+
+function makeFallbackSpecUrlConfig(cfg, proxyServer, storageStatePath, extraHeaders) {
   const specsDir = '/workspace/outputs/bb_specs';
   const baseUrl = cfg.target_url;
   const storageLine = storageStatePath ? `storageState: ${JSON.stringify(storageStatePath)},` : '';
+  const extraHeadersLine = extraHeaders && Object.keys(extraHeaders).length > 0
+    ? `extraHTTPHeaders: ${JSON.stringify(extraHeaders)},`
+    : '';
   const proxyLine = proxyServer ? `proxy: { server: ${JSON.stringify(proxyServer)} },` : '';
+  const specLaunchArgs = proxyServer
+    ? ['--disable-dev-shm-usage', '--proxy-bypass-list=<-loopback>']
+    : ['--disable-dev-shm-usage'];
   const configText = `
 module.exports = {
   testDir: ${JSON.stringify(specsDir)},
@@ -66,8 +117,9 @@ module.exports = {
     screenshot: 'only-on-failure',
     trace: 'retain-on-failure',
     ${storageLine}
+    ${extraHeadersLine}
     ${proxyLine}
-    launchOptions: ${proxyServer ? "{ args: ['--proxy-bypass-list=<-loopback>'] }" : '{}'}
+    launchOptions: { args: ${JSON.stringify(specLaunchArgs)} }
   },
 };
 `;
@@ -170,7 +222,54 @@ async function main() {
   } catch (_) {}
   fs.writeFileSync(metaPath, JSON.stringify({ playwright_version: playwrightVersion }, null, 2), 'utf8');
 
-  const { chromium } = loadPlaywright();
+  const { chromium, request: pwRequest } = loadPlaywright();
+  let extraHeaders = {};
+  if (cfg.auth_headers_path && fs.existsSync(cfg.auth_headers_path)) {
+    const authPayload = JSON.parse(fs.readFileSync(cfg.auth_headers_path, 'utf8'));
+    try { fs.unlinkSync(cfg.auth_headers_path); } catch (_) {}
+    if (authPayload && authPayload.mode === 'header_token' && authPayload.headers) {
+      extraHeaders = { ...authPayload.headers };
+    } else if (authPayload && authPayload.mode === 'token_exchange') {
+      const origin = new URL(cfg.target_url).origin;
+      const loginPath = String(authPayload.login_path || '/auth/login').startsWith('/')
+        ? String(authPayload.login_path || '/auth/login')
+        : `/${authPayload.login_path}`;
+      const apiCtxOpts = { baseURL: origin, ignoreHTTPSErrors: true };
+      if (proxyServer) apiCtxOpts.proxy = { server: proxyServer };
+      const apiCtx = await pwRequest.newContext(apiCtxOpts);
+      try {
+        const resp = await apiCtx.post(loginPath, {
+          data: { credential: authPayload.credential },
+          headers: { 'Content-Type': 'application/json' },
+          timeout: 10000,
+        });
+        if (!resp.ok()) {
+          throw new Error(`token_exchange failed with HTTP ${resp.status()}`);
+        }
+        const tokenField = String(authPayload.token_field || 'access_token');
+        let tokenVal = '';
+        try {
+          const bodyJson = await resp.json();
+          if (bodyJson && bodyJson[tokenField]) tokenVal = String(bodyJson[tokenField]);
+        } catch (_) {}
+        if (!tokenVal) {
+          const setCookie = resp.headers()['set-cookie'] || '';
+          const escapedField = tokenField.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const m = new RegExp(`(?:^|[,;\\s])${escapedField}=([^;]+)`).exec(setCookie);
+          if (m) tokenVal = m[1];
+        }
+        if (!tokenVal) {
+          throw new Error(`token_exchange response missing '${tokenField}'`);
+        }
+        const hdrName = String(authPayload.header || 'Authorization');
+        const prefix = authPayload.prefix !== undefined && authPayload.prefix !== null ? String(authPayload.prefix) : 'Bearer ';
+        extraHeaders[hdrName] = `${prefix}${tokenVal}`;
+      } finally {
+        await apiCtx.dispose();
+      }
+    }
+  }
+
   const launchArgs = ['--disable-dev-shm-usage'];
   const launchOpts = { headless: true, args: launchArgs };
   if (proxyServer) {
@@ -186,6 +285,7 @@ async function main() {
   try {
     const ctxOpts = { ignoreHTTPSErrors: true };
     if (storageStatePath) ctxOpts.storageState = storageStatePath;
+    if (Object.keys(extraHeaders).length > 0) ctxOpts.extraHTTPHeaders = extraHeaders;
     const context = await browser.newContext(ctxOpts);
 
     for (let idx = 0; idx < urls.length; idx++) {
@@ -275,26 +375,50 @@ async function main() {
   // Execute imported workspace *.spec.ts/*.spec.js files when present and @playwright/test is installed
   if (Array.isArray(cfg.workspace_specs) && cfg.workspace_specs.length > 0 && fs.existsSync('/workspace/outputs/bb_specs')) {
     const startSpec = Date.now();
-    const cfgFile = makeFallbackSpecUrlConfig(cfg, proxyServer, storageStatePath);
+    const specsXmlPath = '/workspace/outputs/specs_junit.xml';
+    try { fs.unlinkSync(specsXmlPath); } catch (_) {}
+    const cfgFile = makeFallbackSpecUrlConfig(cfg, proxyServer, storageStatePath, extraHeaders);
+    const pwArgs = ['--no-install', 'playwright', 'test', '--config', cfgFile];
+    if (cfg.shard) {
+      pwArgs.push('--shard', String(cfg.shard));
+    }
+    let specErr = null;
     try {
-      execFileSync('npx', ['--no-install', 'playwright', 'test', '--config', cfgFile], {
+      execFileSync('npx', pwArgs, {
         cwd: '/workspace/outputs',
         stdio: 'pipe',
         timeout: Math.max(10000, Number(cfg.timeout_seconds || 60) * 1000),
       });
-      testCases.push({
-        classname: 'black_box_specs',
-        name: `workspace_playwright_specs (${cfg.workspace_specs.length} file(s))`,
-        time: ((Date.now() - startSpec) / 1000).toFixed(3),
-        failure: null,
-      });
     } catch (err) {
-      const msg = String(err && (err.stderr || err.stdout || err.message || err)).slice(0, 500);
+      specErr = err;
+    }
+
+    let mergedCases = [];
+    if (fs.existsSync(specsXmlPath)) {
+      try {
+        mergedCases = parseJunitTestCases(fs.readFileSync(specsXmlPath, 'utf8'));
+      } catch (_) {
+        mergedCases = [];
+      }
+    }
+    if (mergedCases.length > 0) {
+      for (const tc of mergedCases) {
+        testCases.push(tc);
+      }
+    } else if (specErr) {
+      const msg = String((specErr.stderr || specErr.stdout || specErr.message || specErr)).trim();
       testCases.push({
         classname: 'black_box_specs',
         name: `workspace_playwright_specs (${cfg.workspace_specs.length} file(s))`,
         time: ((Date.now() - startSpec) / 1000).toFixed(3),
         failure: `Imported Playwright specs failed: ${msg}`,
+      });
+    } else {
+      testCases.push({
+        classname: 'black_box_specs',
+        name: `workspace_playwright_specs (${cfg.workspace_specs.length} file(s))`,
+        time: ((Date.now() - startSpec) / 1000).toFixed(3),
+        failure: null,
       });
     }
   }
@@ -308,9 +432,17 @@ async function main() {
   }
 
   const failures = testCases.filter((tc) => tc.failure !== null).length;
+  const skippedCount = testCases.filter((tc) => tc.skipped).length;
   const totalTime = testCases.reduce((acc, tc) => acc + Number(tc.time || 0), 0).toFixed(3);
   const casesXml = testCases
     .map((tc) => {
+      if (tc.skipped) {
+        return (
+          `    <testcase classname="${escapeXml(tc.classname)}" name="${escapeXml(tc.name)}" time="${tc.time}">\n` +
+          `      <skipped />\n` +
+          `    </testcase>`
+        );
+      }
       if (tc.failure === null) {
         return `    <testcase classname="${escapeXml(tc.classname)}" name="${escapeXml(tc.name)}" time="${tc.time}" />`;
       }
@@ -325,7 +457,7 @@ async function main() {
   const junitXml =
     `<?xml version="1.0" encoding="UTF-8"?>\n` +
     `<testsuites>\n` +
-    `  <testsuite name="black_box_web" tests="${testCases.length}" failures="${failures}" errors="0" skipped="0" time="${totalTime}">\n` +
+    `  <testsuite name="black_box_web" tests="${testCases.length}" failures="${failures}" errors="0" skipped="${skippedCount}" time="${totalTime}">\n` +
     `${casesXml}\n` +
     `  </testsuite>\n` +
     `</testsuites>\n`;
@@ -352,6 +484,7 @@ def stage_black_box_web_inputs(
     project_id: str,
     spec: dict[str, Any],
     storage_state_container_path: str | None = None,
+    auth_headers_container_path: str | None = None,
 ) -> None:
     """Write script, blackbox_input.json, and hash-verified workspace specs into outputs scratch."""
     workspace_specs = list(spec.get("workspace_specs") or [])
@@ -390,7 +523,9 @@ def stage_black_box_web_inputs(
         "timeout_seconds": int((spec.get("limits") or {}).get("timeout_seconds", 60) or 60),
         "allow_loopback_targets": bool(net_cfg.get("allow_loopback_targets", False)),
         "workspace_specs": workspace_specs,
+        **({"shard": str(spec["shard"])} if spec.get("shard") else {}),
         "storage_state_path": storage_state_container_path,
+        "auth_headers_path": auth_headers_container_path,
     }
     (scratch_dir / "asta_blackbox_audit.mjs").write_text(
         _NODE_BLACKBOX_AUDIT_SCRIPT, encoding="utf-8"

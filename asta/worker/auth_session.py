@@ -26,6 +26,8 @@ from asta.state_machine import RunStateMachine
 
 STORAGE_STATE_FILENAME = "storageState.json"
 STORAGE_STATE_CONTAINER_PATH = "/workspace/outputs/storageState.json"
+AUTH_HEADERS_FILENAME = ".asta_auth_headers.json"
+AUTH_HEADERS_CONTAINER_PATH = "/workspace/outputs/.asta_auth_headers.json"
 
 
 def redact_api_worker_stdout(
@@ -38,7 +40,31 @@ def redact_api_worker_stdout(
 
 def is_ephemeral_auth_file(path: Path) -> bool:
     """Ephemeral auth material must never be preserved or collected as evidence."""
-    return path.name.lower() == STORAGE_STATE_FILENAME.lower()
+    return path.name.lower() in {
+        STORAGE_STATE_FILENAME.lower(),
+        AUTH_HEADERS_FILENAME.lower(),
+    }
+
+
+def build_playwright_auth_headers_payload(
+    auth_session: dict[str, Any], credential: str
+) -> dict[str, Any]:
+    """Build the ephemeral .asta_auth_headers.json payload for black_box_web_worker."""
+    mode = str(auth_session.get("mode") or "")
+    header = str(auth_session.get("header") or "Authorization")
+    prefix = str(auth_session["prefix"]) if auth_session.get("prefix") is not None else "Bearer "
+    if mode == "header_token":
+        return {"mode": "header_token", "headers": {header: f"{prefix}{credential}"}}
+    if mode == "token_exchange":
+        return {
+            "mode": "token_exchange",
+            "header": header,
+            "prefix": prefix,
+            "login_path": str(auth_session.get("login_path") or "/auth/login"),
+            "token_field": str(auth_session.get("token_field") or "access_token"),
+            "credential": credential,
+        }
+    raise ValueError(f"Unsupported Playwright header auth mode: {mode!r}")
 
 
 def write_private_file(path: Path, content: str) -> None:

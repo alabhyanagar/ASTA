@@ -217,3 +217,159 @@ def test_egress_connect_error_preserves_ipv4_refused_over_ipv6_unreachable() -> 
     assert isinstance(err, ConnectionRefusedError)
     assert "192.168.65.254:3000" in str(err)
     assert "IPv4 127.0.0.1" in str(err)
+
+
+def test_websocket_connect_and_upgrade_handshake_and_non_101() -> None:
+    import socket
+    import time
+
+    from asta.worker.egress import run_allowlisted_proxy_server
+
+    captured_requests: list[bytes] = []
+    mode = {"status": "101"}
+
+    upstream_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    upstream_srv.bind(("127.0.0.1", 0))
+    upstream_srv.listen(4)
+    upstream_port = upstream_srv.getsockname()[1]
+
+    stop_flag = threading.Event()
+
+    def _serve_upstream() -> None:
+        upstream_srv.settimeout(0.2)
+        while not stop_flag.is_set():
+            try:
+                conn, _ = upstream_srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with conn:
+                try:
+                    conn.settimeout(2.0)
+                    buf = b""
+                    while b"\r\n\r\n" not in buf:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        buf += chunk
+                    if not buf:
+                        continue
+                    captured_requests.append(buf)
+                    if mode["status"] == "101":
+                        conn.sendall(
+                            b"HTTP/1.1 101 Switching Protocols\r\n"
+                            b"Upgrade: websocket\r\n"
+                            b"Connection: Upgrade\r\n"
+                            b"Sec-WebSocket-Accept: fake\r\n\r\n"
+                        )
+                        data = conn.recv(1024)
+                        if data:
+                            conn.sendall(b"echo:" + data)
+                    else:
+                        conn.sendall(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+                        )
+                except OSError:
+                    continue
+
+    upstream_thread = threading.Thread(target=_serve_upstream, daemon=True)
+    upstream_thread.start()
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        proxy_port = s.getsockname()[1]
+
+    policy = TargetPolicy(
+        phase=NetworkPhase.EXECUTION,
+        network_enabled=True,
+        allowed_targets=(f"http://127.0.0.1:{upstream_port}",),
+        allow_loopback_targets=True,
+    )
+    proxy_thread = threading.Thread(
+        target=run_allowlisted_proxy_server,
+        kwargs={"policy": policy, "host": "127.0.0.1", "port": proxy_port},
+        daemon=True,
+    )
+    proxy_thread.start()
+
+    # Wait briefly for proxy socket readiness
+    for _ in range(40):
+        try:
+            with socket.create_connection(("127.0.0.1", proxy_port), timeout=0.2):
+                break
+        except OSError:
+            time.sleep(0.05)
+
+    try:
+        # 1. CONNECT allowed for allowlisted target, denied for unallowlisted origin
+        with socket.create_connection(("127.0.0.1", proxy_port), timeout=3.0) as cli:
+            cli.sendall(
+                f"CONNECT 127.0.0.1:{upstream_port} HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\n\r\n".encode()
+            )
+            resp = cli.recv(4096)
+            assert b"200 Connection Established" in resp
+
+        with socket.create_connection(("127.0.0.1", proxy_port), timeout=3.0) as cli:
+            cli.sendall(b"CONNECT evil.example.com:80 HTTP/1.1\r\nHost: evil.example.com:80\r\n\r\n")
+            resp = cli.recv(4096)
+            assert b"403" in resp
+
+        # 2. HTTP Upgrade: websocket preserves Upgrade + path/query, strips Proxy-Connection, and relays
+        with socket.create_connection(("127.0.0.1", proxy_port), timeout=3.0) as cli:
+            cli.sendall(
+                f"GET http://127.0.0.1:{upstream_port}/ws?token=abc HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{upstream_port}\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                "Proxy-Connection: keep-alive\r\n"
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".encode()
+            )
+            handshake = b""
+            while b"\r\n\r\n" not in handshake:
+                handshake += cli.recv(4096)
+            assert handshake.startswith(b"HTTP/1.1 101 Switching Protocols")
+            cli.sendall(b"ping")
+            echoed = cli.recv(1024)
+            assert echoed == b"echo:ping"
+
+        req_text = captured_requests[-1].decode("utf-8")
+        assert req_text.startswith("GET /ws?token=abc HTTP/1.1\r\n")
+        assert "upgrade: websocket" in req_text.lower()
+        assert "proxy-connection" not in req_text.lower()
+
+        # 3. Non-101 upstream response returns immediately without hanging 30s select loop
+        mode["status"] = "200"
+        started = time.monotonic()
+        with socket.create_connection(("127.0.0.1", proxy_port), timeout=3.0) as cli:
+            cli.sendall(
+                f"GET http://127.0.0.1:{upstream_port}/ws HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{upstream_port}\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n\r\n".encode()
+            )
+            non_101 = b""
+            while True:
+                chunk = cli.recv(4096)
+                if not chunk:
+                    break
+                non_101 += chunk
+                if non_101.endswith(b"ok"):
+                    break
+            assert non_101.startswith(b"HTTP/1.1 200 OK")
+        assert (time.monotonic() - started) < 2.0
+
+        # 4. Unallowlisted WebSocket upgrade target rejected with 403
+        with socket.create_connection(("127.0.0.1", proxy_port), timeout=3.0) as cli:
+            cli.sendall(
+                b"GET http://evil.example.com/ws HTTP/1.1\r\n"
+                b"Host: evil.example.com\r\n"
+                b"Upgrade: websocket\r\n"
+                b"Connection: Upgrade\r\n\r\n"
+            )
+            denied = cli.recv(4096)
+            assert b"403" in denied
+    finally:
+        stop_flag.set()
+        upstream_srv.close()
+        upstream_thread.join(timeout=2.0)

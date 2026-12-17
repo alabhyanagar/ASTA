@@ -8,8 +8,18 @@ from urllib.parse import urlsplit
 
 import click
 
-from asta.commands.common import EXIT_BLOCKED_OR_INVALID, EXIT_SUCCESS, AstaCliError, finish_command
-from asta.inspection import extract_project_context, inspect_project
+from asta.commands.common import (
+    EXIT_BLOCKED_OR_INVALID,
+    EXIT_SUCCESS,
+    AstaCliError,
+    finish_command,
+    maybe_init_llm_client,
+)
+from asta.inspection import (
+    extract_project_context,
+    inspect_project,
+    save_project_context,
+)
 from asta.models import Project, resolve_workspace_path
 
 
@@ -51,6 +61,13 @@ from asta.models import Project, resolve_workspace_path
     help="Maximum BFS link depth when --crawl is set.",
 )
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON.")
+@click.option(
+    "--ai",
+    "ai_enabled",
+    is_flag=True,
+    default=False,
+    help="Use AI to normalize spec oracles (requires [ai].enabled=true in asta.toml).",
+)
 def sta_inspect(
     path: str | None,
     spec_files: tuple[Path, ...],
@@ -59,6 +76,7 @@ def sta_inspect(
     max_pages: int,
     max_depth: int,
     json_mode: bool,
+    ai_enabled: bool,
 ) -> None:
     """Inspect project profile, symbols, specs, or black-box live pages cleanly."""
     if path is None:
@@ -137,32 +155,6 @@ def sta_inspect(
         "unknown_facts": [str(f) for f in result.unknown_facts],
     }
 
-    if include_context and (registered is None or registered.intake_mode != "black_box"):
-        bundle = extract_project_context(
-            str(path_obj), project_id=registered.id if registered else None
-        )
-        data["context_bundle"] = bundle.model_dump()
-
-    if spec_files:
-        from asta.oracle_extractor import extract_oracles_from_files, save_project_oracles
-
-        try:
-            oracle_bundle = extract_oracles_from_files(
-                list(spec_files),
-                project_id=registered.id if registered else None,
-            )
-            if registered is not None:
-                save_project_oracles(workspace_path, registered.id, oracle_bundle)
-            data["oracles"] = oracle_bundle.model_dump()
-        except Exception as exc:
-            raise AstaCliError(
-                f"Spec oracle extraction failed: {exc}",
-                exit_code=EXIT_BLOCKED_OR_INVALID,
-                status="invalid_usage",
-                error_code="invalid_spec",
-                command="inspect",
-            ) from exc
-
     if crawl_live:
         if registered is None or not registered.target_url:
             raise AstaCliError(
@@ -210,6 +202,51 @@ def sta_inspect(
                 exit_code=EXIT_BLOCKED_OR_INVALID,
                 status="crawl_failed",
                 error_code="crawl_failed",
+                command="inspect",
+            ) from exc
+
+    if include_context:
+        from asta.adapters.playwright_crawler import load_page_contexts
+
+        stored_pages = (
+            load_page_contexts(workspace_path, registered.id) if registered is not None else []
+        )
+        bundle = extract_project_context(
+            str(path_obj),
+            project_id=registered.id if registered else None,
+            pages=stored_pages,
+        )
+        if registered is not None:
+            save_project_context(workspace_path, registered.id, bundle)
+        data["context_bundle"] = bundle.model_dump()
+
+    if spec_files:
+        from asta.oracle_extractor import extract_oracles_from_files, save_project_oracles
+
+        llm_client, effective_ai = maybe_init_llm_client(
+            workspace_path,
+            path_obj,
+            ai_enabled=ai_enabled,
+            json_mode=json_mode,
+            purpose="AI normalization",
+        )
+
+        try:
+            oracle_bundle = extract_oracles_from_files(
+                list(spec_files),
+                llm_client=llm_client,
+                ai_enabled=effective_ai,
+                project_id=registered.id if registered else None,
+            )
+            if registered is not None:
+                save_project_oracles(workspace_path, registered.id, oracle_bundle)
+            data["oracles"] = oracle_bundle.model_dump()
+        except Exception as exc:
+            raise AstaCliError(
+                f"Spec oracle extraction failed: {exc}",
+                exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="invalid_usage",
+                error_code="invalid_spec",
                 command="inspect",
             ) from exc
 

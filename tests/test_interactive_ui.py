@@ -287,3 +287,48 @@ def test_shell_windows_tokens_approve_and_inspect_options(tmp_path: Path, monkey
     assert bad_inspect.exit_code != 0
     assert "not registered" in bad_inspect.output
     assert "http://127.0.0.1:3000" in bad_inspect.output
+
+
+def test_shell_boolean_flags_and_cross_project_report_run_id(tmp_path: Path, monkeypatch) -> None:
+    from asta.models import Project
+
+    workspace = tmp_path / "ws_shell_opts"
+    workspace.mkdir()
+    repo = _make_sample_project(tmp_path, "shell_opts_app")
+    monkeypatch.chdir(workspace)
+    runner = CliRunner()
+    assert (
+        runner.invoke(
+            cli, ["project", "add", str(repo), "--types", "unit", "--confirm-ownership", "--json"]
+        ).exit_code
+        == 0
+    )
+
+    out = io.StringIO()
+    shell = AstaInteractiveShell(
+        workspace_path=workspace,
+        console=Console(file=out, force_terminal=False, no_color=True),
+    )
+    proj = Project.load(str(repo), workspace)
+    assert proj is not None
+    shell.active_project_id = proj.id
+
+    # Boolean flags on /run and /rerun must NOT swallow the project path position
+    injected_run = shell._inject_project_if_missing(
+        "run", ["--fail-fast", "--keep-artifacts-on-fail"]
+    )
+    assert injected_run == ["run", str(Path(proj.source_path)), "--fail-fast", "--keep-artifacts-on-fail"]
+
+    injected_rerun = shell._inject_project_if_missing("rerun", ["--fail-fast"])
+    assert injected_rerun == ["rerun", str(Path(proj.source_path)), "--fail-fast"]
+
+    # `/add <path>` must remain plain without bogus --name consuming tokens
+    from asta.ui.shell import _VALUE_OPTIONS
+
+    assert "--name" not in _VALUE_OPTIONS["add"]
+
+    # `/report --run-id <other>` must NOT force active project so cross-project lookups work
+    injected_report = shell._inject_project_if_missing(
+        "report", ["--run-id", "other-project-run", "--format", "html"]
+    )
+    assert injected_report == ["report", "--run-id", "other-project-run", "--format", "html"]

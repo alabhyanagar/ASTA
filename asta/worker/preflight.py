@@ -205,9 +205,11 @@ def validate_approval_and_execution_bindings(
                     f"Security check '{check.capability_id}' has an invalid fail_on_severity."
                 )
             sec_adapter = SecurityAdapter()
+            # Use requirement_path from execution spec if available, fallback to default
+            requirement_path = spec.get("requirement_path") or "/workspace/source/requirements.txt"
             expected_argv = sec_adapter.build_command(
                 tool=tool,
-                requirement_path="/workspace/source/requirements.txt",
+                requirement_path=requirement_path,
             )
             if list(spec.get("command_argv", [])) != expected_argv:
                 raise PreflightError(
@@ -259,10 +261,24 @@ def validate_approval_and_execution_bindings(
                     raise PreflightError(
                         f"Playwright check '{check.capability_id}' storage_state_path must be the fixed scratch path."
                     )
-                if _pw_auth.get("mode") in {"header_token", "token_exchange"}:
+                if _pw_auth.get("auth_headers_path") not in (
+                    None,
+                    "/workspace/outputs/.asta_auth_headers.json",
+                ):
                     raise PreflightError(
-                        f"Playwright check '{check.capability_id}' auth mode '{_pw_auth.get('mode')}' is not supported for browser checks; use storage_state."
+                        f"Playwright check '{check.capability_id}' auth_headers_path must be the fixed scratch path."
                     )
+                if _pw_auth.get("mode") in {"header_token", "token_exchange"}:
+                    if spec.get("execution_mode") != "black_box_web":
+                        raise PreflightError(
+                            f"Playwright check '{check.capability_id}' auth mode '{_pw_auth.get('mode')}' is not supported for repo Playwright checks; use storage_state or black_box_web."
+                        )
+                    if not str(_pw_auth.get("credential_reference") or "").startswith(
+                        ("env:", "os-keyring:")
+                    ):
+                        raise PreflightError(
+                            f"Playwright check '{check.capability_id}' auth mode '{_pw_auth.get('mode')}' requires a credential_reference (env:/os-keyring:)."
+                        )
         elif check.adapter_id in {"httpx_adapter", "schemathesis_adapter"}:
             expected_argv = [
                 "python",

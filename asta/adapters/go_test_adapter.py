@@ -146,10 +146,11 @@ def parse_go_test_json(output: str, extra_canaries: tuple = ()) -> GoTestSummary
                         details="",
                     )
                 )
-            elif action == "skip":
+            elif action == "skip" and test:
+                # Only count "skip" events when test: is truthy
                 results["skipped_count"] += 1
                 results["tests_total"] += 1
-                results["tests_executed"] += 1
+                # Do NOT increment tests_executed for skipped tests
                 results["cases"].append(
                     GoTestCaseResult(
                         classname=event.get("Package", ""),

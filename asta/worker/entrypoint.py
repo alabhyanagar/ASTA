@@ -23,12 +23,38 @@ def _write_worker_metadata(outputs_dir: Path) -> None:
         except importlib.metadata.PackageNotFoundError:
             pytest_version = None
 
+        def _get_version(cmd: list[str]) -> str | None:
+            """Run a command and return its version output, or None if not available."""
+            try:
+                result = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if result.returncode == 0:
+                    return result.stdout.strip()
+            except (subprocess.SubprocessError, FileNotFoundError, OSError):
+                pass
+            return None
+
         metadata = {
             "python_version": platform.python_version(),
             "pytest_version": pytest_version,
             "platform": platform.platform(),
             "uid": os.getuid() if hasattr(os, "getuid") else None,
             "gid": os.getgid() if hasattr(os, "getgid") else None,
+            "node_version": _get_version(["node", "--version"]),
+            "go_version": _get_version(["go", "version"]),
+            "mvn_version": _get_version(["mvn", "--version"]),
+            "maven_version": _get_version(["mvn", "--version"]),
+            "gradle_version": _get_version(["gradle", "--version"]),
+            "dotnet_version": _get_version(["dotnet", "--version"]),
+            "semgrep_version": _get_version(["semgrep", "--version"]),
+            "bandit_version": _get_version(["bandit", "--version"]),
+            "gitleaks_version": _get_version(["gitleaks", "version"]),
+            "pip_audit_version": _get_version(["pip-audit", "--version"]),
+            "osv_scanner_version": _get_version(["osv-scanner", "--version"]),
         }
         (outputs_dir / "worker_meta.json").write_text(
             json.dumps(metadata, indent=2, sort_keys=True),

@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 # ==============================================================================
 # Enums
@@ -988,6 +988,97 @@ def confirm_project_ownership(path: str, *, black_box: bool = False) -> bool:
 # ==============================================================================
 
 
+def validate_storage_state_ref(storage_state_ref: str) -> str:
+    """Validate that storage_state_ref is a credential reference (env:/os-keyring:), never raw secret JSON."""
+    cleaned = storage_state_ref.strip()
+    if not cleaned or not cleaned.startswith(("env:", "os-keyring:")):
+        raise ValueError(
+            "Invalid storage_state_ref: use 'env:NAME' or 'os-keyring:SERVICE:ACCOUNT', "
+            "never raw session JSON or secrets."
+        )
+    if cleaned.startswith("env:") and not cleaned[4:].strip():
+        raise ValueError("Invalid storage_state_ref: 'env:' requires a variable name.")
+    if cleaned.startswith("os-keyring:") and ":" not in cleaned[11:]:
+        raise ValueError("Invalid storage_state_ref: use 'os-keyring:SERVICE:ACCOUNT'.")
+    return cleaned
+
+
+def _toml_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(_toml_value(v) for v in value) + "]"
+    return json.dumps(str(value))
+
+
+def _serialize_asta_toml(data: dict[str, Any]) -> str:
+    lines: list[str] = [f"schema_version = {int(data.get('schema_version', 1))}"]
+    for key, val in data.items():
+        if key == "schema_version" or isinstance(val, dict):
+            continue
+        lines.append(f"{key} = {_toml_value(val)}")
+    for section, val in data.items():
+        if not isinstance(val, dict):
+            continue
+        lines.append("")
+        lines.append(f"[{section}]")
+        for sub_key, sub_val in val.items():
+            if isinstance(sub_val, dict):
+                lines.append("")
+                lines.append(f"[{section}.{sub_key}]")
+                for k2, v2 in sub_val.items():
+                    lines.append(f"{k2} = {_toml_value(v2)}")
+            elif isinstance(sub_val, list) and sub_val and all(isinstance(x, dict) for x in sub_val):
+                for item in sub_val:
+                    lines.append("")
+                    lines.append(f"[[{section}.{sub_key}]]")
+                    for k2, v2 in item.items():
+                        lines.append(f"{k2} = {_toml_value(v2)}")
+            else:
+                lines.append(f"{sub_key} = {_toml_value(sub_val)}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def save_project_storage_state_ref(project: Project, storage_state_ref: str) -> Path:
+    """Persist [auth] mode='storage_state' + storage_state_ref in the project's asta.toml cleanly."""
+    validated_ref = validate_storage_state_ref(storage_state_ref)
+    from asta.schema import load_toml
+
+    source_dir = Path(project.source_path)
+    source_dir.mkdir(parents=True, exist_ok=True)
+    toml_path = source_dir / "asta.toml"
+    if toml_path.exists():
+        existing, errors = load_toml(toml_path)
+        if errors or existing is None:
+            raise ValueError("Existing asta.toml is invalid: " + "; ".join(errors))
+        data = dict(existing)
+    else:
+        data = {
+            "schema_version": 1,
+            "project": {"name": project.name, "source": "."},
+            "scope": {
+                "types": list(project.scope.types or ["ui"]),
+                "risk_approval": project.scope.risk_approval or "high",
+            },
+            "execution": {
+                "timeout_seconds": project.config.timeout_seconds,
+                "max_workers": project.config.max_workers,
+            },
+        }
+    auth_block = dict(data.get("auth") or {})
+    auth_block["mode"] = "storage_state"
+    auth_block["storage_state_ref"] = validated_ref
+    data["auth"] = auth_block
+    toml_path.write_text(_serialize_asta_toml(data), encoding="utf-8")
+    _checked, errs = load_toml(toml_path)
+    if errs:
+        raise ValueError("Failed to validate written asta.toml: " + "; ".join(errs))
+    return toml_path
+
+
 def project_add_command(
     path: str,
     scope_types: list[str] = None,
@@ -995,6 +1086,7 @@ def project_add_command(
     workspace_path: Path = None,
     confirm_ownership: bool | None = None,
     black_box: bool = False,
+    storage_state_ref: str | None = None,
 ) -> Project:
     """Validate, authorize, and register a local project or black-box URL without modifying targets."""
     from asta.configuration import load_project_configuration
@@ -1013,6 +1105,10 @@ def project_add_command(
         raise ValueError(
             "Project intake validation failed:\n" + "\n".join(f"  - {e}" for e in errors)
         )
+
+    validated_storage_ref = (
+        validate_storage_state_ref(storage_state_ref) if storage_state_ref is not None else None
+    )
 
     if black_box:
         normalized_url = normalize_black_box_url(path)
@@ -1043,6 +1139,8 @@ def project_add_command(
         )
         project.ownership_confirmed = True
         project.authorization_confirmed = True
+        if validated_storage_ref is not None:
+            save_project_storage_state_ref(project, validated_storage_ref)
         project.save(workspace_path)
         pm.sync_project_record(project)
 
@@ -1106,6 +1204,8 @@ def project_add_command(
     )
     project.ownership_confirmed = True
     project.authorization_confirmed = True
+    if validated_storage_ref is not None:
+        save_project_storage_state_ref(project, validated_storage_ref)
     project.save(workspace_path)
     pm.sync_project_record(project)
 
@@ -1178,8 +1278,18 @@ class Plan:
 # ==============================================================================
 
 
+def _run_file_sort_key(path: Path) -> tuple[int, int, str]:
+    """Sort key for run_*.json files: numeric revision first, then filename."""
+    stem = path.stem
+    if stem.startswith("run_"):
+        num_part = stem[4:]
+        if num_part.isdigit():
+            return (0, int(num_part), path.name)
+    return (1, 0, path.name)
+
+
 def get_all_runs(workspace_path: Path) -> list[dict]:
-    """Get all runs across all projects."""
+    """Get all runs across all projects, sorted by revision number."""
     runs = []
     projects_dir = workspace_path / ".asta" / "projects"
     if not projects_dir.exists():
@@ -1190,7 +1300,7 @@ def get_all_runs(workspace_path: Path) -> list[dict]:
             continue
         runs_dir = project_dir / "runs"
         if runs_dir.exists():
-            for run_file in sorted(runs_dir.glob("run_*.json")):
+            for run_file in sorted(runs_dir.glob("run_*.json"), key=_run_file_sort_key):
                 data = json.loads(run_file.read_text())
                 runs.append(data)
     return runs

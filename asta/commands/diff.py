@@ -193,8 +193,8 @@ def _diff_runs(run_a: dict, run_b: dict) -> dict:
     removed_tests = []
     duration_changes = []
 
-    total_duration_a = sum(c.get("attempts", [{}])[0].get("duration_seconds", 0) for c in run_a.get("checks", []))
-    total_duration_b = sum(c.get("attempts", [{}])[0].get("duration_seconds", 0) for c in run_b.get("checks", []))
+    total_duration_a = sum(_get_check_duration(c) for c in run_a.get("checks", []))
+    total_duration_b = sum(_get_check_duration(c) for c in run_b.get("checks", []))
 
     for key in all_keys:
         check_a = checks_a.get(key)
@@ -278,7 +278,17 @@ def _diff_runs(run_a: dict, run_b: dict) -> dict:
                 return float(rate)
         return None
 
+    def _branch_rate(run: dict) -> float | None:
+        cov = run.get("coverage")
+        if isinstance(cov, dict):
+            rate = cov.get("branch_rate")
+            if isinstance(rate, (int, float)) and 0.0 <= float(rate) <= 1.0:
+                return float(rate)
+        return None
+
     rate_a, rate_b = _line_rate(run_a), _line_rate(run_b)
+    branch_a, branch_b = _branch_rate(run_a), _branch_rate(run_b)
+
     if rate_a is None or rate_b is None:
         coverage_delta: dict = {
             "run_a_line_rate": rate_a,
@@ -293,10 +303,16 @@ def _diff_runs(run_a: dict, run_b: dict) -> dict:
             "delta": rate_b - rate_a,
             "status": "measured",
         }
+        if branch_a is not None and branch_b is not None:
+            coverage_delta["branch_delta"] = branch_b - branch_a
+            coverage_delta["run_a_branch_rate"] = branch_a
+            coverage_delta["run_b_branch_rate"] = branch_b
 
     return {
         "run_a": run_a.get("run_id"),
+        "run_a_name": run_a.get("run_name"),
         "run_b": run_b.get("run_id"),
+        "run_b_name": run_b.get("run_name"),
         "coverage_delta": coverage_delta,
         "regressions": regressions,
         "fixes": fixes,

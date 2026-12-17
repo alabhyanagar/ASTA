@@ -204,19 +204,32 @@ def parse_trx_xml(
             failed_count += 1
         elif outcome == "error":
             error_count += 1
-        elif outcome in ("skipped", "notexecuted", "timeout", "aborted", "disconnected", "pending", "inprogress"):
+        elif outcome in ("timeout", "aborted", "disconnected"):
+            # Classify timeout/aborted/disconnected as failures/errors
+            failed_count += 1
+        elif outcome in ("skipped", "notexecuted", "pending", "inprogress"):
             skipped_count += 1
 
         # Get error info
         msg = ""
         details = ""
-        if outcome in ("failed", "error"):
-            output = result.find("trx:Output", ns) or result.find("Output")
+        if outcome in ("failed", "error", "timeout", "aborted", "disconnected"):
+            output = result.find("trx:Output", ns)
+            if output is None:
+                output = result.find("Output")
             if output is not None:
-                error_info = output.find("trx:ErrorInfo", ns) or output.find("ErrorInfo")
+                error_info = output.find("trx:ErrorInfo", ns)
+                if error_info is None:
+                    error_info = output.find("ErrorInfo")
                 if error_info is not None:
-                    msg = _redact_and_bound(error_info.findtext("trx:Message", default="") or "", extra_canaries)
-                    details = _redact_and_bound(error_info.findtext("trx:StackTrace", default="") or "", extra_canaries)
+                    raw_msg = error_info.findtext("trx:Message", default="", namespaces=ns)
+                    if not raw_msg:
+                        raw_msg = error_info.findtext("Message", default="") or ""
+                    raw_trace = error_info.findtext("trx:StackTrace", default="", namespaces=ns)
+                    if not raw_trace:
+                        raw_trace = error_info.findtext("StackTrace", default="") or ""
+                    msg = _redact_and_bound(raw_msg, extra_canaries)
+                    details = _redact_and_bound(raw_trace, extra_canaries)
 
         cases.append(
             TRXCaseResult(
@@ -286,7 +299,9 @@ DOTNET_TEST_ADAPTER_MANIFEST = validate_manifest(
                 "--collect:", "--settings=", "--blame", "--blame-crash",
                 "--blame-hang", "--blame-hang-timeout=", "--diag=",
                 "--no-restore", "--no-build", "--interactive",
-                "--filter=", "--list-tests", "--list-targets"
+                "--filter=", "--list-tests", "--list-targets",
+                "-p:BaseIntermediateOutputPath=",
+                "-p:OutputPath=",
             ],
             "allow_shell": False,
         },
@@ -345,8 +360,8 @@ DOTNET_TEST_ADAPTER_MANIFEST = validate_manifest(
             "cpu_cores": 2.0,
             "memory_mb": 2048,
             "disk_mb": 512,
-            "max_processes": 50,
-            "output_mb": 5,
+            "max_processes": 192,
+            "output_mb": 10,
             "junit_max_bytes": 5 * 1024 * 1024,
         },
         "unsupported_conditions": (
@@ -378,10 +393,12 @@ class DotNetTestAdapter(BaseAdapter):
 
     def detect(self, project_path: Path) -> bool:
         """Detect if this adapter is applicable to the project."""
-        return (
+        has_manifest = (
             any(project_path.rglob("*.csproj"))
             or any(project_path.rglob("*.sln"))
-        ) and any(project_path.rglob("*Tests.cs")) or any(project_path.rglob("*Tests.fs"))
+        )
+        has_tests = any(project_path.rglob("*Tests.cs")) or any(project_path.rglob("*Tests.fs"))
+        return has_manifest and has_tests
 
     def build_input(
         self,
@@ -426,6 +443,8 @@ class DotNetTestAdapter(BaseAdapter):
             *validated["flags"],
             "--logger=trx",
             "--results-directory=/workspace/outputs",
+            "-p:BaseIntermediateOutputPath=/workspace/outputs/obj/",
+            "-p:OutputPath=/workspace/outputs/bin/",
         ]
         for rel in validated["ignore_paths"]:
             argv.append(f"--filter=FullyQualifiedName!~{rel}")

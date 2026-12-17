@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,6 +22,7 @@ from asta.audit import SecretRedactor
 from asta.evaluator import ExpectationSource
 
 MAX_SPEC_BYTES = 2 * 1024 * 1024
+logger = logging.getLogger(__name__)
 
 
 def _utc_now_iso() -> str:
@@ -91,23 +93,30 @@ def _parse_markdown_oracles(text: str, source_file: str, fmt: Literal["markdown"
         nonlocal current_title, current_desc, current_ac, current_tags
         if not current_title:
             return
+        # Only create oracle if there's actual content (description or acceptance criteria)
+        if not (current_desc or current_ac):
+            # Empty heading with no content - skip silently
+            current_title = None
+            current_desc = []
+            current_ac = []
+            current_tags = []
+            return
         desc = _scrub(" ".join(current_desc).strip() or current_title)
         ac = [_scrub(item) for item in current_ac if item.strip()]
-        if desc or ac:
-            idx = len(oracles) + 1
-            oracles.append(
-                RequirementOracle(
-                    oracle_id=_make_oracle_id(source_file, current_title, idx),
-                    title=_scrub(current_title),
-                    description=desc,
-                    acceptance_criteria=ac,
-                    source_file=source_file,
-                    source_format=fmt,
-                    extraction_mode="deterministic",
-                    content_hash=_oracle_hash(current_title, desc, ac),
-                    tags=sorted(set(current_tags)),
-                )
+        idx = len(oracles) + 1
+        oracles.append(
+            RequirementOracle(
+                oracle_id=_make_oracle_id(source_file, current_title, idx),
+                title=_scrub(current_title),
+                description=desc,
+                acceptance_criteria=ac,
+                source_file=source_file,
+                source_format=fmt,
+                extraction_mode="deterministic",
+                content_hash=_oracle_hash(current_title, desc, ac),
+                tags=sorted(set(current_tags)),
             )
+        )
         current_title = None
         current_desc = []
         current_ac = []
@@ -118,17 +127,28 @@ def _parse_markdown_oracles(text: str, source_file: str, fmt: Literal["markdown"
         if not line:
             continue
         if m := heading_re.match(line):
-            _flush()
             req_id, title = m.group(2), m.group(3).strip()
+            if req_id and req_id.upper().startswith("AC-") and current_title is not None:
+                current_ac.append(f"{req_id}: {title}" if title else req_id)
+                continue
+            _flush()
             current_title = f"{req_id}: {title}" if req_id else title
             if req_id:
                 current_tags.append(req_id)
             continue
         if m := id_prefix_re.match(line):
+            prefix_id, rest = m.group(1), m.group(2).strip()
+            if prefix_id.upper().startswith("AC-") and current_title is not None:
+                current_ac.append(f"{prefix_id}: {rest}" if rest else prefix_id)
+                continue
             _flush()
-            current_title = f"{m.group(1)}: {m.group(2).strip()}"
-            current_tags.append(m.group(1))
+            current_title = f"{prefix_id}: {rest}" if rest else prefix_id
+            current_tags.append(prefix_id)
             continue
+        if re.match(r"^AC(?:-[A-Za-z0-9_.-]+)?\b\s*[:—-]?", line, re.IGNORECASE):
+            if current_title is not None:
+                current_ac.append(line)
+                continue
         if current_title is None:
             current_title = Path(source_file).stem
         if gwt_re.match(line):
@@ -259,9 +279,13 @@ def extract_oracles_from_file(
                     normalized.append(orc)
             if normalized:
                 oracles = normalized
-        except Exception:
+        except Exception as exc:
             # FR-AI-004: preserve deterministic parsed oracles on AI fallback/error.
-            pass
+            logger.warning(
+                "AI oracle normalization failed for '%s'; keeping deterministic parse: %s",
+                source_name,
+                exc,
+            )
 
     return OracleBundle(project_id=project_id, oracles=oracles)
 

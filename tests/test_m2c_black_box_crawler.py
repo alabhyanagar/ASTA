@@ -138,3 +138,27 @@ def test_sandboxed_crawler_collects_and_redacts_page_contexts(tmp_path: Path) ->
     assert seen_requests[0].network_policy.allowed_hosts == ["https://app.example.com"]
     saved = ws / ".asta" / "projects" / proj.id / "context" / "page_contexts.json"
     assert saved.is_file()
+
+
+def test_load_page_contexts_preserves_captured_at_and_crawler_aria_parity(tmp_path: Path) -> None:
+    """load_page_contexts preserves timestamps, and _NODE_CRAWLER_SCRIPT checks select/textarea/labelledby."""
+    from asta.adapters.playwright_crawler import (
+        _NODE_CRAWLER_SCRIPT,
+        load_page_contexts,
+        save_page_contexts,
+    )
+    from asta.context_extractor import PageContext
+
+    ws = tmp_path / "ws_ts"
+    ws.mkdir()
+    orig_ts = "2025-01-15T10:20:30Z"
+    save_page_contexts(
+        ws,
+        "proj_ts",
+        [PageContext(url="https://example.test/", title="Home", status_code=200, captured_at=orig_ts)],
+    )
+    loaded = load_page_contexts(ws, "proj_ts")
+    assert len(loaded) == 1
+    assert loaded[0].captured_at == orig_ts
+    assert "input, select, textarea" in _NODE_CRAWLER_SCRIPT
+    assert "aria-labelledby" in _NODE_CRAWLER_SCRIPT

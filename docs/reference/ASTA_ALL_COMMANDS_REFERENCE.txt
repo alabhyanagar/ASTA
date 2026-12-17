@@ -222,6 +222,10 @@ Options :
                          separated, e.g. unit,integration,api,security,ui).
   --confirm-ownership    [FLAG] Confirm ownership/authorization without prompting
                          (required in --json / non-interactive mode).
+  --storage-state-ref TEXT
+                         Credential reference (env:NAME or
+                         os-keyring:SERVICE:ACCOUNT) for Playwright storageState
+                         auth (persisted under [auth] in project asta.toml).
   --json                 [FLAG] Emit structured JSON (command="project.add").
   -h, --help             Show help.
 Examples:
@@ -264,6 +268,10 @@ Options :
   --timeout-seconds INT  New default execution timeout in seconds (> 0).
   --max-workers INT      Maximum worker count (> 0; M1-M2c schema enforces 1).
   --status CHOICE        [active | archived] Set project lifecycle status.
+  --storage-state-ref TEXT
+                         Credential reference (env:NAME or
+                         os-keyring:SERVICE:ACCOUNT) for Playwright storageState
+                         auth (invalidates prior approvals until replanned).
   --json                 [FLAG] Emit structured JSON (command="project.update").
   -h, --help             Show help.
 Examples:
@@ -332,13 +340,17 @@ Options :
                          into RequirementOracles (repeatable). Persists into
                          .asta/projects/<id>/oracles/ when project is registered.
   --context              [FLAG, default: False] Extract bounded SymbolContextExtractor
-                         summary (functions, routes, Pydantic/TS/Go schemas,
-                         1-hop imports, nearest test snippet) under char budget.
+                         summary (functions, routes, Pydantic/TS/Go/Java/C# schemas,
+                         1-hop imports, nearest test snippet, and crawled pages)
+                         and persist symbol_context.json for registered projects.
   --crawl                [FLAG, default: False] Crawl a registered --black-box
                          target URL strictly inside asta-worker-playwright:1.1
                          (collects PageContext routes, forms, ARIA & errors).
   --max-pages INT        [default: 15] Max same-origin pages visited when --crawl.
   --max-depth INT        [default: 2] Max BFS link traversal depth when --crawl.
+  --ai                   [FLAG, default: False] Opt in to AI normalization when
+                         extracting --spec RequirementOracles (requires
+                         [ai].enabled=true in asta.toml).
   --json                 [FLAG] Emit structured JSON (command="inspect").
   -h, --help             Show help.
 Examples:
@@ -405,6 +417,9 @@ Options :
   --import-spec FILE     [MULTI, PATH (existing file)] Import recorded/manual
                          Playwright .spec.ts/.spec.js/.spec.mjs scripts
                          into .asta/projects/<id>/specs/ for Docker replay.
+  --ai                   [FLAG, default: False] Opt in to AI spec normalization
+                         and AI-enhanced gap/draft suggestions (requires
+                         [ai].enabled=true in asta.toml; deterministic fallback).
   --json                 [FLAG] Emit structured JSON (command="draft").
   -h, --help             Show help.
 Examples:
@@ -517,7 +532,7 @@ COMMAND: asta test
 --------------------------------------------------------------------------------
 Purpose : One-shot inner-loop runner combining auto-add (if unregistered) ->
           inspect -> plan -> approve (--confirm-all) -> run -> report generation.
-          Returns real run_summary_outcome exit code (0 pass / 1 fail / 2 blocked).
+          Returns real run_summary_outcome exit code (0 pass / 1 fail / 2 blocked / 3 cancelled).
 When    : Fast local runs or CI jobs that do not need separate manual `plan` and
           `approve` commands.
 Usage   :
@@ -587,8 +602,9 @@ Examples:
 --------------------------------------------------------------------------------
 COMMAND: asta rerun
 --------------------------------------------------------------------------------
-Purpose : Re-execute checks from an approved plan while keeping all previous
-          run/attempt SQLite records and artifacts intact.
+Purpose : Re-execute checks from a pre-approved plan while keeping all previous
+          run/attempt SQLite records and artifacts intact. Requires at least one
+          prior run AND a valid existing ApprovalBinding (never auto-approves).
 When    : Re-verifying after a fix or quarantining flaky checks (`--flake-check`).
 Usage   :
   asta rerun [PATH] [OPTIONS]
@@ -620,11 +636,14 @@ Arguments:
 Options :
   --list, --all          [FLAG] List saved runs with Run Name, Run ID, Project,
                          Plan revision, Status, Verdict, Coverage, and Started time.
+  --run-id TEXT          Show status for a specific run by Run ID, unique prefix,
+                         or run name (cannot combine with --list).
   --json                 [FLAG] Emit structured JSON (command="status" or "status.list").
   -h, --help             Show help.
 Examples:
   asta status
   asta status --list
+  asta status --run-id baseline --json
   asta status D:\repos\my-app --list --json
   asta status D:\repos\my-app --json
 
@@ -638,10 +657,12 @@ Usage   :
 Arguments:
   PATH                   [optional, STRING] Target project path, URL, or ID.
 Options :
+  --run-id TEXT          Cancel a specific run by Run ID, unique prefix, or run name.
   --json                 [FLAG] Emit structured JSON (command="cancel").
   -h, --help             Show help.
 Examples:
   asta cancel
+  asta cancel --run-id active-run
   asta cancel D:\repos\my-app --json
 
 

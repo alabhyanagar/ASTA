@@ -491,3 +491,59 @@ class TestSecurityConfig:
     def test_redactor_available(self) -> None:
         redacted, _ = SecretRedactor.redact_text(f"leak {CANARY} end")
         assert "AKIA" not in redacted
+
+    def test_monorepo_subproject_security_paths_pass_preflight(self, tmp_path: Path) -> None:
+        from asta.adapters.manifest import AdapterRegistry
+        from asta.capability import CapabilityRegistry
+        from asta.inspection import inspect_project
+        from asta.models import ProjectScope, project_add_command
+        from asta.planner import create_plan
+        from asta.recommendation import RecommendationReviewWorkflow, approve_command_impl
+        from asta.worker.preflight import validate_approval_and_execution_bindings
+
+        repo = tmp_path / "monorepo"
+        (repo / "backend").mkdir(parents=True)
+        (repo / "frontend").mkdir(parents=True)
+        (repo / "backend" / "requirements.txt").write_text("fastapi==0.115.0\n", encoding="utf-8")
+        (repo / "frontend" / "package-lock.json").write_text('{"name":"fe","lockfileVersion":3}\n', encoding="utf-8")
+        (repo / "backend" / "app.py").write_text("x = 1\n", encoding="utf-8")
+
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        proj = project_add_command(str(repo), scope_types=["security"], workspace_path=ws, confirm_ownership=True)
+        facts = list(inspect_project(str(repo)).to_dict()["facts"])
+        plan = create_plan(
+            proj,
+            facts,
+            ProjectScope(types=["security"], risk_approval="low"),
+            {"allowed_targets": [], "security_tools": ["pip-audit", "osv-scanner"], "security_fail_on_severity": "high"},
+        )
+        plan.save(ws, proj.id)
+        proj.selected_plan_revision = plan.plan_revision
+        proj.save(ws)
+        res = approve_command_impl(
+            path=str(repo),
+            confirm_all=True,
+            show_plan=False,
+            workspace_path=ws,
+            non_interactive=True,
+            quiet=True,
+        )
+        assert res["ok"] is True
+        wf = RecommendationReviewWorkflow(CapabilityRegistry(), ws)
+        binding = wf.binding_manager.get_binding_for_plan(proj.name, plan.plan_revision, plan.content_hash)
+
+        by_cap = {c.capability_id: c for c in plan.checks}
+        assert by_cap["security_sca"].state == "included"
+        assert by_cap["security_sca"].execution_spec["requirement_path"] == "backend/requirements.txt"
+        assert "\\" not in by_cap["security_sca"].execution_spec["requirement_path"]
+        assert by_cap["security_osv"].state == "included"
+        assert by_cap["security_osv"].execution_spec["requirement_path"] == "frontend/package-lock.json"
+
+        validate_approval_and_execution_bindings(
+            project=proj,
+            plan=plan,
+            binding=binding,
+            selected_types=["security"],
+            adapter_registry=AdapterRegistry(),
+        )

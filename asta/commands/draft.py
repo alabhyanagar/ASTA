@@ -12,6 +12,7 @@ from asta.commands.common import (
     EXIT_SUCCESS,
     AstaCliError,
     finish_command,
+    maybe_init_llm_client,
     resolve_project_for_cli,
 )
 from asta.models import resolve_workspace_path
@@ -35,12 +36,20 @@ from asta.models import resolve_workspace_path
     help="Import manual/codegen Playwright .spec.ts/.spec.js file(s) into workspace specs (repeatable).",
 )
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON")
+@click.option(
+    "--ai",
+    "ai_enabled",
+    is_flag=True,
+    default=False,
+    help="Use AI to normalize spec oracles and enhance draft generation (requires [ai].enabled=true in asta.toml).",
+)
 def sta_draft(
     path: str | None,
     output_dir: Path | None,
     spec_files: tuple[Path, ...],
     import_specs: tuple[Path, ...],
     json_mode: bool,
+    ai_enabled: bool,
 ) -> None:
     """Generate test drafts from gap analysis for review and approval."""
     workspace_path = resolve_workspace_path()
@@ -48,12 +57,25 @@ def sta_draft(
         path, workspace_path, json_mode=json_mode, command="draft"
     )
 
+    llm_client, effective_ai = maybe_init_llm_client(
+        workspace_path,
+        Path(resolved_path),
+        ai_enabled=ai_enabled,
+        json_mode=json_mode,
+        purpose="AI enhancement",
+    )
+
     oracles = []
     if spec_files:
         from asta.oracle_extractor import extract_oracles_from_files, save_project_oracles
 
         try:
-            bundle = extract_oracles_from_files(list(spec_files), project_id=project.id)
+            bundle = extract_oracles_from_files(
+                list(spec_files),
+                llm_client=llm_client,
+                ai_enabled=effective_ai,
+                project_id=project.id,
+            )
             save_project_oracles(workspace_path, project.id, bundle)
             oracles = bundle.oracles
         except Exception as exc:
@@ -75,6 +97,7 @@ def sta_draft(
         import_workspace_playwright_specs,
         load_page_contexts,
     )
+    from asta.inspection import load_project_context
 
     imported_specs: list[str] = []
     if import_specs:
@@ -92,6 +115,7 @@ def sta_draft(
             ) from exc
 
     page_contexts = load_page_contexts(workspace_path, project.id)
+    context_bundle = load_project_context(workspace_path, project.id)
     default_out = (
         Path(workspace_path) / ".asta" / "projects" / project.id / "drafts"
         if getattr(project, "intake_mode", "local") == "black_box"
@@ -106,6 +130,11 @@ def sta_draft(
             str(effective_out),
             oracles=oracles,
             page_contexts=page_contexts,
+            context_bundle=context_bundle,
+            intake_mode=getattr(project, "intake_mode", "local"),
+            target_url=getattr(project, "target_url", None),
+            llm_client=llm_client,
+            ai_enabled=effective_ai,
         )
     except Exception as exc:
         raise AstaCliError(

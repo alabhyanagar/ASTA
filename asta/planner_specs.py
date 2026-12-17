@@ -331,14 +331,35 @@ def bind_execution_specs(
                     f"Security tool '{tool}' not enabled in [security].tools configuration."
                 )
                 continue
-            requirement_path = "/workspace/source/requirements.txt"
-            if tool == "pip-audit" and not (source_path / "requirements.txt").exists():
-                check.state = "not_applicable"
-                check.reason = (
-                    "Not applicable: pip-audit requires requirements.txt in the project root."
+
+            # Discover requirements.txt and lockfiles in project root and direct subprojects
+            def _find_lockfiles(root: Path, names: tuple[str, ...]) -> list[Path]:
+                found = []
+                # Check root directory
+                for name in names:
+                    path = root / name
+                    if path.is_file():
+                        found.append(path)
+                # Check direct subdirectories
+                for child in root.iterdir():
+                    if child.is_dir() and not child.name.startswith("."):
+                        for name in names:
+                            path = child / name
+                            if path.is_file():
+                                found.append(path)
+                return found
+
+            if tool == "pip-audit":
+                req_paths = sorted(
+                    list(source_path.glob("*/requirements.txt"))
+                    + ([source_path / "requirements.txt"] if (source_path / "requirements.txt").exists() else [])
                 )
-                continue
-            if tool == "osv-scanner":
+                if not req_paths:
+                    check.state = "not_applicable"
+                    check.reason = "Not applicable: pip-audit requires requirements.txt in project or subproject."
+                    continue
+                requirement_path = req_paths[0].relative_to(source_path).as_posix()
+            elif tool == "osv-scanner":
                 lockfile_names = (
                     "package-lock.json",
                     "yarn.lock",
@@ -348,13 +369,17 @@ def bind_execution_specs(
                     "Pipfile.lock",
                     "Cargo.lock",
                 )
-                if not any((source_path / name).exists() for name in lockfile_names):
+                lock_paths = _find_lockfiles(source_path, lockfile_names)
+                if not lock_paths:
                     check.state = "not_applicable"
                     check.reason = (
                         "Not applicable: osv-scanner requires a supported lockfile "
                         "(package-lock.json, yarn.lock, go.sum, poetry.lock, ...)."
                     )
                     continue
+                requirement_path = lock_paths[0].relative_to(source_path).as_posix()
+            else:
+                requirement_path = "."
             sec_adapter = SecurityAdapter(SECURITY_ADAPTER_MANIFEST)
             limits_dict = _limits_from_manifest(
                 SECURITY_ADAPTER_MANIFEST,
@@ -368,6 +393,7 @@ def bind_execution_specs(
                 "tool_name": "security",
                 "tool": tool,
                 "tool_versions": {tool: SECURITY_ADAPTER_MANIFEST.tool_version},
+                "requirement_path": requirement_path,
                 "command_argv": sec_adapter.build_command(
                     tool=tool, requirement_path=requirement_path
                 ),
@@ -529,6 +555,12 @@ def bind_execution_specs(
             java_rel = resolve_subproject_dir(
                 source_path, ("pom.xml", "build.gradle", "build.gradle.kts")
             )
+            java_dir = source_path if java_rel in {"", "."} else source_path / java_rel
+            java_tool = "mvn"
+            if not (java_dir / "pom.xml").is_file() and (
+                (java_dir / "build.gradle").is_file() or (java_dir / "build.gradle.kts").is_file()
+            ):
+                java_tool = "gradle"
             java_adapter = JUnitAdapter(JUNIT_ADAPTER_MANIFEST)
             limits_dict = _limits_from_manifest(
                 JUNIT_ADAPTER_MANIFEST,
@@ -536,13 +568,14 @@ def bind_execution_specs(
             )
             workdir = "/workspace/source" if java_rel in {"", "."} else f"/workspace/source/{java_rel}"
             check.limits = dict(limits_dict)
+            java_argv = java_adapter.build_command(selectors=["."], build_tool=java_tool)
             check.execution_spec = {
                 "schema_version": "1.0",
                 "adapter_id": JUNIT_ADAPTER_MANIFEST.adapter_id,
                 "adapter_version": JUNIT_ADAPTER_MANIFEST.adapter_version,
                 "tool_name": JUNIT_ADAPTER_MANIFEST.tool_name,
                 "tool_versions": {"junit": JUNIT_ADAPTER_MANIFEST.tool_version},
-                "command_argv": java_adapter.build_command(selectors=["."]),
+                "command_argv": java_argv,
                 "selectors": ["."],
                 **(
                     {
@@ -616,16 +649,6 @@ def bind_execution_specs(
                     "Blocked: Playwright checks require --target-url or --sidecar target authorization."
                 )
                 continue
-            if (authorization_manifest.get("auth_session") or {}).get("mode") in {
-                "header_token",
-                "token_exchange",
-            }:
-                check.state = "blocked"
-                check.reason = (
-                    "Blocked: header_token/token_exchange auth applies to API checks; "
-                    "Playwright checks require storage_state sessions."
-                )
-                continue
             pw_rel = resolve_subproject_dir(
                 source_path, ("playwright.config.ts", "playwright.config.js", "playwright.config.mjs")
             )
@@ -634,10 +657,32 @@ def bind_execution_specs(
                 for cfg_name in ("playwright.config.ts", "playwright.config.js", "playwright.config.mjs")
             )
             bb_exec = authorization_manifest.get("black_box_execution") or {}
-            use_black_box_web = not has_repo_pw and (
-                getattr(project, "intake_mode", "local") == "black_box"
-                or bool(bb_exec.get("workspace_specs"))
+            ws_specs = list(bb_exec.get("workspace_specs") or [])
+            pw_adapter = PlaywrightAdapter(PLAYWRIGHT_ADAPTER_MANIFEST)
+            _pw_shard = authorization_manifest.get("playwright_shard")
+            if _pw_shard is not None:
+                try:
+                    pw_adapter.build_command(selectors=["."], shard=str(_pw_shard))
+                except ManifestValidationError as _shard_exc:
+                    check.state = "blocked"
+                    check.reason = f"Blocked: invalid Playwright shard '{_pw_shard}': {_shard_exc}"
+                    continue
+
+            use_black_box_web = bool(ws_specs) or (
+                not has_repo_pw and getattr(project, "intake_mode", "local") == "black_box"
             )
+            _pw_auth = authorization_manifest.get("auth_session")
+            if (
+                not use_black_box_web
+                and isinstance(_pw_auth, dict)
+                and _pw_auth.get("mode") in {"header_token", "token_exchange"}
+            ):
+                check.state = "blocked"
+                check.reason = (
+                    "Blocked: header_token/token_exchange auth applies to API or black_box_web checks; "
+                    "repo Playwright checks require storage_state sessions."
+                )
+                continue
             if use_black_box_web:
                 from asta.worker.black_box_web_worker import BLACKBOX_WORKER_ARGV
 
@@ -646,8 +691,11 @@ def bind_execution_specs(
                     min(timeout_ceiling, PLAYWRIGHT_ADAPTER_MANIFEST.limits.timeout_seconds),
                 )
                 bb_urls = list(bb_exec.get("urls") or [target_url])
-                ws_specs = list(bb_exec.get("workspace_specs") or [])
                 ws_specs_hash = bb_exec.get("workspace_specs_sha256")
+                has_oracles = bool(authorization_manifest.get("has_requirement_oracles"))
+                expectation_src = (
+                    "user_criteria" if (ws_specs or has_oracles) else "defined_universal_check"
+                )
                 check.target = target_url
                 check.limits = dict(limits_dict)
                 spec_payload = {
@@ -669,6 +717,7 @@ def bind_execution_specs(
                     "accessibility": check.capability_id == "playwright_accessibility",
                     "workspace_specs": ws_specs,
                     "workspace_specs_sha256": ws_specs_hash,
+                    **({"shard": str(_pw_shard)} if _pw_shard is not None else {}),
                     "network_policy": {
                         "enabled": True,
                         "allowed_targets": allowed_targets,
@@ -678,7 +727,7 @@ def bind_execution_specs(
                         "allow_loopback_targets": bool(api.get("allow_loopback_targets", False)),
                     },
                     "limits": limits_dict,
-                    "expectation_source": "user_criteria",
+                    "expectation_source": expectation_src,
                     "evidence_requirements": [
                         "exit_code",
                         "stdout",
@@ -692,6 +741,8 @@ def bind_execution_specs(
                     bound_auth = dict(_pw_auth)
                     if bound_auth.get("mode") == "storage_state":
                         bound_auth["storage_state_path"] = "/workspace/outputs/storageState.json"
+                    elif bound_auth.get("mode") in {"header_token", "token_exchange"}:
+                        bound_auth["auth_headers_path"] = "/workspace/outputs/.asta_auth_headers.json"
                     spec_payload["auth_session"] = bound_auth
                 if sidecar_cfg.get("enabled"):
                     spec_payload["sidecar"] = sidecar_cfg
@@ -729,15 +780,6 @@ def bind_execution_specs(
                 pw_scoping_spec = _changed_since_spec(
                     "full_suite", list(getattr(changed_mapping, "impacted_files", []) or [])
                 )
-            pw_adapter = PlaywrightAdapter(PLAYWRIGHT_ADAPTER_MANIFEST)
-            _pw_shard = authorization_manifest.get("playwright_shard")
-            if _pw_shard is not None:
-                try:
-                    pw_adapter.build_command(selectors=["."], shard=str(_pw_shard))
-                except ManifestValidationError as _shard_exc:
-                    check.state = "blocked"
-                    check.reason = f"Blocked: invalid Playwright shard '{_pw_shard}': {_shard_exc}"
-                    continue
             limits_dict = _limits_from_manifest(
                 PLAYWRIGHT_ADAPTER_MANIFEST,
                 min(timeout_ceiling, PLAYWRIGHT_ADAPTER_MANIFEST.limits.timeout_seconds),

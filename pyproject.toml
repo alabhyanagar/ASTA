@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 license = {text = "MIT"}
 dependencies = [
-    "click>=8.1.0",
+    "click>=8.1.7",
     "docker>=7.0.0",
     "pydantic>=2.7.0",
     "jsonschema>=4.22.0",
@@ -20,7 +20,7 @@ dependencies = [
     "requests>=2.32.3",
     "keyring>=25.2.0",
     "pytest>=8.2.0",
-    "tomli>=2.0.1",
+    "tomli>=2.0.1; python_version < '3.11'",
     "mcp>=1.2.0",
     "rich>=13.7.0",
     "prompt-toolkit>=3.0.48",

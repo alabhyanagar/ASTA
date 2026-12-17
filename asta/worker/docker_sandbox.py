@@ -527,6 +527,9 @@ class DockerSandbox(BaseSandbox):
             if progress:
                 progress("preparing", "Dependencies installed successfully", 0.5)
 
+            cleanup_errs: list[str] = []
+            self._cleanup_container(cleanup_errs)
+            self._cleanup_network(cleanup_errs)
             self._prepared_request = request
             self._prepared = True
             return cache_dir
@@ -558,8 +561,13 @@ class DockerSandbox(BaseSandbox):
                 "mkdir -p /workspace/env_cache/vuln_db/pip-audit /workspace/env_cache/osv-home; "
                 "cp -r /opt/asta-vuln/pip-audit/. /workspace/env_cache/vuln_db/pip-audit/ 2>/dev/null || true; "
                 "cp -r /opt/asta-vuln/osv-home/. /workspace/env_cache/osv-home/ 2>/dev/null || true; "
-                "if [ -f /workspace/source/requirements.txt ]; then "
-                "pip-audit -r /workspace/source/requirements.txt --disable-pip --no-deps "
+                "REQ_FILE=/workspace/source/requirements.txt; "
+                "if [ ! -f \"$REQ_FILE\" ]; then "
+                "for cand in /workspace/source/*/requirements.txt; do "
+                "[ -f \"$cand\" ] && REQ_FILE=\"$cand\" && break; "
+                "done; fi; "
+                "if [ -f \"$REQ_FILE\" ]; then "
+                "pip-audit -r \"$REQ_FILE\" --disable-pip --no-deps "
                 "--cache-dir /workspace/env_cache/vuln_db/pip-audit "
                 "--format json --output /workspace/env_cache/vuln_db/pip_audit_sync.json || true; "
                 "else "
@@ -1187,9 +1195,16 @@ class DockerSandbox(BaseSandbox):
             return True
         removed = True
         try:
-            self._network.remove()
-        except NotFound:
-            pass
+            try:
+                self._network.remove()
+            except NotFound:
+                pass
+            except APIError:
+                time.sleep(0.15)
+                try:
+                    self._network.remove()
+                except NotFound:
+                    pass
         except Exception as exc:
             removed = False
             errors.append(f"network({self._network_name}): {exc}")

@@ -444,6 +444,9 @@ class SecurityAdapter(BaseAdapter):
         if tool not in SECURITY_TOOLS:
             raise ValueError(f"Unknown security tool: {tool!r}")
         output = self.output_path_for(tool)
+        # Normalize requirement_path to absolute path within /workspace/source
+        if not requirement_path.startswith("/"):
+            requirement_path = f"/workspace/source/{requirement_path}"
         if tool == "semgrep":
             argv = [
                 "semgrep", "scan",

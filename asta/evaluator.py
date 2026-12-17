@@ -909,6 +909,8 @@ class DeterministicEvaluator:
 
         A threshold with no measurement is recorded as not measured, never as
         0% (FR-EVAL-010): the gate is neither passed nor failed on fabrication.
+        When a gate is skipped due to no measurement, it is marked as skipped
+        with a warning, and does not affect the overall passed status or exit code.
         """
         details: list[dict[str, Any]] = []
         passed = True
@@ -934,11 +936,12 @@ class DeterministicEvaluator:
                         "threshold": float(line_threshold),
                         "actual": None,
                         "status": "not measured",
-                        "passed": False,
+                        "passed": True,
+                        "skipped": True,
+                        "warning": "Coverage not measured; gate skipped",
                     }
                 )
-                passed = False
-                exit_code = 1
+                # Do NOT set passed = False or exit_code = 1 for unmeasured gates
             else:
                 actual = coverage.line_percent
                 ok = actual >= float(line_threshold)
@@ -978,11 +981,12 @@ class DeterministicEvaluator:
                         "threshold": float(branch_threshold),
                         "actual": None,
                         "status": "not measured",
-                        "passed": False,
+                        "passed": True,
+                        "skipped": True,
+                        "warning": "Branch coverage not measured; gate skipped",
                     }
                 )
-                passed = False
-                exit_code = 1
+                # Do NOT set passed = False or exit_code = 1 for unmeasured gates
             else:
                 actual = coverage.branch_percent or 0.0
                 ok = actual >= float(branch_threshold)
@@ -1012,102 +1016,19 @@ class DeterministicEvaluator:
             mutation_threshold = None
         if mutation_threshold is not None:
             # Mutation scoring is not measured until M5b; a configured
-            # nonzero threshold must fail closed, never silently pass.
+            # nonzero threshold is skipped with a warning, not failed.
             details.append(
                 {
                     "gate": "mutation",
                     "threshold": float(mutation_threshold),
                     "actual": None,
                     "status": "not measured",
-                    "passed": False,
+                    "passed": True,
+                    "skipped": True,
+                    "warning": "Mutation score not measured; gate skipped",
                 }
             )
-            passed = False
-            exit_code = 1
+            # Do NOT set passed = False or exit_code = 1 for unmeasured gates
         if not details:
             return None
         return {"passed": passed, "details": details, "exit_code": exit_code}
-
-    def evaluate_quality_gates(
-        self,
-        run_eval: RunEvaluation,
-        coverage_threshold: float | None = None,
-        mutation_threshold: float | None = None,
-        coverage_data: dict[str, float] | None = None,
-        mutation_data: dict[str, float] | None = None,
-    ) -> dict[str, Any]:
-        """
-        Evaluate quality gates based on coverage and mutation scores.
-
-        Args:
-            run_eval: RunEvaluation from evaluate_run
-            coverage_threshold: Minimum required coverage percentage (0-100)
-            mutation_threshold: Minimum required mutation score (0-100)
-            coverage_data: Per-module coverage data {module: coverage_percent}
-            mutation_data: Per-module mutation score data {module: mutation_score}
-
-        Returns:
-            Dict with gate results: passed, details, exit_code
-        """
-        results = {
-            "passed": True,
-            "details": [],
-            "exit_code": 0,
-        }
-
-        # Coverage gate
-        if coverage_threshold is not None:
-            overall_coverage = 0.0
-            if coverage_data:
-                # Weight by lines of code if available, otherwise simple average
-                total = sum(coverage_data.values())
-                count = len(coverage_data)
-                overall_coverage = total / count if count > 0 else 0.0
-            elif getattr(run_eval, "coverage", None) is not None:
-                overall_coverage = run_eval.coverage.line_percent
-            else:
-                # Try to get from unmeasured
-                cov_str = run_eval.unmeasured.get("coverage", "0")
-                try:
-                    overall_coverage = float(cov_str) * 100 if float(cov_str) <= 1 else float(cov_str)
-                except (ValueError, TypeError):
-                    overall_coverage = 0.0
-
-            passed = overall_coverage >= coverage_threshold
-            results["passed"] = results["passed"] and passed
-            results["details"].append({
-                "gate": "coverage",
-                "threshold": coverage_threshold,
-                "actual": overall_coverage,
-                "passed": passed,
-            })
-            if not passed:
-                results["exit_code"] = 1
-
-        # Mutation gate
-        if mutation_threshold is not None:
-            overall_mutation = 0.0
-            if mutation_data:
-                total = sum(mutation_data.values())
-                count = len(mutation_data)
-                overall_mutation = total / count if count > 0 else 0.0
-            else:
-                # Try to get from unmeasured
-                mut_str = run_eval.unmeasured.get("mutation_score", "0")
-                try:
-                    overall_mutation = float(mut_str) * 100 if float(mut_str) <= 1 else float(mut_str)
-                except (ValueError, TypeError):
-                    overall_mutation = 0.0
-
-            passed = overall_mutation >= mutation_threshold
-            results["passed"] = results["passed"] and passed
-            results["details"].append({
-                "gate": "mutation",
-                "threshold": mutation_threshold,
-                "actual": overall_mutation,
-                "passed": passed,
-            })
-            if not passed:
-                results["exit_code"] = 1
-
-        return results

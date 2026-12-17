@@ -38,6 +38,12 @@ from asta.scope import normalize_scope_types
     is_flag=True,
     help="Explicitly confirm ownership and authorization without interactive prompting.",
 )
+@click.option(
+    "--storage-state-ref",
+    type=str,
+    default=None,
+    help="Credential reference (env:NAME or os-keyring:SERVICE:ACCOUNT) for Playwright storageState auth.",
+)
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON.")
 def project_add(
     path: str,
@@ -45,6 +51,7 @@ def project_add(
     scope_types: tuple[str, ...],
     risk_approval: str | None,
     confirm_ownership: bool,
+    storage_state_ref: str | None,
     json_mode: bool,
 ) -> None:
     """Register a project and optionally save its test scope."""
@@ -60,6 +67,7 @@ def project_add(
             workspace_path=workspace_path,
             confirm_ownership=confirm_arg,
             black_box=black_box,
+            storage_state_ref=storage_state_ref,
         )
     except UnsupportedIntakeError as exc:
         finish_command(

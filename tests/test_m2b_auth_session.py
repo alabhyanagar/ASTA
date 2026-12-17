@@ -401,3 +401,148 @@ class TestReferenceTypes:
             purpose=CredentialPurpose.API_AUTH,
         )
         assert ref.reference_value.startswith("env:")
+
+
+def test_wave4_black_box_header_token_and_storage_state_ref_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Black-box Playwright supports header_token ephemeral staging and --storage-state-ref CLI config."""
+    from click.testing import CliRunner
+
+    from asta.cli import cli
+    from asta.models import Project
+    from asta.worker.auth_session import AUTH_HEADERS_CONTAINER_PATH, AUTH_HEADERS_FILENAME
+    from asta.worker.runner import WorkerRunner
+    from asta.worker.sandbox import ExecutionRequest, ExecutionResult
+
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+    url = "http://127.0.0.1:4222"
+
+    # Reject raw JSON instead of credential reference
+    bad = runner.invoke(
+        cli,
+        [
+            "project",
+            "add",
+            url,
+            "--black-box",
+            "--confirm-ownership",
+            "--types",
+            "ui",
+            "--storage-state-ref",
+            '{"cookies":[]}',
+            "--json",
+        ],
+    )
+    assert bad.exit_code == 2
+
+    # Register black-box target with --storage-state-ref and verify plan picks up [auth]
+    good = runner.invoke(
+        cli,
+        [
+            "project",
+            "add",
+            url,
+            "--black-box",
+            "--confirm-ownership",
+            "--types",
+            "ui",
+            "--storage-state-ref",
+            "env:ASTA_BB_STORAGE_STATE",
+            "--json",
+        ],
+    )
+    assert good.exit_code == 0, good.output
+    plan_res = runner.invoke(cli, ["plan", url, "--types", "ui", "--json"])
+    assert plan_res.exit_code == 0, plan_res.output
+    proj = Project.load(url, tmp_path)
+    assert proj is not None
+    plan = proj.get_current_plan(tmp_path)
+    ui_check = next(c for c in plan.get_included_checks() if c.capability_id == "playwright_ui")
+    assert ui_check.execution_spec["auth_session"]["mode"] == "storage_state"
+    assert ui_check.execution_spec["auth_session"]["storage_state_ref"] == "env:ASTA_BB_STORAGE_STATE"
+
+    # Also switch to header_token via asta.toml and verify ephemeral .asta_auth_headers.json staging + unlink
+    toml_path = Path(proj.source_path) / "asta.toml"
+    toml_path.write_text(
+        'schema_version = 1\n'
+        f'[project]\nname = "{proj.name}"\nsource = "."\n'
+        '[scope]\ntypes = ["ui"]\nrisk_approval = "high"\n'
+        '[execution]\ntimeout_seconds = 60\nmax_workers = 1\n'
+        '[auth]\nmode = "header_token"\ncredential_reference = "env:ASTA_BB_HEADER_TOK"\n'
+        'header = "X-Test-Auth"\nprefix = "Token "\n',
+        encoding="utf-8",
+    )
+    secret_val = "bb-super-secret-token-777"
+    monkeypatch.setenv("ASTA_BB_HEADER_TOK", secret_val)
+
+    plan_hdr = runner.invoke(cli, ["plan", url, "--types", "ui", "--json"])
+    assert plan_hdr.exit_code == 0, plan_hdr.output
+    assert runner.invoke(cli, ["approve", url, "--confirm-all", "--json"]).exit_code == 0
+    proj = Project.load(url, tmp_path)
+    assert proj is not None
+
+    observed: dict[str, object] = {}
+
+    class _FakeAuthSandbox:
+        def __init__(self, **_kwargs):
+            self.scratch_dir: Path | None = None
+            self.last_cleanup_report = {"cleanup_ok": True}
+
+        @property
+        def is_available(self) -> bool:
+            return True
+
+        def get_image_provenance(self):
+            return {"image": "asta-worker-playwright:1.1", "digest": "sha256:fake"}
+
+        def prepare(self, _req: ExecutionRequest) -> None:
+            self.scratch_dir = tmp_path / "sb_auth_hdr"
+            self.scratch_dir.mkdir(parents=True, exist_ok=True)
+
+        def execute(self, request: ExecutionRequest) -> ExecutionResult:
+            assert self.scratch_dir is not None
+            assert secret_val not in json.dumps(request.env)
+            assert secret_val not in " ".join(request.command)
+            cfg = json.loads((self.scratch_dir / "blackbox_input.json").read_text(encoding="utf-8"))
+            assert cfg["auth_headers_path"] == AUTH_HEADERS_CONTAINER_PATH
+            staged = json.loads((self.scratch_dir / AUTH_HEADERS_FILENAME).read_text(encoding="utf-8"))
+            observed["headers"] = staged["headers"]
+            observed["auth_file"] = self.scratch_dir / AUTH_HEADERS_FILENAME
+            (self.scratch_dir / "worker_meta.json").write_text(
+                json.dumps({"playwright_version": "1.50.0"}), encoding="utf-8"
+            )
+            (self.scratch_dir / "junit.xml").write_text(
+                '<testsuites><testsuite name="black_box_web" tests="1" failures="0" errors="0" skipped="0">'
+                '<testcase classname="black_box_web" name="auth_route" time="0.1" />'
+                "</testsuite></testsuites>",
+                encoding="utf-8",
+            )
+            return ExecutionResult(0, "auth ok", "", False, False, 0.1, {}, ["junit.xml"])
+
+        def read_output_file(self, rel: str, max_bytes: int = 1024 * 1024) -> bytes | None:
+            assert self.scratch_dir is not None
+            t = self.scratch_dir / rel
+            return t.read_bytes()[:max_bytes] if t.is_file() else None
+
+        def cleanup(self) -> None:
+            return None
+
+    monkeypatch.setattr(WorkerRunner, "_check_docker_worker_ready", lambda self, r: (True, "ok", {}))
+    monkeypatch.setattr(WorkerRunner, "_check_extra_adapter_images_ready", lambda self, r, c: (True, "ok"))
+    monkeypatch.setattr(WorkerRunner, "_prepare_environments", lambda self, p, c, s, progress_cb=None: {})
+
+    wr = WorkerRunner(tmp_path, sandbox_factory=lambda **kw: _FakeAuthSandbox(**kw))
+    summary = wr.execute_run(project=proj, selected_types=["ui"], run_name="bb-hdr-auth")
+    assert summary.verdict == "Passed in tested scope", summary.checks
+    assert observed["headers"] == {"X-Test-Auth": f"Token {secret_val}"}
+    assert not Path(observed["auth_file"]).exists()
+    assert secret_val not in json.dumps(summary.__dict__, default=str)
+
+    # project update --storage-state-ref updates [auth] cleanly
+    upd = runner.invoke(
+        cli, ["project", "update", url, "--storage-state-ref", "env:ASTA_BB_UPDATED_STATE", "--json"]
+    )
+    assert upd.exit_code == 0, upd.output
+    assert "ASTA_BB_UPDATED_STATE" in toml_path.read_text(encoding="utf-8")

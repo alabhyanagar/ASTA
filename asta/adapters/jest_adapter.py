@@ -159,6 +159,16 @@ def parse_junit_xml(
     elif root.tag == "testsuites":
         suites = list(root.findall("testsuite"))
         if not suites:
+            if root.get("tests") is not None and _parse_non_negative_int(root.get("tests"), "tests") == 0:
+                return JUnitSummary(
+                    tests_total=0,
+                    failures_count=0,
+                    errors_count=0,
+                    skipped_count=0,
+                    passed_count=0,
+                    tests_executed=0,
+                    cases=(),
+                )
             raise JUnitValidationError("JUnit <testsuites> contains no <testsuite> elements")
     else:
         raise JUnitValidationError(f"Unexpected JUnit root element <{root.tag}>")
@@ -234,6 +244,105 @@ def parse_junit_xml(
     )
 
 
+def parse_jest_json(
+    jest_json_bytes: bytes,
+    max_bytes: int,
+    extra_canaries: tuple[str, ...] = (),
+) -> JUnitSummary | None:
+    """Parse Jest --json output as fallback when JUnit XML is not available."""
+    if not jest_json_bytes or len(jest_json_bytes) > max_bytes:
+        return None
+    try:
+        data = json.loads(jest_json_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+
+    if not isinstance(data, dict) or not isinstance(data.get("testResults"), list):
+        return None
+
+    test_results = data["testResults"]
+    cases: list[JUnitCaseResult] = []
+
+    for result in test_results:
+        if not isinstance(result, dict):
+            continue
+        classname = str(result.get("name") or "unknown")
+        assertions = result.get("assertionResults")
+        if not isinstance(assertions, list) or not assertions:
+            if str(result.get("status") or "").lower() == "failed":
+                suite_msg = _redact_and_bound(
+                    str(result.get("message") or "Test suite failed to run"),
+                    extra_canaries,
+                )
+                cases.append(
+                    JUnitCaseResult(
+                        classname=classname,
+                        name=Path(classname).name or classname,
+                        outcome="failed",
+                        time_seconds=0.0,
+                        message=suite_msg,
+                        details="",
+                    )
+                )
+            continue
+
+        for assertion in assertions:
+            if not isinstance(assertion, dict):
+                continue
+            status = str(assertion.get("status") or "").lower()
+            name = str(assertion.get("title") or assertion.get("fullName") or "unknown")
+            raw_dur = assertion.get("duration")
+            time_seconds = (
+                float(raw_dur) / 1000.0
+                if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool) and raw_dur >= 0
+                else 0.0
+            )
+            message = ""
+
+            if status == "passed":
+                outcome = "passed"
+            elif status == "failed":
+                outcome = "failed"
+                failure_messages = assertion.get("failureMessages") or []
+                raw_msg = (
+                    " | ".join(str(m) for m in failure_messages[:3])
+                    if failure_messages
+                    else "Test failed"
+                )
+                message = _redact_and_bound(raw_msg, extra_canaries)
+            elif status in {"pending", "skipped", "todo", "disabled"}:
+                outcome = "skipped"
+            else:
+                outcome = "passed"
+
+            cases.append(
+                JUnitCaseResult(
+                    classname=classname,
+                    name=name,
+                    outcome=outcome,
+                    time_seconds=time_seconds,
+                    message=message,
+                    details="",
+                )
+            )
+
+    tests_total = len(cases)
+    passed_count = sum(1 for c in cases if c.outcome == "passed")
+    failed_count = sum(1 for c in cases if c.outcome == "failed")
+    skipped_count = sum(1 for c in cases if c.outcome == "skipped")
+    tests_executed = tests_total - skipped_count
+
+    return JUnitSummary(
+        tests_total=tests_total,
+        failures_count=failed_count,
+        errors_count=0,
+        skipped_count=skipped_count,
+        passed_count=passed_count,
+        tests_executed=tests_executed,
+        cases=tuple(cases),
+    )
+
+
 JEST_ADAPTER_MANIFEST = validate_manifest(
     {
         "adapter_id": "jest_adapter",
@@ -281,6 +390,7 @@ JEST_ADAPTER_MANIFEST = validate_manifest(
                 "run",
                 "--json",
                 "--reporter=",
+                "--reporters=",
                 "--outputFile=",
                 "--testPathPattern=",
                 "--testNamePattern=",
@@ -305,7 +415,7 @@ JEST_ADAPTER_MANIFEST = validate_manifest(
         },
         "input_schema": {
             "type": "object",
-            "required": ["selectors", "flags", "output_path"],
+            "required": ["selectors", "flags", "output_path", "json_output_path"],
             "properties": {
                 "selectors": {"type": "array", "minItems": 1, "items": {"type": "string"}},
                 "ignore_paths": {"type": "array", "items": {"type": "string"}},
@@ -313,6 +423,7 @@ JEST_ADAPTER_MANIFEST = validate_manifest(
                 "flags": {"type": "array", "items": {"type": "string"}},
                 "runner": {"type": "string", "enum": ["jest", "vitest"]},
                 "output_path": {"type": "string", "const": "/workspace/outputs/junit.xml"},
+                "json_output_path": {"type": "string", "const": "/workspace/outputs/jest_results.json"},
             },
             "additionalProperties": False,
         },
@@ -360,7 +471,7 @@ JEST_ADAPTER_MANIFEST = validate_manifest(
             "cpu_cores": 2.0,
             "memory_mb": 2048,
             "disk_mb": 512,
-            "max_processes": 50,
+            "max_processes": 192,
             "output_mb": 5,
             "junit_max_bytes": 5 * 1024 * 1024,
         },
@@ -428,6 +539,7 @@ class JestAdapter(BaseAdapter):
             "flags": checked_flags,
             "runner": runner_mode,
             "output_path": "/workspace/outputs/junit.xml",
+            "json_output_path": "/workspace/outputs/jest_results.json",
         }
         try:
             jsonschema.validate(instance=payload, schema=self.manifest.input_schema)
@@ -485,13 +597,14 @@ class JestAdapter(BaseAdapter):
                 if coverage
                 else []
             )
+            # Write Jest JSON results safely inside writable /workspace/outputs
             argv = [
                 self.manifest.command_template.executable,
                 *self.manifest.command_template.base_args,
                 *validated["flags"],
                 *coverage_flags,
-                f"--outputFile={validated['output_path']}",
                 "--json",
+                f"--outputFile={validated['json_output_path']}",
             ]
             for rel in validated["ignore_paths"]:
                 argv.append(f"--testPathIgnorePatterns={rel}")
@@ -536,6 +649,7 @@ class JestAdapter(BaseAdapter):
         artifact_refs: dict[str, Any] | None = None,
         extra_canaries: tuple = (),
         runner: str | None = None,
+        jest_json_bytes: bytes | None = None,
     ) -> JestExecutionOutput:
         """Validate execution evidence and map deterministically to JestExecutionOutput."""
         tool_version = self.extract_tool_version(stdout, worker_meta_bytes)
@@ -609,34 +723,29 @@ class JestAdapter(BaseAdapter):
                 artifact_refs=refs,
             )
 
-        if junit_xml_bytes is None:
-            return JestExecutionOutput(
-                adapter_id=self.manifest.adapter_id,
-                adapter_version=self.manifest.adapter_version,
-                tool_name=detected_tool,
-                tool_version=tool_version,
-                exit_code=exit_code,
-                duration_seconds=max(0.0, float(duration_seconds)),
-                raw_outcome="malformed_output",
-                tests_total=0,
-                tests_executed=0,
-                passed_count=0,
-                failed_count=0,
-                error_count=0,
-                skipped_count=0,
-                junit_valid=False,
-                failure_reason=f"Required JUnit XML evidence is missing (exit_code={exit_code})",
-                cases=[],
-                artifact_refs=refs,
-            )
+        # Try to parse JUnit XML first
+        summary = None
+        if junit_xml_bytes is not None:
+            try:
+                summary = parse_junit_xml(
+                    junit_xml_bytes,
+                    max_bytes=self.manifest.limits.junit_max_bytes,
+                    extra_canaries=extra_canaries,
+                )
+            except JUnitValidationError:
+                # JUnit XML invalid, will try Jest JSON fallback
+                pass
 
-        try:
-            summary = parse_junit_xml(
-                junit_xml_bytes,
+        # If JUnit XML not available or invalid, fall back to Jest --json results
+        if summary is None and jest_json_bytes is not None:
+            summary = parse_jest_json(
+                jest_json_bytes,
                 max_bytes=self.manifest.limits.junit_max_bytes,
                 extra_canaries=extra_canaries,
             )
-        except JUnitValidationError as exc:
+
+        if summary is None:
+            # No valid JUnit XML or JSON fallback - return error
             return JestExecutionOutput(
                 adapter_id=self.manifest.adapter_id,
                 adapter_version=self.manifest.adapter_version,
@@ -652,7 +761,7 @@ class JestAdapter(BaseAdapter):
                 error_count=0,
                 skipped_count=0,
                 junit_valid=False,
-                failure_reason=str(exc),
+                failure_reason=f"Required JUnit XML evidence is missing or invalid (exit_code={exit_code})",
                 cases=[],
                 artifact_refs=refs,
             )

@@ -42,6 +42,8 @@ SUPPORTED_EXTENSIONS: dict[str, str] = {
     ".tsx": "typescript",
     ".mts": "typescript",
     ".go": "go",
+    ".java": "java",
+    ".cs": "csharp",
 }
 
 _MAX_SOURCE_FILE_BYTES = 512 * 1024
@@ -312,7 +314,14 @@ class SymbolContextExtractor:
             if any(part in IGNORED_CONTEXT_DIRS for part in rel.parts):
                 continue
             name_lower = path.name.lower()
-            if name_lower.startswith("test_") or ".test." in name_lower or ".spec." in name_lower or name_lower.endswith("_test.go") or name_lower.endswith("_test.py"):
+            if (
+                name_lower.startswith("test_")
+                or ".test." in name_lower
+                or ".spec." in name_lower
+                or name_lower.endswith("_test.go")
+                or name_lower.endswith("_test.py")
+                or name_lower.endswith(("test.java", "tests.java", "it.java", "test.cs", "tests.cs"))
+            ):
                 continue
             non_tests.append(rel.as_posix())
         return non_tests
@@ -358,6 +367,14 @@ class SymbolContextExtractor:
             return self._extract_go_module(
                 rel_posix, source_text, nearest_test_file, nearest_test_snippet
             )
+        if lang == "java":
+            return self._extract_java_module(
+                rel_posix, source_text, nearest_test_file, nearest_test_snippet
+            )
+        if lang == "csharp":
+            return self._extract_csharp_module(
+                rel_posix, source_text, nearest_test_file, nearest_test_snippet
+            )
         return None
 
     def _find_nearest_test(
@@ -381,6 +398,18 @@ class SymbolContextExtractor:
             sibling = abs_path.with_name(f"{stem}_test.go")
             if sibling.is_file():
                 candidates.append(sibling)
+        elif abs_path.suffix == ".java":
+            for pattern in (f"{stem}Test.java", f"{stem}Tests.java", f"{stem}IT.java"):
+                for match in sorted(self.source_root.rglob(pattern)):
+                    rel = match.relative_to(self.source_root)
+                    if not any(p in IGNORED_CONTEXT_DIRS for p in rel.parts):
+                        candidates.append(match)
+        elif abs_path.suffix == ".cs":
+            for pattern in (f"{stem}Test.cs", f"{stem}Tests.cs"):
+                for match in sorted(self.source_root.rglob(pattern)):
+                    rel = match.relative_to(self.source_root)
+                    if not any(p in IGNORED_CONTEXT_DIRS for p in rel.parts):
+                        candidates.append(match)
 
         if not candidates:
             return None, None
@@ -649,6 +678,166 @@ class SymbolContextExtractor:
         return ModuleContext(
             file_path=rel_posix,
             language="go",
+            symbols=symbols,
+            routes=routes,
+            schemas=schemas,
+            nearest_test_file=nearest_test_file,
+            nearest_test_snippet=nearest_test_snippet,
+        )
+
+    def _extract_java_module(
+        self,
+        rel_posix: str,
+        source_text: str,
+        nearest_test_file: str | None,
+        nearest_test_snippet: str | None,
+    ) -> ModuleContext:
+        symbols: list[SymbolSignature] = []
+        routes: list[RouteContract] = []
+        schemas: list[SchemaContract] = []
+
+        type_re = re.compile(
+            r"^(?:public\s+|protected\s+)?(?:abstract\s+|final\s+|static\s+)*(class|interface|record)\s+([A-Za-z_]\w*)"
+        )
+        method_re = re.compile(
+            r"^\s*(?:public|protected)\s+(?:static\s+|final\s+|synchronized\s+)*([A-Za-z_][\w<>\[\], ?.]*?)\s+([A-Za-z_]\w*)\s*\(([^)]*)\)"
+        )
+        route_re = re.compile(
+            r"@(GetMapping|PostMapping|PutMapping|DeleteMapping|PatchMapping|RequestMapping)\s*\(\s*(?:value\s*=\s*)?[\"']([^\"']+)[\"']"
+        )
+
+        current_type = ""
+        for idx, raw_line in enumerate(source_text.splitlines(), start=1):
+            line = raw_line.strip()
+            if m := route_re.search(line):
+                ann, path = m.groups()
+                verb = "ANY" if ann == "RequestMapping" else ann.replace("Mapping", "").upper()
+                routes.append(
+                    RouteContract(
+                        method=verb,
+                        path=path,
+                        handler=f"{rel_posix}:L{idx}",
+                        framework="spring",
+                        source_file=rel_posix,
+                    )
+                )
+            elif m := type_re.match(line):
+                kind_kw, tname = m.groups()
+                current_type = tname
+                symbols.append(
+                    SymbolSignature(
+                        name=tname,
+                        kind="class",
+                        signature=_scrub(f"{kind_kw} {tname}"),
+                        line_start=idx,
+                        line_end=idx,
+                    )
+                )
+                if kind_kw in {"interface", "record"}:
+                    schemas.append(
+                        SchemaContract(
+                            name=tname,
+                            kind="interface" if kind_kw == "interface" else "struct",
+                            source_file=rel_posix,
+                        )
+                    )
+            elif (m := method_re.match(raw_line)) and m.group(2) not in {"if", "for", "while", "switch", "catch"}:
+                ret_type, name, params = m.groups()
+                full_name = f"{current_type}.{name}" if current_type else name
+                symbols.append(
+                    SymbolSignature(
+                        name=full_name,
+                        kind="method" if current_type else "function",
+                        signature=_scrub(f"{ret_type.strip()} {full_name}({params.strip()})"),
+                        return_annotation=ret_type.strip() or None,
+                        line_start=idx,
+                        line_end=idx,
+                    )
+                )
+
+        return ModuleContext(
+            file_path=rel_posix,
+            language="java",
+            symbols=symbols,
+            routes=routes,
+            schemas=schemas,
+            nearest_test_file=nearest_test_file,
+            nearest_test_snippet=nearest_test_snippet,
+        )
+
+    def _extract_csharp_module(
+        self,
+        rel_posix: str,
+        source_text: str,
+        nearest_test_file: str | None,
+        nearest_test_snippet: str | None,
+    ) -> ModuleContext:
+        symbols: list[SymbolSignature] = []
+        routes: list[RouteContract] = []
+        schemas: list[SchemaContract] = []
+
+        type_re = re.compile(
+            r"^(?:public|internal|protected)\s+(?:abstract\s+|sealed\s+|static\s+|partial\s+)*(class|interface|record|struct)\s+([A-Za-z_]\w*)"
+        )
+        method_re = re.compile(
+            r"^\s*(?:public|internal|protected)\s+(?:static\s+|async\s+|virtual\s+|override\s+)*([A-Za-z_][\w<>\[\], ?.]*?)\s+([A-Za-z_]\w*)\s*\(([^)]*)\)"
+        )
+        route_re = re.compile(
+            r"\[(HttpGet|HttpPost|HttpPut|HttpDelete|HttpPatch|Route)\s*(?:\(\s*[\"']([^\"']*)[\"']\s*\))?\]"
+        )
+
+        current_type = ""
+        for idx, raw_line in enumerate(source_text.splitlines(), start=1):
+            line = raw_line.strip()
+            if m := route_re.search(line):
+                attr, path = m.groups()
+                verb = "ANY" if attr == "Route" else attr.replace("Http", "").upper()
+                routes.append(
+                    RouteContract(
+                        method=verb,
+                        path=path or "/",
+                        handler=f"{rel_posix}:L{idx}",
+                        framework="aspnet",
+                        source_file=rel_posix,
+                    )
+                )
+            elif m := type_re.match(line):
+                kind_kw, tname = m.groups()
+                current_type = tname
+                symbols.append(
+                    SymbolSignature(
+                        name=tname,
+                        kind="class",
+                        signature=_scrub(f"{kind_kw} {tname}"),
+                        line_start=idx,
+                        line_end=idx,
+                    )
+                )
+                if kind_kw in {"interface", "record", "struct"}:
+                    schemas.append(
+                        SchemaContract(
+                            name=tname,
+                            kind="interface" if kind_kw == "interface" else "struct",
+                            source_file=rel_posix,
+                        )
+                    )
+            elif (m := method_re.match(raw_line)) and m.group(2) not in {"if", "for", "while", "switch", "catch"}:
+                ret_type, name, params = m.groups()
+                full_name = f"{current_type}.{name}" if current_type else name
+                symbols.append(
+                    SymbolSignature(
+                        name=full_name,
+                        kind="method" if current_type else "function",
+                        signature=_scrub(f"{ret_type.strip()} {full_name}({params.strip()})"),
+                        return_annotation=ret_type.strip() or None,
+                        line_start=idx,
+                        line_end=idx,
+                    )
+                )
+
+        return ModuleContext(
+            file_path=rel_posix,
+            language="csharp",
             symbols=symbols,
             routes=routes,
             schemas=schemas,

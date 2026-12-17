@@ -167,8 +167,10 @@ def test_wait_for_sidecar_health_uses_container_exec_inside_network(tmp_path: Pa
     wr._wait_for_sidecar_health("http://127.0.0.1:8000/health", timeout=2, interval=0.01)
     assert fake_container.exec_run.called
     cmd = fake_container.exec_run.call_args[0][0]
-    assert cmd[0] == "python"
-    assert "http://127.0.0.1:8000/health" in cmd[2]
+    # Uses POSIX shell (sh) with curl/wget/python fallback instead of python directly
+    assert cmd[0] == "sh"
+    assert "-c" in cmd
+    assert "http://127.0.0.1:8000/health" in " ".join(cmd)
 
 
 # ==============================================================================
@@ -732,3 +734,102 @@ def test_vitest_readonly_preload_staged_and_allowed(tmp_path: Path) -> None:
     assert "--import=/workspace/outputs/.asta-vitest-ro.mjs" in env["NODE_OPTIONS"]
     assert allowed_keys is not None and "NODE_OPTIONS" in allowed_keys
     assert (scratch_used / ".asta-vitest-ro.mjs").is_file()
+
+
+def test_wave3_sidecar_probe_shared_proxy_and_deps_cleanup(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from asta.worker.docker_sandbox import DockerSandbox
+    from asta.worker.runner import WorkerRunner
+
+    # 1. _wait_for_sidecar_health emits valid POSIX shell without nested sh -c or broken quotes
+    ws = tmp_path / "ws_probe"
+    ws.mkdir()
+    wr = WorkerRunner(ws)
+    fake_ctr = MagicMock()
+    fake_ctr.exec_run.return_value = MagicMock(exit_code=0, output=b"")
+    wr._sidecar_container = fake_ctr
+    wr._wait_for_sidecar_health("http://127.0.0.1:8000/health?a=1", timeout=2, interval=0.01)
+    cmd = fake_ctr.exec_run.call_args[0][0]
+    assert cmd[:2] == ["sh", "-c"]
+    assert not cmd[2].startswith("sh -c")
+    assert "sys.argv[1]" in cmd[2]
+
+    # 2. _start_playwright_egress_proxy keeps egress_net and does NOT hand shared_network_name to cleanup
+    created_nets: list[str] = []
+    shared_net_obj = MagicMock()
+    egress_net_obj = MagicMock()
+    mock_client = MagicMock()
+
+    def _net_create(**kwargs):
+        created_nets.append(kwargs["name"])
+        return egress_net_obj
+
+    def _net_get(name):
+        assert name == "asta-sidecar-shared"
+        return shared_net_obj
+
+    mock_client.networks.create.side_effect = _net_create
+    mock_client.networks.get.side_effect = _net_get
+    mock_client.api.create_container.return_value = {"Id": "proxy_ctr_id"}
+    proxy_ctr = MagicMock()
+    proxy_ctr.exec_run.return_value = MagicMock(exit_code=0)
+    mock_client.containers.get.return_value = proxy_ctr
+    mock_client.images.get.return_value = MagicMock(id="sha256:img", attrs={"RepoDigests": []})
+
+    def _fake_factory(**kwargs):
+        sb = DockerSandbox(docker_client=mock_client, artifact_dir=tmp_path / "pw_art")
+        sb._scratch_dir = tmp_path / "pw_scratch"
+        sb._scratch_dir.mkdir(exist_ok=True)
+        return sb
+
+    wr_pw = WorkerRunner(ws, sandbox_factory=_fake_factory)
+    p_ctr, ret_net_name, internal_net, egress_net, p_url, p_sb = wr_pw._start_playwright_egress_proxy(
+        run_id="run_pw1",
+        attempt_id="att_pw1",
+        network_cfg={"allowed_targets": ["https://example.com"]},
+        shared_network_name="asta-sidecar-shared",
+    )
+    assert ret_net_name == "asta-sidecar-shared"
+    assert internal_net is None
+    assert egress_net is egress_net_obj
+    assert any("asta-pw-egress-" in n for n in created_nets)
+    assert shared_net_obj.connect.called
+    assert p_url == "http://egress-proxy:8888"
+
+    # 3. DockerSandbox.prepare_env cleans up its -deps container & bridge network on success
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "requirements.txt").write_text("pytest\n", encoding="utf-8")
+    deps_client = MagicMock()
+    deps_client.info.return_value = {"OSType": "linux"}
+    deps_net = MagicMock()
+    deps_client.networks.create.return_value = deps_net
+    deps_client.images.get.return_value = SimpleNamespace(id="sha256:img", tags=["asta-worker:1.0"], attrs={"RepoDigests": []})
+    deps_client.api.create_container.return_value = {"Id": "deps_ctr"}
+    d_ctr = MagicMock()
+    d_ctr.wait.return_value = {"StatusCode": 0}
+    d_ctr.logs.return_value = []
+    d_ctr.attrs = {"State": {"OOMKilled": False}}
+    deps_client.containers.get.return_value = d_ctr
+
+    sb_deps = DockerSandbox(docker_client=deps_client, artifact_dir=tmp_path / "deps_art")
+    req = ExecutionRequest(
+        command=["python", "-m", "pytest"],
+        workdir="/workspace/source",
+        env={},
+        resource_limits=ResourceLimits(),
+        network_policy=NetworkPolicy(enabled=False),
+        mounts=[MountSpec(source=str(src), target="/workspace/source", read_only=True)],
+        timeout_seconds=30,
+    )
+    sb_deps.prepare_env(
+        req,
+        lockfiles=["requirements.txt"],
+        cache_dir=tmp_path / "deps_cache",
+        cache_key="k_clean",
+        adapter_id="pytest_adapter",
+    )
+    assert d_ctr.remove.called
+    assert deps_net.remove.called

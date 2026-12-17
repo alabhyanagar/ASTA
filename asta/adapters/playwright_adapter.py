@@ -323,11 +323,12 @@ PLAYWRIGHT_ADAPTER_MANIFEST = validate_manifest(
             "executable": "npx",
             "base_args": ["playwright", "test"],
             "allowed_flags": [
-                "--reporter=", "--output=", "--headed", "--headed", "--ui",
+                "--reporter=", "--output=", "--headed", "--ui",
                 "--project=", "--grep=", "--grep-invert=", "--retries=",
                 "--workers=", "--timeout=", "--global-timeout=", "--max-failures=",
                 "--update-snapshots", "--trace=", "--trace-dir=", "--screenshot=",
-                "--video=", "--output=", "--json", "--output-file=", "--shard="
+                "--video=", "--output=", "--json", "--output-file=", "--shard=",
+                "--ignore=",
             ],
             "allow_shell": False,
         },
@@ -507,6 +508,9 @@ class PlaywrightAdapter(BaseAdapter):
             argv.append(f"--ignore={rel}")
         if validated["marker"]:
             argv.append(f"--grep={validated['marker']}")
+        # Wire accessibility flag
+        if validated.get("accessibility"):
+            argv.append("--grep=@accessibility")
         argv.extend(validated["selectors"])
         return validate_command_args(self.manifest, argv)
 

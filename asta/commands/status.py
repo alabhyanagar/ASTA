@@ -71,10 +71,12 @@ def _render_runs_table(rows: list[dict]) -> None:
     default=False,
     help="List saved runs with run names, IDs, plans, verdicts, and coverage.",
 )
+@click.option("--run-id", "run_id", type=str, default=None, help="Show status for a specific run by ID, prefix, or run_name.")
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON.")
 def sta_status(
     path: str | None = None,
     list_runs_mode: bool = False,
+    run_id: str | None = None,
     json_mode: bool = False,
 ) -> None:
     """Show current persisted run, check, and attempt state."""
@@ -84,6 +86,107 @@ def sta_status(
         target_project, _ = resolve_project_for_cli(
             path, workspace_path, json_mode=json_mode, command="status"
         )
+
+    # If run_id is specified, show status for that specific run
+    if run_id is not None:
+        discovered = ReportComposer(workspace_path).discover_runs()
+        if target_project is not None:
+            discovered = [
+                item
+                for item in discovered
+                if str(item[0].get("project_id") or "") == target_project.id
+            ]
+        target_run = None
+        for summary, proj, _ in discovered:
+            rid = summary.get("run_id", "")
+            rname = summary.get("run_name", "")
+            if rid == run_id or rid.startswith(run_id) or rname == run_id:
+                target_run = (summary, proj)
+                break
+        if target_run is None:
+            # Also check SQLite
+            db_path = workspace_path / ".asta" / "asta.db"
+            if db_path.exists():
+                sm = RunStateMachine(db_path)
+                latest_db = sm.engine.get_latest_run(
+                    target_project.id if target_project is not None else None
+                )
+                if latest_db and (
+                    latest_db["run_id"] == run_id
+                    or latest_db["run_id"].startswith(run_id)
+                    or latest_db.get("run_name") == run_id
+                ):
+                    target_run = (
+                        {
+                            "run_id": latest_db["run_id"],
+                            "run_name": latest_db.get("run_name"),
+                            "project_id": latest_db["project_id"],
+                            "project_name": latest_db.get("project_name"),
+                            "status": latest_db["state"],
+                            "verdict": latest_db.get("verdict"),
+                            "quality_disposition": latest_db.get("quality_disposition"),
+                            "plan_revision": latest_db.get("plan_revision"),
+                            "checks_total": latest_db.get("checks_total", 0),
+                            "passed_count": latest_db.get("passed_count", 0),
+                            "failed_count": latest_db.get("failed_count", 0),
+                            "blocked_count": latest_db.get("blocked_count", 0),
+                        },
+                        {"name": latest_db.get("project_name")},
+                    )
+        if target_run is None:
+            msg = f"Run '{run_id}' not found."
+            err_status = "not_found"
+            if not json_mode:
+                click.echo(msg)
+            finish_command(
+                json_mode=json_mode,
+                command="status",
+                status=err_status,
+                exit_code=EXIT_BLOCKED_OR_INVALID,
+                error_message=msg if json_mode else None,
+                error_code=err_status,
+            )
+            return
+
+        summary, proj = target_run
+        if not json_mode:
+            click.echo("--- Run State ---")
+            if summary.get("run_name"):
+                click.echo(f"  Run Name: {summary['run_name']}")
+            click.echo(f"  Run ID: {summary['run_id']}")
+            click.echo(f"  Status: {summary['status']}")
+            if summary.get("verdict"):
+                click.echo(f"  Verdict: {summary['verdict']}")
+            if summary.get("quality_disposition"):
+                click.echo(f"  Quality Disposition: {summary['quality_disposition']}")
+            if summary.get("plan_revision") is not None:
+                click.echo(f"  Plan Revision: {summary['plan_revision']}")
+            click.echo(f"  Project: {proj.get('name')}")
+            click.echo(f"  Checks: {summary.get('checks_total', 0)} total")
+            click.echo(f"  Passed: {summary.get('passed_count', 0)}")
+            click.echo(f"  Failed: {summary.get('failed_count', 0)}")
+            click.echo(f"  Blocked: {summary.get('blocked_count', 0)}")
+        finish_command(
+            json_mode=json_mode,
+            command="status",
+            status="ok",
+            exit_code=EXIT_SUCCESS,
+            data={
+                "run_id": summary.get("run_id"),
+                "run_name": summary.get("run_name"),
+                "project_id": summary.get("project_id"),
+                "project_name": summary.get("project_name"),
+                "status": summary.get("status"),
+                "verdict": summary.get("verdict"),
+                "quality_disposition": summary.get("quality_disposition"),
+                "plan_revision": summary.get("plan_revision"),
+                "checks_total": summary.get("checks_total", 0),
+                "passed_count": summary.get("passed_count", 0),
+                "failed_count": summary.get("failed_count", 0),
+                "blocked_count": summary.get("blocked_count", 0),
+            },
+        )
+        return
 
     if list_runs_mode:
         discovered = ReportComposer(workspace_path).discover_runs()

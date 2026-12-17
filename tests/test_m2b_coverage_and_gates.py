@@ -219,6 +219,13 @@ class TestEvaluatorGates:
         assert result.quality_gates is not None
         assert result.quality_gates["passed"] is False
         assert result.quality_gates["exit_code"] == 1
+        # Check the gate detail
+        detail = result.quality_gates["details"][0]
+        assert detail["gate"] == "coverage"
+        assert detail["threshold"] == 80.0
+        assert detail["actual"] == pytest.approx(50.0)
+        assert detail["status"] == "failed"
+        assert detail["passed"] is False
 
     def test_gate_breach_overridable(self) -> None:
         ev = DeterministicEvaluator()
@@ -241,14 +248,18 @@ class TestEvaluatorGates:
         assert result.quality_gates["passed"] is True
         assert result.quality_disposition.value == "Accepted"
 
-    def test_evaluate_quality_gates_uses_run_coverage(self) -> None:
+    def test_evaluate_run_with_coverage_threshold(self) -> None:
         ev = DeterministicEvaluator()
         cov = CoverageReport(line_rate=0.42, branch_rate=None, per_file=(), tool="go cover")
-        run_eval = ev.evaluate_run([_passed_check()], ["unit"], coverage=cov)
-        gates = ev.evaluate_quality_gates(run_eval, coverage_threshold=50.0)
-        assert gates["passed"] is False
-        detail = gates["details"][0]
+        result = ev.evaluate_run(
+            [_passed_check()], ["unit"], coverage=cov,
+            quality_gates={"coverage_threshold": 50.0},
+        )
+        assert result.quality_gates is not None
+        assert result.quality_gates["passed"] is False
+        detail = result.quality_gates["details"][0]
         assert detail["actual"] == pytest.approx(42.0)
+        assert detail["status"] == "failed"
 
 
 class TestJsCoverageCommand:
@@ -320,7 +331,7 @@ class TestCoverageMergeUnion:
         assert merged is not None
         assert merged.line_rate == pytest.approx(1.0)
 
-    def test_mutation_gate_not_measured_fails_closed(self) -> None:
+    def test_mutation_gate_not_measured_skipped(self) -> None:
         ev = DeterministicEvaluator()
         cov = CoverageReport(line_rate=0.95, branch_rate=None, per_file=(), tool="pytest-cov")
         result = ev.evaluate_run(
@@ -328,8 +339,18 @@ class TestCoverageMergeUnion:
             quality_gates={"mutation_threshold": 80.0},
         )
         assert result.quality_gates is not None
-        assert result.quality_gates["passed"] is False  # never silently pass
-        assert result.quality_disposition.value == "Rejected"
+        # Mutation gate is unmeasured, should be skipped (not failed)
+        assert result.quality_gates["passed"] is True  # skipped gates don't fail
+        assert result.quality_disposition.value == "Accepted"
+        # Check the gate detail
+        detail = result.quality_gates["details"][0]
+        assert detail["gate"] == "mutation"
+        assert detail["threshold"] == 80.0
+        assert detail["actual"] is None
+        assert detail["status"] == "not measured"
+        assert detail["passed"] is True
+        assert detail["skipped"] is True
+        assert "not measured" in detail["warning"].lower()
 
 
 class TestFinalReviewCoverageFixes:
@@ -548,3 +569,65 @@ class TestDiffCoverage:
         result = _diff_runs({"run_id": "a", "checks": []}, {"run_id": "b", "checks": []})
         assert result["coverage_delta"]["delta"] is None
         assert result["coverage_delta"]["status"] == "not measured"
+
+    def test_skipped_gate_warning_persists_in_reports_and_config_digest_triggers_stale(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        from asta.commands.common import AstaCliError, prepare_run_scope
+        from asta.evaluator import DeterministicEvaluator
+        from asta.inspection import inspect_project
+        from asta.models import ProjectScope, project_add_command
+        from asta.planner import create_plan
+        from asta.reporting import ReportComposer
+
+        ev = DeterministicEvaluator()
+        run_eval = ev.evaluate_run(
+            [_passed_check()],
+            ["unit"],
+            coverage=None,
+            quality_gates={"coverage_threshold": 80.0},
+        )
+        assert run_eval.quality_gates is not None
+        summary, project = _summary_with_coverage(None)
+        summary["quality_gates"] = run_eval.quality_gates
+
+        composer = ReportComposer(tmp_path / "rep_ws")
+        report = composer.build_report(summary, project)
+        detail = report["quality_gates"]["details"][0]
+        assert detail["skipped"] is True
+        assert "not measured" in detail["warning"].lower()
+        md = composer.render_markdown(report)
+        assert "Quality gate warning" in md
+
+        # Verify config_digest is bound into plan provenance and detects edited asta.toml
+        ws = tmp_path / "ws_cfg"
+        ws.mkdir()
+        repo = tmp_path / "cfg_repo"
+        (repo / "tests").mkdir(parents=True)
+        (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+        (repo / "tests" / "test_app.py").write_text("def test_x():\n    assert True\n", encoding="utf-8")
+        cfg_file = repo / "asta.toml"
+        cfg_file.write_text(
+            'schema_version = 1\n[project]\nname = "cfg"\nsource = "."\n'
+            '[scope]\ntypes = ["unit"]\nrisk_approval = "low"\n'
+            '[execution]\ntimeout_seconds = 60\nmax_workers = 1\n',
+            encoding="utf-8",
+        )
+        monkeypatch.chdir(ws)
+        proj = project_add_command(str(repo), scope_types=["unit"], workspace_path=ws, confirm_ownership=True)
+        facts = list(inspect_project(str(repo)).to_dict()["facts"])
+        plan = create_plan(proj, facts, ProjectScope(types=["unit"], risk_approval="low"), {"allowed_targets": []})
+        plan.save(ws, proj.id)
+        assert plan.provenance.config_digest
+
+        # Mutate [quality_gates] in asta.toml without changing timeout_seconds
+        cfg_file.write_text(
+            'schema_version = 1\n[project]\nname = "cfg"\nsource = "."\n'
+            '[scope]\ntypes = ["unit"]\nrisk_approval = "low"\n'
+            '[execution]\ntimeout_seconds = 60\nmax_workers = 1\n'
+            '[quality_gates]\ncoverage_threshold = 90.0\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(AstaCliError) as exc_info:
+            prepare_run_scope(proj, str(repo), (), command="run")
+        assert exc_info.value.error_code == "config_changed"

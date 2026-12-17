@@ -154,10 +154,49 @@ def sta_test(
         risk_approval=project.scope.risk_approval,
     )
 
-    from asta.commands.plan import _resolve_auth_plan_inputs, normalize_service_sidecars
+    # Load [security]/[api]/[auth] references (values never enter config here;
+    # only credential references are bound by the planner).
+    import hashlib
+    import json
+
+    from asta.commands.plan import (
+        _resolve_api_plan_inputs,
+        _resolve_auth_plan_inputs,
+        normalize_service_sidecars,
+    )
+    from asta.configuration import ProjectConfigurationError, load_project_configuration
+
+    try:
+        _project_config = load_project_configuration(resolved_path) or {}
+    except ProjectConfigurationError as exc:
+        raise AstaCliError(
+            str(exc),
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="invalid_config",
+            error_code="invalid_config",
+            command="test",
+        ) from exc
+
+    config_digest = (
+        hashlib.sha256(
+            json.dumps(_project_config, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        if _project_config
+        else None
+    )
 
     resolved_service_sidecars = normalize_service_sidecars(service_sidecars)
-    api_execution: dict[str, object] = {}
+    eff_target = project.target_url if getattr(project, "intake_mode", "local") == "black_box" else None
+    api_execution, api_facts = _resolve_api_plan_inputs(
+        Path(project.source_path),
+        _project_config.get("api") or {},
+        eff_target,
+        None,
+        project_runs_dir=project.get_runs_dir(workspace_path),
+        black_box_mode=(getattr(project, "intake_mode", "local") == "black_box"),
+    )
+    if api_facts:
+        inspection_facts.extend(api_facts)
     if sidecar:
         origin = "http://sidecar" if int(sidecar_port) == 80 else f"http://sidecar:{int(sidecar_port)}"
         api_execution["sidecar"] = {
@@ -166,25 +205,18 @@ def sta_test(
             "health_url": health_url or "/health",
             "port": int(sidecar_port),
         }
-        api_execution["target_url"] = f"{origin}/"
-        api_execution["allowed_targets"] = [origin]
-        api_execution["allowed_hosts"] = [origin]
-        api_execution["allow_private_targets"] = True
+        if not api_execution.get("target_url"):
+            api_execution["target_url"] = f"{origin}/"
+            api_execution["allowed_targets"] = [origin]
+            api_execution["allowed_hosts"] = [origin]
+            api_execution["allow_private_targets"] = True
 
-    # Load [security]/[api]/[auth] references (values never enter config here;
-    # only credential references are bound by the planner).
-    _project_config: dict = {}
-    try:
-        from asta.configuration import load_project_configuration
-
-        _project_config = load_project_configuration(resolved_path) or {}
-    except Exception:
-        _project_config = {}
     _security_cfg = _project_config.get("security") or {}
 
     # Create authorization manifest
     authorization_manifest = {
         "allowed_targets": list(api_execution.get("allowed_targets") or []),
+        "api_assertions": list(api_execution.get("assertions") or []),
         "api_execution": api_execution,
         "service_sidecars": resolved_service_sidecars,
         "security_tools": _security_cfg.get("tools"),
@@ -194,6 +226,7 @@ def sta_test(
         ),
         "quality_gates": _project_config.get("quality_gates") or {},
         "playwright_shard": shard,
+        "config_digest": config_digest,
     }
 
     # Resolve --changed-since scoping before planning (full-suite overrides).
@@ -212,16 +245,28 @@ def sta_test(
 
     # Check if there's an existing plan that matches the current project scope
     existing_plan = project.get_current_plan(workspace_path)
+    existing_digest = None
+    if existing_plan is not None and existing_plan.provenance is not None:
+        existing_digest = (
+            existing_plan.provenance.get("config_digest")
+            if isinstance(existing_plan.provenance, dict)
+            else getattr(existing_plan.provenance, "config_digest", None)
+        )
 
     # Check if we need to create a new plan or can reuse existing.
-    # Scoping flags must never be silently ignored by plan reuse.
+    # Scoping/sidecar/config changes must never be silently ignored by plan reuse.
     if (
         not sidecar
         and not resolved_service_sidecars
         and not changed_since
         and not full_suite
+        and not shard
+        and not start_cmd
+        and not health_url
+        and sidecar_port == 8000
         and existing_plan
         and set(existing_plan.scope_types) == set(test_types)
+        and existing_digest == config_digest
     ):
         # Reuse existing plan
         plan = existing_plan
@@ -339,14 +384,23 @@ def sta_test(
             command="test",
         ) from exc
 
-    # Generate report
+    # Generate report with full project data and canaries
+    from asta.commands.run import _generate_failure_bundle
     from asta.reporting import ReportComposer
     composer = ReportComposer(workspace_path)
     composer.generate(
         summary=summary.to_dict(),
         project=project.to_dict(),
         report_format="all",
+        extra_canaries=tuple(getattr(summary, "canaries", [])),
     )
+    # Generate failure reproduction bundle if any failures
+    if summary.failed_count > 0 or summary.error_count > 0:
+        try:
+            persistence = PersistenceManager(workspace_path)
+            _generate_failure_bundle(persistence, summary, project, workspace_path)
+        except Exception:
+            pass  # Failure bundle is supplementary
 
     if not json_mode:
         click.echo()
@@ -357,6 +411,10 @@ def sta_test(
         click.echo(f"  Status: {summary.status}")
         click.echo(f"  Verdict: {summary.verdict}")
         click.echo(f"  Counts: total={summary.checks_total}, passed={summary.passed_count}, failed={summary.failed_count}, flaky={summary.flaky_count}")
+        if isinstance(getattr(summary, "quality_gates", None), dict):
+            for _detail in summary.quality_gates.get("details") or []:
+                if isinstance(_detail, dict) and _detail.get("warning"):
+                    click.echo(f"  Warning ({_detail.get('gate', 'gate')}): {_detail['warning']}")
         run_ref = summary.run_name or summary.run_id
         click.echo(f"  Inspect/Diff: asta report --run-id {run_ref} | asta diff <baseline> {run_ref}")
 
@@ -492,7 +550,7 @@ def sta_init(
     output_path = output or (project_path / default_name)
 
     if output_format == "toml":
-        scope_types = ["unit", "integration"]
+        scope_types = config.get("scope", {}).get("types", ["unit", "integration"])
         toml_text = _render_asta_toml(project_path.name, scope_types)
         output_path.write_text(toml_text, encoding="utf-8")
         from asta.schema import load_toml
@@ -507,12 +565,34 @@ def sta_init(
                 command="init",
             )
     elif output_format == "json":
-        output_path.write_text(_json.dumps(config, indent=2), encoding="utf-8")
+        # Generate schema v1 compatible JSON
+        scope_types = config.get("scope", {}).get("types", ["unit", "integration"])
+        risk_approval = config.get("scope", {}).get("risk_approval", "low")
+        timeout_seconds = config.get("execution", {}).get("timeout_seconds", 300)
+        max_workers = config.get("execution", {}).get("max_workers", 1)
+        schema_v1 = {
+            "schema_version": 1,
+            "project": {"name": project_path.name, "source": "."},
+            "scope": {"types": scope_types, "risk_approval": risk_approval},
+            "execution": {"timeout_seconds": timeout_seconds, "max_workers": max_workers},
+        }
+        output_path.write_text(_json.dumps(schema_v1, indent=2), encoding="utf-8")
     else:
         import yaml
 
+        # Generate schema v1 compatible YAML
+        scope_types = config.get("scope", {}).get("types", ["unit", "integration"])
+        risk_approval = config.get("scope", {}).get("risk_approval", "low")
+        timeout_seconds = config.get("execution", {}).get("timeout_seconds", 300)
+        max_workers = config.get("execution", {}).get("max_workers", 1)
+        schema_v1 = {
+            "schema_version": 1,
+            "project": {"name": project_path.name, "source": "."},
+            "scope": {"types": scope_types, "risk_approval": risk_approval},
+            "execution": {"timeout_seconds": timeout_seconds, "max_workers": max_workers},
+        }
         output_path.write_text(
-            yaml.dump(config, sort_keys=False, default_flow_style=False),
+            yaml.dump(schema_v1, sort_keys=False, default_flow_style=False),
             encoding="utf-8",
         )
 

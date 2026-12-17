@@ -132,6 +132,7 @@ class PlanProvenance:
     uncertain_files: list[str] = field(default_factory=list)
     scoping_mode: str = "full"
     quality_gates: dict | None = None
+    config_digest: str | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -171,6 +172,7 @@ def compute_plan_content_hash(checks: list[PlanCheck], provenance: Any) -> str:
         "uncertain_files": sorted(_prov("uncertain_files", []) or []),
         "scoping_mode": _prov("scoping_mode", "full"),
         "quality_gates": _prov("quality_gates"),
+        **({"config_digest": _prov("config_digest")} if _prov("config_digest") is not None else {}),
         "checks": [
             {
                 "key": c.key,
@@ -351,6 +353,19 @@ class DeterministicPlanner:
             full_suite=full_suite,
         )
 
+        cfg_digest = authorization_manifest.get("config_digest")
+        if cfg_digest is None:
+            try:
+                from asta.configuration import load_project_configuration
+
+                cfg_data = load_project_configuration(Path(project.source_path))
+                if cfg_data:
+                    cfg_digest = hashlib.sha256(
+                        json.dumps(cfg_data, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                    ).hexdigest()
+            except Exception:
+                cfg_digest = None
+
         # Generate provenance
         provenance = self._generate_provenance(
             project_name=project.name,
@@ -366,6 +381,7 @@ class DeterministicPlanner:
                 dict(authorization_manifest.get("quality_gates") or {})
                 or None
             ),
+            config_digest=cfg_digest,
         )
 
         # Compute content hash
@@ -516,6 +532,7 @@ class DeterministicPlanner:
         changed_result: Any = None,
         full_suite: bool = False,
         quality_gates: dict | None = None,
+        config_digest: str | None = None,
     ) -> PlanProvenance:
         """Generate provenance information."""
         evidence_sources = ["inspection", "capability_registry"]
@@ -553,6 +570,7 @@ class DeterministicPlanner:
             uncertain_files=uncertain_files,
             scoping_mode=scoping_mode,
             quality_gates=dict(quality_gates) if quality_gates else None,
+            config_digest=config_digest,
         )
 
     def _bind_execution_specs(

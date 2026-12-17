@@ -377,6 +377,46 @@ def test_named_runs_sqlite_migration_status_list_diff_and_report(tmp_path: Path,
     assert rep_ok.exit_code == 0, rep_ok.output
     assert json.loads(rep_ok.stdout)["data"]["run_id"] == r1_data["run_id"]
 
+    # `asta status --run-id` resolves run_name / run_id across JSON and non-JSON modes
+    st_ok = runner.invoke(cli, ["status", str(repo_a), "--run-id", "baseline", "--json"])
+    assert st_ok.exit_code == 0, st_ok.output
+    assert json.loads(st_ok.stdout)["data"]["run_id"] == r1_data["run_id"]
+
+    st_miss = runner.invoke(cli, ["status", str(repo_a), "--run-id", "does-not-exist"])
+    assert st_miss.exit_code == 2
+    assert "not found" in st_miss.output.lower()
+
+    # `asta cancel --run-id` on completed run or unknown run fails cleanly with visible non-JSON message
+    cn_done = runner.invoke(cli, ["cancel", str(repo_a), "--run-id", "baseline"])
+    assert cn_done.exit_code == 2
+    assert "already" in cn_done.output.lower()
+
+    cn_miss = runner.invoke(cli, ["cancel", str(repo_a), "--run-id", "nope"])
+    assert cn_miss.exit_code == 2
+    assert "not found" in cn_miss.output.lower()
+
+    # `asta init --format json|yaml` emits schema-v1 compatible configs (max_workers == 1)
+    import jsonschema
+    import yaml
+
+    from asta.schema import ASTA_TOML_SCHEMA
+
+    init_json = runner.invoke(
+        cli, ["init", str(repo_a), "--format", "json", "--output", str(workspace / "out.json"), "--json"]
+    )
+    assert init_json.exit_code == 0, init_json.output
+    parsed_json = json.loads((workspace / "out.json").read_text(encoding="utf-8"))
+    jsonschema.validate(instance=parsed_json, schema=ASTA_TOML_SCHEMA)
+    assert parsed_json["execution"]["max_workers"] == 1
+
+    init_yaml = runner.invoke(
+        cli, ["init", str(repo_a), "--format", "yaml", "--output", str(workspace / "out.yaml"), "--json"]
+    )
+    assert init_yaml.exit_code == 0, init_yaml.output
+    parsed_yaml = yaml.safe_load((workspace / "out.yaml").read_text(encoding="utf-8"))
+    jsonschema.validate(instance=parsed_yaml, schema=ASTA_TOML_SCHEMA)
+    assert parsed_yaml["execution"]["max_workers"] == 1
+
 
 def test_mcp_multi_plan_tools_and_params(tmp_path: Path) -> None:
     workspace = tmp_path / "ws_mcp"

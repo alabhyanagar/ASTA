@@ -471,3 +471,124 @@ class TestDeterministicEvaluator:
             assert name in namespace, f"Broken __all__ export in manifest.py: {name}"
         with pytest.raises(TypeError):
             BaseAdapter()
+
+    def test_jest_json_fallback_passed_skipped_failed_and_zero_tests(self):
+        import json as _json
+
+        from asta.adapters.jest_adapter import JEST_ADAPTER_MANIFEST, JestAdapter
+        from asta.adapters.manifest import validate_command_args
+
+        adapter = JestAdapter()
+        argv = adapter.build_command(["tests/unit/calc.test.ts"], runner="jest")
+        validate_command_args(JEST_ADAPTER_MANIFEST, argv)
+        assert "--json" in argv
+        assert "--outputFile=/workspace/outputs/jest_results.json" in argv
+        assert "--reporters=jest-junit" not in argv
+
+        passed_json = _json.dumps(
+            {
+                "testResults": [
+                    {
+                        "name": "calc.test.ts",
+                        "status": "passed",
+                        "assertionResults": [
+                            {"title": "adds", "status": "passed", "duration": 5},
+                            {"title": "todo_case", "status": "skipped", "duration": 0},
+                        ],
+                    }
+                ]
+            }
+        ).encode("utf-8")
+        out_pass = adapter.parse_output(
+            exit_code=0,
+            duration_seconds=0.2,
+            stdout="",
+            stderr="",
+            junit_xml_bytes=None,
+            jest_json_bytes=passed_json,
+            runner="jest",
+        )
+        assert out_pass.raw_outcome == "passed"
+        assert out_pass.passed_count == 1
+        assert out_pass.skipped_count == 1
+
+        fail_json = _json.dumps(
+            {
+                "testResults": [
+                    {
+                        "name": "calc.test.ts",
+                        "status": "failed",
+                        "assertionResults": [
+                            {
+                                "title": "divides",
+                                "status": "failed",
+                                "failureMessages": ["Expected 2, got 1"],
+                            }
+                        ],
+                    }
+                ]
+            }
+        ).encode("utf-8")
+        out_fail = adapter.parse_output(
+            exit_code=1,
+            duration_seconds=0.2,
+            stdout="",
+            stderr="",
+            junit_xml_bytes=None,
+            jest_json_bytes=fail_json,
+            runner="jest",
+        )
+        assert out_fail.raw_outcome == "failed"
+        assert "Expected 2, got 1" in out_fail.cases[0]["message"]
+
+    def test_junit_maven_gradle_preflight_and_tool_versions(self):
+        from asta.adapters.junit_adapter import JUNIT_ADAPTER_MANIFEST, JUnitAdapter
+        from asta.adapters.manifest import validate_command_args
+
+        adapter = JUnitAdapter()
+        mvn_argv = adapter.build_command(["."], build_tool="mvn")
+        validate_command_args(JUNIT_ADAPTER_MANIFEST, mvn_argv)
+        assert mvn_argv[:2] == ["mvn", "test"]
+        assert "." not in mvn_argv
+        assert "-DreportsDirectory=/workspace/outputs/surefire-reports" in mvn_argv
+
+        gradle_argv = adapter.build_command(["."], build_tool="gradle")
+        validate_command_args(JUNIT_ADAPTER_MANIFEST, gradle_argv)
+        assert gradle_argv[:2] == ["gradle", "test"]
+        assert "." not in gradle_argv
+        assert "--project-cache-dir=/workspace/outputs/.gradle-cache" in gradle_argv
+
+        assert adapter.extract_tool_version("", b'{"mvn_version": "Apache Maven 3.9.6"}') == "Apache Maven 3.9.6"
+        assert adapter.extract_tool_version("", b'{"gradle_version": "Gradle 8.7"}') == "Gradle 8.7"
+
+    def test_dotnet_trx_timeout_and_unnamespaced_error_info(self):
+        from asta.adapters.dotnet_test_adapter import parse_trx_xml
+
+        trx_namespaced = (
+            b'<?xml version="1.0" encoding="utf-8"?>'
+            b'<TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">'
+            b"<Results>"
+            b'<UnitTestResult testName="TimeoutCase" outcome="Timeout" duration="00:00:05.000">'
+            b"<Output><ErrorInfo><Message>Timed out waiting</Message><StackTrace>at Foo.cs:10</StackTrace></ErrorInfo></Output>"
+            b"</UnitTestResult>"
+            b"</Results>"
+            b"<ResultSummary><Counters total=\"1\" executed=\"1\" passed=\"0\" failed=\"0\" error=\"0\" timeout=\"1\" aborted=\"0\" /></ResultSummary>"
+            b"</TestRun>"
+        )
+        summary_ns = parse_trx_xml(trx_namespaced)
+        assert summary_ns.failures_count == 1
+        assert summary_ns.cases[0].message == "Timed out waiting"
+        assert summary_ns.cases[0].details == "at Foo.cs:10"
+
+        trx_plain = (
+            b'<?xml version="1.0" encoding="utf-8"?>'
+            b"<TestRun><Results>"
+            b'<UnitTestResult testName="AbortedCase" outcome="Aborted">'
+            b"<Output><ErrorInfo><Message>Worker crashed</Message><StackTrace>line 42</StackTrace></ErrorInfo></Output>"
+            b"</UnitTestResult>"
+            b"</Results></TestRun>"
+        )
+        summary_plain = parse_trx_xml(trx_plain)
+        assert summary_plain.failures_count == 1
+        assert summary_plain.cases[0].message == "Worker crashed"
+        assert summary_plain.cases[0].details == "line 42"
