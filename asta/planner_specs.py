@@ -212,14 +212,45 @@ def bind_execution_specs(
             continue
 
         if check.adapter_id == "pytest_adapter":
+            expected_py_type = {
+                "pytest_unit": "unit",
+                "pytest_integration": "integration",
+                "pytest_regression": "regression",
+                "pytest_system": "system",
+            }.get(check.capability_id, "unit")
+            draft_binding = authorization_manifest.get("draft_binding")
+            draft_py_paths: list[str] = []
+            if draft_binding:
+                draft_py_paths = [
+                    f"/workspace/drafts/{f['path']}"
+                    for f in draft_binding.get("files", [])
+                    if f.get("stack", "").lower() == "python"
+                    and f.get("test_type", "unit").lower() in {expected_py_type, check.capability_id}
+                    and f["path"].endswith(".py")
+                ]
             if check.capability_id in selector_plan:
                 sel_info = selector_plan[check.capability_id]
                 if sel_info.get("unsupported_reason"):
-                    check.state = "unsupported"
-                    check.reason = sel_info["unsupported_reason"]
-                    continue
-                selectors = list(sel_info["selectors"])
-                ignore_paths = list(sel_info.get("ignore_paths", []))
+                    if not draft_py_paths:
+                        check.state = "unsupported"
+                        check.reason = sel_info["unsupported_reason"]
+                        continue
+                    selectors = []
+                    ignore_paths = []
+                else:
+                    selectors = list(sel_info.get("selectors", []))
+                    ignore_paths = list(sel_info.get("ignore_paths", []))
+                    if draft_py_paths and selectors == ["."]:
+                        from asta.planner_selectors import IGNORED_DIRS
+
+                        has_repo_py_tests = any(
+                            p.is_file()
+                            and not any(part in IGNORED_DIRS for part in p.relative_to(source_path).parts)
+                            and (p.name.startswith("test_") or p.name.endswith("_test.py"))
+                            for p in source_path.rglob("*.py")
+                        )
+                        if not has_repo_py_tests:
+                            selectors = []
             else:
                 selectors = (
                     ["tests/integration"]
@@ -244,7 +275,7 @@ def bind_execution_specs(
                         for f in changed_mapping.impacted_files
                         if f.endswith(".py") and f in expanded
                     )
-                    if not impacted_py:
+                    if not impacted_py and not draft_py_paths:
                         _exclude_unimpacted(check, _changed_since_spec("impacted", impacted_py))
                         continue
                     selectors = impacted_py
@@ -269,10 +300,12 @@ def bind_execution_specs(
             )
 
             limits_dict = _limits_from_manifest(PYTEST_ADAPTER_MANIFEST, timeout_ceiling)
+            container_draft_selectors = draft_py_paths
             command_argv = adapter.build_command(
                 selectors=selectors,
                 ignore_paths=ignore_paths,
                 test_level=test_level,
+                draft_selectors=container_draft_selectors,
             )
             check.limits = dict(limits_dict)
             spec_payload = {
@@ -285,7 +318,16 @@ def bind_execution_specs(
                     "python": PYTEST_ADAPTER_MANIFEST.supported_runtime,
                 },
                 "command_argv": command_argv,
-                "selectors": selectors,
+                "selectors": selectors + container_draft_selectors,
+                **(
+                    {
+                        "draft_dir": draft_binding["draft_dir"],
+                        "draft_file_hashes": draft_binding["draft_file_hashes"],
+                        "draft_bundle_sha256": draft_binding["draft_bundle_sha256"],
+                    }
+                    if draft_binding and container_draft_selectors
+                    else {}
+                ),
                 "ignore_paths": ignore_paths,
                 "source_path": resolved_source,
                 "target": check.target or "local",
@@ -295,7 +337,7 @@ def bind_execution_specs(
                     "allow_dns": False,
                 },
                 "limits": limits_dict,
-                "expectation_source": "existing_test",
+                "expectation_source": "ai_draft_human_approved" if draft_binding and container_draft_selectors else "existing_test",
                 "evidence_requirements": [
                     "exit_code",
                     "stdout",
@@ -416,10 +458,23 @@ def bind_execution_specs(
             continue
 
         if check.adapter_id == "jest_adapter":
+            expected_js_type = "integration" if check.capability_id == "jest_integration" else "unit"
+            draft_binding = authorization_manifest.get("draft_binding")
+            draft_js_paths: list[str] = []
+            if draft_binding:
+                draft_js_paths = [
+                    f"/workspace/drafts/{f['path']}"
+                    for f in draft_binding.get("files", [])
+                    if f.get("stack", "").lower() in ("javascript", "typescript")
+                    and f.get("test_type", "unit").lower() in {expected_js_type, check.capability_id}
+                    and f["path"].endswith(
+                        (".test.ts", ".test.tsx", ".test.js", ".test.jsx", ".spec.ts", ".spec.tsx", ".spec.js", ".spec.jsx")
+                    )
+                ]
             pkg_rel, js_runner, js_selectors, js_ignores = resolve_js_selectors(
                 source_path, integration=(check.capability_id == "jest_integration")
             )
-            if not js_selectors:
+            if not js_selectors and not draft_js_paths:
                 check.state = "unsupported"
                 check.reason = "No non-overlapping Jest/Vitest selectors found."
                 continue
@@ -458,6 +513,8 @@ def bind_execution_specs(
                 min(timeout_ceiling, JEST_ADAPTER_MANIFEST.limits.timeout_seconds),
             )
             workdir = "/workspace/source" if pkg_rel in {"", "."} else f"/workspace/source/{pkg_rel}"
+            container_draft_selectors = draft_js_paths
+            effective_selectors = list(js_selectors)
             check.limits = dict(limits_dict)
             spec_payload = {
                 "schema_version": "1.0",
@@ -467,12 +524,22 @@ def bind_execution_specs(
                 "runner": js_runner,
                 "tool_versions": {js_runner: JEST_ADAPTER_MANIFEST.tool_version},
                 "command_argv": js_adapter.build_command(
-                    selectors=js_selectors,
+                    selectors=effective_selectors,
                     ignore_paths=js_ignores,
                     runner=js_runner,
                     coverage=js_coverage,
+                    draft_selectors=container_draft_selectors,
                 ),
-                "selectors": js_selectors,
+                "selectors": effective_selectors + container_draft_selectors,
+                **(
+                    {
+                        "draft_dir": draft_binding["draft_dir"],
+                        "draft_file_hashes": draft_binding["draft_file_hashes"],
+                        "draft_bundle_sha256": draft_binding["draft_bundle_sha256"],
+                    }
+                    if draft_binding and container_draft_selectors
+                    else {}
+                ),
                 "ignore_paths": js_ignores,
                 "workdir": workdir,
                 "package_dir": pkg_rel or ".",
@@ -480,7 +547,7 @@ def bind_execution_specs(
                 "target": check.target or "local",
                 "network_policy": {"enabled": False, "allowed_hosts": [], "allow_dns": False},
                 "limits": limits_dict,
-                "expectation_source": "existing_test",
+                "expectation_source": "ai_draft_human_approved" if draft_binding and container_draft_selectors else "existing_test",
                 "evidence_requirements": ["exit_code", "stdout", "stderr", "junit_xml"],
             }
             if service_sidecars and check.capability_id == "jest_integration":
@@ -696,6 +763,15 @@ def bind_execution_specs(
                 expectation_src = (
                     "user_criteria" if (ws_specs or has_oracles) else "defined_universal_check"
                 )
+                # Check for draft_binding in black_box_web mode
+                draft_binding = authorization_manifest.get("draft_binding")
+                draft_specs = []
+                if draft_binding:
+                    draft_specs = [
+                        f["path"]
+                        for f in draft_binding.get("files", [])
+                        if f.get("stack", "").lower() == "playwright" and f["path"].endswith((".spec.ts", ".spec.js"))
+                    ]
                 check.target = target_url
                 check.limits = dict(limits_dict)
                 spec_payload = {
@@ -707,6 +783,16 @@ def bind_execution_specs(
                     "tool_versions": {"playwright": PLAYWRIGHT_ADAPTER_MANIFEST.tool_version},
                     "command_argv": list(BLACKBOX_WORKER_ARGV),
                     "selectors": [target_url],
+                    **(
+                        {
+                            "draft_specs": draft_specs,
+                            "draft_dir": draft_binding["draft_dir"],
+                            "draft_file_hashes": draft_binding["draft_file_hashes"],
+                            "draft_bundle_sha256": draft_binding["draft_bundle_sha256"],
+                        }
+                        if draft_binding and draft_specs
+                        else {}
+                    ),
                     "ignore_paths": [],
                     "workdir": "/workspace/outputs",
                     "package_dir": ".",
@@ -727,7 +813,7 @@ def bind_execution_specs(
                         "allow_loopback_targets": bool(api.get("allow_loopback_targets", False)),
                     },
                     "limits": limits_dict,
-                    "expectation_source": expectation_src,
+                    "expectation_source": "ai_draft_human_approved" if draft_binding and draft_specs else expectation_src,
                     "evidence_requirements": [
                         "exit_code",
                         "stdout",
@@ -753,6 +839,15 @@ def bind_execution_specs(
 
             pw_selectors = ["."]
             pw_scoping_spec = None
+            # Check for draft_binding
+            draft_binding = authorization_manifest.get("draft_binding")
+            draft_pw_paths = []
+            if draft_binding:
+                draft_pw_paths = [
+                    f"/workspace/drafts/{f['path']}"
+                    for f in draft_binding.get("files", [])
+                    if f.get("stack", "").lower() == "playwright" and f["path"].endswith((".spec.ts", ".spec.js"))
+                ]
             if scoping_active and not scoping_uncertain:
                 def _to_pw_rel(rel: str, _pw_rel: str = pw_rel) -> str | None:
                     if _pw_rel in {"", "."}:
@@ -767,7 +862,7 @@ def bind_execution_specs(
                     and (".spec." in r or ".test." in r)
                     and (source_path / pw_rel / r).exists()
                 )
-                if not impacted_pw:
+                if not impacted_pw and not draft_pw_paths:
                     _exclude_unimpacted(check, _changed_since_spec("impacted", impacted_pw))
                     continue
                 pw_selectors = impacted_pw
@@ -787,6 +882,8 @@ def bind_execution_specs(
             workdir = "/workspace/source" if pw_rel in {"", "."} else f"/workspace/source/{pw_rel}"
             check.target = target_url
             check.limits = dict(limits_dict)
+            container_draft_selectors = draft_pw_paths
+            effective_selectors = pw_selectors if pw_selectors != ["."] else ([] if container_draft_selectors else ["."])
             spec_payload = {
                 "schema_version": "1.0",
                 "adapter_id": PLAYWRIGHT_ADAPTER_MANIFEST.adapter_id,
@@ -794,11 +891,21 @@ def bind_execution_specs(
                 "tool_name": "playwright",
                 "tool_versions": {"playwright": PLAYWRIGHT_ADAPTER_MANIFEST.tool_version},
                 "command_argv": pw_adapter.build_command(
-                    selectors=pw_selectors,
+                    selectors=effective_selectors,
                     accessibility=(check.capability_id == "playwright_accessibility"),
                     shard=(str(_pw_shard) if _pw_shard is not None else None),
+                    draft_selectors=container_draft_selectors,
                 ),
-                "selectors": pw_selectors,
+                "selectors": effective_selectors + container_draft_selectors,
+                **(
+                    {
+                        "draft_dir": draft_binding["draft_dir"],
+                        "draft_file_hashes": draft_binding["draft_file_hashes"],
+                        "draft_bundle_sha256": draft_binding["draft_bundle_sha256"],
+                    }
+                    if draft_binding and container_draft_selectors
+                    else {}
+                ),
                 **({"changed_since": pw_scoping_spec} if pw_scoping_spec else {}),
                 "ignore_paths": [],
                 "workdir": workdir,
@@ -815,7 +922,7 @@ def bind_execution_specs(
                     "allow_loopback_targets": bool(api.get("allow_loopback_targets", False)),
                 },
                 "limits": limits_dict,
-                "expectation_source": "existing_test",
+                "expectation_source": "ai_draft_human_approved" if draft_binding and container_draft_selectors else "existing_test",
                 "evidence_requirements": ["exit_code", "stdout", "stderr", "junit_xml"],
             }
             _pw_auth = authorization_manifest.get("auth_session")

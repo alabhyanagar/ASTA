@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -450,46 +451,85 @@ class AstaGroup(click.Group):
             raise
 
 
-def maybe_init_llm_client(
+def _deny_remote_preview(_preview: Any) -> bool:
+    return False
+
+
+def maybe_init_llm_client_with_consent(
     workspace_path: Path,
-    project_path: Path,
+    project_path: Path | None = None,
     *,
-    ai_enabled: bool,
+    ai_enabled: bool | None = None,
     json_mode: bool = False,
     purpose: str = "AI enhancement",
-) -> tuple[Any | None, bool]:
-    """Initialize LLMClient only when both ``--ai`` and ``[ai].enabled = true`` opt in."""
-    if not ai_enabled:
-        return None, False
-    from asta.configuration import load_project_configuration
+    model_override: str | None = None,
+    confirm_remote_ai: bool = False,
+) -> tuple[Any | None, bool, Callable[[Any], bool]]:
+    """Initialize LLMClient and return ``(llm_client, effective_ai, confirm_remote_cb)``.
+
+    ``ai_enabled`` semantics:
+    - ``False`` (``--no-ai``): disabled immediately with no warning.
+    - ``None`` (auto mode): enabled silently if merged ``.asta/ai.toml`` or ``asta.toml`` has
+      ``[ai].enabled = true``; otherwise silently returns ``(None, False, _deny_remote_preview)``.
+    - ``True`` (explicit ``--ai``): warns if ``[ai].enabled`` is not true.
+    """
+    if ai_enabled is False:
+        return None, False, _deny_remote_preview
+
+    from asta.configuration import ProjectConfigurationError, load_effective_ai_dict
 
     try:
-        config_data = load_project_configuration(project_path) or {}
-    except Exception as exc:
+        effective_ai_config = load_effective_ai_dict(
+            Path(workspace_path),
+            Path(project_path) if project_path is not None else None,
+            model_override=model_override,
+        )
+    except ProjectConfigurationError as exc:
         if not json_mode:
             click.echo(f"Warning: Failed to load asta.toml for {purpose}: {exc}. Skipping AI.")
-        return None, False
-
-    ai_config = config_data.get("ai") or {}
-    if not ai_config.get("enabled", False):
+        return None, False, _deny_remote_preview
+    except Exception as exc:
         if not json_mode:
+            click.echo(f"Warning: Failed to load AI config for {purpose}: {exc}. Skipping AI.")
+        return None, False, _deny_remote_preview
+
+    config_enabled = bool(effective_ai_config.get("enabled", False))
+    if not config_enabled:
+        if ai_enabled is True and not json_mode:
             click.echo(
-                f"Warning: --ai flag used but [ai].enabled is not set to true in asta.toml. Skipping {purpose}."
+                f"Warning: --ai flag used but [ai].enabled is not set to true in asta.toml or .asta/ai.toml. Skipping {purpose}."
             )
-        return None, False
+        return None, False, _deny_remote_preview
+
+    def confirm_remote_cb(preview: Any) -> bool:
+        if confirm_remote_ai:
+            return True
+        if json_mode or not sys.stdin.isatty():
+            return False
+        click.echo("--- Remote AI Payload Preview ---")
+        click.echo(f"  Provider: {getattr(preview, 'provider', 'unknown')}")
+        click.echo(f"  Model: {getattr(preview, 'model', 'unknown')}")
+        click.echo(f"  Endpoint: {getattr(preview, 'endpoint', 'unknown')}")
+        click.echo(f"  Estimated tokens: {getattr(preview, 'estimated_tokens', 0)}")
+        findings = getattr(preview, "redaction_findings", []) or []
+        click.echo(f"  Redacted secrets: {len(findings)}")
+        excerpt = str(getattr(preview, "redacted_prompt_excerpt", ""))[:400]
+        if excerpt:
+            click.echo(f"  Excerpt: {excerpt}")
+        return bool(click.confirm("Send redacted payload to remote AI API?", default=False))
 
     try:
         from asta.ai.provider import AIConfig, LLMClient
         from asta.audit import AuditFacade
 
-        ai_config_obj = AIConfig.from_project_config(config_data)
+        ai_config_obj = AIConfig.from_project_config({"ai": effective_ai_config})
         if not ai_config_obj.enabled:
             if not json_mode:
                 click.echo(
                     f"Warning: [ai].enabled is true but LLMClient could not be initialized. Skipping {purpose}."
                 )
-            return None, False
-        db_path = workspace_path / ".asta" / "asta.db"
+            return None, False, _deny_remote_preview
+        db_path = Path(workspace_path) / ".asta" / "asta.db"
         audit = AuditFacade(db_path)
         return (
             LLMClient(
@@ -498,8 +538,30 @@ def maybe_init_llm_client(
                 audit=audit,
             ),
             True,
+            confirm_remote_cb,
         )
     except Exception as exc:
         if not json_mode:
             click.echo(f"Warning: Failed to initialize LLMClient: {exc}. Skipping {purpose}.")
-        return None, False
+        return None, False, _deny_remote_preview
+
+
+def maybe_init_llm_client(
+    workspace_path: Path,
+    project_path: Path,
+    *,
+    ai_enabled: bool | None = None,
+    json_mode: bool = False,
+    purpose: str = "AI enhancement",
+    model_override: str | None = None,
+) -> tuple[Any | None, bool]:
+    """Backwards-compatible 2-tuple wrapper returning ``(llm_client, effective_ai)``."""
+    client, effective_ai, _cb = maybe_init_llm_client_with_consent(
+        workspace_path,
+        project_path,
+        ai_enabled=ai_enabled,
+        json_mode=json_mode,
+        purpose=purpose,
+        model_override=model_override,
+    )
+    return client, effective_ai

@@ -724,6 +724,7 @@ def approve_command(
     non_interactive: bool = False,
     quiet: bool = False,
     plan_selector: int | str | None = None,
+    include_drafts: str | Path | None = None,
 ) -> dict[str, Any]:
     """CLI command for reviewing and approving checks."""
     import click
@@ -748,6 +749,7 @@ def approve_command(
         non_interactive=non_interactive,
         quiet=quiet,
         plan_selector=plan_selector,
+        include_drafts=include_drafts,
     )
 
 
@@ -760,10 +762,12 @@ def approve_command_impl(
     non_interactive: bool = False,
     quiet: bool = False,
     plan_selector: int | str | None = None,
+    include_drafts: str | Path | None = None,
 ) -> dict[str, Any]:
     """Review and approve checks; high-risk checks await separate authorization."""
     import click
 
+    from asta.ai.generator import load_and_verify_draft_dir
     from asta.models import Project, resolve_workspace_path
     from asta.persistence import PersistenceManager
 
@@ -835,6 +839,52 @@ def approve_command_impl(
             },
         }
 
+    # M2d: Verify draft bundle if present in plan or passed via CLI
+    provenance = plan.provenance if hasattr(plan, "provenance") else plan.get("provenance", {})
+    plan_draft_dir = provenance.get("draft_dir") if isinstance(provenance, dict) else getattr(provenance, "draft_dir", None)
+    plan_draft_bundle_sha256 = provenance.get("draft_bundle_sha256") if isinstance(provenance, dict) else getattr(provenance, "draft_bundle_sha256", None)
+
+    # If CLI include_drafts is provided, it must match the plan's draft_dir
+    if include_drafts is not None:
+        resolved_req = str(Path(str(include_drafts)).resolve())
+        if not plan_draft_dir or resolved_req != plan_draft_dir:
+            msg = f"Draft directory mismatch: CLI provided {resolved_req} but plan was generated with {plan_draft_dir}"
+            _say(msg)
+            return {
+                "ok": False,
+                "status": "draft_mismatch",
+                "exit_code": 2,
+                "error": msg,
+                "data": {"project_id": project.id, "project_name": project.name},
+            }
+        # Re-verify the draft directory against the plan's bundle SHA-256
+        try:
+            load_and_verify_draft_dir(Path(resolved_req), expected_bundle_sha256=plan_draft_bundle_sha256)
+        except ValueError as exc:
+            msg = f"Draft bundle verification failed: {exc}"
+            _say(msg)
+            return {
+                "ok": False,
+                "status": "tampered_drafts",
+                "exit_code": 2,
+                "error": msg,
+                "data": {"project_id": project.id, "project_name": project.name},
+            }
+    elif plan_draft_dir:
+        # Even without CLI flag, re-verify drafts if plan has them
+        try:
+            load_and_verify_draft_dir(Path(plan_draft_dir), expected_bundle_sha256=plan_draft_bundle_sha256)
+        except ValueError as exc:
+            msg = f"Draft bundle verification failed (plan has draft_dir): {exc}"
+            _say(msg)
+            return {
+                "ok": False,
+                "status": "tampered_drafts",
+                "exit_code": 2,
+                "error": msg,
+                "data": {"project_id": project.id, "project_name": project.name},
+            }
+
     old_hash = plan.content_hash
     excluded_targets, exclusion_err = _resolve_plan_check_exclusions(plan, exclude_checks)
     if exclusion_err:
@@ -871,6 +921,19 @@ def approve_command_impl(
     _say(f"Scope Types: {', '.join(plan.scope_types)}")
     _say(f"Risk Approval: {plan.risk_approval}")
     _say(f"AI-Off: {plan.ai_off}")
+    # Check for draft bundle info
+    draft_bundle_info = None
+    for check in included:
+        spec = getattr(check, "execution_spec", None) or {}
+        if spec.get("draft_dir"):
+            draft_bundle_info = {
+                "draft_dir": spec.get("draft_dir"),
+                "draft_bundle_sha256": spec.get("draft_bundle_sha256"),
+            }
+            break
+    if draft_bundle_info:
+        sha_prefix = draft_bundle_info["draft_bundle_sha256"][:12] if draft_bundle_info["draft_bundle_sha256"] else "unknown"
+        _say(f"AI Draft Bundle: {draft_bundle_info['draft_dir']} (sha256={sha_prefix}..., expectation_source=ai_draft_human_approved)")
     _say(f"Included checks: {len(included)}")
     for check in included:
         _say(f"  [INCLUDED] {check.key}: {check.title} (risk={check.risk_level})")

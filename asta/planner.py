@@ -17,6 +17,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from asta.ai.generator import DraftFileEntry, load_and_verify_draft_dir
+
 # Import from other modules
 from asta.capability import (
     ApplicabilityEvaluator,
@@ -133,6 +135,10 @@ class PlanProvenance:
     scoping_mode: str = "full"
     quality_gates: dict | None = None
     config_digest: str | None = None
+    # M2d: AI draft integration
+    draft_dir: str | None = None
+    draft_bundle_sha256: str | None = None
+    ai_advisory_used: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -173,6 +179,9 @@ def compute_plan_content_hash(checks: list[PlanCheck], provenance: Any) -> str:
         "scoping_mode": _prov("scoping_mode", "full"),
         "quality_gates": _prov("quality_gates"),
         **({"config_digest": _prov("config_digest")} if _prov("config_digest") is not None else {}),
+        **({"ai_off": _prov("ai_off", True)} if _prov("ai_off", True) is False else {}),
+        **({"draft_dir": _prov("draft_dir")} if _prov("draft_dir") is not None else {}),
+        **({"draft_bundle_sha256": _prov("draft_bundle_sha256")} if _prov("draft_bundle_sha256") is not None else {}),
         "checks": [
             {
                 "key": c.key,
@@ -340,8 +349,42 @@ class DeterministicPlanner:
         # Create plan checks from applicability results
         checks = self._create_plan_checks(applicability_results, project_scope)
 
+        # Handle AI draft integration (M2d)
+        draft_binding = None
+        draft_by_cap: dict[str, list[DraftFileEntry]] = {}
+        include_drafts = authorization_manifest.get("include_drafts")
+        if include_drafts:
+            draft_dir_path = Path(str(include_drafts)).resolve()
+            manifest = load_and_verify_draft_dir(draft_dir_path)
+            # Map draft file entries by (stack, test_type) -> capability IDs
+            for entry in manifest.files:
+                cap_id = self._map_draft_entry_to_capability(entry)
+                if cap_id:
+                    draft_by_cap.setdefault(cap_id, []).append(entry)
+            draft_binding = {
+                "draft_dir": str(draft_dir_path),
+                "draft_file_hashes": dict(manifest.all_file_hashes),
+                "draft_bundle_sha256": manifest.bundle_sha256,
+                "files": [f.model_dump() for f in manifest.files],
+            }
+            # Store draft_binding in authorization_manifest for planner_specs
+            authorization_manifest["draft_binding"] = draft_binding
+
         # Apply user scope filtering
         checks = self._apply_scope_filter(checks, project_scope)
+
+        # Promote checks from not_applicable/unsupported (missing tests or config) to included
+        # if draft_binding supplies validated files and scope did not exclude them
+        if draft_binding:
+            for check in checks:
+                if check.state in ("not_applicable", "unsupported") and check.capability_id in draft_by_cap:
+                    reason_l = check.reason.lower()
+                    if check.state == "unsupported" and (
+                        "no java" in reason_l or "no .net" in reason_l or "no go" in reason_l
+                    ):
+                        continue
+                    check.state = "included"
+                    check.reason = "Included via verified human-reviewed draft bundle"
 
         # Resolve non-overlapping pytest selectors and bind execution details
         checks = self._bind_execution_specs(
@@ -366,6 +409,10 @@ class DeterministicPlanner:
             except Exception:
                 cfg_digest = None
 
+        # Determine if drafts are bound
+        ai_advisory_used = bool(authorization_manifest.get("ai_advisory_used", False))
+        ai_off = draft_binding is None  # ai_off = False when drafts are bound
+
         # Generate provenance
         provenance = self._generate_provenance(
             project_name=project.name,
@@ -382,6 +429,9 @@ class DeterministicPlanner:
                 or None
             ),
             config_digest=cfg_digest,
+            draft_dir=draft_binding.get("draft_dir") if draft_binding else None,
+            draft_bundle_sha256=draft_binding.get("draft_bundle_sha256") if draft_binding else None,
+            ai_advisory_used=ai_advisory_used,
         )
 
         # Compute content hash
@@ -406,7 +456,7 @@ class DeterministicPlanner:
             risk_approval=project_scope.risk_approval,
             checks=checks,
             provenance=provenance,
-            ai_off=True,
+            ai_off=ai_off,
             plan_name=normalized_plan_name,
         )
 
@@ -501,6 +551,42 @@ class DeterministicPlanner:
             return "authorized_api_target"  # Will be resolved at execution
         return "local"
 
+    def _map_draft_entry_to_capability(self, entry: DraftFileEntry) -> str | None:
+        """Map a draft file entry to its capability ID based on stack and test_type."""
+        stack = entry.stack.lower()
+        test_type = entry.test_type.lower()
+        if test_type in {
+            "pytest_unit",
+            "pytest_integration",
+            "pytest_regression",
+            "pytest_system",
+            "jest_unit",
+            "jest_integration",
+            "playwright_ui",
+            "playwright_accessibility",
+        }:
+            return test_type
+        if stack == "python":
+            if test_type == "unit":
+                return "pytest_unit"
+            elif test_type == "integration":
+                return "pytest_integration"
+            elif test_type == "regression":
+                return "pytest_regression"
+            elif test_type == "system":
+                return "pytest_system"
+        elif stack in ("javascript", "typescript"):
+            if test_type == "unit":
+                return "jest_unit"
+            elif test_type == "integration":
+                return "jest_integration"
+        elif stack == "playwright":
+            if test_type == "ui":
+                return "playwright_ui"
+            elif test_type == "accessibility":
+                return "playwright_accessibility"
+        return None
+
     def _apply_scope_filter(
         self, checks: list[PlanCheck], project_scope: ProjectScope
     ) -> list[PlanCheck]:
@@ -533,6 +619,9 @@ class DeterministicPlanner:
         full_suite: bool = False,
         quality_gates: dict | None = None,
         config_digest: str | None = None,
+        draft_dir: str | None = None,
+        draft_bundle_sha256: str | None = None,
+        ai_advisory_used: bool = False,
     ) -> PlanProvenance:
         """Generate provenance information."""
         evidence_sources = ["inspection", "capability_registry"]
@@ -556,6 +645,8 @@ class DeterministicPlanner:
                 scoping_mode = "impacted"
         elif full_suite:
             scoping_mode = "full_suite"
+        if draft_dir:
+            evidence_sources.append("draft_manifest")
         return PlanProvenance(
             generated_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
             generated_by="asta-planner",
@@ -563,7 +654,7 @@ class DeterministicPlanner:
             plan_revision=plan_revision,
             evidence_sources=evidence_sources,
             policy_version="1.0",
-            ai_off=True,
+            ai_off=draft_dir is None,  # ai_off = False when drafts are bound
             changed_since_ref=changed_ref,
             changed_since_resolved=changed_resolved,
             changed_files=changed_files,
@@ -571,6 +662,9 @@ class DeterministicPlanner:
             scoping_mode=scoping_mode,
             quality_gates=dict(quality_gates) if quality_gates else None,
             config_digest=config_digest,
+            draft_dir=draft_dir,
+            draft_bundle_sha256=draft_bundle_sha256,
+            ai_advisory_used=ai_advisory_used,
         )
 
     def _bind_execution_specs(

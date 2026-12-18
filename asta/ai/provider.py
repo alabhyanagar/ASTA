@@ -50,6 +50,8 @@ class AITask(StrEnum):
     DRAFT_CODE = "draft_code"
     EXPLORE_VISION = "explore_vision"
     HEAL_ERROR = "heal_error"
+    PLAN_RECOMMEND = "plan_recommend"
+    REPORT_DIAGNOSE = "report_diagnose"
 
 
 class AIGatewayError(RuntimeError):
@@ -199,6 +201,9 @@ class LLMClient:
         elif provider == "gemini" and self.config.endpoint.startswith("http://127.0.0.1:11434"):
             default_endpoint = "https://generativelanguage.googleapis.com/v1beta"
         endpoint = (route.endpoint if route and route.endpoint else None) or default_endpoint
+        # Normalize OpenAI-compatible endpoint to include /chat/completions
+        if provider == "openai" and not endpoint.rstrip("/").endswith("/chat/completions"):
+            endpoint = endpoint.rstrip("/") + "/chat/completions"
         return provider, model, endpoint
 
     def _resolve_api_key(self, provider: ProviderName) -> str | None:
@@ -437,25 +442,36 @@ class LLMClient:
                 return text, LLMUsage(prompt_tokens=pt, completion_tokens=ct, total_tokens=pt + ct)
 
             if provider == "openai":
-                resp = client.post(
-                    endpoint,
-                    headers={"Authorization": f"Bearer {api_key}"},
-                    json={
+                # Try with response_format first, fallback if 400/422
+                for attempt in range(2):
+                    use_response_format = attempt == 0
+                    payload = {
                         "model": model,
-                        "response_format": {"type": "json_object"},
                         "messages": [
                             {"role": "system", "content": system_prompt},
                             {"role": "user", "content": user_prompt},
                         ],
-                    },
-                )
-                resp.raise_for_status()
-                body = resp.json()
-                text = str(body["choices"][0]["message"]["content"])
-                u = body.get("usage") or {}
-                pt = int(u.get("prompt_tokens") or _estimate_tokens(user_prompt))
-                ct = int(u.get("completion_tokens") or _estimate_tokens(text))
-                return text, LLMUsage(prompt_tokens=pt, completion_tokens=ct, total_tokens=pt + ct)
+                    }
+                    if use_response_format:
+                        payload["response_format"] = {"type": "json_object"}
+                    try:
+                        resp = client.post(
+                            endpoint,
+                            headers={"Authorization": f"Bearer {api_key}"},
+                            json=payload,
+                        )
+                        resp.raise_for_status()
+                        body = resp.json()
+                        text = str(body["choices"][0]["message"]["content"])
+                        u = body.get("usage") or {}
+                        pt = int(u.get("prompt_tokens") or _estimate_tokens(user_prompt))
+                        ct = int(u.get("completion_tokens") or _estimate_tokens(text))
+                        return text, LLMUsage(prompt_tokens=pt, completion_tokens=ct, total_tokens=pt + ct)
+                    except httpx.HTTPStatusError as exc:
+                        if exc.response.status_code in (400, 422) and use_response_format:
+                            # Retry without response_format
+                            continue
+                        raise
 
             if provider == "anthropic":
                 resp = client.post(

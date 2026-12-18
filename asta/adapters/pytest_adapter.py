@@ -17,6 +17,7 @@ from asta.adapters.manifest import (
     AdapterManifest,
     ManifestValidationError,
     validate_command_args,
+    validate_draft_selector,
     validate_marker_expression,
     validate_relative_selector,
 )
@@ -263,17 +264,20 @@ class PytestAdapter(BaseAdapter):
         marker: str | None = None,
         flags: list[str] | None = None,
         test_level: str | None = None,
+        draft_selectors: list[str] | None = None,
     ) -> dict[str, Any]:
         """Validate and normalize structured adapter inputs."""
-        if not selectors:
-            raise ManifestValidationError("At least one pytest selector is required")
+        if not selectors and not draft_selectors:
+            raise ManifestValidationError("At least one pytest selector or draft selector is required")
         checked_selectors = [validate_relative_selector(sel) for sel in selectors]
+        checked_draft_selectors = [validate_draft_selector(sel) for sel in (draft_selectors or [])]
         checked_ignores = [validate_relative_selector(p) for p in (ignore_paths or [])]
         checked_marker = validate_marker_expression(marker) if marker else None
         checked_flags = list(flags) if flags is not None else ["-q", "--tb=short"]
 
         payload: dict[str, Any] = {
             "selectors": checked_selectors,
+            "draft_selectors": checked_draft_selectors,
             "ignore_paths": checked_ignores,
             "marker": checked_marker,
             "flags": checked_flags,
@@ -294,6 +298,7 @@ class PytestAdapter(BaseAdapter):
         flags: list[str] | None = None,
         test_level: str | None = None,
         coverage: bool = True,
+        draft_selectors: list[str] | None = None,
     ) -> list[str]:
         """Build an allowlisted argv command (never shell strings)."""
         validated = self.build_input(
@@ -302,6 +307,7 @@ class PytestAdapter(BaseAdapter):
             marker=marker,
             flags=flags,
             test_level=test_level,
+            draft_selectors=draft_selectors,
         )
         argv = [
             self.manifest.command_template.executable,
@@ -321,7 +327,8 @@ class PytestAdapter(BaseAdapter):
         if validated.get("test_level"):
             argv.extend(["-m", validated["test_level"]])
         argv.extend(validated["selectors"])
-        return validate_command_args(self.manifest, argv)
+        argv.extend(validated.get("draft_selectors", []))
+        return validate_command_args(self.manifest, argv, allow_draft_selectors=bool(validated.get("draft_selectors")))
 
     def extract_tool_version(
         self,

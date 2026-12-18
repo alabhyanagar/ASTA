@@ -178,6 +178,32 @@ def validate_relative_selector(selector: str) -> str:
     return normalized if "::" not in raw else f"{normalized}::{node_part}"
 
 
+def validate_draft_selector(selector: str) -> str:
+    """Validate a draft test selector so it stays strictly inside /workspace/drafts."""
+    if not isinstance(selector, str) or not selector.strip():
+        raise ManifestValidationError("Draft selector must be a non-empty string")
+    raw = selector.strip()
+    if SHELL_META_RE.search(raw):
+        raise ManifestValidationError(f"Draft selector contains disallowed characters: {raw!r}")
+    if raw.startswith("-") or raw.startswith("\\"):
+        raise ManifestValidationError(f"Draft selector must stay inside /workspace/drafts: {raw!r}")
+    if ":" in raw and raw[1:2] == ":":
+        raise ManifestValidationError(f"Drive-qualified paths are disallowed in draft selector: {raw!r}")
+    if "::" in raw:
+        path_part, node_part = raw.split("::", 1)
+        if not node_part or ".." in node_part or SHELL_META_RE.search(node_part):
+            raise ManifestValidationError(f"Invalid draft node selector: {raw!r}")
+    else:
+        path_part = raw
+
+    normalized = posixpath.normpath(path_part.replace("\\", "/"))
+    if ".." in normalized.split("/"):
+        raise ManifestValidationError(f"Path traversal disallowed in draft selector: {raw!r}")
+    if normalized != "/workspace/drafts" and not normalized.startswith("/workspace/drafts/"):
+        raise ManifestValidationError(f"Draft selector must be inside /workspace/drafts: {raw!r}")
+    return normalized if "::" not in raw else f"{normalized}::{node_part}"
+
+
 def validate_marker_expression(marker: str) -> str:
     """Validate a pytest -m marker expression."""
     if not isinstance(marker, str) or not marker.strip():
@@ -188,7 +214,12 @@ def validate_marker_expression(marker: str) -> str:
     return cleaned
 
 
-def validate_command_args(manifest: Any, argv: list[str]) -> list[str]:
+def validate_command_args(
+    manifest: Any,
+    argv: list[str],
+    *,
+    allow_draft_selectors: bool = False,
+) -> list[str]:
     """Validate that an argv list strictly conforms to the manifest command template."""
     if not isinstance(argv, list) or not argv:
         raise ManifestValidationError("Command argv must be a non-empty list")
@@ -285,6 +316,10 @@ def validate_command_args(manifest: Any, argv: list[str]) -> list[str]:
             continue
         if arg.startswith("-"):
             raise ManifestValidationError(f"Disallowed flag in command argv: {arg!r}")
+        if allow_draft_selectors and arg.replace("\\", "/").startswith("/workspace/drafts"):
+            validate_draft_selector(arg)
+            idx += 1
+            continue
         # Assume it's a relative selector
         validate_relative_selector(arg)
         idx += 1
@@ -382,7 +417,12 @@ PYTEST_ADAPTER_INPUT_SCHEMA: dict[str, Any] = {
     "properties": {
         "selectors": {
             "type": "array",
-            "minItems": 1,
+            "minItems": 0,
+            "items": {"type": "string", "minLength": 1},
+        },
+        "draft_selectors": {
+            "type": "array",
+            "minItems": 0,
             "items": {"type": "string", "minLength": 1},
         },
         "ignore_paths": {
@@ -492,11 +532,16 @@ PYTEST_ADAPTER_MANIFEST = AdapterManifest(
     input_schema={
         "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "object",
-        "required": ["selectors", "flags", "junit_xml_path"],
+        "required": ["flags", "junit_xml_path"],
         "properties": {
             "selectors": {
                 "type": "array",
-                "minItems": 1,
+                "minItems": 0,
+                "items": {"type": "string", "minLength": 1},
+            },
+            "draft_selectors": {
+                "type": "array",
+                "minItems": 0,
                 "items": {"type": "string", "minLength": 1},
             },
             "ignore_paths": {

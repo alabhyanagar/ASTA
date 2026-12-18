@@ -38,3 +38,53 @@ def load_project_configuration(project_path: Path) -> dict[str, Any] | None:
             "asta.toml project.source resolves to a different directory than the supplied project."
         )
     return config
+
+
+def workspace_ai_config_path(workspace_path: Path) -> Path:
+    """Return the path to the workspace AI config file."""
+    return workspace_path / ".asta" / "ai.toml"
+
+
+def load_effective_ai_dict(
+    workspace_path: Path,
+    project_path: Path | None = None,
+    *,
+    model_override: str | None = None,
+) -> dict[str, Any]:
+    """
+    Load effective AI config by merging:
+    - workspace .asta/ai.toml [ai]
+    - project asta.toml [ai]
+    - optional model_override
+    """
+    # Load workspace AI config
+    workspace_ai_path = workspace_ai_config_path(Path(workspace_path))
+    workspace_ai = {}
+    if workspace_ai_path.exists():
+        try:
+            with open(workspace_ai_path, "rb") as f:
+                import tomllib
+                workspace_ai = tomllib.load(f).get("ai", {})
+        except Exception:
+            pass
+
+    # Load project AI config if project_path provided
+    project_ai = {}
+    if project_path is not None:
+        project_config = load_project_configuration(project_path)
+        if project_config:
+            project_ai = project_config.get("ai", {})
+
+    # Merge: workspace .asta/ai.toml [ai] overrides project asta.toml [ai]
+    merged = {**project_ai, **workspace_ai}
+
+    if model_override:
+        merged = {**merged, "model": model_override}
+
+    return merged
+
+
+def load_workspace_ai_config(workspace_path: Path, project_path: Path) -> dict[str, Any]:
+    """Load effective AI configuration by merging workspace .asta/ai.toml [ai] with project asta.toml [ai]."""
+    # Thin alias for backwards compatibility
+    return load_effective_ai_dict(workspace_path, project_path)

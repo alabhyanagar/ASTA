@@ -55,6 +55,7 @@ class ExpectationSource(StrEnum):
     CONFIGURED_THRESHOLD = "configured_threshold"
     DEFINED_UNIVERSAL_CHECK = "defined_universal_check"
     AI_INFERRED = "ai_inferred"
+    AI_DRAFT_HUMAN_APPROVED = "ai_draft_human_approved"
     NONE = "none"
 
 
@@ -65,6 +66,7 @@ AUTHORITATIVE_EXPECTATION_SOURCES: frozenset[ExpectationSource] = frozenset(
         ExpectationSource.EXISTING_TEST,
         ExpectationSource.CONFIGURED_THRESHOLD,
         ExpectationSource.DEFINED_UNIVERSAL_CHECK,
+        ExpectationSource.AI_DRAFT_HUMAN_APPROVED,
     }
 )
 
@@ -83,6 +85,8 @@ _EXPECTATION_ALIASES: dict[str, ExpectationSource] = {
     "ai_inferred": ExpectationSource.AI_INFERRED,
     "ai-inferred": ExpectationSource.AI_INFERRED,
     "ai": ExpectationSource.AI_INFERRED,
+    "ai_draft_human_approved": ExpectationSource.AI_DRAFT_HUMAN_APPROVED,
+    "ai draft human approved": ExpectationSource.AI_DRAFT_HUMAN_APPROVED,
     "none": ExpectationSource.NONE,
     "": ExpectationSource.NONE,
 }
@@ -467,8 +471,16 @@ def _find_case_function(tree: ast.Module, class_parts: list[str], func_name: str
 def analyze_executed_pytest_assertions(
     source_path: str | Path,
     cases: Sequence[Mapping[str, Any]],
+    *,
+    extra_roots: Sequence[str | Path] = (),
 ) -> AssertionAnalysisResult:
-    """Analyze only executed pytest cases in target source files for meaningful assertions."""
+    """Analyze only executed pytest cases in target source files for meaningful assertions.
+
+    Args:
+        source_path: Path to the source root.
+        cases: Sequence of test case mappings from adapter output.
+        extra_roots: Additional root directories (e.g., draft directories) to search for test modules.
+    """
     executed = [case for case in cases if str(case.get("outcome", "")).lower() != "skipped"]
     if not executed:
         return AssertionAnalysisResult(
@@ -479,7 +491,9 @@ def analyze_executed_pytest_assertions(
         )
 
     root = Path(source_path).resolve()
-    extra_roots = _discover_python_subroots(root)
+    extra_roots = tuple(Path(r).resolve() for r in extra_roots)
+    discovered_roots = _discover_python_subroots(Path(source_path).resolve())
+    all_roots = (Path(source_path).resolve(), *extra_roots, *discovered_roots)
     parsed_cache: dict[Path, tuple[ast.Module, set[str], set[str], set[str]]] = {}
     verified_count = 0
     assertion_free: list[str] = []
@@ -491,7 +505,7 @@ def analyze_executed_pytest_assertions(
         func_name = raw_name.split("[", 1)[0].split("::", 1)[-1]
         case_label = f"{classname}::{raw_name}" if classname else raw_name
 
-        module_path, class_parts = _resolve_case_module(root, classname, extra_roots=extra_roots)
+        module_path, class_parts = _resolve_case_module(root, classname, extra_roots=all_roots)
         if module_path is None or not func_name:
             uncertain.append(case_label)
             continue

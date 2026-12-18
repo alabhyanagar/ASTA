@@ -18,6 +18,7 @@ from asta.adapters.manifest import (
     AdapterManifest,
     ManifestValidationError,
     validate_command_args,
+    validate_draft_selector,
     validate_manifest,
     validate_marker_expression,
     validate_relative_selector,
@@ -334,9 +335,10 @@ PLAYWRIGHT_ADAPTER_MANIFEST = validate_manifest(
         },
         "input_schema": {
             "type": "object",
-            "required": ["selectors", "flags", "output_path"],
+            "required": ["flags", "output_path"],
             "properties": {
-                "selectors": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                "selectors": {"type": "array", "minItems": 0, "items": {"type": "string"}},
+                "draft_selectors": {"type": "array", "minItems": 0, "items": {"type": "string"}},
                 "ignore_paths": {"type": "array", "items": {"type": "string"}},
                 "marker": {"type": ["string", "null"]},
                 "flags": {"type": "array", "items": {"type": "string"}},
@@ -443,17 +445,20 @@ class PlaywrightAdapter(BaseAdapter):
         flags: list[str] | None = None,
         accessibility: bool = True,
         viewport: list[int] | None = None,
+        draft_selectors: list[str] | None = None,
     ) -> dict[str, Any]:
         """Validate and normalize structured adapter inputs."""
-        if not selectors:
-            raise ManifestValidationError("At least one test selector is required")
+        if not selectors and not draft_selectors:
+            raise ManifestValidationError("At least one test selector or draft selector is required")
         checked_selectors = [validate_relative_selector(sel) for sel in selectors]
+        checked_draft_selectors = [validate_draft_selector(sel) for sel in (draft_selectors or [])]
         checked_ignores = [validate_relative_selector(p) for p in (ignore_paths or [])]
         checked_marker = validate_marker_expression(marker) if marker else None
         checked_flags = list(flags) if flags is not None else []
 
         payload: dict[str, Any] = {
             "selectors": checked_selectors,
+            "draft_selectors": checked_draft_selectors,
             "ignore_paths": checked_ignores,
             "marker": checked_marker,
             "flags": checked_flags,
@@ -476,6 +481,7 @@ class PlaywrightAdapter(BaseAdapter):
         accessibility: bool = True,
         viewport: list[int] | None = None,
         shard: str | None = None,
+        draft_selectors: list[str] | None = None,
     ) -> list[str]:
         """Build an allowlisted argv command (never shell strings)."""
         validated = self.build_input(
@@ -485,6 +491,7 @@ class PlaywrightAdapter(BaseAdapter):
             flags=flags,
             accessibility=accessibility,
             viewport=viewport,
+            draft_selectors=draft_selectors,
         )
         if shard is not None:
             match = _SHARD_RE.match(shard)
@@ -512,7 +519,8 @@ class PlaywrightAdapter(BaseAdapter):
         if validated.get("accessibility"):
             argv.append("--grep=@accessibility")
         argv.extend(validated["selectors"])
-        return validate_command_args(self.manifest, argv)
+        argv.extend(validated.get("draft_selectors", []))
+        return validate_command_args(self.manifest, argv, allow_draft_selectors=bool(validated.get("draft_selectors")))
 
     def extract_tool_version(
         self,
