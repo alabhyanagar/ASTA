@@ -1,0 +1,51 @@
+{
+  "env": {
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "1000000",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
+  },
+  "permissions": {
+    "allow": [
+      "Bash(uv run pytest*)",
+      "Bash(uv run asta*)",
+      "Bash(git status*)",
+      "Bash(git diff*)",
+      "Bash(git diff --name-only*)",
+      "Bash(git log -n*)",
+      "Bash(.\\.venv\\Scripts\\python.exe *)",
+      "Bash(.venv/Scripts/python.exe *)",
+      "Bash(uv run --no-sync ruff check*)",
+      "Bash(uv lock --check)",
+      "Bash(docker info*)",
+      "Bash(docker ps*)",
+      "Bash(asta plan *)",
+      "Bash(asta test *)"
+    ],
+    "deny": [
+      "Read(./Other-Older-demo-ref-docs/**)",
+      "Read(./work/**)",
+      "Read(./final-docs/**/*.docx)",
+      "Read(./final-docs/**/*.png)",
+      "Read(./final-docs/Stakeholder_Review_Package/**)",
+      "Read(./uv.lock)",
+      "Read(./.venv/**)",
+      "Read(./asta.egg-info/**)",
+      "Edit(./Other-Older-demo-ref-docs/**)",
+      "Edit(./work/**)",
+      "Edit(./final-docs/**/*.docx)",
+      "Edit(./uv.lock)",
+      "Edit(./polycalc/**)"
+    ]
+  },
+  "enabledPlugins": {
+    "context7@anthropic-plugin-directory": true,
+    "Headroom: Large File and Log Reader@anthropic-plugin-directory": true,
+    "ralph-loop@anthropic-plugin-directory": false,
+    "Task Observer: Learn Your Preferences@anthropic-plugin-directory": false,
+    "feature-dev@anthropic-plugin-directory": false,
+    "code-review@anthropic-plugin-directory": false,
+    "frontend-design@anthropic-plugin-directory": false,
+    "github@anthropic-plugin-directory": false,
+    "impeccable@claude-community": false,
+    "typescript-lsp@claude-plugins-official": false
+  }
+}

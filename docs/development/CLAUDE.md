@@ -1,10 +1,10 @@
-# ASTA Project Rules (`v1.3.2`)
+# ASTA Project Rules (`v1.3.2` -> `v1.4.0` M2d)
 
-> See root [CLAUDE.md](../../CLAUDE.md) for the primary Claude Code CLI guide.
+> See root [CLAUDE.md](../../CLAUDE.md) and [.claude/rules/execution-guardrails.md](../../.claude/rules/execution-guardrails.md) for the primary Claude Code CLI guide and wave guardrails.
 
 ## Architecture & Scope
 - `asta/`: Core engine (`audit.py`, `capability.py`, `cli.py`, `configuration.py`, `context_extractor.py`, `coverage.py`, `credentials.py`, `evaluator.py`, `inspection.py`, `language_boundary.py`, `mcp_server.py`, `models.py`, `oracle_extractor.py`, `persistence.py`, `planner.py`, `planner_selectors.py`, `planner_specs.py`, `recommendation.py`, `reporting.py`, `schema.py`, `scope.py`, `state_machine.py`, `taxonomy.py`, `toml_validator.py`), `asta/commands/`, `asta/adapters/`, `asta/worker/`, `asta/ai/`, and `asta/ui/shell.py`.
-- `tests/`: Pytest verification suite (`479 passed, 22 skipped` host baseline).
+- `tests/`: Pytest verification suite (`495 passed, 22 skipped` verified `v1.3.2` host baseline).
 - **Never edit `polycalc/`** (`polycalc/backend/app.py` is kept with intentional API contract bugs for demonstrations).
 - Never scan or search `Other-Older-demo-ref-docs/`, `work/`, `final-docs/`, `.venv/`, `.asta/`, `reports/`, `dist/`, `__pycache__/`, or `uv.lock` unless explicitly asked. Always scope `Grep` and `Glob` to `asta/`, `tests/`, and `docs/`.
 

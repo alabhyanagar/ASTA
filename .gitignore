@@ -50,6 +50,7 @@ reports/
 
 # Local AI Agent Tooling & Environment Secrets
 .codex/
+.claude/memory/
 .env
 .env.*
 !.env.example

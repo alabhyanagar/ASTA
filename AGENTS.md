@@ -1,6 +1,6 @@
 # AGENTS.md — ASTA
 
-Local-first testing platform (`v1.3.2`, M1–M2c complete): inspect a project → reviewable plan → approved checks run in a Docker worker → deterministic evaluation → evidence/reports. Python ≥3.12, Windows-first (verified baseline: Win11 + Docker Desktop/WSL2). See [README.md](README.md), [CLAUDE.md](CLAUDE.md), [docs/reference/README.md](docs/reference/README.md), and [docs/reference/CLI_USER_GUIDE.md](docs/reference/CLI_USER_GUIDE.md).
+Local-first testing platform (`v1.3.2` verified M1–M2c; implementing **M2d `v1.4.0`** per [docs/plans/current_plan.md](docs/plans/current_plan.md)): inspect a project → reviewable plan → approved checks run in a Docker worker → deterministic evaluation → evidence/reports. Python ≥3.12, Windows-first (verified baseline: Win11 + Docker Desktop/WSL2). See [README.md](README.md), [CLAUDE.md](CLAUDE.md), [docs/reference/README.md](docs/reference/README.md), and [docs/reference/CLI_USER_GUIDE.md](docs/reference/CLI_USER_GUIDE.md).
 
 ## Commands (repo root, PowerShell)
 
@@ -28,7 +28,7 @@ Local-first testing platform (`v1.3.2`, M1–M2c complete): inspect a project �
 
 ## Invariants — do not break
 
-- **Deterministic verdicts only.** Pass/fail derives from tool output/exit codes and authoritative expectations (`asta/evaluator.py`); AI/LLM never decides, and AI-only expectations cannot produce `Passed`/`Failed`. Evaluator, adapters, worker, and reporting stay AI-free.
+- **Deterministic verdicts only.** Pass/fail derives from tool output/exit codes and authoritative expectations (`asta/evaluator.py`); AI/LLM never decides verdicts, and AI-only expectations cannot produce `Passed`/`Failed`. Evaluator, adapters, worker, and `report --replay` stay AI-free.
 - **Target code runs only in Docker.** The run path in `asta/worker/runner.py` uses `DockerSandbox` exclusively (`pull_policy="never"`, read-only source mount, separate outputs, network deny-by-default); never add a `SubprocessSandbox` fallback for target code, and never expose the Docker socket, host home, or host env into the worker.
 - **Approval is bound** to project + plan revision + content hash + scope + execution spec. Run only explicitly approved scope; M1 intake is local folders only (no archives/remote Git). Don't broaden into browser/mobile/database/perf/security scanning without an approved scope change.
 - Adapter commands come from allowlisted manifests (`asta/adapters/manifest.py`: fixed executables/flags, shell permanently disallowed) — extend the allowlist/manifest, don't build shell strings.
@@ -38,6 +38,6 @@ Local-first testing platform (`v1.3.2`, M1–M2c complete): inspect a project �
 
 ## Docs worth reading before changing behavior
 
-- `docs/reference/README.md` and `docs/plans/current_plan.md` — current `v1.3.2` status, verified environment, active remediation plan, and CLI workflow.
+- `docs/reference/README.md` and `docs/plans/current_plan.md` — `v1.3.2` verified baseline, active **M2d (`v1.4.0`)** single-API AI plan, and CLI workflow.
 - `CLAUDE.md`, `docs/development/AGENTS.md`, `docs/development/CLAUDE.md`, `docs/reference/CLAUDE.md` — aligned environment, editing, and verification rules.
 - `docs/stakeholder/decisions/RISKS_ASSUMPTIONS_OPEN_DECISIONS.md` — open decisions/release blockers; don't redistribute or claim release-ready status against it.

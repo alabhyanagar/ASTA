@@ -1,7 +1,7 @@
-# CLAUDE.md — ASTA Repository Guide (`v1.3.2`)
+# CLAUDE.md — ASTA Repository Guide (`v1.3.2` -> `v1.4.0` M2d)
 
-> **Stage:** End of **M2c (`v1.3.2`)** — M1, M2a, M2b, and M2c (plus interactive TUI & black-box execution) are implemented; **M3** is next.  
-> **Warning:** Ignore older M1 notes (e.g., `283 passed` or `apps/mcp/` placeholder) if encountered in legacy docs — always verify directly against `asta/` source files before editing.  
+> **Stage:** Implementing **M2d (`v1.4.0`)** per [docs/plans/current_plan.md](docs/plans/current_plan.md) on top of the verified **M1–M2c (`v1.3.2`)** baseline.  
+> **Guardrails:** Always follow [.claude/rules/execution-guardrails.md](.claude/rules/execution-guardrails.md) (keep your session understanding, verify exact line numbers/signatures/counts on disk, inspect `git diff --name-only` after every wave).  
 > **Never modify `polycalc/`** (`polycalc/backend/app.py` is intentionally kept with OpenAPI contract flaws for testing demonstrations).
 
 ---
@@ -14,7 +14,7 @@
   .\.venv\Scripts\python.exe -m pytest tests/test_planner.py -q -o addopts= -p no:cacheprovider --basetemp $env:TEMP\asta-t-1
   .\.venv\Scripts\python.exe -m pytest tests/test_planner.py -k <test_name> -q -o addopts= -p no:cacheprovider --basetemp $env:TEMP\asta-t-2
   ```
-- **Full test verification suite** (use a fresh `$env:TEMP\asta-tests-<id>` per run; last verified non-Docker baseline: **479 passed, 22 skipped**, where skips are Windows/POSIX or stopped-Docker daemon gates):
+- **Full test verification suite** (use a fresh `$env:TEMP\asta-tests-<id>` per run; verified `v1.3.2` baseline: **495 passed, 22 skipped**, where skips are Windows/POSIX or stopped-Docker daemon gates, plus live Docker E2E):
   ```powershell
   $testBase = Join-Path $env:TEMP ("asta-tests-" + [guid]::NewGuid().ToString("N"))
   .\.venv\Scripts\python.exe -m pytest -q -o addopts= -p no:cacheprovider --basetemp $testBase
@@ -56,7 +56,7 @@
 
 ## 4. Non-Negotiable Architecture Invariants
 
-1. **Deterministic Verdicts Only:** Pass/fail comes strictly from tool output, exit codes, and authoritative expectations (`asta/evaluator.py`). Evaluator, adapters, worker, and reporting stay AI-free.
+1. **Deterministic Verdicts Only:** Pass/fail comes strictly from tool output, exit codes, and authoritative expectations (`asta/evaluator.py`). Evaluator, adapters, worker, and `report --replay` stay AI-free; AI advisories/diagnoses in `plan`/`report` are labeled non-authoritative.
 2. **Docker-Only Target Execution:** Target tests run solely via `DockerSandbox` (`pull_policy="never"`, `/workspace/source:ro`, writable `/workspace/outputs:rw`, network deny-by-default). Never add a `SubprocessSandbox` fallback or expose Docker socket/host env/home into workers.
 3. **Allowlisted Adapter Commands:** Commands build argv lists validated against `ALLOWED_EXECUTABLES` and manifest `allowed_flags` (`asta/adapters/manifest.py`); shell execution is permanently disallowed.
 4. **Bound Approval:** Executions bind strictly to project + plan revision + content hash + scope + execution spec. Never run outside approved scope.
@@ -69,8 +69,8 @@
 ## 5. Development, Editing & Verification Workflow
 
 - **Read before Edit:** Always `Read` the exact target line range before calling `Edit`; keep `old_string` minimal (3–5 unique lines). Never guess symbol names or parameter lists from memory.
-- **Plan-Driven Execution:**
-  - Active implementation plan lives in [docs/plans/current_plan.md](docs/plans/current_plan.md). Read the target wave/files carefully and verify each task against actual code before modifying.
-  - Execute one wave at a time cleanly, then store completed plans under `docs/plans/executed-plans/` and mirror the latest completed plan to `docs/plans/executed-plans/last-implemented-plan.md` when requested.
+- **Plan-Driven Execution & Wave Gate:**
+  - Active implementation plan lives in [docs/plans/current_plan.md](docs/plans/current_plan.md) with hard execution rules in [.claude/rules/execution-guardrails.md](.claude/rules/execution-guardrails.md). Read the target wave/files carefully and verify each symbol against actual code before modifying.
+  - Execute one wave at a time cleanly (checking `git diff --name-only`, targeted wave pytest, `uv run --no-sync ruff check asta/ tests/`, and `git status -s polycalc/ apps/` after every wave), then store completed plans under `docs/plans/executed-plans/` and mirror the latest completed plan to `docs/plans/executed-plans/last-implemented-plan.md` when requested.
 - **Honest Verification:** Only report tests/checks as passing after running them following the final edit, and explicitly state skipped suites.
 - **Canonical Docs:** [docs/reference/README.md](docs/reference/README.md), [docs/reference/CLI_USER_GUIDE.md](docs/reference/CLI_USER_GUIDE.md), [docs/reference/ASTA_ALL_COMMANDS_REFERENCE.txt](docs/reference/ASTA_ALL_COMMANDS_REFERENCE.txt), [docs/memory/implementation-roadmap.md](docs/memory/implementation-roadmap.md), and [docs/stakeholder/decisions/RISKS_ASSUMPTIONS_OPEN_DECISIONS.md](docs/stakeholder/decisions/RISKS_ASSUMPTIONS_OPEN_DECISIONS.md).

@@ -1,6 +1,6 @@
-# CLAUDE.md - ASTA Reference & Environment Guide (`v1.3.2`)
+# CLAUDE.md - ASTA Reference & Environment Guide (`v1.3.2` -> `v1.4.0` M2d)
 
-> **Canonical Agent Guide:** See root [CLAUDE.md](../../CLAUDE.md) and [AGENTS.md](../../AGENTS.md) for full developer instructions, interactive workflows, and `docs/plans/current_plan.md`.
+> **Canonical Agent Guide:** See root [CLAUDE.md](../../CLAUDE.md), [AGENTS.md](../../AGENTS.md), and [.claude/rules/execution-guardrails.md](../../.claude/rules/execution-guardrails.md) for full developer instructions, interactive workflows, and `docs/plans/current_plan.md`.
 
 ## Project overview
 
@@ -9,7 +9,7 @@ ASTA is a local-first, user-directed testing platform (**M1 + M2a + M2b + M2c co
 ## Verified development baseline (`v1.3.2`)
 
 - **Platform:** Windows 11, Python `>=3.12` (`.venv/`), Docker Desktop / WSL2 Linux containers, base image `asta-worker:1.0` plus `:1.1` adapter images (`asta-worker-node:1.1`, `asta-worker-go:1.1`, `asta-worker-playwright:1.1`, `asta-worker-security:1.1`, `asta-worker-java:1.1`, `asta-worker-dotnet:1.1`).
-- **Host Verification Suite:** **479 passed, 22 skipped** (skips are Windows/POSIX host limitations plus Docker-gated E2E suites when the Docker daemon is unavailable).
+- **Host Verification Suite:** **495 passed, 22 skipped** verified `v1.3.2` baseline (skips are Windows/POSIX host limitations plus Docker-gated E2E suites when the Docker daemon is unavailable).
 
 ```powershell
 .\.venv\Scripts\Activate.ps1
@@ -42,7 +42,7 @@ CLI state is rooted under `.asta/` relative to the current working directory; ke
 - Target code runs only in Docker (`DockerSandbox`); never fall back to `SubprocessSandbox`.
 - Keep source `/workspace/source:ro` read-only, outputs separate (`/workspace/outputs:rw`), and network denied by default (scoped egress only for authorized API/Playwright targets).
 - Bind approval to project, plan revision, content hash, scope, and execution specification.
-- Evaluator, reporting, adapters, and worker remain AI-free (`LLMClient` in `asta/ai/provider.py` is opt-in only and never decides verdicts).
+- Evaluator, adapters, worker, and `report --replay` remain AI-free (`LLMClient` in `asta/ai/provider.py` advises/synthesizes/diagnoses cleanly without deciding verdicts).
 - Report unmeasured coverage/mutation as `not measured` (warn/skip unmeasured `[quality_gates]`).
 - **Do not edit `polycalc/`** (kept with intentional schema bugs for demonstration).
-- `apps/mcp/server.py` (`asta mcp serve`) is the live Phase 2 MCP stdio interface; `apps/api/` and `apps/web/` remain Phase 3 placeholders. Active M2a–M2c follow-up work is tracked in [`docs/plans/current_plan.md`](../plans/current_plan.md); forward roadmap is in [`implementation-roadmap.md`](../memory/implementation-roadmap.md). Remaining release-policy items are tracked in [the open decisions register](../stakeholder/decisions/RISKS_ASSUMPTIONS_OPEN_DECISIONS.md).
+- `apps/mcp/server.py` (`asta mcp serve`) is the live Phase 2 MCP stdio interface; `apps/api/` and `apps/web/` remain Phase 3 placeholders. Active **M2d (`v1.4.0`)** implementation plan is tracked in [`docs/plans/current_plan.md`](../plans/current_plan.md); forward roadmap is in [`implementation-roadmap.md`](../memory/implementation-roadmap.md). Remaining release-policy items are tracked in [the open decisions register](../stakeholder/decisions/RISKS_ASSUMPTIONS_OPEN_DECISIONS.md).
