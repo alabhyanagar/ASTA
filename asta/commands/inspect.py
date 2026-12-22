@@ -13,7 +13,7 @@ from asta.commands.common import (
     EXIT_SUCCESS,
     AstaCliError,
     finish_command,
-    maybe_init_llm_client,
+    maybe_init_llm_client_with_consent,
 )
 from asta.inspection import (
     extract_project_context,
@@ -62,11 +62,17 @@ from asta.models import Project, resolve_workspace_path
 )
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON.")
 @click.option(
-    "--ai",
+    "--ai/--no-ai",
     "ai_enabled",
-    is_flag=True,
-    default=False,
-    help="Use AI to normalize spec oracles (requires [ai].enabled=true in asta.toml).",
+    default=None,
+    help="Enable or disable AI oracle normalization (default: auto when .asta/ai.toml or [ai].enabled=true).",
+)
+@click.option(
+    "--model",
+    "model_override",
+    type=str,
+    default=None,
+    help="Override configured AI model for this command.",
 )
 def sta_inspect(
     path: str | None,
@@ -76,7 +82,8 @@ def sta_inspect(
     max_pages: int,
     max_depth: int,
     json_mode: bool,
-    ai_enabled: bool,
+    ai_enabled: bool | None,
+    model_override: str | None = None,
 ) -> None:
     """Inspect project profile, symbols, specs, or black-box live pages cleanly."""
     if path is None:
@@ -223,12 +230,13 @@ def sta_inspect(
     if spec_files:
         from asta.oracle_extractor import extract_oracles_from_files, save_project_oracles
 
-        llm_client, effective_ai = maybe_init_llm_client(
+        llm_client, effective_ai, confirm_remote_cb = maybe_init_llm_client_with_consent(
             workspace_path,
             path_obj,
             ai_enabled=ai_enabled,
             json_mode=json_mode,
             purpose="AI normalization",
+            model_override=model_override,
         )
 
         try:
@@ -237,6 +245,7 @@ def sta_inspect(
                 llm_client=llm_client,
                 ai_enabled=effective_ai,
                 project_id=registered.id if registered else None,
+                confirm_remote_cb=confirm_remote_cb,
             )
             if registered is not None:
                 save_project_oracles(workspace_path, registered.id, oracle_bundle)

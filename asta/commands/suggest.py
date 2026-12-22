@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import click
 
 from asta.ai.gap_analysis import analyze_test_gaps
@@ -10,6 +12,7 @@ from asta.commands.common import (
     EXIT_SUCCESS,
     AstaCliError,
     finish_command,
+    maybe_init_llm_client_with_consent,
     resolve_project_for_cli,
 )
 from asta.models import resolve_workspace_path
@@ -18,11 +21,38 @@ from asta.models import resolve_workspace_path
 @click.command("suggest", help="List test coverage gaps with suggested test types")
 @click.argument("path", type=str, required=False)
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON")
-def sta_suggest(path: str | None, json_mode: bool) -> None:
+@click.option(
+    "--ai/--no-ai",
+    "ai_enabled",
+    default=None,
+    help="Enable or disable AI test gap enhancement (default: auto when .asta/ai.toml is enabled).",
+)
+@click.option(
+    "--model",
+    "model_override",
+    type=str,
+    default=None,
+    help="Override configured AI model for this command.",
+)
+def sta_suggest(
+    path: str | None,
+    json_mode: bool,
+    ai_enabled: bool | None = None,
+    model_override: str | None = None,
+) -> None:
     """Analyze project for test coverage gaps and suggest test types to add."""
     workspace_path = resolve_workspace_path()
     project, resolved_path = resolve_project_for_cli(
         path, workspace_path, json_mode=json_mode, command="suggest"
+    )
+
+    llm_client, effective_ai, confirm_remote_cb = maybe_init_llm_client_with_consent(
+        workspace_path,
+        Path(resolved_path),
+        ai_enabled=ai_enabled,
+        json_mode=json_mode,
+        purpose="AI gap analysis",
+        model_override=model_override,
     )
 
     from asta.adapters.playwright_crawler import load_page_contexts
@@ -43,6 +73,9 @@ def sta_suggest(path: str | None, json_mode: bool) -> None:
             context_bundle=context_bundle,
             intake_mode=getattr(project, "intake_mode", "local"),
             target_url=getattr(project, "target_url", None),
+            llm_client=llm_client,
+            ai_enabled=effective_ai,
+            confirm_remote_cb=confirm_remote_cb,
         )
     except Exception as exc:
         raise AstaCliError(

@@ -486,14 +486,18 @@ def stage_black_box_web_inputs(
     storage_state_container_path: str | None = None,
     auth_headers_container_path: str | None = None,
 ) -> None:
-    """Write script, blackbox_input.json, and hash-verified workspace specs into outputs scratch."""
+    """Write script, blackbox_input.json, and hash-verified workspace/draft specs into outputs scratch."""
+    from asta.draft_manifest import load_and_verify_draft_dir
+
     workspace_specs = list(spec.get("workspace_specs") or [])
     expected_specs_hash = spec.get("workspace_specs_sha256")
+    specs_dest_dir = scratch_dir / "bb_specs"
+    combined_specs: list[str] = []
+
     if workspace_specs:
         import hashlib
 
         specs_src_dir = Path(workspace_path) / ".asta" / "projects" / project_id / "specs"
-        specs_dest_dir = scratch_dir / "bb_specs"
         specs_dest_dir.mkdir(parents=True, exist_ok=True)
         hasher = hashlib.sha256()
         for rel_name in sorted(workspace_specs):
@@ -510,10 +514,45 @@ def stage_black_box_web_inputs(
             hasher.update(raw)
             hasher.update(b"\x00")
             shutil.copyfile(src_file, specs_dest_dir / rel_name)
+            combined_specs.append(rel_name)
         if expected_specs_hash and hasher.hexdigest() != expected_specs_hash:
             raise ValueError(
                 "Imported workspace Playwright spec hash differs from approved plan; regenerate plan."
             )
+
+    draft_specs = list(spec.get("draft_specs") or [])
+    if draft_specs:
+        draft_dir_raw = spec.get("draft_dir")
+        if not draft_dir_raw:
+            raise ValueError("draft_specs configured without draft_dir; regenerate plan.")
+        draft_root = Path(str(draft_dir_raw))
+        load_and_verify_draft_dir(
+            draft_root,
+            expected_hashes=spec.get("draft_file_hashes"),
+            expected_bundle_sha256=spec.get("draft_bundle_sha256"),
+        )
+        draft_dest_root = (specs_dest_dir / "__drafts__").resolve()
+        draft_dest_root.mkdir(parents=True, exist_ok=True)
+        resolved_draft_root = draft_root.resolve()
+        for rel_name in sorted(draft_specs):
+            if (
+                not rel_name
+                or rel_name.startswith("/")
+                or "\\" in rel_name
+                or ".." in Path(rel_name).parts
+            ):
+                raise ValueError(f"Unsafe draft spec path: {rel_name!r}")
+            src_file = (resolved_draft_root / rel_name).resolve()
+            if not src_file.is_relative_to(resolved_draft_root) or not src_file.is_file():
+                raise ValueError(
+                    f"Bound draft Playwright spec '{rel_name}' is missing; regenerate plan."
+                )
+            dest_file = (draft_dest_root / rel_name).resolve()
+            if not dest_file.is_relative_to(draft_dest_root):
+                raise ValueError(f"Draft spec staging path traversal rejected: {rel_name!r}")
+            dest_file.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src_file, dest_file)
+            combined_specs.append(f"__drafts__/{rel_name}")
 
     net_cfg = spec.get("network_policy") or {}
     payload = {
@@ -522,7 +561,7 @@ def stage_black_box_web_inputs(
         "accessibility": bool(spec.get("accessibility", False)),
         "timeout_seconds": int((spec.get("limits") or {}).get("timeout_seconds", 60) or 60),
         "allow_loopback_targets": bool(net_cfg.get("allow_loopback_targets", False)),
-        "workspace_specs": workspace_specs,
+        "workspace_specs": combined_specs,
         **({"shard": str(spec["shard"])} if spec.get("shard") else {}),
         "storage_state_path": storage_state_container_path,
         "auth_headers_path": auth_headers_container_path,

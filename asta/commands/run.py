@@ -116,18 +116,21 @@ def sta_run(
             command="run",
         ) from exc
 
-    # Auto-generate reports at end of run (runner.py._finalize_execution_summary already generates them with full project + canaries)
-    # Only generate if runner didn't already (e.g., when json_mode and not ci_mode)
+    # Auto-generate reports only if runner did not already produce them (preserves runner canary redactions).
     if not json_mode or ci_mode:
         try:
             persistence = PersistenceManager(workspace_path)
-            composer = ReportComposer(workspace_path)
-            composer.generate(
-                summary=summary.to_dict(),
-                project=project.to_dict(),
-                report_format="all",
-                extra_canaries=tuple(getattr(summary, "canaries", [])),
-            )
+            report_json_file = workspace_path / "reports" / summary.run_id / "report.json"
+            if not report_json_file.is_file():
+                from asta.worker.result_parser import get_transient_run_canaries
+
+                composer = ReportComposer(workspace_path)
+                composer.generate(
+                    summary=summary.to_dict(),
+                    project=project.to_dict(),
+                    report_format="all",
+                    extra_canaries=get_transient_run_canaries(summary.run_id),
+                )
             # Generate failure reproduction bundle if any failures
             if summary.failed_count > 0 or summary.error_count > 0:
                 _generate_failure_bundle(persistence, summary, project, workspace_path)

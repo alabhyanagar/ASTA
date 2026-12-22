@@ -212,12 +212,12 @@ def bind_execution_specs(
             continue
 
         if check.adapter_id == "pytest_adapter":
-            expected_py_type = {
-                "pytest_unit": "unit",
-                "pytest_integration": "integration",
-                "pytest_regression": "regression",
-                "pytest_system": "system",
-            }.get(check.capability_id, "unit")
+            expected_py_types = {
+                "pytest_unit": {"unit", "acceptance", "requirement_oracle", "pytest_unit"},
+                "pytest_integration": {"integration", "pytest_integration"},
+                "pytest_regression": {"regression", "pytest_regression"},
+                "pytest_system": {"system", "pytest_system"},
+            }.get(check.capability_id, {"unit", check.capability_id})
             draft_binding = authorization_manifest.get("draft_binding")
             draft_py_paths: list[str] = []
             if draft_binding:
@@ -225,7 +225,7 @@ def bind_execution_specs(
                     f"/workspace/drafts/{f['path']}"
                     for f in draft_binding.get("files", [])
                     if f.get("stack", "").lower() == "python"
-                    and f.get("test_type", "unit").lower() in {expected_py_type, check.capability_id}
+                    and f.get("test_type", "unit").lower() in expected_py_types
                     and f["path"].endswith(".py")
                 ]
             if check.capability_id in selector_plan:
@@ -458,7 +458,11 @@ def bind_execution_specs(
             continue
 
         if check.adapter_id == "jest_adapter":
-            expected_js_type = "integration" if check.capability_id == "jest_integration" else "unit"
+            expected_js_types = (
+                {"integration", "jest_integration"}
+                if check.capability_id == "jest_integration"
+                else {"unit", "acceptance", "requirement_oracle", "jest_unit"}
+            )
             draft_binding = authorization_manifest.get("draft_binding")
             draft_js_paths: list[str] = []
             if draft_binding:
@@ -466,7 +470,7 @@ def bind_execution_specs(
                     f"/workspace/drafts/{f['path']}"
                     for f in draft_binding.get("files", [])
                     if f.get("stack", "").lower() in ("javascript", "typescript")
-                    and f.get("test_type", "unit").lower() in {expected_js_type, check.capability_id}
+                    and f.get("test_type", "unit").lower() in expected_js_types
                     and f["path"].endswith(
                         (".test.ts", ".test.tsx", ".test.js", ".test.jsx", ".spec.ts", ".spec.tsx", ".spec.js", ".spec.jsx")
                     )
@@ -491,7 +495,7 @@ def bind_execution_specs(
                     for r in (_to_pkg_rel(f) for f in changed_mapping.impacted_files)
                     if r is not None and r in js_selectors
                 )
-                if not impacted_js:
+                if not impacted_js and not draft_js_paths:
                     _exclude_unimpacted(check, _changed_since_spec("impacted", impacted_js))
                     continue
                 js_selectors = impacted_js
@@ -735,8 +739,24 @@ def bind_execution_specs(
                     check.reason = f"Blocked: invalid Playwright shard '{_pw_shard}': {_shard_exc}"
                     continue
 
+            draft_binding = authorization_manifest.get("draft_binding")
+            expected_pw_types = (
+                {"accessibility", "playwright_accessibility"}
+                if check.capability_id == "playwright_accessibility"
+                else {"ui", "e2e", "acceptance", "requirement_oracle", "playwright_ui"}
+            )
+            draft_specs: list[str] = []
+            if draft_binding:
+                draft_specs = [
+                    f["path"]
+                    for f in draft_binding.get("files", [])
+                    if f.get("stack", "").lower() == "playwright"
+                    and f.get("test_type", "ui").lower() in expected_pw_types
+                    and f["path"].endswith((".spec.ts", ".spec.js", ".spec.mjs"))
+                ]
             use_black_box_web = bool(ws_specs) or (
-                not has_repo_pw and getattr(project, "intake_mode", "local") == "black_box"
+                not has_repo_pw
+                and (bool(draft_specs) or getattr(project, "intake_mode", "local") == "black_box")
             )
             _pw_auth = authorization_manifest.get("auth_session")
             if (
@@ -763,15 +783,6 @@ def bind_execution_specs(
                 expectation_src = (
                     "user_criteria" if (ws_specs or has_oracles) else "defined_universal_check"
                 )
-                # Check for draft_binding in black_box_web mode
-                draft_binding = authorization_manifest.get("draft_binding")
-                draft_specs = []
-                if draft_binding:
-                    draft_specs = [
-                        f["path"]
-                        for f in draft_binding.get("files", [])
-                        if f.get("stack", "").lower() == "playwright" and f["path"].endswith((".spec.ts", ".spec.js"))
-                    ]
                 check.target = target_url
                 check.limits = dict(limits_dict)
                 spec_payload = {
@@ -839,15 +850,7 @@ def bind_execution_specs(
 
             pw_selectors = ["."]
             pw_scoping_spec = None
-            # Check for draft_binding
-            draft_binding = authorization_manifest.get("draft_binding")
-            draft_pw_paths = []
-            if draft_binding:
-                draft_pw_paths = [
-                    f"/workspace/drafts/{f['path']}"
-                    for f in draft_binding.get("files", [])
-                    if f.get("stack", "").lower() == "playwright" and f["path"].endswith((".spec.ts", ".spec.js"))
-                ]
+            draft_pw_paths = [f"/workspace/drafts/{p}" for p in draft_specs]
             if scoping_active and not scoping_uncertain:
                 def _to_pw_rel(rel: str, _pw_rel: str = pw_rel) -> str | None:
                     if _pw_rel in {"", "."}:

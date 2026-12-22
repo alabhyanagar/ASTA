@@ -59,21 +59,24 @@ def load_effective_ai_dict(
     """
     # Load workspace AI config
     workspace_ai_path = workspace_ai_config_path(Path(workspace_path))
-    workspace_ai = {}
+    workspace_ai: dict[str, Any] = {}
     if workspace_ai_path.exists():
         try:
             with open(workspace_ai_path, "rb") as f:
                 import tomllib
-                workspace_ai = tomllib.load(f).get("ai", {})
+
+                raw_ws = tomllib.load(f).get("ai", {})
+                if isinstance(raw_ws, dict):
+                    workspace_ai = raw_ws
         except Exception:
             pass
 
     # Load project AI config if project_path provided
-    project_ai = {}
+    project_ai: dict[str, Any] = {}
     if project_path is not None:
         project_config = load_project_configuration(project_path)
-        if project_config:
-            project_ai = project_config.get("ai", {})
+        if project_config and isinstance(project_config.get("ai"), dict):
+            project_ai = project_config["ai"]
 
     # Merge: workspace .asta/ai.toml [ai] overrides project asta.toml [ai]
     merged = {**project_ai, **workspace_ai}

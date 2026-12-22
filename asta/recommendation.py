@@ -68,9 +68,14 @@ class Recommendation:
     reviewed_at: str | None = None
     reviewed_by: str | None = None
     review_decision: str | None = None  # approved/declined/deferred
+    project_id: str | None = None
+    source_run_id: str | None = None
+    source_explore_id: str | None = None
+    suggested_draft_dir: str | None = None
+    suggested_scope_types: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
-        return {
+        data = {
             "recommendation_id": self.recommendation_id,
             "type": self.type,
             "capability_id": self.capability_id,
@@ -88,6 +93,17 @@ class Recommendation:
             "reviewed_by": self.reviewed_by,
             "review_decision": self.review_decision,
         }
+        if self.project_id is not None:
+            data["project_id"] = self.project_id
+        if self.source_run_id is not None:
+            data["source_run_id"] = self.source_run_id
+        if self.source_explore_id is not None:
+            data["source_explore_id"] = self.source_explore_id
+        if self.suggested_draft_dir is not None:
+            data["suggested_draft_dir"] = self.suggested_draft_dir
+        if self.suggested_scope_types:
+            data["suggested_scope_types"] = list(self.suggested_scope_types)
+        return data
 
 
 @dataclass
@@ -234,6 +250,41 @@ class RecommendationManager:
 
     def list_pending_recommendations(self) -> list[Recommendation]:
         return [r for r in self.recommendations.values() if r.status == "pending"]
+
+    def list_pending_for_project(self, project_id: str) -> list[Recommendation]:
+        return [
+            r
+            for r in self.recommendations.values()
+            if r.status == "pending" and (r.project_id == project_id or r.project_id is None)
+        ]
+
+    def upsert_pending_recommendations(self, items: list[Recommendation]) -> list[Recommendation]:
+        """Insert or refresh pending follow-up recommendations keyed per project+capability."""
+        stored: list[Recommendation] = []
+        for item in items:
+            existing = next(
+                (
+                    r
+                    for r in self.recommendations.values()
+                    if r.status == "pending"
+                    and r.project_id == item.project_id
+                    and r.capability_id == item.capability_id
+                    and r.type == item.type
+                ),
+                None,
+            )
+            if existing is not None:
+                existing.rationale = item.rationale
+                existing.evidence = list(item.evidence)
+                existing.source_run_id = item.source_run_id
+                existing.source_explore_id = item.source_explore_id
+                existing.suggested_draft_dir = item.suggested_draft_dir
+                existing.suggested_scope_types = list(item.suggested_scope_types)
+                stored.append(existing)
+            else:
+                self.recommendations[item.recommendation_id] = item
+                stored.append(item)
+        return stored
 
     def review_recommendation(
         self,
@@ -469,9 +520,12 @@ class RecommendationReviewWorkflow:
         recs_file = workspace / "recommendations.json"
         if recs_file.exists():
             data = json.loads(recs_file.read_text())
+            known_fields = set(Recommendation.__dataclass_fields__.keys())
             for rec_data in data:
-                rec = Recommendation(**rec_data)
-                self.rec_manager.recommendations[rec.recommendation_id] = rec
+                if isinstance(rec_data, dict):
+                    filtered = {k: v for k, v in rec_data.items() if k in known_fields}
+                    rec = Recommendation(**filtered)
+                    self.rec_manager.recommendations[rec.recommendation_id] = rec
 
         # Load bindings
         bindings_file = workspace / "approval_bindings.json"
@@ -583,21 +637,37 @@ class RecommendationReviewWorkflow:
         reviewer: str,
         source_path: str = "",
         execution_bindings: dict[str, Any] | None = None,
+        project_id: str | None = None,
     ) -> dict:
         """Create approval binding after recommendation review."""
 
-        # Get recommendation decisions
-        approved_recs = self.rec_manager.get_approved_recommendations()
-        declined_recs = self.rec_manager.get_declined_recommendations()
+        # Get recommendation decisions scoped to project when project_id is supplied
+        approved_recs = [
+            r
+            for r in self.rec_manager.get_approved_recommendations()
+            if project_id is None or r.project_id in (project_id, None)
+        ]
+        declined_recs = [
+            r
+            for r in self.rec_manager.get_declined_recommendations()
+            if project_id is None or r.project_id in (project_id, None)
+        ]
         deferred_recs = [
-            r for r in self.rec_manager.recommendations.values() if r.status == "deferred"
+            r
+            for r in self.rec_manager.recommendations.values()
+            if r.status == "deferred"
+            and (project_id is None or r.project_id in (project_id, None))
         ]
 
-        # Determine approved checks (included + approved recommendations)
+        # Determine approved checks (included + legacy unpromoted recommendations)
         all_approved_checks = list(approved_checks)
         for rec in approved_recs:
             cap = self.capability_registry.get(rec.capability_id)
-            if cap:
+            if (
+                cap
+                and cap.capability_id not in all_approved_checks
+                and project_id is None
+            ):
                 all_approved_checks.append(f"{cap.capability_id}_recommended")
 
         binding = self.binding_manager.create_binding(
@@ -715,12 +785,55 @@ def _resolve_plan_check_exclusions(
     return resolved, None
 
 
+def _resolve_pending_recommendation_tokens(
+    plan: Any,
+    workflow: RecommendationReviewWorkflow,
+    project_id: str,
+    tokens: list[str] | tuple[str, ...] | None,
+    *,
+    flag_name: str,
+) -> tuple[list[tuple[Any | None, Recommendation | None]], str | None]:
+    """Match requested --approve-recommendation/--decline-recommendation IDs to plan checks/records."""
+    cleaned = [str(item).strip() for item in (tokens or []) if str(item).strip()]
+    if not cleaned:
+        return [], None
+
+    pending_checks = [c for c in plan.checks if c.state == "pending_recommendation"]
+    pending_recs = workflow.rec_manager.list_pending_for_project(project_id)
+    resolved: list[tuple[Any | None, Recommendation | None]] = []
+    available = sorted(
+        {*(c.capability_id for c in pending_checks), *(r.recommendation_id for r in pending_recs)}
+    )
+    avail_str = ", ".join(available) or "none"
+
+    for token in cleaned:
+        chk_matches = [c for c in pending_checks if c.capability_id == token or c.key == token]
+        rec_matches = [
+            r for r in pending_recs if r.recommendation_id == token or r.capability_id == token
+        ]
+        if not chk_matches and not rec_matches:
+            return [], (
+                f"Unknown pending recommendation '{token}' in {flag_name}. "
+                f"Pending recommendations: {avail_str}"
+            )
+        chk = chk_matches[0] if chk_matches else None
+        rec = rec_matches[0] if rec_matches else None
+        if chk is None and rec is not None:
+            chk = next((c for c in pending_checks if c.capability_id == rec.capability_id), None)
+        if rec is None and chk is not None:
+            rec = next((r for r in pending_recs if r.capability_id == chk.capability_id), None)
+        resolved.append((chk, rec))
+    return resolved, None
+
+
 def approve_command(
     path: str | None = None,
     confirm_all: bool = False,
     show_plan: bool = False,
     workspace_path: Path | None = None,
     exclude_checks: list[str] | tuple[str, ...] | None = None,
+    approve_recommendations: list[str] | tuple[str, ...] | None = None,
+    decline_recommendations: list[str] | tuple[str, ...] | None = None,
     non_interactive: bool = False,
     quiet: bool = False,
     plan_selector: int | str | None = None,
@@ -746,6 +859,8 @@ def approve_command(
         show_plan=show_plan,
         workspace_path=workspace_path,
         exclude_checks=exclude_checks,
+        approve_recommendations=approve_recommendations,
+        decline_recommendations=decline_recommendations,
         non_interactive=non_interactive,
         quiet=quiet,
         plan_selector=plan_selector,
@@ -759,6 +874,8 @@ def approve_command_impl(
     show_plan: bool = False,
     workspace_path: Path | None = None,
     exclude_checks: list[str] | tuple[str, ...] | None = None,
+    approve_recommendations: list[str] | tuple[str, ...] | None = None,
+    decline_recommendations: list[str] | tuple[str, ...] | None = None,
     non_interactive: bool = False,
     quiet: bool = False,
     plan_selector: int | str | None = None,
@@ -860,7 +977,7 @@ def approve_command_impl(
         # Re-verify the draft directory against the plan's bundle SHA-256
         try:
             load_and_verify_draft_dir(Path(resolved_req), expected_bundle_sha256=plan_draft_bundle_sha256)
-        except ValueError as exc:
+        except (ValueError, OSError) as exc:
             msg = f"Draft bundle verification failed: {exc}"
             _say(msg)
             return {
@@ -874,7 +991,7 @@ def approve_command_impl(
         # Even without CLI flag, re-verify drafts if plan has them
         try:
             load_and_verify_draft_dir(Path(plan_draft_dir), expected_bundle_sha256=plan_draft_bundle_sha256)
-        except ValueError as exc:
+        except (ValueError, OSError) as exc:
             msg = f"Draft bundle verification failed (plan has draft_dir): {exc}"
             _say(msg)
             return {
@@ -904,13 +1021,176 @@ def approve_command_impl(
             target_check.state = "excluded"
             target_check.reason = "Excluded by user during approval"
             target_check.execution_spec = {}
-    new_hash = plan.recompute_content_hash() if newly_excluded_ids else plan.content_hash
+
+    registry = CapabilityRegistry()
+    workflow = RecommendationReviewWorkflow(registry, ws_path)
+    promoted_rec_ids: list[str] = []
+    declined_rec_ids: list[str] = []
+    promoted_cap_ids: list[str] = []
+
+    if approve_recommendations or decline_recommendations:
+        if show_plan:
+            msg = "--approve-recommendation/--decline-recommendation cannot be combined with --show-plan."
+            _say(msg)
+            return {
+                "ok": False,
+                "status": "invalid_usage",
+                "exit_code": 2,
+                "error": msg,
+                "data": {"project_id": project.id, "project_name": project.name},
+            }
+        approved_pairs, app_err = _resolve_pending_recommendation_tokens(
+            plan,
+            workflow,
+            project.id,
+            approve_recommendations,
+            flag_name="--approve-recommendation",
+        )
+        if app_err:
+            _say(app_err)
+            return {
+                "ok": False,
+                "status": "invalid_usage",
+                "exit_code": 2,
+                "error": app_err,
+                "data": {"project_id": project.id, "project_name": project.name},
+            }
+        declined_pairs, dec_err = _resolve_pending_recommendation_tokens(
+            plan,
+            workflow,
+            project.id,
+            decline_recommendations,
+            flag_name="--decline-recommendation",
+        )
+        if dec_err:
+            _say(dec_err)
+            return {
+                "ok": False,
+                "status": "invalid_usage",
+                "exit_code": 2,
+                "error": dec_err,
+                "data": {"project_id": project.id, "project_name": project.name},
+            }
+
+        risk_order = {"low": 0, "medium": 1, "high": 2, "critical": 3}
+        approved_risk_rank = risk_order.get(str(plan.risk_approval or "low").lower(), 0)
+        needs_rebind = False
+        draft_override: Path | None = None
+
+        for chk, rec in approved_pairs:
+            if rec is not None:
+                workflow.rec_manager.review_recommendation(
+                    rec.recommendation_id, "approved", reviewer="cli-user"
+                )
+                promoted_rec_ids.append(rec.recommendation_id)
+                if rec.suggested_draft_dir and draft_override is None and not plan_draft_dir:
+                    cand_dir = Path(rec.suggested_draft_dir)
+                    if cand_dir.is_dir():
+                        draft_override = cand_dir
+            if chk is not None:
+                chk_rank = risk_order.get(str(chk.risk_level or "low").lower(), 0)
+                if chk_rank > approved_risk_rank:
+                    chk.state = "awaiting_authorization"
+                    chk.reason = (
+                        f"Awaiting authorization: risk '{chk.risk_level}' exceeds approved risk_approval '{plan.risk_approval}'"
+                    )
+                    chk.execution_spec = {}
+                else:
+                    chk.state = "included"
+                    chk.reason = "Promoted from pending recommendation via explicit human approval"
+                    for tt in getattr(chk, "test_type", "").split(","):
+                        if tt and tt not in plan.scope_types:
+                            plan.scope_types.append(tt)
+                            if hasattr(plan.provenance, "scope_types"):
+                                plan.provenance.scope_types = list(plan.scope_types)
+                    promoted_cap_ids.append(chk.capability_id)
+                    needs_rebind = True
+
+        for chk, rec in declined_pairs:
+            if rec is not None:
+                workflow.rec_manager.review_recommendation(
+                    rec.recommendation_id, "declined", reviewer="cli-user"
+                )
+                declined_rec_ids.append(rec.recommendation_id)
+            if chk is not None and chk.state == "pending_recommendation":
+                chk.state = "excluded"
+                chk.reason = "Follow-up recommendation declined by user"
+                chk.execution_spec = {}
+
+        if needs_rebind:
+            from asta.adapters.playwright_crawler import prepare_black_box_plan_inputs
+            from asta.commands.plan import _resolve_api_plan_inputs, _resolve_auth_plan_inputs
+            from asta.configuration import load_project_configuration
+            from asta.planner import DeterministicPlanner
+
+            cfg_data = load_project_configuration(Path(project.source_path)) or {}
+            eff_target = getattr(project, "target_url", None)
+            api_exec, _ = _resolve_api_plan_inputs(
+                Path(project.source_path),
+                cfg_data.get("api") or {},
+                eff_target,
+                None,
+                project_runs_dir=project.get_runs_dir(ws_path),
+                black_box_mode=(getattr(project, "intake_mode", "local") == "black_box"),
+            )
+            _, bb_execution_cfg = prepare_black_box_plan_inputs(
+                ws_path, project, api_exec.get("target_url")
+            )
+            rebind_manifest: dict[str, Any] = {
+                "allowed_targets": api_exec["allowed_targets"],
+                "authorized_risks": [],
+                "api_assertions": api_exec["assertions"],
+                "api_execution": api_exec,
+                "black_box_execution": bb_execution_cfg,
+                "security_tools": (cfg_data.get("security") or {}).get("tools"),
+                "security_fail_on_severity": (cfg_data.get("security") or {}).get(
+                    "fail_on_severity", "high"
+                ),
+                "auth_session": _resolve_auth_plan_inputs(
+                    cfg_data.get("auth") or {}, cfg_data.get("api") or {}
+                ),
+                "quality_gates": cfg_data.get("quality_gates") or {},
+            }
+            active_draft = Path(plan_draft_dir) if plan_draft_dir else draft_override
+            if active_draft is not None:
+                try:
+                    dm = load_and_verify_draft_dir(active_draft)
+                    rebind_manifest["draft_binding"] = {
+                        "draft_dir": str(active_draft.resolve()),
+                        "draft_file_hashes": dict(dm.all_file_hashes),
+                        "draft_bundle_sha256": dm.bundle_sha256,
+                        "files": [f.model_dump() for f in dm.files],
+                    }
+                    if hasattr(plan.provenance, "draft_dir"):
+                        plan.provenance.draft_dir = str(active_draft.resolve())
+                        plan.provenance.draft_bundle_sha256 = dm.bundle_sha256
+                        plan.provenance.ai_off = False
+                    plan.ai_off = False
+                except (ValueError, OSError) as exc:
+                    msg = f"Promoted recommendation draft bundle failed verification: {exc}"
+                    _say(msg)
+                    return {
+                        "ok": False,
+                        "status": "tampered_drafts",
+                        "exit_code": 2,
+                        "error": msg,
+                        "data": {"project_id": project.id, "project_name": project.name},
+                    }
+            planner_inst = DeterministicPlanner(registry)
+            plan.checks = planner_inst._bind_execution_specs(project, plan.checks, rebind_manifest)
+
+    new_hash = (
+        plan.recompute_content_hash()
+        if (newly_excluded_ids or promoted_cap_ids or declined_rec_ids or promoted_rec_ids)
+        else plan.content_hash
+    )
 
     included = plan.get_included_checks()
     awaiting_auth = plan.get_awaiting_authorization_checks()
     excluded = plan.get_excluded_checks()
     blocked = plan.get_blocked_checks()
     unsupported = plan.get_unsupported_checks()
+    pending_recs = [c for c in plan.checks if c.state == "pending_recommendation"]
 
     _say("--- Approval Review Plan ---")
     _say(f"Project: {plan.project_name}")
@@ -964,6 +1244,10 @@ def approve_command_impl(
         _say(f"Blocked checks: {len(blocked)}")
     if unsupported:
         _say(f"Unsupported checks: {len(unsupported)}")
+    if pending_recs:
+        _say(f"Pending follow-up recommendations (not included until approved): {len(pending_recs)}")
+        for check in pending_recs:
+            _say(f"  [PENDING RECOMMENDATION] {check.capability_id}: {check.title} ({check.reason})")
 
     base_data = {
         "project_id": project.id,
@@ -976,6 +1260,9 @@ def approve_command_impl(
         "included_checks": [c.capability_id for c in included],
         "excluded_checks": [c.capability_id for c in excluded],
         "newly_excluded_checks": list(newly_excluded_ids),
+        "pending_recommendations": [c.capability_id for c in pending_recs],
+        "approved_recommendations": list(promoted_rec_ids),
+        "declined_recommendations": list(declined_rec_ids),
         "awaiting_authorization_checks": [c.capability_id for c in awaiting_auth],
         "blocked_checks": [c.capability_id for c in blocked],
         "unsupported_checks": [c.capability_id for c in unsupported],
@@ -1030,9 +1317,7 @@ def approve_command_impl(
             "data": base_data,
         }
 
-    registry = CapabilityRegistry()
-    workflow = RecommendationReviewWorkflow(registry, ws_path)
-    if newly_excluded_ids:
+    if newly_excluded_ids or promoted_cap_ids or declined_rec_ids or promoted_rec_ids:
         for existing_binding in workflow.binding_manager.bindings.values():
             if (
                 existing_binding.project_name == project.name
@@ -1042,8 +1327,9 @@ def approve_command_impl(
             ):
                 workflow.binding_manager.invalidate_binding(
                     existing_binding.binding_id,
-                    f"Plan content hash changed due to approval exclusions ({old_hash[:12]}... -> {new_hash[:12]}...)",
+                    f"Plan content hash changed due to approval review ({old_hash[:12]}... -> {new_hash[:12]}...)",
                 )
+        workflow._save_to_workspace()
         plan.save(ws_path, project.id)
 
     execution_bindings = {
@@ -1061,6 +1347,7 @@ def approve_command_impl(
         reviewer="cli-user",
         source_path=str(Path(project.source_path).resolve()),
         execution_bindings=execution_bindings,
+        project_id=project.id,
     )
 
     current_plan = project.get_current_plan(ws_path)
@@ -1070,6 +1357,8 @@ def approve_command_impl(
         project.checks_blocked = [c.capability_id for c in blocked]
         project.checks_unsupported = [c.capability_id for c in unsupported]
         project.checks_awaiting_authorization = [c.capability_id for c in awaiting_auth]
+        if promoted_cap_ids:
+            project.scope.types = list(plan.scope_types)
         project.save(ws_path)
         PersistenceManager(ws_path).sync_project_record(project)
 
@@ -1100,7 +1389,7 @@ def approve_command_impl(
         plan_id=f"{project.id}:{plan.plan_revision}",
         plan_hash=plan.content_hash,
         approved_checks=[check.capability_id for check in included],
-        approved_recommendations=[],
+        approved_recommendations=promoted_rec_ids,
         excluded_checks=[c.capability_id for c in excluded],
         reason="User approved the exact persisted plan revision.",
     )

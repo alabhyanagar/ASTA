@@ -12,7 +12,9 @@ from asta.commands.common import (
     EXIT_BLOCKED_OR_INVALID,
     EXIT_SUCCESS,
     AstaCliError,
+    ensure_project_mutable,
     finish_command,
+    maybe_init_llm_client_with_consent,
     resolve_changed_since,
     resolve_project_for_cli,
 )
@@ -55,6 +57,50 @@ from asta.scope import normalize_scope_types
     default=None,
     help="Optional unique label for this run (used with 'asta diff' / 'asta report').",
 )
+@click.option(
+    "--ai/--no-ai",
+    "ai_enabled",
+    default=None,
+    help="Enable or disable AI draft generation & failure diagnosis (default: auto when .asta/ai.toml is enabled).",
+)
+@click.option(
+    "--model",
+    "model_override",
+    type=str,
+    default=None,
+    help="Override configured AI model for this command.",
+)
+@click.option(
+    "--focus",
+    type=str,
+    default=None,
+    help="Focus generated drafts on a specific module, route, or capability.",
+)
+@click.option(
+    "--max-files",
+    type=click.IntRange(1, 50),
+    default=5,
+    show_default=True,
+    help="Maximum number of draft files to synthesize when --generate-drafts is set.",
+)
+@click.option(
+    "--generate-drafts",
+    is_flag=True,
+    default=False,
+    help="Generate test drafts into .asta/drafts/<plan_hash>/ before planning.",
+)
+@click.option(
+    "--allow-ai-drafts",
+    is_flag=True,
+    default=False,
+    help="Explicitly allow binding and executing verified drafts in /workspace/drafts:ro.",
+)
+@click.option(
+    "--include-drafts",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    default=None,
+    help="Bind and execute a verified draft bundle directory (requires --allow-ai-drafts).",
+)
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON")
 def sta_test(
     path: str | None,
@@ -76,8 +122,23 @@ def sta_test(
     verbose: bool,
     run_name: str | None,
     json_mode: bool,
+    ai_enabled: bool | None = None,
+    model_override: str | None = None,
+    focus: str | None = None,
+    max_files: int = 5,
+    generate_drafts: bool = False,
+    allow_ai_drafts: bool = False,
+    include_drafts: Path | None = None,
 ) -> None:
     """Run tests with a single command: inspect → plan → approve → run."""
+    if include_drafts is not None and not allow_ai_drafts:
+        raise AstaCliError(
+            "--include-drafts requires explicit --allow-ai-drafts opt-in before drafted tests can execute.",
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="blocked",
+            error_code="ai_draft_approval_required",
+            command="test",
+        )
     workspace_path = resolve_workspace_path()
 
     # Resolve project (auto-initialize only when explicitly missing)
@@ -100,6 +161,17 @@ def sta_test(
         project, resolved_path = resolve_project_for_cli(
             target_path, workspace_path, json_mode=json_mode, command="test"
         )
+
+    ensure_project_mutable(project, command="test", action="plan and execute checks")
+
+    llm_client, effective_ai, confirm_remote_cb = maybe_init_llm_client_with_consent(
+        workspace_path,
+        Path(resolved_path),
+        ai_enabled=ai_enabled,
+        json_mode=json_mode,
+        purpose="AI test enhancement",
+        model_override=model_override,
+    )
 
     # Determine test types (supports both repeatable --types and comma-separated values)
     test_types = normalize_scope_types(types) if types else []
@@ -243,20 +315,91 @@ def sta_test(
                 + (" (full suite override)" if full_suite else "")
             )
 
+    # Optional M2d draft synthesis (--generate-drafts) / draft binding (--include-drafts)
+    drafts_generated_info: dict[str, Any] | None = None
+    effective_include_drafts: Path | None = (
+        Path(include_drafts).resolve() if include_drafts is not None else None
+    )
+    if generate_drafts:
+        from asta.adapters.playwright_crawler import load_page_contexts
+        from asta.ai.generator import DraftGenerator
+        from asta.inspection import load_project_context
+        from asta.oracle_extractor import load_project_oracles
+
+        seed_plan = create_plan(
+            project=project,
+            inspection_facts=inspection_facts,
+            project_scope=project_scope,
+            authorization_manifest=authorization_manifest,
+            plan_revision=1,
+            changed_mapping=changed_mapping,
+            changed_result=changed_result,
+            full_suite=full_suite,
+        )
+        oracle_bundle = load_project_oracles(workspace_path, project.id)
+        oracles = oracle_bundle.oracles if oracle_bundle is not None else []
+        page_contexts = load_page_contexts(workspace_path, project.id)
+        context_bundle = load_project_context(workspace_path, project.id)
+        _, draft_manifest, bundle_dir = DraftGenerator().run_four_step_pipeline(
+            project_path=Path(resolved_path),
+            workspace_path=workspace_path,
+            output_base_dir=Path(resolved_path) / ".asta" / "drafts",
+            project_id=project.id,
+            oracles=oracles,
+            page_contexts=page_contexts,
+            context_bundle=context_bundle,
+            plan_hash=seed_plan.content_hash[:12],
+            focus=focus,
+            max_files=max_files,
+            model_override=model_override,
+            llm_client=llm_client,
+            ai_enabled=effective_ai,
+            confirm_remote_cb=confirm_remote_cb,
+            allowed_targets=authorization_manifest.get("allowed_targets"),
+            intake_mode=getattr(project, "intake_mode", "local"),
+            target_url=getattr(project, "target_url", None),
+            ai_sub_dir=True,
+        )
+        if allow_ai_drafts and effective_include_drafts is None:
+            effective_include_drafts = bundle_dir
+        elif not allow_ai_drafts and not json_mode:
+            click.echo(
+                f"Warning: Generated {len(draft_manifest.files)} draft(s) in {bundle_dir}; "
+                "pass --allow-ai-drafts to bind and execute them."
+            )
+        drafts_generated_info = {
+            "draft_dir": str(bundle_dir),
+            "bundle_sha256": draft_manifest.bundle_sha256,
+            "generator_mode": draft_manifest.generator_mode,
+            "files": [f.path for f in draft_manifest.files],
+            "executed": bool(allow_ai_drafts),
+        }
+
+    if effective_include_drafts is not None:
+        authorization_manifest["include_drafts"] = str(effective_include_drafts)
+
     # Check if there's an existing plan that matches the current project scope
     existing_plan = project.get_current_plan(workspace_path)
     existing_digest = None
+    existing_draft_dir = None
     if existing_plan is not None and existing_plan.provenance is not None:
         existing_digest = (
             existing_plan.provenance.get("config_digest")
             if isinstance(existing_plan.provenance, dict)
             else getattr(existing_plan.provenance, "config_digest", None)
         )
+        existing_draft_dir = (
+            existing_plan.provenance.get("draft_dir")
+            if isinstance(existing_plan.provenance, dict)
+            else getattr(existing_plan.provenance, "draft_dir", None)
+        )
 
     # Check if we need to create a new plan or can reuse existing.
-    # Scoping/sidecar/config changes must never be silently ignored by plan reuse.
+    # Scoping/sidecar/config/draft changes must never be silently ignored by plan reuse.
     if (
-        not sidecar
+        effective_include_drafts is None
+        and not existing_draft_dir
+        and not sidecar
         and not resolved_service_sidecars
         and not changed_since
         and not full_suite
@@ -275,17 +418,28 @@ def sta_test(
         # Create new plan
         existing_plans = project.list_plans(workspace_path)
         plan_revision = max((p.plan_revision for p in existing_plans), default=0) + 1
+        prev_plan = project.get_current_plan(workspace_path)
 
-        plan = create_plan(
-            project=project,
-            inspection_facts=inspection_facts,
-            project_scope=project_scope,
-            authorization_manifest=authorization_manifest,
-            plan_revision=plan_revision,
-            changed_mapping=changed_mapping,
-            changed_result=changed_result,
-            full_suite=full_suite,
-        )
+        try:
+            plan = create_plan(
+                project=project,
+                inspection_facts=inspection_facts,
+                project_scope=project_scope,
+                authorization_manifest=authorization_manifest,
+                plan_revision=plan_revision,
+                previous_plan_hash=prev_plan.content_hash if prev_plan is not None else None,
+                changed_mapping=changed_mapping,
+                changed_result=changed_result,
+                full_suite=full_suite,
+            )
+        except ValueError as exc:
+            raise AstaCliError(
+                f"Draft bundle verification failed while creating plan: {exc}",
+                exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="invalid_drafts",
+                error_code="draft_integrity_failed",
+                command="test",
+            ) from exc
 
     # Save project scope and plan
     project.selected_plan_revision = plan.plan_revision
@@ -304,7 +458,31 @@ def sta_test(
             command="test",
             status="plan_created",
             exit_code=EXIT_SUCCESS,
-            data={"plan_revision": plan.plan_revision},
+            data={
+                "plan_revision": plan.plan_revision,
+                **({"drafts_generated": drafts_generated_info} if drafts_generated_info else {}),
+            },
+        )
+        return
+
+    if not plan.get_included_checks() and drafts_generated_info is not None and not allow_ai_drafts:
+        if not json_mode:
+            click.echo(
+                f"No existing repository checks scheduled; drafts saved in {drafts_generated_info['draft_dir']}."
+            )
+            click.echo("Pass --allow-ai-drafts to bind and execute these drafts.")
+        finish_command(
+            json_mode=json_mode,
+            command="test",
+            status="drafts_generated",
+            exit_code=EXIT_SUCCESS,
+            data={
+                "plan_revision": plan.plan_revision,
+                "drafts_generated": drafts_generated_info,
+                "draft_dir": drafts_generated_info["draft_dir"],
+                "bundle_sha256": drafts_generated_info["bundle_sha256"],
+                "executed": False,
+            },
         )
         return
 
@@ -320,6 +498,7 @@ def sta_test(
         workspace_path=workspace_path,
         non_interactive=True,
         quiet=True,
+        include_drafts=effective_include_drafts,
     )
     if int(approve_result.get("exit_code", 1)) != 0:
         raise AstaCliError(
@@ -388,12 +567,42 @@ def sta_test(
     from asta.commands.run import _generate_failure_bundle
     from asta.reporting import ReportComposer
     composer = ReportComposer(workspace_path)
-    composer.generate(
-        summary=summary.to_dict(),
-        project=project.to_dict(),
-        report_format="all",
-        extra_canaries=tuple(getattr(summary, "canaries", [])),
+    summary_dict = summary.to_dict()
+    project_dict = project.to_dict()
+    ai_diagnosis_dict: dict[str, Any] | None = None
+    has_non_passing = any(
+        int(summary_dict.get(k, 0) or 0) > 0
+        for k in ("failed_count", "flaky_count", "blocked_count", "error_count")
     )
+    from asta.worker.result_parser import get_transient_run_canaries
+
+    transient_canaries = get_transient_run_canaries(summary.run_id)
+    if effective_ai and llm_client is not None and has_non_passing:
+        from asta.ai.advisor import diagnose_report_with_ai
+
+        provisional_report = composer.build_report(
+            summary_dict,
+            project_dict,
+            extra_canaries=transient_canaries,
+            artifact_manager=PersistenceManager(workspace_path).artifact_manager,
+        )
+        diag = diagnose_report_with_ai(
+            provisional_report,
+            llm_client=llm_client,
+            ai_enabled=True,
+            confirm_remote_cb=confirm_remote_cb,
+        )
+        if diag is not None:
+            ai_diagnosis_dict = diag.model_dump()
+    report_json_file = workspace_path / "reports" / summary.run_id / "report.json"
+    if ai_diagnosis_dict is not None or not report_json_file.is_file():
+        composer.generate(
+            summary=summary_dict,
+            project=project_dict,
+            report_format="all",
+            extra_canaries=transient_canaries,
+            ai_diagnosis=ai_diagnosis_dict,
+        )
     # Generate failure reproduction bundle if any failures
     if summary.failed_count > 0 or summary.error_count > 0:
         try:
@@ -411,8 +620,9 @@ def sta_test(
         click.echo(f"  Status: {summary.status}")
         click.echo(f"  Verdict: {summary.verdict}")
         click.echo(f"  Counts: total={summary.checks_total}, passed={summary.passed_count}, failed={summary.failed_count}, flaky={summary.flaky_count}")
-        if isinstance(getattr(summary, "quality_gates", None), dict):
-            for _detail in summary.quality_gates.get("details") or []:
+        qgates = getattr(summary, "quality_gates", None)
+        if isinstance(qgates, dict):
+            for _detail in qgates.get("details") or []:
                 if isinstance(_detail, dict) and _detail.get("warning"):
                     click.echo(f"  Warning ({_detail.get('gate', 'gate')}): {_detail['warning']}")
         run_ref = summary.run_name or summary.run_id
@@ -431,6 +641,13 @@ def sta_test(
             "run_name": summary.run_name,
             "verdict": summary.verdict,
             "exit_code": exit_code,
+            **({"drafts_generated": drafts_generated_info} if drafts_generated_info else {}),
+            **(
+                {"draft_dir": str(effective_include_drafts)}
+                if effective_include_drafts is not None
+                else {}
+            ),
+            **({"ai_diagnosis": ai_diagnosis_dict} if ai_diagnosis_dict is not None else {}),
         },
         error_message=error_message if json_mode else None,
         error_code=error_code,
@@ -614,16 +831,17 @@ def sta_init(
     click.echo(f"Detected stacks: {', '.join(config.get('stacks', []))}")
 
 
-def _build_config_from_inspection(inspection) -> dict:
+def _build_config_from_inspection(inspection: Any) -> dict[str, Any]:
     """Build asta.yaml configuration from inspection results."""
-    facts_by_cat = {}
+    facts_by_cat: dict[str, list[Any]] = {}
     for fact in inspection.get_high_confidence_facts():
         if fact.category not in facts_by_cat:
             facts_by_cat[fact.category] = []
         facts_by_cat[fact.category].append(fact)
 
-    stacks = []
-    config = {"version": "1.0", "stacks": stacks}
+    stacks: list[str] = []
+    test_cfg: dict[str, Any] = {}
+    config: dict[str, Any] = {"version": "1.0", "stacks": stacks}
 
     # Detect Python stack
     if "language" in facts_by_cat:
@@ -662,30 +880,32 @@ def _build_config_from_inspection(inspection) -> dict:
 
     # Add test configuration per stack
     if "python" in stacks:
-        config.setdefault("test", {})["python"] = {
+        test_cfg["python"] = {
             "unit": {"adapter": "pytest_adapter", "selectors": ["tests/unit"]},
             "integration": {"adapter": "pytest_adapter", "selectors": ["tests/integration"]},
         }
 
     if "javascript" in stacks or "typescript" in stacks:
-        config.setdefault("test", {})["javascript"] = {
+        test_cfg["javascript"] = {
             "unit": {"adapter": "jest_adapter", "selectors": ["tests/unit"]},
             "integration": {"adapter": "jest_adapter", "selectors": ["tests/integration"]},
         }
 
     if "go" in stacks:
-        config.setdefault("test", {})["go"] = {
+        test_cfg["go"] = {
             "unit": {"adapter": "go_test_adapter", "selectors": ["./..."]},
         }
 
     if "java" in stacks:
-        config.setdefault("test", {})["java"] = {
+        test_cfg["java"] = {
             "unit": {"adapter": "junit_adapter", "selectors": ["src/test"]},
         }
 
     if "dotnet" in stacks:
-        config.setdefault("test", {})["dotnet"] = {
+        test_cfg["dotnet"] = {
             "unit": {"adapter": "dotnet_test_adapter", "selectors": ["Tests/"]},
         }
 
+    if test_cfg:
+        config["test"] = test_cfg
     return config

@@ -15,12 +15,13 @@ from urllib.parse import urlsplit
 from mcp.server.mcpserver import MCPServer
 
 from asta.audit import AuditActorType, AuditEventType, AuditFacade, AuditSeverity
+from asta.commands.common import maybe_init_llm_client_with_consent
 from asta.configuration import ProjectConfigurationError, load_project_configuration
 from asta.inspection import extract_project_context, inspect_project
 from asta.models import Project, resolve_workspace_path
 from asta.oracle_extractor import extract_oracles_from_files, save_project_oracles
 from asta.persistence import PersistenceManager
-from asta.planner import create_plan
+from asta.planner import create_plan, observe_and_propose_next_plan
 from asta.recommendation import approve_command_impl
 from asta.reporting import ReportComposer, ReportError
 from asta.scope import normalize_scope_types, propose_scope_from_nl
@@ -49,6 +50,8 @@ class AstaMCPService:
         crawl: bool = False,
         max_pages: int = 10,
         max_depth: int = 2,
+        no_ai: bool = False,
+        model: str | None = None,
     ) -> dict[str, Any]:
         """Inspect a local directory or registered black-box project without executing code."""
         registered = Project.load(path_or_url, self.workspace_path)
@@ -87,15 +90,22 @@ class AstaMCPService:
             "test_commands": [f.name for f in res.get_facts_by_category("test_command")],
             "unknown_facts": [str(f) for f in res.unknown_facts],
         }
-        if include_context and (registered is None or registered.intake_mode != "black_box"):
-            bundle = extract_project_context(
-                str(target_path), project_id=registered.id if registered else None
-            )
-            payload["context_bundle"] = bundle.model_dump()
         if spec_files:
             paths = [Path(p) for p in spec_files]
+            llm_client, effective_ai, confirm_cb = maybe_init_llm_client_with_consent(
+                self.workspace_path,
+                target_path,
+                ai_enabled=(False if no_ai else None),
+                json_mode=True,
+                purpose="AI normalization",
+                model_override=model,
+            )
             oracle_bundle = extract_oracles_from_files(
-                paths, project_id=registered.id if registered else None
+                paths,
+                llm_client=llm_client,
+                ai_enabled=effective_ai,
+                project_id=registered.id if registered else None,
+                confirm_remote_cb=confirm_cb,
             )
             if registered is not None:
                 save_project_oracles(self.workspace_path, registered.id, oracle_bundle)
@@ -149,6 +159,23 @@ class AstaMCPService:
                     f"{len(failed_pages)}/{len(pages)} crawled page(s) failed with HTTP "
                     f"{sample.status_code or 'error'}{err_hint}."
                 ]
+        if include_context:
+            from asta.adapters.playwright_crawler import load_page_contexts
+            from asta.inspection import save_project_context
+
+            stored_pages = (
+                load_page_contexts(self.workspace_path, registered.id)
+                if registered is not None
+                else []
+            )
+            bundle = extract_project_context(
+                str(target_path),
+                project_id=registered.id if registered else None,
+                pages=stored_pages,
+            )
+            if registered is not None:
+                save_project_context(self.workspace_path, registered.id, bundle)
+            payload["context_bundle"] = bundle.model_dump()
         return payload
 
     def plan(
@@ -171,8 +198,19 @@ class AstaMCPService:
         service_sidecars: list[str] | None = None,
         shard: str | None = None,
         import_specs: list[str] | None = None,
+        include_drafts: str | None = None,
+        propose_next: bool = False,
+        from_run_id: str | None = None,
+        no_ai: bool = False,
+        model: str | None = None,
     ) -> dict[str, Any]:
         """Generate and persist a content-hashed test plan via DeterministicPlanner."""
+        if from_run_id is not None and not propose_next:
+            return {
+                "ok": False,
+                "status": "invalid_usage",
+                "error": "from_run_id requires propose_next=True.",
+            }
         project = Project.load(path_or_url, self.workspace_path)
         if project is None:
             return {
@@ -194,11 +232,24 @@ class AstaMCPService:
         except ValueError as exc:
             return {"ok": False, "status": "invalid_usage", "error": str(exc)}
 
+        llm_client, effective_ai, confirm_remote_cb = maybe_init_llm_client_with_consent(
+            self.workspace_path,
+            Path(project.source_path),
+            ai_enabled=(False if no_ai else None),
+            json_mode=True,
+            purpose="AI plan enhancement",
+            model_override=model,
+        )
+
         try:
             if scope_types:
                 project.scope.types = normalize_scope_types(scope_types)
             elif nl_request:
-                proposal = propose_scope_from_nl(nl_request)
+                proposal = propose_scope_from_nl(
+                    nl_request,
+                    llm_client=llm_client if effective_ai else None,
+                    confirm_remote_cb=confirm_remote_cb,
+                )
                 proposed = list(proposal.get("proposed_types") or [])
                 if not proposed:
                     return {
@@ -331,8 +382,38 @@ class AstaMCPService:
         if changed_since:
             from asta.inspection import inspect_git_diff, map_changed_files_to_tests
 
-            changed_result = inspect_git_diff(Path(project.source_path), changed_since)
-            changed_mapping = map_changed_files_to_tests(Path(project.source_path), changed_result)
+            try:
+                changed_result = inspect_git_diff(Path(project.source_path), changed_since)
+                changed_mapping = map_changed_files_to_tests(
+                    Path(project.source_path), changed_result
+                )
+            except ValueError as exc:
+                return {"ok": False, "status": "invalid_usage", "error": str(exc)}
+
+        advisory_payload: dict[str, Any] | None = None
+        if effective_ai and llm_client is not None:
+            from asta.ai.advisor import recommend_plan_with_ai
+            from asta.inspection import load_project_context
+            from asta.oracle_extractor import load_project_oracles
+
+            detected_stacks = list(
+                dict.fromkeys(
+                    str(f.get("name") or "")
+                    for f in inspection_facts
+                    if f.get("category") in {"language", "framework"} and f.get("name")
+                )
+            )
+            stored_oracles = load_project_oracles(self.workspace_path, project.id)
+            advisory = recommend_plan_with_ai(
+                stacks=detected_stacks,
+                oracles=stored_oracles.oracles if stored_oracles is not None else [],
+                context_bundle=load_project_context(self.workspace_path, project.id),
+                llm_client=llm_client,
+                ai_enabled=True,
+                confirm_remote_cb=confirm_remote_cb,
+            )
+            if advisory is not None:
+                advisory_payload = advisory.model_dump()
 
         sec_cfg = config_data.get("security") or {}
         auth_manifest = {
@@ -348,6 +429,12 @@ class AstaMCPService:
             ),
             "quality_gates": config_data.get("quality_gates") or {},
             "playwright_shard": shard,
+            **(
+                {"include_drafts": str(Path(include_drafts).resolve())}
+                if include_drafts
+                else {}
+            ),
+            **({"ai_advisory_used": True} if advisory_payload is not None else {}),
         }
 
         existing_plans = project.list_plans(self.workspace_path)
@@ -372,18 +459,53 @@ class AstaMCPService:
 
         prev = project.get_current_plan(self.workspace_path)
         rev = max((p.plan_revision for p in existing_plans), default=0) + 1
-        plan = create_plan(
-            project,
-            inspection_facts,
-            project.scope,
-            auth_manifest,
-            plan_revision=rev,
-            previous_plan_hash=prev.content_hash if prev else None,
-            changed_mapping=changed_mapping,
-            changed_result=changed_result,
-            full_suite=full_suite,
-            plan_name=plan_name,
-        )
+        proposed_recommendations: list[dict[str, Any]] = []
+        follow_up_observations: dict[str, Any] | None = None
+        try:
+            if propose_next:
+                plan, proposed_recommendations, follow_up_observations = (
+                    observe_and_propose_next_plan(
+                        workspace_path=self.workspace_path,
+                        project=project,
+                        inspection_facts=inspection_facts,
+                        project_scope=project.scope,
+                        authorization_manifest=auth_manifest,
+                        plan_revision=rev,
+                        previous_plan_hash=prev.content_hash if prev else None,
+                        plan_name=plan_name,
+                        from_run_id=from_run_id,
+                        llm_client=llm_client if effective_ai else None,
+                        ai_enabled=bool(effective_ai),
+                        confirm_remote_cb=confirm_remote_cb,
+                    )
+                )
+            else:
+                plan = create_plan(
+                    project,
+                    inspection_facts,
+                    project.scope,
+                    auth_manifest,
+                    plan_revision=rev,
+                    previous_plan_hash=prev.content_hash if prev else None,
+                    changed_mapping=changed_mapping,
+                    changed_result=changed_result,
+                    full_suite=full_suite,
+                    plan_name=plan_name,
+                )
+        except ValueError as exc:
+            if propose_next and "not found" in str(exc).lower():
+                return {
+                    "ok": False,
+                    "status": "not_found",
+                    "error_code": "run_not_found",
+                    "error": str(exc),
+                }
+            return {
+                "ok": False,
+                "status": "invalid_drafts",
+                "error_code": "draft_integrity_failed",
+                "error": str(exc),
+            }
         plan.save(self.workspace_path, project.id)
         project.selected_plan_revision = plan.plan_revision
         project.save(self.workspace_path)
@@ -411,12 +533,32 @@ class AstaMCPService:
             "content_hash": plan.content_hash,
             "scope_types": list(plan.scope_types),
             "ai_off": plan.ai_off,
+            **(
+                {
+                    "draft_dir": plan.provenance.draft_dir,
+                    "draft_bundle_sha256": plan.provenance.draft_bundle_sha256,
+                }
+                if getattr(plan.provenance, "draft_dir", None)
+                else {}
+            ),
+            **({"ai_advisory": advisory_payload} if advisory_payload is not None else {}),
             "included_checks": [c.capability_id for c in plan.get_included_checks()],
             "excluded_checks": [c.capability_id for c in plan.get_excluded_checks()],
             "blocked_checks": [c.capability_id for c in plan.get_blocked_checks()],
+            "pending_recommendations": [
+                c.capability_id for c in plan.get_pending_recommendation_checks()
+            ],
             "awaiting_authorization_checks": [
                 c.capability_id for c in plan.get_awaiting_authorization_checks()
             ],
+            **(
+                {
+                    "proposed_recommendations": proposed_recommendations,
+                    "observations": follow_up_observations,
+                }
+                if propose_next
+                else {}
+            ),
         }
 
     def list_plans(self, path_or_url: str) -> dict[str, Any]:
@@ -478,7 +620,10 @@ class AstaMCPService:
         *,
         confirm_human_approval: bool = False,
         exclude_checks: list[str] | None = None,
+        approve_recommendations: list[str] | None = None,
+        decline_recommendations: list[str] | None = None,
         plan_selector: str | None = None,
+        include_drafts: str | None = None,
     ) -> dict[str, Any]:
         """Record an ApprovalBinding only when explicit human confirmation + exact plan_hash match."""
         project = Project.load(path_or_url, self.workspace_path)
@@ -525,9 +670,12 @@ class AstaMCPService:
             show_plan=False,
             workspace_path=self.workspace_path,
             exclude_checks=exclude_checks or [],
+            approve_recommendations=approve_recommendations or [],
+            decline_recommendations=decline_recommendations or [],
             non_interactive=True,
             quiet=True,
             plan_selector=plan_selector,
+            include_drafts=include_drafts,
         )
         return dict(res)
 
@@ -606,11 +754,13 @@ class AstaMCPService:
             persistence = PersistenceManager(self.workspace_path)
             composer = ReportComposer(self.workspace_path)
             try:
+                from asta.worker.result_parser import get_transient_run_canaries
+
                 composer.generate(
                     summary=summary.to_dict(),
                     project=project.to_dict(),
                     report_format="all",
-                    extra_canaries=tuple(getattr(summary, "canaries", [])),
+                    extra_canaries=get_transient_run_canaries(summary.run_id),
                 )
                 if summary.failed_count > 0 or summary.error_count > 0:
                     _generate_failure_bundle(persistence, summary, project, self.workspace_path)
@@ -740,6 +890,8 @@ class AstaMCPService:
         run_id: str | None = None,
         report_format: str = "json",
         replay: bool = False,
+        no_ai: bool = False,
+        model: str | None = None,
     ) -> dict[str, Any]:
         """Generate reports deterministically from saved run evidence."""
         project_arg: Path | None = None
@@ -756,19 +908,88 @@ class AstaMCPService:
             return {"ok": False, "status": "ambiguous", "error": str(exc)}
         if selected is None:
             return {"ok": False, "status": "not_found", "error": "No saved run found."}
+        from asta.ai.triage import build_triage_report, explain_triage_with_ai
+
         summary, project = selected
+        ai_diag_dict: dict[str, Any] | None = None
+        ai_triage_dict: dict[str, Any] | None = None
+        has_non_passing = any(
+            (chk.get("status") if isinstance(chk, dict) else None)
+            in {"Failed", "Flaky", "Blocked", "Error"}
+            for chk in (summary.get("checks") or [])
+        ) or any(
+            int(summary.get(k, 0) or 0) > 0
+            for k in ("failed_count", "flaky_count", "blocked_count", "error_count")
+        )
+        provisional = composer.build_report(
+            summary,
+            project,
+            artifact_manager=PersistenceManager(self.workspace_path).artifact_manager,
+        )
+        det_triage = build_triage_report(provisional)
+        final_triage = det_triage
+        if not replay and not no_ai and has_non_passing:
+            diag_project_path = (
+                Path(project["source_path"])
+                if project_arg is None and isinstance(project, dict) and project.get("source_path")
+                else project_arg
+            )
+            llm_client, effective_ai, confirm_remote_cb = maybe_init_llm_client_with_consent(
+                self.workspace_path,
+                diag_project_path,
+                ai_enabled=None,
+                json_mode=True,
+                purpose="AI failure diagnosis",
+                model_override=model,
+            )
+            if effective_ai and llm_client is not None:
+                from asta.ai.advisor import diagnose_report_with_ai
+
+                diag = diagnose_report_with_ai(
+                    provisional,
+                    llm_client=llm_client,
+                    ai_enabled=True,
+                    confirm_remote_cb=confirm_remote_cb,
+                )
+                if diag is not None:
+                    ai_diag_dict = diag.model_dump()
+                if det_triage.clusters:
+                    final_triage = explain_triage_with_ai(
+                        det_triage,
+                        provisional,
+                        llm_client=llm_client,
+                        ai_enabled=True,
+                        confirm_remote_cb=confirm_remote_cb,
+                    )
+                    ai_triage_dict = final_triage.model_dump()
         try:
             generated = composer.generate(
                 summary=summary,
                 project=project,
                 report_format=report_format,
                 replay=replay,
+                ai_diagnosis=ai_diag_dict,
+                ai_triage=ai_triage_dict,
             )
             return {
                 "ok": True,
                 "status": "ok",
                 "run_id": summary.get("run_id"),
                 "run_name": summary.get("run_name"),
+                **({"ai_diagnosis": ai_diag_dict} if ai_diag_dict is not None else {}),
+                **(
+                    {
+                        "triage": {
+                            "cluster_count": final_triage.cluster_count,
+                            "deduplicated_count": final_triage.deduplicated_count,
+                            "bug_card_count": len(final_triage.bug_cards),
+                            "rejected_ai_explanations": final_triage.rejected_ai_explanations,
+                        },
+                        "bug_cards": [c.model_dump() for c in final_triage.bug_cards],
+                    }
+                    if final_triage.clusters
+                    else {}
+                ),
                 "reports": [
                     {
                         "format": getattr(r, "format", None) or getattr(r, "artifact_type", None),
@@ -830,6 +1051,8 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
         crawl: bool = False,
         max_pages: int = 10,
         max_depth: int = 2,
+        no_ai: bool = False,
+        model: str | None = None,
     ) -> dict[str, Any]:
         """Inspect a local repository or registered black-box URL cleanly without executing target code."""
         return service.inspect(
@@ -839,6 +1062,8 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
             crawl=crawl,
             max_pages=max_pages,
             max_depth=max_depth,
+            no_ai=no_ai,
+            model=model,
         )
 
     @mcp.tool()
@@ -860,6 +1085,11 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
         service_sidecars: list[str] | None = None,
         shard: str | None = None,
         import_specs: list[str] | None = None,
+        include_drafts: str | None = None,
+        propose_next: bool = False,
+        from_run_id: str | None = None,
+        no_ai: bool = False,
+        model: str | None = None,
     ) -> dict[str, Any]:
         """Create and persist a deterministic content-hashed test plan."""
         return service.plan(
@@ -880,6 +1110,11 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
             service_sidecars=service_sidecars,
             shard=shard,
             import_specs=import_specs,
+            include_drafts=include_drafts,
+            propose_next=propose_next,
+            from_run_id=from_run_id,
+            no_ai=no_ai,
+            model=model,
         )
 
     @mcp.tool()
@@ -898,7 +1133,10 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
         plan_hash: str,
         confirm_human_approval: bool = False,
         exclude_checks: list[str] | None = None,
+        approve_recommendations: list[str] | None = None,
+        decline_recommendations: list[str] | None = None,
         plan_selector: str | None = None,
+        include_drafts: str | None = None,
     ) -> dict[str, Any]:
         """Approve a specific plan_hash; refuses silently bypassing human confirmation."""
         return service.approve(
@@ -906,7 +1144,10 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
             plan_hash,
             confirm_human_approval=confirm_human_approval,
             exclude_checks=exclude_checks,
+            approve_recommendations=approve_recommendations,
+            decline_recommendations=decline_recommendations,
             plan_selector=plan_selector,
+            include_drafts=include_drafts,
         )
 
     @mcp.tool()
@@ -952,6 +1193,8 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
         run_id: str | None = None,
         report_format: str = "json",
         replay: bool = False,
+        no_ai: bool = False,
+        model: str | None = None,
     ) -> dict[str, Any]:
         """Generate reports deterministically from saved run evidence."""
         return service.report(
@@ -959,6 +1202,8 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
             run_id=run_id,
             report_format=report_format,
             replay=replay,
+            no_ai=no_ai,
+            model=model,
         )
 
     @mcp.tool()
@@ -1222,16 +1467,41 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
     @mcp.tool()
     def asta_suggest(
         path_or_url: str,
+        no_ai: bool = False,
+        model: str | None = None,
     ) -> dict[str, Any]:
         """Suggest uncovered test capabilities."""
         from asta.adapters.playwright_crawler import load_page_contexts
         from asta.ai.gap_analysis import analyze_test_gaps
+        from asta.inspection import load_project_context
+        from asta.oracle_extractor import load_project_oracles
 
         project = Project.load(path_or_url, service.workspace_path)
         if project is None:
             return {"ok": False, "status": "not_found", "error": "Project not found."}
         page_contexts = load_page_contexts(service.workspace_path, project.id)
-        result = analyze_test_gaps(str(project.source_path), page_contexts=page_contexts)
+        oracle_bundle = load_project_oracles(service.workspace_path, project.id)
+        oracles = oracle_bundle.oracles if oracle_bundle is not None else []
+        context_bundle = load_project_context(service.workspace_path, project.id)
+        llm_client, effective_ai, confirm_remote_cb = maybe_init_llm_client_with_consent(
+            service.workspace_path,
+            Path(project.source_path),
+            ai_enabled=(False if no_ai else None),
+            json_mode=True,
+            purpose="AI gap analysis",
+            model_override=model,
+        )
+        result = analyze_test_gaps(
+            str(project.source_path),
+            oracles=oracles,
+            page_contexts=page_contexts,
+            context_bundle=context_bundle,
+            intake_mode=getattr(project, "intake_mode", "local"),
+            target_url=getattr(project, "target_url", None),
+            llm_client=llm_client,
+            ai_enabled=effective_ai,
+            confirm_remote_cb=confirm_remote_cb,
+        )
         return {
             "ok": True,
             "status": "ok",
@@ -1247,24 +1517,47 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
         output_dir: str | None = None,
         spec_files: list[str] | None = None,
         import_specs: list[str] | None = None,
+        no_ai: bool = False,
+        model: str | None = None,
+        focus: str | None = None,
+        max_files: int = 5,
+        auto_heal: bool = False,
+        max_heal_attempts: int = 3,
+        allow_assertion_update: bool = False,
     ) -> dict[str, Any]:
         """Draft test scaffolding safely inside .asta/."""
         from asta.adapters.playwright_crawler import (
             import_workspace_playwright_specs,
             load_page_contexts,
         )
-        from asta.ai.gap_analysis import analyze_and_draft
+        from asta.ai.generator import DraftGenerator
+        from asta.ai.healer import SelfHealingEngine
+        from asta.draft_manifest import load_and_verify_draft_dir
+        from asta.inspection import load_project_context
         from asta.oracle_extractor import load_project_oracles
 
         project = Project.load(path_or_url, service.workspace_path)
         if project is None:
             return {"ok": False, "status": "not_found", "error": "Project not found."}
 
+        llm_client, effective_ai, confirm_remote_cb = maybe_init_llm_client_with_consent(
+            service.workspace_path,
+            Path(project.source_path),
+            ai_enabled=(False if no_ai else None),
+            json_mode=True,
+            purpose="AI enhancement",
+            model_override=model,
+        )
+
         oracles = []
         if spec_files:
             try:
                 bundle = extract_oracles_from_files(
-                    [Path(p) for p in spec_files], project_id=project.id
+                    [Path(p) for p in spec_files],
+                    llm_client=llm_client,
+                    ai_enabled=effective_ai,
+                    project_id=project.id,
+                    confirm_remote_cb=confirm_remote_cb,
                 )
                 save_project_oracles(service.workspace_path, project.id, bundle)
                 oracles = bundle.oracles
@@ -1289,27 +1582,408 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
                 return {"ok": False, "status": "invalid_usage", "error": str(exc)}
 
         page_contexts = load_page_contexts(service.workspace_path, project.id)
+        context_bundle = load_project_context(service.workspace_path, project.id)
         default_out = (
             service.workspace_path / ".asta" / "projects" / project.id / "drafts"
             if getattr(project, "intake_mode", "local") == "black_box"
             else Path(project.source_path) / ".asta" / "drafts"
         )
-        effective_out = str(output_dir or default_out)
-        gap_analysis, draft_result = analyze_and_draft(
-            str(project.source_path),
-            effective_out,
-            oracles=oracles,
-            page_contexts=page_contexts,
-        )
+        effective_base = Path(output_dir) if output_dir else default_out
+        cur_plan = project.get_current_plan(service.workspace_path)
+        plan_hash = cur_plan.content_hash[:12] if cur_plan is not None else "unplanned"
+        raw_allowed = list((load_project_configuration(Path(project.source_path)) or {}).get("api", {}).get("allowed_targets") or [])
+        if getattr(project, "target_url", None):
+            raw_allowed.append(str(project.target_url))
+        try:
+            gap_analysis, manifest, bundle_dir = DraftGenerator().run_four_step_pipeline(
+                project_path=Path(project.source_path),
+                workspace_path=service.workspace_path,
+                output_base_dir=effective_base,
+                project_id=project.id,
+                oracles=oracles,
+                page_contexts=page_contexts,
+                context_bundle=context_bundle,
+                allowed_targets=raw_allowed or None,
+                plan_hash=plan_hash,
+                focus=focus,
+                max_files=max(1, min(50, int(max_files))),
+                model_override=model,
+                llm_client=llm_client,
+                ai_enabled=effective_ai,
+                confirm_remote_cb=confirm_remote_cb,
+                intake_mode=getattr(project, "intake_mode", "local"),
+                target_url=getattr(project, "target_url", None),
+                ai_sub_dir=bool(effective_ai and output_dir is None),
+            )
+        except Exception as exc:
+            return {
+                "ok": False,
+                "status": "generation_failed",
+                "error_code": "draft_generation_failed",
+                "error": f"Draft generation failed: {exc}",
+            }
+        heal_payload: dict[str, Any] | None = None
+        if auto_heal:
+            heal_res = SelfHealingEngine(service.workspace_path).heal_draft_bundle(
+                project=project,
+                draft_dir=bundle_dir,
+                max_attempts=max(1, min(5, int(max_heal_attempts))),
+                allow_assertion_update=allow_assertion_update,
+                llm_client=llm_client,
+                ai_enabled=effective_ai,
+                confirm_remote_cb=confirm_remote_cb,
+            )
+            heal_payload = heal_res.model_dump(mode="json")
+            if heal_res.bundle_sha256_after != manifest.bundle_sha256:
+                manifest = load_and_verify_draft_dir(bundle_dir)
+        draft_items = [
+            {
+                "type": entry.test_type,
+                "file": entry.path,
+                "stack": entry.stack,
+                "description": (
+                    f"{entry.stack} {entry.test_type} draft ({entry.assertion_count} assertions)"
+                ),
+                "sha256": entry.sha256,
+                "size_bytes": entry.size_bytes,
+                "assertion_count": entry.assertion_count,
+                "synthetic_data_used": entry.synthetic_data_used,
+            }
+            for entry in manifest.files
+        ]
         return {
             "ok": True,
             "status": "ok",
-            "output_dir": effective_out,
+            "output_dir": str(bundle_dir),
+            "draft_dir": str(bundle_dir),
+            "bundle_sha256": manifest.bundle_sha256,
+            "manifest": manifest.model_dump(),
             "oracles_count": len(oracles),
             "page_contexts_count": len(page_contexts),
             "imported_specs": imported_specs,
             "gap_analysis": gap_analysis.to_dict(),
-            "drafts": draft_result.to_dict(),
+            "drafts": {
+                "project_path": str(project.source_path),
+                "drafts": draft_items,
+            },
+            **({"heal": heal_payload} if heal_payload is not None else {}),
         }
+
+    @mcp.tool()
+    def asta_heal(
+        path_or_url: str,
+        draft_dir: str | None = None,
+        output_dir: str | None = None,
+        max_attempts: int = 3,
+        max_wall_clock_seconds: int = 180,
+        max_tokens: int | None = None,
+        allow_assertion_update: bool = False,
+        no_ai: bool = False,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        """Run bounded ERROR-only self-healing on a draft bundle inside DockerSandbox."""
+        from asta.ai.healer import HealOutcome, SelfHealingEngine
+        from asta.commands.heal import _resolve_default_draft_dir
+        from asta.draft_manifest import DRAFT_MANIFEST_FILENAME
+
+        project = Project.load(path_or_url, service.workspace_path)
+        if project is None:
+            return {"ok": False, "status": "not_found", "error": "Project not found."}
+
+        cur_plan = project.get_current_plan(service.workspace_path)
+        plan_hash = cur_plan.content_hash[:12] if cur_plan is not None else None
+        target_draft_dir = (
+            Path(draft_dir)
+            if draft_dir
+            else _resolve_default_draft_dir(
+                service.workspace_path,
+                Path(project.source_path),
+                project.id,
+                plan_hash,
+                getattr(project, "intake_mode", "local"),
+            )
+        )
+        if not (target_draft_dir / DRAFT_MANIFEST_FILENAME).is_file():
+            return {
+                "ok": False,
+                "status": "invalid_usage",
+                "error_code": "draft_not_found",
+                "error": f"Draft manifest not found under {target_draft_dir}.",
+            }
+
+        llm_client, effective_ai, confirm_remote_cb = maybe_init_llm_client_with_consent(
+            service.workspace_path,
+            Path(project.source_path),
+            ai_enabled=(False if no_ai else None),
+            json_mode=True,
+            purpose="self-healing test drafts",
+            model_override=model,
+        )
+        try:
+            heal_res = SelfHealingEngine(service.workspace_path).heal_draft_bundle(
+                project=project,
+                draft_dir=target_draft_dir,
+                output_dir=Path(output_dir) if output_dir else None,
+                max_attempts=max(1, min(5, int(max_attempts))),
+                max_wall_clock_seconds=max(5, min(900, int(max_wall_clock_seconds))),
+                max_tokens=max_tokens,
+                allow_assertion_update=allow_assertion_update,
+                llm_client=llm_client,
+                ai_enabled=effective_ai,
+                confirm_remote_cb=confirm_remote_cb,
+            )
+        except (ValueError, OSError) as exc:
+            return {
+                "ok": False,
+                "status": "invalid_drafts",
+                "error_code": "draft_integrity_failed",
+                "error": str(exc),
+            }
+
+        payload = heal_res.model_dump(mode="json")
+        ok = heal_res.outcome in (HealOutcome.HEALED, HealOutcome.ALREADY_PASSING)
+        return {
+            "ok": ok,
+            "status": heal_res.outcome.value,
+            **payload,
+        }
+
+    @mcp.tool()
+    def asta_explore(
+        path_or_url: str,
+        target_url: str | None = None,
+        max_steps: int = 10,
+        max_wall_clock_seconds: int = 120,
+        max_files: int = 3,
+        focus: str | None = None,
+        output_dir: str | None = None,
+        sidecar: bool = False,
+        start_cmd: str | None = None,
+        health_url: str | None = None,
+        sidecar_port: int = 8000,
+        no_ai: bool = False,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        """Run bounded exploratory Playwright agent in Docker and emit signed candidate drafts."""
+        from asta.ai.explorer import ExploratoryBrowserAgent, ExploreOutcome
+        from asta.commands.explore import build_explore_config
+
+        project = Project.load(path_or_url, service.workspace_path)
+        if project is None:
+            return {"ok": False, "status": "not_found", "error": "Project not found."}
+
+        try:
+            config = build_explore_config(
+                project=project,
+                resolved_path=Path(project.source_path),
+                target_url=target_url,
+                max_steps=max(1, min(30, int(max_steps))),
+                max_wall_clock=max(15, min(600, int(max_wall_clock_seconds))),
+                max_files=max(1, min(10, int(max_files))),
+                focus=focus,
+                output_dir=Path(output_dir) if output_dir else None,
+                sidecar=sidecar,
+                start_cmd=start_cmd,
+                health_url=health_url,
+                sidecar_port=sidecar_port,
+            )
+        except (ValueError, ProjectConfigurationError) as exc:
+            return {
+                "ok": False,
+                "status": "invalid_usage",
+                "error_code": "invalid_explore_target",
+                "error": str(exc),
+            }
+
+        llm_client, effective_ai, confirm_remote_cb = maybe_init_llm_client_with_consent(
+            service.workspace_path,
+            Path(project.source_path),
+            ai_enabled=(False if no_ai else None),
+            json_mode=True,
+            purpose="exploratory browser testing",
+            model_override=model,
+        )
+        report = ExploratoryBrowserAgent(service.workspace_path).explore(
+            project=project,
+            config=config,
+            llm_client=llm_client,
+            ai_enabled=effective_ai,
+            confirm_remote_cb=confirm_remote_cb,
+        )
+        return {
+            "ok": report.outcome == ExploreOutcome.COMPLETED,
+            "status": report.outcome.value,
+            **report.model_dump(mode="json"),
+        }
+
+    @mcp.tool()
+    def asta_fix(
+        path_or_url: str,
+        allow_source_fix: bool = False,
+        run_id: str | None = None,
+        bug_id: str | None = None,
+        selectors: list[str] | None = None,
+        export_path: str | None = None,
+        max_wall_clock_seconds: int = 180,
+        no_ai: bool = False,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        """Draft & Docker-verify minimal APP_BUG patch on an isolated branch copy (opt-in)."""
+        from asta.ai.fixer import FixOutcome, SourceFixConfig, SourceFixEngine
+
+        project = Project.load(path_or_url, service.workspace_path)
+        if project is None:
+            return {"ok": False, "status": "not_found", "error": "Project not found."}
+        if not allow_source_fix:
+            return {
+                "ok": False,
+                "status": FixOutcome.OPT_IN_REQUIRED.value,
+                "error_code": "opt_in_required",
+                "error": (
+                    "Source fix mode is disabled by default (ASTA-307). "
+                    "Pass allow_source_fix=true to explicitly opt in."
+                ),
+                "export_allowed": False,
+            }
+
+        llm_client, effective_ai, confirm_remote_cb = maybe_init_llm_client_with_consent(
+            service.workspace_path,
+            Path(project.source_path),
+            ai_enabled=(False if no_ai else None),
+            json_mode=True,
+            purpose="branch-isolated source patching",
+            model_override=model,
+        )
+        manifest = SourceFixEngine(service.workspace_path).propose_and_verify_fix(
+            project=project,
+            config=SourceFixConfig(
+                allow_source_fix=True,
+                run_id=run_id,
+                bug_id=bug_id,
+                selectors=list(selectors or []),
+                export_path=Path(export_path) if export_path else None,
+                max_wall_clock_seconds=max(15, min(600, int(max_wall_clock_seconds))),
+            ),
+            llm_client=llm_client,
+            ai_enabled=effective_ai,
+            confirm_remote_cb=confirm_remote_cb,
+        )
+        return {
+            "ok": manifest.outcome == FixOutcome.VERIFIED_READY,
+            "status": manifest.outcome.value,
+            **manifest.model_dump(mode="json"),
+        }
+
+    @mcp.tool()
+    def asta_test(
+        path_or_url: str,
+        types: list[str] | None = None,
+        include_drafts: str | None = None,
+        generate_drafts: bool = False,
+        allow_ai_drafts: bool = False,
+        focus: str | None = None,
+        max_files: int = 5,
+        no_ai: bool = False,
+        model: str | None = None,
+        confirm_human_approval: bool = False,
+        fail_fast: bool = False,
+        timeout_override: int | None = None,
+        run_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Unified workflow: optional draft synthesis, plan, human-confirmed approve, and Docker run."""
+        if include_drafts is not None and not allow_ai_drafts:
+            return {
+                "ok": False,
+                "status": "blocked",
+                "error_code": "ai_draft_approval_required",
+                "error": "--include-drafts requires explicit allow_ai_drafts=true.",
+            }
+        project = Project.load(path_or_url, service.workspace_path)
+        if project is None:
+            return {"ok": False, "status": "not_found", "error": "Project not found."}
+
+        effective_include = include_drafts
+        drafts_generated: dict[str, Any] | None = None
+        if generate_drafts:
+            draft_res = asta_draft(
+                path_or_url,
+                no_ai=no_ai,
+                model=model,
+                focus=focus,
+                max_files=max_files,
+            )
+            if not draft_res.get("ok"):
+                return draft_res
+            drafts_generated = {
+                "draft_dir": draft_res.get("draft_dir"),
+                "bundle_sha256": draft_res.get("bundle_sha256"),
+                "executed": bool(allow_ai_drafts),
+            }
+            if allow_ai_drafts and effective_include is None:
+                effective_include = draft_res.get("draft_dir")
+
+        plan_res = service.plan(
+            path_or_url,
+            scope_types=types,
+            include_drafts=effective_include,
+            no_ai=no_ai,
+            model=model,
+        )
+        if not plan_res.get("ok"):
+            return plan_res
+        if not plan_res.get("included_checks") and drafts_generated is not None and not allow_ai_drafts:
+            return {
+                "ok": True,
+                "status": "drafts_generated",
+                "plan_revision": plan_res.get("plan_revision"),
+                "drafts_generated": drafts_generated,
+                "draft_dir": drafts_generated.get("draft_dir"),
+                "executed": False,
+            }
+        if not confirm_human_approval:
+            return {
+                "ok": False,
+                "status": "confirmation_required",
+                "error": "Executing tests requires confirm_human_approval=true against the plan content_hash.",
+                "plan_revision": plan_res.get("plan_revision"),
+                "content_hash": plan_res.get("content_hash"),
+                **({"drafts_generated": drafts_generated} if drafts_generated else {}),
+            }
+
+        approve_res = service.approve(
+            path_or_url,
+            str(plan_res["content_hash"]),
+            confirm_human_approval=True,
+            include_drafts=effective_include,
+        )
+        if not approve_res.get("ok"):
+            return approve_res
+
+        run_res = service.run(
+            path_or_url,
+            types=types,
+            fail_fast=fail_fast,
+            timeout_override=timeout_override,
+            run_name=run_name,
+        )
+        if drafts_generated is not None:
+            run_res["drafts_generated"] = drafts_generated
+        if effective_include is not None:
+            run_res["draft_dir"] = str(effective_include)
+        if not no_ai and run_res.get("run_id") and any(
+            int(run_res.get(k, 0) or 0) > 0
+            for k in ("failed_count", "flaky_count", "blocked_count", "error_count")
+        ):
+            rep_res = service.report(
+                path_or_url,
+                run_id=str(run_res["run_id"]),
+                report_format="all",
+                replay=False,
+                no_ai=no_ai,
+                model=model,
+            )
+            if rep_res.get("ai_diagnosis") is not None:
+                run_res["ai_diagnosis"] = rep_res["ai_diagnosis"]
+        return run_res
 
     return mcp

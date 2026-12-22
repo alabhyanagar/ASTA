@@ -1,6 +1,6 @@
 # AGENTS.md — ASTA
 
-Local-first testing platform (`v1.3.2` verified M1–M2c; implementing **M2d `v1.4.0`** per [docs/plans/current_plan.md](docs/plans/current_plan.md)): inspect a project → reviewable plan → approved checks run in a Docker worker → deterministic evaluation → evidence/reports. Python ≥3.12, Windows-first (verified baseline: Win11 + Docker Desktop/WSL2). See [README.md](README.md), [CLAUDE.md](CLAUDE.md), [docs/reference/README.md](docs/reference/README.md), and [docs/reference/CLI_USER_GUIDE.md](docs/reference/CLI_USER_GUIDE.md).
+Local-first testing platform (`v1.8.0` M1–M2d verified, M3a–M3d implemented; M4 next — see [docs/plans/current_plan.md](docs/plans/current_plan.md)): inspect a project → reviewable plan → approved checks run in a Docker worker → deterministic evaluation → evidence/reports. Python ≥3.12, Windows-first (verified baseline: Win11 + Docker Desktop/WSL2). See [README.md](README.md), [CLAUDE.md](CLAUDE.md), [docs/reference/README.md](docs/reference/README.md), and [docs/reference/CLI_USER_GUIDE.md](docs/reference/CLI_USER_GUIDE.md).
 
 ## Commands (repo root, PowerShell)
 
@@ -38,6 +38,6 @@ Local-first testing platform (`v1.3.2` verified M1–M2c; implementing **M2d `v1
 
 ## Docs worth reading before changing behavior
 
-- `docs/reference/README.md` and `docs/plans/current_plan.md` — `v1.3.2` verified baseline, active **M2d (`v1.4.0`)** single-API AI plan, and CLI workflow.
+- `docs/reference/README.md` and `docs/plans/current_plan.md` — `v1.5.0` M1–M3a baseline, executed plan links (`docs/plans/executed-plans/last-implemented-plan.md`), and CLI workflow.
 - `CLAUDE.md`, `docs/development/AGENTS.md`, `docs/development/CLAUDE.md`, `docs/reference/CLAUDE.md` — aligned environment, editing, and verification rules.
 - `docs/stakeholder/decisions/RISKS_ASSUMPTIONS_OPEN_DECISIONS.md` — open decisions/release blockers; don't redistribute or claim release-ready status against it.

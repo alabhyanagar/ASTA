@@ -11,6 +11,7 @@ from asta.commands.common import (
     EXIT_SUCCESS,
     AstaCliError,
     finish_command,
+    maybe_init_llm_client_with_consent,
 )
 from asta.models import Project, resolve_workspace_path
 from asta.reporting import ReportComposer, ReportError
@@ -29,13 +30,26 @@ from asta.reporting import ReportComposer, ReportError
     type=str,
     default="all",
     show_default=True,
-    help="Report format(s): all, markdown, json, html, junit, sarif, csv, pdf (comma-separated allowed).",
+    help="Report format(s): all, markdown, json, html, junit, sarif, csv, pdf, bug-cards (comma-separated allowed).",
 )
 @click.option("--output-dir", type=click.Path(file_okay=False, path_type=Path), default=None)
 @click.option(
     "--replay",
     is_flag=True,
     help="Rebuild reports from saved results and verify stored evidence; never starts a worker.",
+)
+@click.option(
+    "--ai/--no-ai",
+    "ai_enabled",
+    default=None,
+    help="Enable or disable AI failure diagnosis when failures exist (forced OFF on --replay).",
+)
+@click.option(
+    "--model",
+    "model_override",
+    type=str,
+    default=None,
+    help="Override configured AI model for this command.",
 )
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON.")
 def sta_report(
@@ -45,6 +59,8 @@ def sta_report(
     output_dir: Path | None,
     replay: bool,
     json_mode: bool,
+    ai_enabled: bool | None = None,
+    model_override: str | None = None,
 ) -> None:
     """Create run reports without rerunning project code."""
     if replay and not run_id:
@@ -109,8 +125,23 @@ def sta_report(
         )
         return
 
-    allowed_formats = {"all", "markdown", "json", "html", "junit", "sarif", "csv", "pdf"}
-    requested_formats = [item.strip().lower() for item in report_format.split(",") if item.strip()]
+    allowed_formats = {
+        "all",
+        "markdown",
+        "json",
+        "html",
+        "junit",
+        "sarif",
+        "csv",
+        "pdf",
+        "bug-cards",
+        "bug_cards",
+    }
+    requested_formats = [
+        "bug_cards" if item.strip().lower() == "bug-cards" else item.strip().lower()
+        for item in report_format.split(",")
+        if item.strip()
+    ]
     if not requested_formats or any(fmt not in allowed_formats for fmt in requested_formats):
         raise AstaCliError(
             f"Invalid --format '{report_format}'. Choose from: {', '.join(sorted(allowed_formats))}.",
@@ -120,7 +151,62 @@ def sta_report(
             command="report",
         )
 
+    from asta.ai.triage import build_triage_report, explain_triage_with_ai
+    from asta.persistence import PersistenceManager
+
     summary, project = selected
+    ai_diagnosis_dict: dict | None = None
+    ai_triage_dict: dict | None = None
+    has_non_passing = any(
+        (chk.get("status") if isinstance(chk, dict) else None)
+        in {"Failed", "Flaky", "Blocked", "Error"}
+        for chk in (summary.get("checks") or [])
+    ) or any(
+        int(summary.get(k, 0) or 0) > 0
+        for k in ("failed_count", "flaky_count", "blocked_count", "error_count")
+    )
+    provisional_report = composer.build_report(
+        summary,
+        project,
+        artifact_manager=PersistenceManager(workspace_path).artifact_manager,
+    )
+    det_triage = build_triage_report(provisional_report)
+    final_triage = det_triage
+    if not replay and has_non_passing:
+        diag_project_path = (
+            Path(project["source_path"])
+            if project_arg is None and isinstance(project, dict) and project.get("source_path")
+            else project_arg
+        )
+        llm_client, effective_ai, confirm_remote_cb = maybe_init_llm_client_with_consent(
+            workspace_path,
+            diag_project_path,
+            ai_enabled=ai_enabled,
+            json_mode=json_mode,
+            purpose="AI failure diagnosis",
+            model_override=model_override,
+        )
+        if effective_ai and llm_client is not None:
+            from asta.ai.advisor import diagnose_report_with_ai
+
+            diag = diagnose_report_with_ai(
+                provisional_report,
+                llm_client=llm_client,
+                ai_enabled=True,
+                confirm_remote_cb=confirm_remote_cb,
+            )
+            if diag is not None:
+                ai_diagnosis_dict = diag.model_dump()
+            if det_triage.clusters:
+                final_triage = explain_triage_with_ai(
+                    det_triage,
+                    provisional_report,
+                    llm_client=llm_client,
+                    ai_enabled=True,
+                    confirm_remote_cb=confirm_remote_cb,
+                )
+                ai_triage_dict = final_triage.model_dump()
+
     try:
         if "all" in requested_formats:
             generated = composer.generate(
@@ -128,16 +214,36 @@ def sta_report(
                 project,
                 report_format="all",
                 output_dir=output_dir,
+                ai_diagnosis=ai_diagnosis_dict,
+                ai_triage=ai_triage_dict,
+                replay=replay,
             )
+            if "bug_cards" in requested_formats:
+                seen_paths = {item.path for item in generated}
+                for item in composer.generate(
+                    summary,
+                    project,
+                    report_format="bug_cards",
+                    output_dir=output_dir,
+                    ai_diagnosis=ai_diagnosis_dict,
+                    ai_triage=ai_triage_dict,
+                    replay=replay,
+                ):
+                    if item.path not in seen_paths:
+                        seen_paths.add(item.path)
+                        generated.append(item)
         else:
             generated = []
-            seen_paths: set[Path] = set()
+            seen_paths = set()
             for fmt in requested_formats:
                 for item in composer.generate(
                     summary,
                     project,
                     report_format=fmt,
                     output_dir=output_dir,
+                    ai_diagnosis=ai_diagnosis_dict,
+                    ai_triage=ai_triage_dict,
+                    replay=replay,
                 ):
                     if item.path not in seen_paths:
                         seen_paths.add(item.path)
@@ -166,6 +272,20 @@ def sta_report(
         "excluded_checks": summary.get("excluded_checks", []),
         "replay": replay,
         "unmeasured": unmeasured,
+        **(
+            {
+                "triage": {
+                    "cluster_count": final_triage.cluster_count,
+                    "deduplicated_count": final_triage.deduplicated_count,
+                    "bug_card_count": len(final_triage.bug_cards),
+                    "rejected_ai_explanations": final_triage.rejected_ai_explanations,
+                },
+                "bug_cards": [c.model_dump() for c in final_triage.bug_cards],
+            }
+            if final_triage.clusters
+            else {}
+        ),
+        **({"ai_diagnosis": ai_diagnosis_dict} if ai_diagnosis_dict is not None else {}),
         "generated_reports": [
             {
                 "path": str(item.path),
@@ -193,6 +313,24 @@ def sta_report(
         click.echo("Generated reports:")
         for item in generated:
             click.echo(f"  {item.path}  SHA-256: {item.sha256}  Artifact: {item.artifact_id}")
+        if final_triage.clusters:
+            click.echo()
+            click.echo(
+                f"--- Root-Cause Triage ({final_triage.cluster_count} cluster(s), "
+                f"{final_triage.deduplicated_count} deduplicated) ---"
+            )
+            for card in final_triage.bug_cards[:8]:
+                click.echo(
+                    f"  [{card.severity.upper()}] {card.bug_id} ({card.category}): {card.title}"
+                )
+        if ai_diagnosis_dict is not None:
+            click.echo()
+            click.echo("--- AI Failure Diagnosis (Inferred — Non-Authoritative) ---")
+            click.echo(f"  Summary: {ai_diagnosis_dict.get('executive_summary', '')}")
+            for cause in ai_diagnosis_dict.get("likely_root_causes") or []:
+                click.echo(f"  Likely cause: {cause}")
+            for action in ai_diagnosis_dict.get("next_actions") or []:
+                click.echo(f"  Next action: {action}")
 
     finish_command(
         json_mode=json_mode,

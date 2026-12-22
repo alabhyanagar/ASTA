@@ -1,14 +1,14 @@
-# ASTA - Autonomous Software Testing Platform (`v1.3.2`)
+# ASTA - Autonomous Software Testing Platform (`v1.8.0`)
 
 ASTA is a local-first, user-directed software testing platform. It inspects a project, identifies supported checks, builds a reviewable plan, runs approved checks in an isolated Docker worker, evaluates results deterministically, and produces evidence-backed reports.
 
-## Current Verified Baseline (`v1.3.2` — M1 + M2a + M2b + M2c)
+## Current Verified Baseline (`v1.8.0` — M1 + M2a–M2d + M3a–M3d)
 
 - **Environment:** Windows 11, Python `>=3.12` (`.venv/`), Docker Desktop with its WSL2 Linux engine, base image `asta-worker:1.0`, plus `:1.1` adapter images (`asta-worker-node:1.1`, `asta-worker-go:1.1`, `asta-worker-playwright:1.1`, `asta-worker-security:1.1`, `asta-worker-java:1.1`, `asta-worker-dotnet:1.1`).
 - **Intake and Check Slices:** Local project folders (`--confirm-ownership`) and live URLs (`--black-box` + `--crawl`). Supported domains include Python (`pytest`), OpenAPI/HTTP (`schemathesis`, `httpx`), JS/TS (`vitest`/`jest`), Go (`go test`), Java (`junit`), .NET (`dotnet test`), browser UI/accessibility (`playwright` + `axe-core`), and offline security scanners (`semgrep`, `bandit`, `gitleaks`, `pip-audit`, `osv-scanner`).
 - **Controlled Execution:** Workers use a read-only `/workspace/source:ro` mount, separate writable `/workspace/outputs:rw`, resource limits, and deny-by-default network policy (with scoped HTTP egress for authorized API/Playwright checks). Plans and approvals bind strictly to revision, scope, execution spec, and content hash.
 - **Deterministic Verdicts:** Evaluation derives strictly from tool outputs and authoritative expectations (`asta/evaluator.py`); AI/LLM never decides pass/fail. Reports include consolidated/per-domain Markdown, versioned JSON (`1.0.0`), HTML, JUnit XML, SARIF, CSV, PDF, and `--replay` evidence verification.
-- **Latest Recorded Test Suite (`v1.3.2`):** `479 passed, 22 skipped` on host `.venv\` without a running Docker daemon (the 22 skips reflect Docker-daemon and Windows-POSIX environment gates — Docker E2E suites require Docker Desktop running with built worker images). Test counts are point-in-time evidence and do not certify software as bug-free or release-ready.
+- **Latest Recorded Test Suite (`v1.8.0`):** `540 passed, 28 skipped` on host `.venv\` without Docker reachable (`22` Docker-gated E2E skips + `6` Windows-host/symlink skips); prior `v1.4.0` full run with Docker Desktop + built worker images recorded `529 passed, 6 skipped`. Test counts are point-in-time evidence and do not certify software as bug-free or release-ready.
 
 ## Developer setup (Windows)
 
@@ -63,8 +63,8 @@ Project scope can also be configured in `asta.toml`. `asta plan` supports `--tar
 ```text
 README.md, CLAUDE.md, AGENTS.md, pyproject.toml, requirements.txt, uv.lock, LICENSE
 asta/                   Core CLI, planning, adapters, evaluation, reporting, persistence, MCP, UI
-asta/ai/                AI-free gap analysis/drafting (`gap_analysis.py`) + Ollama-first `LLMClient` (`provider.py`)
-asta/commands/          CLI command handlers (`project`, `inspect`, `plan`, `approve`, `run`, `rerun`, `status`, `cancel`, `diff`, `report`, `test`, `init`, `suggest`, `draft`, `mcp`, `ui`)
+asta/ai/                AI-free gap analysis (`gap_analysis.py`), 4-step synthesis (`generator.py`), self-healing (`healer.py`), exploratory browser agent (`explorer.py`), root-cause triage & bug cards (`triage.py`), opt-in branch-isolated fixer (`fixer.py`), synthetic data (`data_factory.py`), advisory (`advisor.py`), single-API `LLMClient` (`provider.py`)
+asta/commands/          CLI command handlers (`project`, `ai`, `inspect`, `plan`, `approve`, `run`, `rerun`, `status`, `cancel`, `diff`, `report`, `test`, `init`, `suggest`, `draft`, `explore`, `fix`, `heal`, `mcp`, `ui`)
 asta/adapters/          `pytest`, `schemathesis`, `httpx`, `jest`/`vitest`, `go_test`, `junit`, `dotnet_test`, `playwright`, `playwright_crawler`, `security`
 asta/worker/            Docker sandbox, egress proxy, env cache prep, sidecars, preflight, auth sessions, API & black-box Playwright workers
 asta/ui/                Rich + prompt_toolkit interactive CLI shell (`asta` / `asta ui`)
@@ -110,7 +110,7 @@ uv run --no-sync ruff check asta/ tests/
 uv lock --check
 ```
 
-The latest recorded host verification result (`v1.3.2` without Docker Desktop running) is **479 passed, 22 skipped**, covering unit, CLI, security, black-box, MCP, and interactive shell regression suites alongside 22 expected skips (5 Windows-only host skips plus Docker-gated E2E suites when the daemon is unavailable):
+The latest recorded host verification result (`v1.8.0` without Docker reachable in sandbox) is **540 passed, 28 skipped**, covering unit, CLI, security, black-box, MCP, interactive shell, and M3a–M3d regression suites alongside `22` Docker-daemon E2E skips and `6` Windows-host/symlink-privilege skips (with Docker Desktop running, `v1.4.0` previously passed all live Docker E2E suites at **529 passed, 6 skipped**):
 
 1. `tests/test_models.py::TestProjectIntakeValidation::test_permission_error` - POSIX permission behavior is not applicable on Windows.
 2. `tests/test_sandbox_adversarial.py::TestSandboxAdversarial::test_host_file_access_denied` - full host-file isolation requires DockerSandbox on WSL2.
@@ -131,6 +131,12 @@ The Docker Gate C tests separately exercise the worker isolation boundary on the
 - **M2–M6:** Planned in [`ASTA_M2_M6_IMPLEMENTATION_BACKLOG.md`](../planning/milestones/ASTA_M2_M6_IMPLEMENTATION_BACKLOG.md) (`M2` core/multi-language/oracles/gated AI → `M3` agent loops → `M4` parallel/API/UI/PR-Jira → `M5` full QA domains → `M6` mobile/packaging/SaaS `v3.0.0`).
 - **M2c (`v1.3.0`–`v1.3.2`) Implemented:** Deterministic `SymbolContextExtractor`, Ollama-first `[ai]` `LLMClient` gateway (`allow_remote = false` default), NL scope normalization (`asta plan --nl`), Phase 2 MCP stdio server (`asta mcp serve` / `apps/mcp/server.py`), URL-only `--black-box` intake + sandboxed Playwright DOM crawler (`asta inspect --crawl`), `--spec` `RequirementOracle` ingestion, Rich/`prompt_toolkit` interactive shell (`asta` / `asta ui`), named plans/runs, `--openapi-spec auto`, `--import-spec`, Vitest `:ro` preload, Schemathesis header fix, subproject pytest assertion lookup, and loopback/shell UX fixes. Active remediation backlog is tracked in [docs/plans/current_plan.md](../plans/current_plan.md).
 
-See the [CLI User Guide & Manual (`v1.3.2`)](CLI_USER_GUIDE.md) for the complete reference covering every command and flag. Also see the [M1 backlog](../planning/milestones/ASTA_M1_CLI_IMPLEMENTATION_BACKLOG.md), [M2–M6 completion backlog](../planning/milestones/ASTA_M2_M6_IMPLEMENTATION_BACKLOG.md), [implementation roadmap](../memory/implementation-roadmap.md), [traceability matrix](../architecture/specs/TRACEABILITY_MATRIX.md), [benchmark report](../testing/BUG_GARDEN_BENCHMARK_REPORT.md), and [open decisions](../stakeholder/decisions/RISKS_ASSUMPTIONS_OPEN_DECISIONS.md).
+- **M2d (`v1.4.0`) Implemented:** Single-API workspace `.asta/ai.toml` config (`asta ai setup|status|disable`) with zero-flag auto-AI and `--no-ai`/`--model`, 6-category synthetic data factory, 4-step `DraftGenerator` (`--focus`, `--max-files`, `--generate-drafts`) with `draft_manifest.json` SHA-256 verification, hash-bound `--include-drafts` (`asta plan`/`approve`/`test --allow-ai-drafts`) executing inside read-only `/workspace/drafts:ro`, advisory `recommend_plan_with_ai` & Markdown/HTML `diagnose_report_with_ai` (AI forced OFF on `--replay`), and shell/MCP parity (`asta_test`).
+- **M3a (`v1.5.0`) Implemented:** Bounded `SelfHealingEngine` (`asta heal`, `asta draft --ai --auto-heal`), `WorkerRunner.execute_draft_diagnostic()` inside `DockerSandbox`, AST assertion-integrity and SUT anti-mocking guardrails (`ASTA-301`, `ASTA-302`), `resign_draft_dir()`, `/heal` shell parity, and `asta_heal` MCP tool.
+- **M3b (`v1.6.0`) Implemented:** Bounded exploratory Playwright browser agent (`asta explore`, `asta/ai/explorer.py`, `asta-worker-playwright:1.1`, `Inconclusive` verdict + signed candidate `.spec.ts` drafts) and iterative `Observe → Propose Next Plan` loop (`asta plan --propose-next --from-run`, `asta approve --approve-recommendation` / `--decline-recommendation`) with `/explore` shell & `asta_explore`/`asta_plan`/`asta_approve` MCP parity (`ASTA-303`, `ASTA-304`).
+- **M3c (`v1.7.0`) Implemented:** Cross-layer root-cause triage (`asta/ai/triage.py`, `build_triage_report`), standalone `--format bug-cards` (`bug_cards.json`, `bug_cards.md`, `bug_card_<bug_id>.md`), Markdown/HTML/SARIF triage panels, `asta status --run-id` triage summary, `asta_report` MCP parity, and strictly evidence-cited `explain_triage_with_ai` rejecting nonexistent citations (`ASTA-305`, `ASTA-306`).
+- **M3d (`v1.8.0`) Implemented:** Opt-in branch-isolated `asta fix --allow-source-fix` (`asta/ai/fixer.py`, `asta/commands/fix.py`, `WorkerRunner.execute_source_fix_regression()`), preserving the primary source checkout hash, restricting edits to confirmed `app_bug` findings, blocking export unless Docker regression checks pass, with `/fix` shell and `asta_fix` MCP parity (`ASTA-307`, `ASTA-308`). Active planning and archive pointers live in [docs/plans/current_plan.md](../plans/current_plan.md).
+
+See the [CLI User Guide & Manual (`v1.8.0`)](CLI_USER_GUIDE.md) for the complete reference covering every command and flag. Also see the [M1 backlog](../planning/milestones/ASTA_M1_CLI_IMPLEMENTATION_BACKLOG.md), [M2–M6 completion backlog](../planning/milestones/ASTA_M2_M6_IMPLEMENTATION_BACKLOG.md), [implementation roadmap](../memory/implementation-roadmap.md), [traceability matrix](../architecture/specs/TRACEABILITY_MATRIX.md), [benchmark report](../testing/BUG_GARDEN_BENCHMARK_REPORT.md), and [open decisions](../stakeholder/decisions/RISKS_ASSUMPTIONS_OPEN_DECISIONS.md).
 
 No automated test suite can prove an application is entirely defect-free.

@@ -1,15 +1,15 @@
-# CLAUDE.md - ASTA Reference & Environment Guide (`v1.3.2` -> `v1.4.0` M2d)
+# CLAUDE.md - ASTA Reference & Environment Guide (`v1.8.0`)
 
 > **Canonical Agent Guide:** See root [CLAUDE.md](../../CLAUDE.md), [AGENTS.md](../../AGENTS.md), and [.claude/rules/execution-guardrails.md](../../.claude/rules/execution-guardrails.md) for full developer instructions, interactive workflows, and `docs/plans/current_plan.md`.
 
 ## Project overview
 
-ASTA is a local-first, user-directed testing platform (**M1 + M2a + M2b + M2c complete at `v1.3.2`**). It inspects local projects or `--black-box` URLs, builds approved deterministic plans (with `--changed-since`, named revisions, and optional `[ai]` NL scope normalization), runs checks in isolated Docker workers, evaluates results without AI verdicts, and produces evidence-backed reports.
+ASTA is a local-first, user-directed testing platform (**M1 + M2a–M2d + M3a–M3d complete at `v1.8.0`**). It inspects local projects or `--black-box` URLs, builds approved deterministic plans (with `--changed-since`, named revisions, optional `[ai]` NL scope normalization, hash-bound `--include-drafts` with bounded `asta heal`, `asta explore`, `--propose-next` follow-up recommendations, and opt-in branch-isolated `asta fix --allow-source-fix`), runs checks in isolated Docker workers, evaluates results without AI verdicts, and produces evidence-backed reports including cross-layer root-cause triage & `--format bug-cards`.
 
-## Verified development baseline (`v1.3.2`)
+## Verified development baseline (`v1.8.0`)
 
 - **Platform:** Windows 11, Python `>=3.12` (`.venv/`), Docker Desktop / WSL2 Linux containers, base image `asta-worker:1.0` plus `:1.1` adapter images (`asta-worker-node:1.1`, `asta-worker-go:1.1`, `asta-worker-playwright:1.1`, `asta-worker-security:1.1`, `asta-worker-java:1.1`, `asta-worker-dotnet:1.1`).
-- **Host Verification Suite:** **495 passed, 22 skipped** verified `v1.3.2` baseline (skips are Windows/POSIX host limitations plus Docker-gated E2E suites when the Docker daemon is unavailable).
+- **Verification Suite:** **540 passed, 28 skipped** in the latest `v1.8.0` sandboxed host run (`22` Docker-daemon skips + `6` Windows-host/symlink skips); `v1.4.0` baseline with live Docker Desktop + built worker images recorded **529 passed, 6 skipped**.
 
 ```powershell
 .\.venv\Scripts\Activate.ps1
@@ -45,4 +45,4 @@ CLI state is rooted under `.asta/` relative to the current working directory; ke
 - Evaluator, adapters, worker, and `report --replay` remain AI-free (`LLMClient` in `asta/ai/provider.py` advises/synthesizes/diagnoses cleanly without deciding verdicts).
 - Report unmeasured coverage/mutation as `not measured` (warn/skip unmeasured `[quality_gates]`).
 - **Do not edit `polycalc/`** (kept with intentional schema bugs for demonstration).
-- `apps/mcp/server.py` (`asta mcp serve`) is the live Phase 2 MCP stdio interface; `apps/api/` and `apps/web/` remain Phase 3 placeholders. Active **M2d (`v1.4.0`)** implementation plan is tracked in [`docs/plans/current_plan.md`](../plans/current_plan.md); forward roadmap is in [`implementation-roadmap.md`](../memory/implementation-roadmap.md). Remaining release-policy items are tracked in [the open decisions register](../stakeholder/decisions/RISKS_ASSUMPTIONS_OPEN_DECISIONS.md).
+- `apps/mcp/server.py` (`asta mcp serve`) is the live Phase 2 MCP stdio interface; `apps/api/` and `apps/web/` remain Phase 3 placeholders. **M3a (`v1.5.0`)** is archived in [`docs/plans/executed-plans/last-implemented-plan.md`](../plans/executed-plans/last-implemented-plan.md) with current milestone status in [`docs/plans/current_plan.md`](../plans/current_plan.md); forward roadmap is in [`implementation-roadmap.md`](../memory/implementation-roadmap.md). Remaining release-policy items are tracked in [the open decisions register](../stakeholder/decisions/RISKS_ASSUMPTIONS_OPEN_DECISIONS.md).

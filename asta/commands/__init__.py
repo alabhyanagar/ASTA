@@ -1,9 +1,13 @@
 """CLI command handlers for ASTA."""
 
+from asta.commands.ai import sta_ai
 from asta.commands.approve import sta_approve
 from asta.commands.cancel import sta_cancel
 from asta.commands.diff import sta_diff
 from asta.commands.draft import sta_draft
+from asta.commands.explore import sta_explore
+from asta.commands.fix import sta_fix
+from asta.commands.heal import sta_heal
 from asta.commands.inspect import sta_inspect
 from asta.commands.mcp import sta_mcp
 from asta.commands.plan import sta_plan
@@ -39,6 +43,10 @@ __all__ = [
     "sta_init",
     "sta_suggest",
     "sta_draft",
+    "sta_explore",
+    "sta_fix",
+    "sta_heal",
     "sta_diff",
+    "sta_ai",
     "sta_mcp",
 ]

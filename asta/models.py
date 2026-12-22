@@ -494,6 +494,11 @@ class Project:
         """Get project approvals directory."""
         return self.get_workspace(workspace_path) / "approvals"
 
+    @staticmethod
+    def get_runs(workspace_path: Path) -> list[dict[str, Any]]:
+        """Get all runs across all projects, sorted by revision number."""
+        return get_all_runs(workspace_path)
+
     @classmethod
     def list_all(
         cls,
@@ -1304,10 +1309,6 @@ def get_all_runs(workspace_path: Path) -> list[dict]:
                 data = json.loads(run_file.read_text())
                 runs.append(data)
     return runs
-
-
-# Add to Project class
-Project.get_runs = staticmethod(get_all_runs)
 
 
 # ==============================================================================

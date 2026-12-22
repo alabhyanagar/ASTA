@@ -198,6 +198,9 @@ REPORT_JSON_SCHEMA: dict[str, Any] = {
         "unmeasured_metrics": {"type": "object", "additionalProperties": {"const": "not measured"}},
         "coverage": {"$ref": "#/$defs/coverage"},
         "quality_gates": {"$ref": "#/$defs/quality_gates_result"},
+        "ai_diagnosis": {"$ref": "#/$defs/ai_diagnosis"},
+        "triage": {"$ref": "#/$defs/triage_summary"},
+        "bug_cards": {"type": "array", "items": {"$ref": "#/$defs/bug_card"}},
         "checks": {"type": "array", "items": {"$ref": "#/$defs/check"}},
         "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}},
         "evidence": {"type": "array", "items": {"$ref": "#/$defs/evidence"}},
@@ -207,6 +210,173 @@ REPORT_JSON_SCHEMA: dict[str, Any] = {
         "scope_notice": {"type": "string", "minLength": 1},
     },
     "$defs": {
+        "check_diagnosis": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["check_id", "check_key", "capability_id", "status", "diagnosis"],
+            "properties": {
+                "check_id": {"type": "string"},
+                "check_key": {"type": "string"},
+                "capability_id": {"type": "string"},
+                "status": {"type": "string"},
+                "diagnosis": {"type": "string"},
+                "likely_root_causes": {"type": "array", "items": {"type": "string"}},
+                "next_actions": {"type": "array", "items": {"type": "string"}},
+                "cited_evidence_ids": {"type": "array", "items": {"type": "string"}},
+            },
+        },
+        "ai_diagnosis": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["advisory_only", "executive_summary"],
+            "properties": {
+                "advisory_only": {"const": True},
+                "model": {"type": "string"},
+                "executive_summary": {"type": "string"},
+                "likely_root_causes": {"type": "array", "items": {"type": "string"}},
+                "next_actions": {"type": "array", "items": {"type": "string"}},
+                "cited_evidence_ids": {"type": "array", "items": {"type": "string"}},
+                "check_diagnoses": {
+                    "type": "array",
+                    "items": {"$ref": "#/$defs/check_diagnosis"},
+                },
+            },
+        },
+        "evidence_ref": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["artifact_id", "verified"],
+            "properties": {
+                "artifact_id": {"type": "string"},
+                "content_hash": {"type": ["string", "null"]},
+                "artifact_type": {"type": ["string", "null"]},
+                "check_id": {"type": ["string", "null"]},
+                "attempt_id": {"type": ["string", "null"]},
+                "verified": {"type": "boolean"},
+            },
+        },
+        "triage_ai_explanation": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": [
+                "inferred",
+                "advisory_only",
+                "confidence",
+                "summary",
+                "likely_root_cause",
+                "cited_evidence_ids",
+            ],
+            "properties": {
+                "inferred": {"const": True},
+                "advisory_only": {"const": True},
+                "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                "summary": {"type": "string"},
+                "likely_root_cause": {"type": "string"},
+                "recommended_fix_hint": {"type": "string"},
+                "cited_evidence_ids": {"type": "array", "items": {"type": "string"}},
+                "model": {"type": "string"},
+            },
+        },
+        "root_cause_cluster": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": [
+                "cluster_id",
+                "category",
+                "title",
+                "signature",
+                "severity",
+                "confidence",
+                "is_shared_infrastructure",
+                "check_ids",
+                "check_keys",
+                "domains",
+                "finding_indices",
+                "evidence_refs",
+            ],
+            "properties": {
+                "cluster_id": {"type": "string"},
+                "category": {"type": "string"},
+                "title": {"type": "string"},
+                "signature": {"type": "string"},
+                "severity": {"enum": ["critical", "high", "medium", "low", "info", "unknown"]},
+                "confidence": {"enum": ["high", "medium", "low"]},
+                "is_shared_infrastructure": {"type": "boolean"},
+                "check_ids": {"type": "array", "items": {"type": "string"}},
+                "check_keys": {"type": "array", "items": {"type": "string"}},
+                "domains": {"type": "array", "items": {"type": "string"}},
+                "finding_indices": {"type": "array", "items": {"type": "integer"}},
+                "evidence_refs": {"type": "array", "items": {"$ref": "#/$defs/evidence_ref"}},
+                "primary_repro_command": {"type": ["string", "null"]},
+                "ai_explanation": {
+                    "anyOf": [{"$ref": "#/$defs/triage_ai_explanation"}, {"type": "null"}]
+                },
+            },
+        },
+        "bug_card": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": [
+                "bug_id",
+                "cluster_id",
+                "title",
+                "category",
+                "severity",
+                "status",
+                "affected_checks",
+                "affected_domains",
+                "reproduction_steps",
+                "evidence_refs",
+                "evidence_integrity_ok",
+            ],
+            "properties": {
+                "bug_id": {"type": "string"},
+                "cluster_id": {"type": "string"},
+                "title": {"type": "string"},
+                "category": {"type": "string"},
+                "severity": {"enum": ["critical", "high", "medium", "low", "info", "unknown"]},
+                "status": {"type": "string"},
+                "affected_checks": {"type": "array", "items": {"type": "string"}},
+                "affected_domains": {"type": "array", "items": {"type": "string"}},
+                "reproduction_steps": {"type": "array", "items": {"type": "string"}},
+                "expected": {"type": ["string", "null"]},
+                "actual": {"type": ["string", "null"]},
+                "file_path": {"type": ["string", "null"]},
+                "line": {"type": ["integer", "null"]},
+                "rule_id": {"type": ["string", "null"]},
+                "advisory_id": {"type": ["string", "null"]},
+                "package_name": {"type": ["string", "null"]},
+                "evidence_refs": {"type": "array", "items": {"$ref": "#/$defs/evidence_ref"}},
+                "evidence_integrity_ok": {"type": "boolean"},
+                "ai_explanation": {
+                    "anyOf": [{"$ref": "#/$defs/triage_ai_explanation"}, {"type": "null"}]
+                },
+            },
+        },
+        "triage_summary": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": [
+                "schema_version",
+                "run_id",
+                "total_findings",
+                "total_non_passing_checks",
+                "cluster_count",
+                "deduplicated_count",
+                "clusters",
+                "rejected_ai_explanations",
+            ],
+            "properties": {
+                "schema_version": {"type": "string"},
+                "run_id": {"type": "string"},
+                "total_findings": {"type": "integer", "minimum": 0},
+                "total_non_passing_checks": {"type": "integer", "minimum": 0},
+                "cluster_count": {"type": "integer", "minimum": 0},
+                "deduplicated_count": {"type": "integer", "minimum": 0},
+                "clusters": {"type": "array", "items": {"$ref": "#/$defs/root_cause_cluster"}},
+                "rejected_ai_explanations": {"type": "integer", "minimum": 0},
+            },
+        },
         "quality_gates_result": {
             "type": "object",
             "additionalProperties": False,
@@ -753,6 +923,49 @@ class ReportComposer:
         summary, project, _ = records[-1]
         return summary, project
 
+    @staticmethod
+    def _normalize_ai_diagnosis(raw: Any) -> dict[str, Any] | None:
+        if not isinstance(raw, dict):
+            return None
+        summary_text = str(raw.get("executive_summary") or "").strip()
+        if not summary_text:
+            return None
+
+        def _str_list(val: Any, limit: int = 12) -> list[str]:
+            if not isinstance(val, list):
+                return []
+            return [str(x).strip()[:500] for x in val if str(x).strip()][:limit]
+
+        normalized_checks: list[dict[str, Any]] = []
+        for item in (raw.get("check_diagnoses") or [])[:25]:
+            if not isinstance(item, dict):
+                continue
+            diag_text = str(item.get("diagnosis") or "").strip()
+            if not diag_text:
+                continue
+            normalized_checks.append(
+                {
+                    "check_id": str(item.get("check_id") or "")[:128],
+                    "check_key": str(item.get("check_key") or "")[:128],
+                    "capability_id": str(item.get("capability_id") or "")[:128],
+                    "status": str(item.get("status") or "")[:64],
+                    "diagnosis": diag_text[:1000],
+                    "likely_root_causes": _str_list(item.get("likely_root_causes")),
+                    "next_actions": _str_list(item.get("next_actions")),
+                    "cited_evidence_ids": _str_list(item.get("cited_evidence_ids"), limit=20),
+                }
+            )
+
+        return {
+            "advisory_only": True,
+            "model": str(raw.get("model") or "")[:128],
+            "executive_summary": summary_text[:2000],
+            "likely_root_causes": _str_list(raw.get("likely_root_causes")),
+            "next_actions": _str_list(raw.get("next_actions")),
+            "cited_evidence_ids": _str_list(raw.get("cited_evidence_ids"), limit=30),
+            "check_diagnoses": normalized_checks,
+        }
+
     def build_report(
         self,
         summary: dict[str, Any],
@@ -760,6 +973,8 @@ class ReportComposer:
         *,
         extra_canaries: Iterable[str] = (),
         artifact_manager: Any = None,
+        ai_diagnosis: dict[str, Any] | None = None,
+        ai_triage: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         run_id = _safe_run_id(summary.get("run_id"))
         raw_checks = summary.get("checks") or []
@@ -1110,6 +1325,7 @@ class ReportComposer:
         tool_versions = {
             name: version for check in checks for name, version in check["tool_versions"].items()
         }
+        normalized_ai_diagnosis = self._normalize_ai_diagnosis(ai_diagnosis)
         report = {
             "schema_version": REPORT_SCHEMA_VERSION,
             "run_id": run_id,
@@ -1163,6 +1379,11 @@ class ReportComposer:
                 if measured_quality_gates is not None
                 else {}
             ),
+            **(
+                {"ai_diagnosis": normalized_ai_diagnosis}
+                if normalized_ai_diagnosis is not None
+                else {}
+            ),
             "checks": checks,
             "findings": findings,
             "evidence": sorted(evidence_by_id.values(), key=lambda item: item["artifact_id"]),
@@ -1171,6 +1392,22 @@ class ReportComposer:
             "recommendations": recommendations,
             "scope_notice": SCOPE_NOTICE,
         }
+        from asta.ai.triage import TriageReport, build_triage_report
+
+        if isinstance(ai_triage, dict):
+            try:
+                triage_obj = TriageReport.model_validate(ai_triage)
+            except Exception:
+                triage_obj = build_triage_report(report)
+        else:
+            triage_obj = build_triage_report(report)
+
+        if triage_obj.clusters:
+            triage_dump = triage_obj.model_dump()
+            bug_cards_dump = triage_dump.pop("bug_cards", [])
+            report["triage"] = triage_dump
+            report["bug_cards"] = bug_cards_dump
+
         report = _redact(report, extra_canaries)
         errors = sorted(
             Draft202012Validator(REPORT_JSON_SCHEMA, format_checker=FormatChecker()).iter_errors(
@@ -1194,9 +1431,26 @@ class ReportComposer:
         report_format: str = "all",
         output_dir: str | Path | None = None,
         extra_canaries: Iterable[str] = (),
+        ai_diagnosis: dict[str, Any] | None = None,
+        ai_triage: dict[str, Any] | None = None,
+        replay: bool = False,
     ) -> list[GeneratedReport]:
-        if report_format not in {"all", "markdown", "json", "html", "junit", "sarif", "csv", "pdf"}:
-            raise ValueError("report_format must be 'all', 'markdown', 'json', 'html', 'junit', 'sarif', 'csv', or 'pdf'")
+        normalized_fmt = "bug_cards" if report_format == "bug-cards" else report_format
+        if normalized_fmt not in {
+            "all",
+            "markdown",
+            "json",
+            "html",
+            "junit",
+            "sarif",
+            "csv",
+            "pdf",
+            "bug_cards",
+        }:
+            raise ValueError(
+                "report_format must be 'all', 'markdown', 'json', 'html', 'junit', 'sarif', 'csv', 'pdf', or 'bug-cards'"
+            )
+        report_format = normalized_fmt
         run_id = _safe_run_id(summary.get("run_id"))
         persistence = PersistenceManager(self.workspace_path)
         report = self.build_report(
@@ -1204,6 +1458,8 @@ class ReportComposer:
             project,
             extra_canaries=extra_canaries,
             artifact_manager=persistence.artifact_manager,
+            ai_diagnosis=None if replay else ai_diagnosis,
+            ai_triage=None if replay else ai_triage,
         )
         base = (
             Path(output_dir).expanduser().resolve()
@@ -1266,6 +1522,59 @@ class ReportComposer:
                 "report_csv",
                 self.render_csv(report).encode("utf-8"),
             ))
+        if report_format == "bug_cards":
+            from asta.ai.triage import (
+                BugCard,
+                TriageReport,
+                render_bug_card_markdown,
+                render_bug_cards_index_markdown,
+            )
+
+            triage_data = report.get("triage") or {
+                "schema_version": "1.0",
+                "run_id": run_id,
+                "total_findings": len(report.get("findings") or []),
+                "total_non_passing_checks": 0,
+                "cluster_count": 0,
+                "deduplicated_count": 0,
+                "clusters": [],
+                "rejected_ai_explanations": 0,
+            }
+            cards_data = list(report.get("bug_cards") or [])
+            bundle = {
+                "schema_version": "1.0",
+                "run_id": run_id,
+                "triage": triage_data,
+                "bug_cards": cards_data,
+            }
+            outputs.append(
+                (
+                    "bug_cards.json",
+                    "report_bug_cards_json",
+                    (json.dumps(bundle, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode(
+                        "utf-8"
+                    ),
+                )
+            )
+            triage_model = TriageReport.model_validate({**triage_data, "bug_cards": cards_data})
+            outputs.append(
+                (
+                    "bug_cards.md",
+                    "report_bug_cards_index_md",
+                    render_bug_cards_index_markdown(triage_model).encode("utf-8"),
+                )
+            )
+            for card_dict in cards_data:
+                card_model = BugCard.model_validate(card_dict)
+                safe_bug_id = re.sub(r"[^a-zA-Z0-9_-]+", "_", card_model.bug_id)
+                outputs.append(
+                    (
+                        f"bug_card_{safe_bug_id}.md",
+                        "report_bug_card_md",
+                        render_bug_card_markdown(card_model).encode("utf-8"),
+                    )
+                )
+
         if report_format in {"all", "pdf"}:
             pdf_b64 = self.render_pdf(report)
             try:
@@ -1465,6 +1774,72 @@ class ReportComposer:
             lines.append("- No additional limitations were recorded.")
         lines.extend(["", "## Recommendations", ""])
         lines.extend(f"- {md(item)}" for item in report["recommendations"])
+        ai_diag = report.get("ai_diagnosis")
+        if domain is None and isinstance(ai_diag, dict):
+            lines.extend(["", "## AI Failure Diagnosis (Inferred — Non-Authoritative)", ""])
+            model_label = md(ai_diag.get("model") or "configured-model")
+            lines.append(
+                f"> Advisory only (`advisory_only=true`, model: `{model_label}`). "
+                "Deterministic verdicts above remain authoritative."
+            )
+            lines.append("")
+            lines.append(f"**Summary:** {md(ai_diag.get('executive_summary', ''))}")
+            causes = ai_diag.get("likely_root_causes") or []
+            if causes:
+                lines.extend(["", "**Likely Root Causes:**"])
+                lines.extend(f"- {md(c)}" for c in causes)
+            actions = ai_diag.get("next_actions") or []
+            if actions:
+                lines.extend(["", "**Next Actions:**"])
+                lines.extend(f"- {md(a)}" for a in actions)
+            cited = ai_diag.get("cited_evidence_ids") or []
+            if cited:
+                lines.extend(["", f"**Cited Evidence IDs:** {', '.join(f'`{md(e)}`' for e in cited)}"])
+            per_checks = ai_diag.get("check_diagnoses") or []
+            if per_checks:
+                lines.extend(["", "**Check Notes:**"])
+                for chk in per_checks:
+                    if isinstance(chk, dict):
+                        lines.append(
+                            f"- `{md(chk.get('check_key', ''))}` ({md(chk.get('status', ''))}): "
+                            f"{md(chk.get('diagnosis', ''))}"
+                        )
+        triage_info = report.get("triage")
+        bug_cards = report.get("bug_cards") or []
+        if domain is None and isinstance(triage_info, dict) and triage_info.get("clusters"):
+            lines.extend(["", "## Root-Cause Triage & Bug Cards", ""])
+            lines.append(
+                f"- **Clusters:** {triage_info.get('cluster_count', 0)} | "
+                f"**Total Findings:** {triage_info.get('total_findings', 0)} | "
+                f"**Deduplicated Symptoms:** {triage_info.get('deduplicated_count', 0)}"
+            )
+            lines.extend(
+                [
+                    "",
+                    "| Bug ID | Severity | Category | Title | Checks | Evidence |",
+                    "| :--- | :--- | :--- | :--- | ---: | ---: |",
+                ]
+            )
+            for card in bug_cards:
+                if not isinstance(card, dict):
+                    continue
+                lines.append(
+                    f"| `{md(card.get('bug_id', ''))}` | {md(card.get('severity', 'unknown'))} | "
+                    f"`{md(card.get('category', ''))}` | {md(card.get('title', '')).replace('|', '/')} | "
+                    f"{len(card.get('affected_checks') or [])} | {len(card.get('evidence_refs') or [])} |"
+                )
+            for card in bug_cards:
+                exp = card.get("ai_explanation") if isinstance(card, dict) else None
+                if isinstance(exp, dict):
+                    lines.extend(
+                        [
+                            "",
+                            f"**AI Explanation for `{md(card.get('bug_id', ''))}` "
+                            f"(Inferred — Non-Authoritative, confidence={float(exp.get('confidence', 0.0)):.2f}):** "
+                            f"{md(exp.get('summary', ''))}",
+                            f"- Cited Evidence: {', '.join(f'`{md(e)}`' for e in (exp.get('cited_evidence_ids') or []))}",
+                        ]
+                    )
         return "\n".join(lines) + "\n"
 
     @staticmethod
@@ -1478,6 +1853,11 @@ class ReportComposer:
 
         # Build checks data for JavaScript
         checks_json = json.dumps(checks)
+        safe_checks_json = (
+            checks_json.replace("&", "\\u0026")
+            .replace("<", "\\u003c")
+            .replace(">", "\\u003e")
+        )
         _cov = report.get("coverage") if isinstance(report, dict) else None
         if isinstance(_cov, dict):
             coverage_card = (
@@ -1496,6 +1876,79 @@ class ReportComposer:
             coverage_card = ""
             coverage_section = '<p>Coverage: not measured</p>'
 
+        ai_diag = report.get("ai_diagnosis")
+        ai_diagnosis_panel = ""
+        if isinstance(ai_diag, dict):
+            causes_html = "".join(
+                f"<li>{html.escape(str(c))}</li>"
+                for c in (ai_diag.get("likely_root_causes") or [])
+            )
+            actions_html = "".join(
+                f"<li>{html.escape(str(a))}</li>"
+                for a in (ai_diag.get("next_actions") or [])
+            )
+            cited_html = ", ".join(
+                f"<code>{html.escape(str(ev))}</code>"
+                for ev in (ai_diag.get("cited_evidence_ids") or [])
+            )
+            model_esc = html.escape(str(ai_diag.get("model") or "configured-model"))
+            summary_esc = html.escape(str(ai_diag.get("executive_summary") or ""))
+            ai_diagnosis_panel = (
+                '<section class="ai-diagnosis-card" aria-label="AI Failure Diagnosis">'
+                '<div class="ai-diagnosis-header">'
+                '<h2>AI Failure Diagnosis (Inferred &mdash; Non-Authoritative)</h2>'
+                f'<span class="ai-badge">Advisory Only &bull; {model_esc}</span>'
+                "</div>"
+                f"<p>{summary_esc}</p>"
+                + (f"<h4>Likely Root Causes</h4><ul>{causes_html}</ul>" if causes_html else "")
+                + (f"<h4>Suggested Next Actions</h4><ul>{actions_html}</ul>" if actions_html else "")
+                + (f"<p><strong>Cited Evidence:</strong> {cited_html}</p>" if cited_html else "")
+                + "</section>"
+            )
+
+        triage_info = report.get("triage")
+        bug_cards = report.get("bug_cards") or []
+        triage_panel = ""
+        if isinstance(triage_info, dict) and triage_info.get("clusters"):
+            cards_html_parts: list[str] = []
+            for card in bug_cards:
+                if not isinstance(card, dict):
+                    continue
+                ev_str = ", ".join(
+                    f"<code>{html.escape(str(r.get('artifact_id', '')))}</code>"
+                    for r in (card.get("evidence_refs") or [])
+                    if isinstance(r, dict)
+                )
+                ai_note = ""
+                exp = card.get("ai_explanation")
+                if isinstance(exp, dict):
+                    cited_ids = ", ".join(
+                        f"<code>{html.escape(str(e))}</code>"
+                        for e in (exp.get("cited_evidence_ids") or [])
+                    )
+                    ai_note = (
+                        f'<p><strong>AI Explanation (Inferred &mdash; Non-Authoritative, '
+                        f'confidence={float(exp.get("confidence", 0.0)):.2f}):</strong> '
+                        f'{html.escape(str(exp.get("summary") or ""))} '
+                        f'(Cited: {cited_ids})</p>'
+                    )
+                cards_html_parts.append(
+                    f'<div class="bug-card"><h4>[{html.escape(str(card.get("severity", "unknown")).upper())}] '
+                    f'{html.escape(str(card.get("title", "")))} '
+                    f'<code>{html.escape(str(card.get("bug_id", "")))}</code></h4>'
+                    f'<p><strong>Category:</strong> <code>{html.escape(str(card.get("category", "")))}</code> | '
+                    f'<strong>Checks:</strong> {len(card.get("affected_checks") or [])} | '
+                    f'<strong>Evidence:</strong> {ev_str or "none"}</p>'
+                    f'{ai_note}</div>'
+                )
+            triage_panel = (
+                '<section class="triage-panel" aria-label="Root-Cause Triage and Bug Cards">'
+                f'<h2>Root-Cause Triage &amp; Bug Cards ({int(triage_info.get("cluster_count", 0))} clusters, '
+                f'{int(triage_info.get("deduplicated_count", 0))} deduplicated)</h2>'
+                + "".join(cards_html_parts)
+                + "</section>"
+            )
+
         return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1506,6 +1959,11 @@ class ReportComposer:
         * {{ box-sizing: border-box; }}
         body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; margin: 0; padding: 20px; background: #f5f5f5; }}
         .container {{ max-width: 1200px; margin: 0 auto; background: white; border-radius: 8px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); overflow: hidden; }}
+        .ai-diagnosis-card {{ background: #fff9ec; border: 1px solid #f0c36d; border-left: 4px solid #d97706; border-radius: 6px; padding: 16px 20px; margin-bottom: 18px; }}
+        .ai-diagnosis-header {{ display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }}
+        .ai-diagnosis-header h2 {{ margin: 0; font-size: 1.05rem; color: #92400e; }}
+        .ai-badge {{ background: #fef3c7; color: #92400e; border: 1px solid #f59e0b; border-radius: 999px; padding: 2px 10px; font-size: 0.78rem; font-weight: 600; }}
+        .ai-diagnosis-card ul {{ margin: 6px 0 10px 20px; }}
         header {{ background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 30px; }}
         header h1 {{ margin: 0; font-size: 2rem; }}
         header .meta {{ opacity: 0.9; margin-top: 10px; font-size: 0.9rem; }}
@@ -1571,6 +2029,8 @@ class ReportComposer:
         </div>
         <main>
             {coverage_section}
+            {triage_panel}
+            {ai_diagnosis_panel}
             <div class="toolbar">
                 <input type="text" id="search" placeholder="Search checks...">
                 <select id="status-filter">
@@ -1611,7 +2071,7 @@ class ReportComposer:
         </div>
     </div>
     <script>
-        const checksData = {checks_json};
+        const checksData = {safe_checks_json};
         const tbody = document.getElementById('checks-body');
         const searchInput = document.getElementById('search');
         const statusFilter = document.getElementById('status-filter');
@@ -1633,21 +2093,25 @@ class ReportComposer:
                     <td><strong>${{escapeHtml(check.check_key)}}</strong></td>
                     <td>${{escapeHtml(check.test_type)}}</td>
                     <td>${{escapeHtml(check.domain || 'N/A')}}</td>
-                    <td><span class="status status-${{check.status.toLowerCase()}}">${{escapeHtml(check.status)}}</span></td>
+                    <td><span class="status status-${{escapeHtml(String(check.status || '').toLowerCase())}}">${{escapeHtml(check.status)}}</span></td>
                     <td>${{escapeHtml(check.reason || 'Not recorded')}}</td>
-                    <td><button class="details-btn" onclick="showDetails('${{escapeJs(check.check_id)}}')">Details</button></td>
+                    <td><button class="details-btn" data-check-id="${{escapeHtml(check.check_id)}}">Details</button></td>
                 `;
                 tbody.appendChild(tr);
             }});
         }}
 
+        tbody.addEventListener('click', (e) => {{
+            const btn = e.target.closest('.details-btn');
+            if (btn && btn.dataset.checkId) {{
+                showDetails(btn.dataset.checkId);
+            }}
+        }});
+
         function escapeHtml(text) {{
             const div = document.createElement('div');
-            div.textContent = text;
+            div.textContent = text == null ? '' : String(text);
             return div.innerHTML;
-        }}
-        function escapeJs(text) {{
-            return text.replace(/'/g, "\\\\'").replace(/"/g, '\\\\"');
         }}
 
         function showDetails(checkId) {{
@@ -1656,13 +2120,13 @@ class ReportComposer:
             document.getElementById('modal-title').textContent = check.check_key;
             let html = `<p><strong>Type:</strong> ${{escapeHtml(check.test_type)}}</p>`;
             html += `<p><strong>Domain:</strong> ${{escapeHtml(check.domain || 'N/A')}}</p>`;
-            html += `<p><strong>Status:</strong> <span class="status status-${{check.status.toLowerCase()}}">${{escapeHtml(check.status)}}</span></p>`;
+            html += `<p><strong>Status:</strong> <span class="status status-${{escapeHtml(String(check.status || '').toLowerCase())}}">${{escapeHtml(check.status)}}</span></p>`;
             html += `<p><strong>Reason:</strong> ${{escapeHtml(check.reason || 'Not recorded')}}</p>`;
             html += `<p><strong>Attempts:</strong></p>`;
             check.attempts.forEach((attempt, i) => {{
-                html += `<div class="evidence-item"><strong>Attempt ${{i+1}}:</strong> ${{escapeHtml(attempt.status)}} (exit: ${{attempt.exit_code}}, duration: ${{attempt.duration_seconds}}s)</div>`;
+                html += `<div class="evidence-item"><strong>Attempt ${{i+1}}:</strong> ${{escapeHtml(attempt.status)}} (exit: ${{escapeHtml(attempt.exit_code)}}, duration: ${{escapeHtml(attempt.duration_seconds)}}s)</div>`;
                 attempt.evidence.forEach(ev => {{
-                    html += `<div class="evidence-item">Artifact: ${{ev.artifact_id}}, SHA256: ${{ev.sha256 || 'N/A'}}, Integrity: ${{ev.integrity}}</div>`;
+                    html += `<div class="evidence-item">Artifact: ${{escapeHtml(ev.artifact_id)}}, SHA256: ${{escapeHtml(ev.sha256 || 'N/A')}}, Integrity: ${{escapeHtml(ev.integrity)}}</div>`;
                 }});
             }});
             document.getElementById('modal-body').innerHTML = html;
@@ -1694,9 +2158,10 @@ class ReportComposer:
     @staticmethod
     def render_junit_xml(report: dict[str, Any]) -> str:
         """Render consolidated JUnit XML for CI/CD integration."""
+        ts_completed = html.escape(str(report["timestamps"].get("completed_at") or ""))
         lines = [
             '<?xml version="1.0" encoding="UTF-8"?>',
-            f'<testsuites name="ASTA-{html.escape(report["run_id"])}" timestamp="{html.escape(report["timestamps"].get("completed_at", ""))}">',
+            f'<testsuites name="ASTA-{html.escape(report["run_id"])}" timestamp="{ts_completed}">',
         ]
         for check in report["checks"]:
             if not check["attempts"]:
@@ -1704,14 +2169,15 @@ class ReportComposer:
             attempt = check["attempts"][-1]  # Use last attempt
             status = attempt["status"]
             reason = attempt.get("reason") or check.get("reason") or ""
+            dur = float(attempt.get("duration_seconds") or 0.0)
             lines.append(
                 f'  <testsuite name="{html.escape(check["check_key"])}" tests="1" '
                 f'failures="{1 if status == "Failed" else 0}" errors="{1 if status == "Error" else 0}" '
-                f'skipped="{1 if status == "Skipped" else 0}" time="{attempt.get("duration_seconds", 0):.3f}">'
+                f'skipped="{1 if status == "Skipped" else 0}" time="{dur:.3f}">'
             )
             lines.append(
                 f'    <testcase name="{html.escape(check["check_key"])}" classname="{html.escape(check["test_type"])}" '
-                f'time="{attempt.get("duration_seconds", 0):.3f}">'
+                f'time="{dur:.3f}">'
             )
             if status == "Failed":
                 lines.append('      <failure message="Test failed">')
@@ -1762,8 +2228,25 @@ class ReportComposer:
                 "note": "note",
             }.get(str(severity).lower(), "warning")
 
+        triage_by_finding: dict[int, tuple[str, str]] = {}
+        triage_obj = report.get("triage")
+        if isinstance(triage_obj, dict):
+            bug_by_cluster = {
+                str(c.get("cluster_id")): str(c.get("bug_id"))
+                for c in (report.get("bug_cards") or [])
+                if isinstance(c, dict) and c.get("cluster_id") and c.get("bug_id")
+            }
+            for cluster in triage_obj.get("clusters") or []:
+                if not isinstance(cluster, dict):
+                    continue
+                cid = str(cluster.get("cluster_id") or "")
+                bid = bug_by_cluster.get(cid, "")
+                for fi in cluster.get("finding_indices") or []:
+                    if isinstance(fi, int):
+                        triage_by_finding[fi] = (cid, bid)
+
         rule_map = {}
-        for finding in report.get("findings", []):
+        for f_idx, finding in enumerate(report.get("findings", [])):
             rule_id = finding.get("rule_id") or finding["title"][:50]
             level = _sarif_level(finding.get("severity", "unknown"))
             if rule_id not in rule_map:
@@ -1789,12 +2272,16 @@ class ReportComposer:
             line = finding.get("line")
             if isinstance(line, int) and line >= 1:
                 physical["region"] = {"startLine": line}
-            sarif["runs"][0]["results"].append({
+            result_item: dict[str, Any] = {
                 "ruleId": rule_id,
                 "level": level,
                 "message": {"text": finding.get("actual") or finding["title"]},
                 "locations": [{"physicalLocation": physical}],
-            })
+            }
+            if f_idx in triage_by_finding:
+                c_id, b_id = triage_by_finding[f_idx]
+                result_item["properties"] = {"astaClusterId": c_id, "astaBugId": b_id}
+            sarif["runs"][0]["results"].append(result_item)
 
         return json.dumps(sarif, indent=2)
 
@@ -1873,11 +2360,11 @@ class ReportComposer:
             # Title page
             story.append(Paragraph("ASTA Test Report", title_style))
             story.append(Spacer(1, 12))
-            story.append(Paragraph(f"Run ID: {report['run_id']}", body_style))
-            story.append(Paragraph(f"Project: {report['project']['name']}", body_style))
-            story.append(Paragraph(f"Run Status: {report['run_status']}", body_style))
-            story.append(Paragraph(f"Overall Verdict: <b>{report['verdict']}</b>", body_style))
-            story.append(Paragraph(f"Quality Disposition: <b>{report['quality_disposition']}</b>", body_style))
+            story.append(Paragraph(f"Run ID: {html.escape(str(report['run_id']))}", body_style))
+            story.append(Paragraph(f"Project: {html.escape(str(report['project']['name']))}", body_style))
+            story.append(Paragraph(f"Run Status: {html.escape(str(report['run_status']))}", body_style))
+            story.append(Paragraph(f"Overall Verdict: <b>{html.escape(str(report['verdict']))}</b>", body_style))
+            story.append(Paragraph(f"Quality Disposition: <b>{html.escape(str(report['quality_disposition']))}</b>", body_style))
             story.append(Spacer(1, 24))
 
             # Summary table

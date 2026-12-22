@@ -5,7 +5,6 @@ from __future__ import annotations
 import click
 
 from asta.commands.common import AstaGroup
-from asta.mcp_server import create_mcp_server
 from asta.models import resolve_workspace_path
 
 
@@ -17,6 +16,8 @@ def sta_mcp() -> None:
 @sta_mcp.command("serve", help="Start the stdio MCP server exposing inspect, plan, approve, run, status, report, and diff")
 def mcp_serve() -> None:
     """Run the official MCP stdio server for IDE/agent hosts."""
+    from asta.mcp_server import create_mcp_server
+
     workspace_path = resolve_workspace_path()
     server = create_mcp_server(workspace_path=workspace_path)
     server.run(transport="stdio")

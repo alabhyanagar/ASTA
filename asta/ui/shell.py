@@ -43,10 +43,14 @@ SLASH_COMMANDS: tuple[tuple[str, str, str], ...] = (
     ("/runs", "[all]", "List saved runs with Run Name, Run ID, Verdict, and Coverage"),
     ("/status", "[opts]", "Show latest run status or --list all runs"),
     ("/diff", "[run_a] [run_b]", "Compare two runs by Run Name or Run ID"),
-    ("/report", "[opts]", "Generate or replay run reports (--run-id <name|id>)"),
+    ("/report", "[opts]", "Generate/replay run reports (--run-id, --format bug-cards)"),
     ("/cancel", "[path]", "Cancel active run and clean up sandbox containers"),
     ("/suggest", "[path]", "Suggest uncovered test capabilities"),
     ("/draft", "[path]", "Draft test scaffolding safely inside .asta/"),
+    ("/explore", "[path|url] [opts]", "Run bounded exploratory Playwright agent in Docker"),
+    ("/fix", "[path] --allow-source-fix", "Draft & Docker-verify isolated APP_BUG patch (opt-in)"),
+    ("/heal", "[path] [opts]", "Heal broken imports/syntax/fixtures in .asta/drafts/"),
+    ("/ai", "[setup|status|disable] [opts]", "Configure or inspect single-API AI integration"),
     ("/clear", "", "Clear screen and reprint the ASTA header"),
     ("/help", "", "Show interactive slash commands and examples"),
     ("/exit", "", "Exit the interactive ASTA shell"),
@@ -56,7 +60,7 @@ SLASH_COMMANDS: tuple[tuple[str, str, str], ...] = (
 _VALUE_OPTIONS: dict[str, frozenset[str]] = {
     "project": frozenset({"--name", "--types", "--risk-approval", "--timeout-seconds", "--max-workers", "--status", "--storage-state-ref"}),
     "add": frozenset({"--types", "--risk-approval", "--storage-state-ref"}),
-    "inspect": frozenset({"--spec", "--max-pages", "--max-depth"}),
+    "inspect": frozenset({"--spec", "--max-pages", "--max-depth", "--model"}),
     "plan": frozenset(
         {
             "--risk-approval",
@@ -73,9 +77,20 @@ _VALUE_OPTIONS: dict[str, frozenset[str]] = {
             "--name",
             "--select",
             "--import-spec",
+            "--include-drafts",
+            "--from-run",
+            "--model",
         }
     ),
-    "approve": frozenset({"--exclude", "--plan"}),
+    "approve": frozenset(
+        {
+            "--exclude",
+            "--plan",
+            "--include-drafts",
+            "--approve-recommendation",
+            "--decline-recommendation",
+        }
+    ),
     "run": frozenset({"--types", "--timeout", "--plan", "--name", "--run-name"}),
     "rerun": frozenset({"--types", "--plan", "--name", "--run-name", "--timeout"}),
     "test": frozenset(
@@ -91,11 +106,64 @@ _VALUE_OPTIONS: dict[str, frozenset[str]] = {
             "--timeout",
             "--name",
             "--run-name",
+            "--model",
+            "--focus",
+            "--max-files",
+            "--include-drafts",
         }
     ),
-    "report": frozenset({"--run-id", "--format", "--output-dir"}),
+    "report": frozenset({"--run-id", "--format", "--output-dir", "--model"}),
     "diff": frozenset({"--project"}),
-    "draft": frozenset({"--output-dir", "-o", "--spec", "--import-spec"}),
+    "suggest": frozenset({"--model"}),
+    "draft": frozenset(
+        {
+            "--output-dir",
+            "-o",
+            "--spec",
+            "--import-spec",
+            "--model",
+            "--focus",
+            "--max-files",
+            "--max-heal-attempts",
+        }
+    ),
+    "explore": frozenset(
+        {
+            "--target-url",
+            "--max-steps",
+            "--max-wall-clock",
+            "--max-files",
+            "--focus",
+            "--output-dir",
+            "-o",
+            "--start-cmd",
+            "--health-url",
+            "--sidecar-port",
+            "--model",
+        }
+    ),
+    "fix": frozenset(
+        {
+            "--run-id",
+            "--bug-id",
+            "--selector",
+            "--export",
+            "--max-wall-clock",
+            "--model",
+        }
+    ),
+    "heal": frozenset(
+        {
+            "--draft-dir",
+            "--output-dir",
+            "-o",
+            "--max-attempts",
+            "--max-wall-clock",
+            "--max-tokens",
+            "--model",
+        }
+    ),
+    "ai": frozenset({"--endpoint", "--model", "--provider", "--api-key-env", "--workspace", "--path"}),
     "init": frozenset({"--output", "-o", "--format"}),
     "mcp": frozenset({"--workspace"}),
     "cancel": frozenset({"--run-id"}),
@@ -133,6 +201,25 @@ def _args_have_positional(cmd: str, args: list[str]) -> bool:
             continue
         return True
     return False
+
+
+def _extract_first_positional(cmd: str, args: list[str]) -> str | None:
+    """Return the first non-option positional argument after skipping flag values."""
+    value_opts = _VALUE_OPTIONS.get(cmd, frozenset())
+    skip_next = False
+    for token in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if token == "--":
+            return None
+        if token.startswith("-"):
+            opt_name = token.split("=", 1)[0]
+            if "=" not in token and opt_name in value_opts:
+                skip_next = True
+            continue
+        return token
+    return None
 
 
 class AstaSlashCompleter(Completer):
@@ -448,7 +535,7 @@ class AstaInteractiveShell:
     def _inject_project_if_missing(self, cmd: str, args: list[str]) -> list[str]:
         if cmd == "approve":
             args = self._normalize_approve_args(args)
-        if cmd in {"inspect", "plan", "approve", "run", "rerun", "suggest", "draft", "test"}:
+        if cmd in {"inspect", "plan", "approve", "run", "rerun", "suggest", "draft", "explore", "fix", "heal", "test"}:
             if not _args_have_positional(cmd, args):
                 target = self._target_for_active_project()
                 if target is not None:
@@ -457,7 +544,7 @@ class AstaInteractiveShell:
             # Don't inject project if --run-id, --list, or --all is present (allows cross-project queries)
             value_opts = _VALUE_OPTIONS.get(cmd, frozenset())
             has_special_flag = any(
-                arg in ("--run-id", "--list", "--all") or (arg.startswith("--run-id=") or arg.startswith("--format="))
+                arg in ("--run-id", "--list", "--all") or arg.startswith("--run-id=")
                 for arg in args
             )
             # Also check for value options
@@ -820,7 +907,7 @@ class AstaInteractiveShell:
             if slash == "/add":
                 code = self._invoke_cli(["project", "add", *args])
                 if code == 0 and args:
-                    added = next((a for a in args if not a.startswith("-")), None)
+                    added = _extract_first_positional("project", args)
                     if added:
                         loaded = Project.load(added, self.workspace_path)
                         if loaded is not None:
@@ -834,7 +921,7 @@ class AstaInteractiveShell:
             if cmd_name in KNOWN_TOP_LEVEL_COMMANDS:
                 code = self._invoke_cli(self._inject_project_if_missing(cmd_name, args))
                 if cmd_name == "project" and code == 0 and args and args[0] == "add":
-                    added = next((a for a in args[1:] if not a.startswith("-")), None)
+                    added = _extract_first_positional("project", args[1:])
                     if added:
                         loaded = Project.load(added, self.workspace_path)
                         if loaded is not None:
@@ -863,7 +950,7 @@ class AstaInteractiveShell:
 
     @staticmethod
     def _looks_like_cli_command(head: str, args: list[str]) -> bool:
-        if head in {"project", "mcp"}:
+        if head in {"project", "mcp", "ai"}:
             return True
         if not args:
             return True

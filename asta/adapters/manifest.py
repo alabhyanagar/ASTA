@@ -185,7 +185,7 @@ def validate_draft_selector(selector: str) -> str:
     raw = selector.strip()
     if SHELL_META_RE.search(raw):
         raise ManifestValidationError(f"Draft selector contains disallowed characters: {raw!r}")
-    if raw.startswith("-") or raw.startswith("\\"):
+    if raw.startswith("-") or "\\" in raw:
         raise ManifestValidationError(f"Draft selector must stay inside /workspace/drafts: {raw!r}")
     if ":" in raw and raw[1:2] == ":":
         raise ManifestValidationError(f"Drive-qualified paths are disallowed in draft selector: {raw!r}")

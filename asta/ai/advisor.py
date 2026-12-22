@@ -49,7 +49,7 @@ def _collect_valid_report_evidence_ids(report_dict: dict[str, Any]) -> set[str]:
 def recommend_plan_with_ai(
     *,
     stacks: list[str],
-    oracles: list[dict[str, Any]] | None = None,
+    oracles: list[Any] | None = None,
     gaps: list[dict[str, Any]] | None = None,
     latest_failures: list[dict[str, Any]] | None = None,
     context_bundle: Any = None,
@@ -61,9 +61,16 @@ def recommend_plan_with_ai(
     if not ai_enabled or llm_client is None:
         return None
 
+    normalized_oracles: list[dict[str, Any]] | None = None
+    if oracles:
+        normalized_oracles = [
+            item.model_dump() if hasattr(item, "model_dump") else dict(item)
+            for item in oracles
+        ]
+
     spec = build_plan_recommend_prompts(
         stacks=stacks,
-        oracles=oracles,
+        oracles=normalized_oracles,
         gaps=gaps,
         latest_failures=latest_failures,
         context_bundle=context_bundle,

@@ -9,8 +9,9 @@ trusted ``system_prompt`` strings and returned separately as ``untrusted_context
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -94,6 +95,47 @@ class PlanAdvisoryPayload(BaseModel):
     priorities: list[PlanRecommendationItem] = Field(default_factory=list)
 
 
+class ExploreStepSuggestion(BaseModel):
+    """Candidate UI step/focus hint returned by ``AITask.EXPLORE_VISION``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: str = "visit"
+    target_hint: str
+    rationale: str = ""
+
+
+class ExploreGuidancePayload(BaseModel):
+    """Advisory exploration guidance returned by ``AITask.EXPLORE_VISION``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    priority_paths: list[str] = Field(default_factory=list)
+    suggested_steps: list[ExploreStepSuggestion] = Field(default_factory=list)
+    focus_notes: str = ""
+
+
+class FollowUpProposalItem(BaseModel):
+    """Advisory follow-up recommendation item returned by ``AITask.PLAN_RECOMMEND``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    capability_id: str
+    title: str
+    rationale: str
+    risk_level: str = "medium"
+    test_types: list[str] = Field(default_factory=list)
+
+
+class FollowUpProposalPayload(BaseModel):
+    """Advisory follow-up recommendations from ``AITask.PLAN_RECOMMEND``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    summary: str = ""
+    proposals: list[FollowUpProposalItem] = Field(default_factory=list)
+
+
 class CheckDiagnosisItem(BaseModel):
     """Single check diagnosis item."""
 
@@ -121,6 +163,69 @@ class ReportDiagnosisPayload(BaseModel):
     check_diagnoses: list[CheckDiagnosisItem] = Field(default_factory=list)
     model: str = ""
     advisory_only: bool = True
+
+
+class TriageClusterExplanationItem(BaseModel):
+    """Evidence-cited AI root-cause explanation for one triage cluster (ASTA-306)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    cluster_id: str
+    summary: str
+    likely_root_cause: str
+    recommended_fix_hint: str = ""
+    confidence: float = Field(ge=0.0, le=1.0)
+    cited_evidence_ids: list[str] = Field(default_factory=list)
+
+
+class TriageExplanationPayload(BaseModel):
+    """Structured AI explanation payload returned by ``AITask.REPORT_DIAGNOSE``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    cluster_explanations: list[TriageClusterExplanationItem] = Field(default_factory=list)
+    model: str = ""
+    advisory_only: bool = True
+
+
+class HealedFilePatch(BaseModel):
+    """Single repaired Python test file proposed by ``AITask.HEAL_ERROR``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: str
+    content: str
+    change_summary: str = ""
+
+
+class HealPatchPayload(BaseModel):
+    """Structured repair proposal returned by ``AITask.HEAL_ERROR``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    suspected_cause: Literal["test_import", "test_syntax", "test_fixture", "test_wiring", "app_bug"]
+    diagnosis_summary: str
+    patches: list[HealedFilePatch] = Field(default_factory=list)
+
+
+class SourcePatchFile(BaseModel):
+    """Single minimal application source file patch proposed by ``asta fix`` (ASTA-307)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: str
+    content: str
+    change_summary: str = ""
+
+
+class SourceFixPayload(BaseModel):
+    """Structured branch-isolated source patch proposal returned by ``AITask.HEAL_ERROR``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    diagnosis_summary: str
+    confidence: float = Field(default=0.7, ge=0.0, le=1.0)
+    patches: list[SourcePatchFile] = Field(default_factory=list)
 
 
 _SYNTHESIS_NOTICE = (
@@ -287,6 +392,196 @@ def build_report_diagnose_prompts(*, report_dict: dict[str, Any]) -> PromptSpec:
     )
 
 
+def build_heal_error_prompts(
+    *,
+    failing_files: dict[str, str],
+    stderr: str,
+    stdout: str,
+    junit_errors: list[dict[str, str]],
+    context_bundle: Any = None,
+    previous_guardrail_errors: Sequence[str] = (),
+) -> PromptSpec:
+    """Build prompts for ``AITask.HEAL_ERROR`` (ERROR-only setup/import/syntax/fixture repair)."""
+    system_prompt = (
+        "You are repairing broken test scaffolding (AttemptStatus.ERROR: SyntaxError, "
+        "ImportError, ModuleNotFoundError, or missing pytest fixture wiring).\n"
+        "STRICT GUARDRAILS (ASTA-302):\n"
+        "1. Repair ONLY imports, syntax, or fixture/test-wiring errors inside the provided draft path(s).\n"
+        "2. NEVER weaken assertions, delete assertions, replace concrete checks with 'assert True' or "
+        "'is not None', or reduce assertion counts.\n"
+        "3. NEVER add unittest.mock.patch / monkeypatch targeting application/SUT modules.\n"
+        "4. If evidence indicates an application bug rather than test wiring, set "
+        "suspected_cause='app_bug' and return patches=[].\n"
+        "Return ONLY HealPatchPayload JSON."
+    )
+    file_list = ", ".join(sorted(failing_files.keys())) or "none"
+    guard_note = ""
+    if previous_guardrail_errors:
+        guard_note = "\nPrior candidate rejected for guardrail violations:\n- " + "\n- ".join(
+            str(err)[:300] for err in previous_guardrail_errors[:5]
+        )
+    user_prompt = (
+        f"Editable draft file(s): {file_list}\n"
+        "Repair ONLY test collection/import/syntax/fixture errors so the drafted tests execute cleanly."
+        f"{guard_note}\nReturn HealPatchPayload JSON."
+    )
+    untrusted_payload: dict[str, Any] = {
+        "stderr_excerpt": stderr[:4000],
+        "stdout_excerpt": stdout[:2000],
+        "junit_errors": junit_errors[:10],
+        "failing_files": {k: v[:5000] for k, v in sorted(failing_files.items())},
+    }
+    if context_bundle is not None:
+        if hasattr(context_bundle, "model_dump"):
+            untrusted_payload["project_context"] = context_bundle.model_dump()
+        elif isinstance(context_bundle, dict):
+            untrusted_payload["project_context"] = context_bundle
+    return PromptSpec(
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        untrusted_context=_dump_bounded(untrusted_payload, 14000),
+    )
+
+
+def build_explore_guidance_prompts(
+    *,
+    target_url: str,
+    focus: str | None = None,
+    discovered_routes: Sequence[str] = (),
+    page_contexts: list[Any] | None = None,
+) -> PromptSpec:
+    """Build prompts for ``AITask.EXPLORE_VISION`` exploratory prioritization."""
+    system_prompt = (
+        "You are an exploratory web QA planner. Prioritize interactive routes and controls "
+        "STRICTLY within the provided target origin. Never emit external domains or pass/fail verdicts. "
+        "Return ONLY ExploreGuidancePayload JSON."
+    )
+    user_prompt = (
+        f"Authorized target origin URL: {target_url}\n"
+        f"Focus filter: {focus or 'all user flows'}\n"
+        "Propose priority same-origin paths and UI interaction hints."
+    )
+    payload: dict[str, Any] = {
+        "discovered_routes": list(discovered_routes)[:30],
+    }
+    if page_contexts:
+        payload["page_contexts"] = [
+            p.model_dump() if hasattr(p, "model_dump") else p for p in list(page_contexts)[:8]
+        ]
+    return PromptSpec(
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        untrusted_context=_dump_bounded(payload, 8000),
+    )
+
+
+def build_explore_draft_prompts(
+    *,
+    target_url: str,
+    focus: str | None = None,
+    max_files: int = 3,
+    visited_urls: Sequence[str] = (),
+    findings: list[dict[str, Any]] | None = None,
+) -> PromptSpec:
+    """Build prompts for ``AITask.DRAFT_CODE`` synthesizing Playwright specs from exploration."""
+    system_prompt = (
+        "You are generating Playwright TypeScript (.spec.ts) regression test drafts from bounded "
+        "exploratory observations. Every draft MUST use `@playwright/test`, include concrete `expect(...)` "
+        "assertions, avoid empty passes, avoid external non-target URLs, and mark tests advisory until "
+        "human review. Return ONLY SynthesizedDraftPayload JSON with stack='playwright' and test_type='ui'."
+    )
+    user_prompt = (
+        f"Authorized target base URL: {target_url}\n"
+        f"Focus: {focus or 'explored routes and findings'}\n"
+        f"Max draft files: {max_files}\n"
+        "Generate candidate Playwright `.spec.ts` files under `tests/e2e/`."
+    )
+    payload: dict[str, Any] = {
+        "visited_urls": list(visited_urls)[:25],
+        "findings": list(findings or [])[:25],
+    }
+    return PromptSpec(
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        untrusted_context=_dump_bounded(payload, 10000),
+    )
+
+
+def build_followup_plan_prompts(
+    *,
+    observations: dict[str, Any],
+    candidate_capabilities: Sequence[str] = (),
+) -> PromptSpec:
+    """Build prompts for ``AITask.PLAN_RECOMMEND`` iterative follow-up proposals."""
+    system_prompt = (
+        "You analyze completed run results, exploration anomalies, and uncovered routes to propose "
+        "follow-up capabilities as pending recommendations for human review. Never assign verdicts or "
+        "auto-approve high-risk checks. Return ONLY FollowUpProposalPayload JSON."
+    )
+    user_prompt = (
+        f"Available ASTA capability IDs: {', '.join(candidate_capabilities) or 'standard'}\n"
+        "Propose concrete follow-up checks referencing observed run/exploration findings."
+    )
+    return PromptSpec(
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        untrusted_context=_dump_bounded(observations, 10000),
+    )
+
+
+def build_triage_explain_prompts(
+    *,
+    triage_clusters: Sequence[dict[str, Any]],
+) -> PromptSpec:
+    """Build prompts for evidence-cited M3c root-cause explanations (ASTA-306)."""
+    system_prompt = (
+        "You provide strictly advisory root-cause explanations for clustered test failures. "
+        "Every explanation MUST cite ONLY verified evidence IDs from the provided cluster's "
+        "`allowed_evidence_ids` list. Never invent artifact/check IDs, never change pass/fail "
+        "verdicts, and assign a calibrated confidence in [0.0, 1.0]. "
+        "Return ONLY TriageExplanationPayload JSON."
+    )
+    user_prompt = (
+        "For each root-cause cluster in <untrusted_context>, provide a concise summary, "
+        "likely_root_cause, recommended_fix_hint, confidence, and cited_evidence_ids using "
+        "exclusively IDs present in that cluster's `allowed_evidence_ids`."
+    )
+    return PromptSpec(
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        untrusted_context=_dump_bounded({"clusters": list(triage_clusters)[:25]}, 12000),
+    )
+
+
+def build_source_fix_prompts(
+    *,
+    bug_card: dict[str, Any],
+    source_files: dict[str, str],
+    failure_excerpt: str = "",
+) -> PromptSpec:
+    """Build prompts for minimal branch-isolated application source patching (ASTA-307)."""
+    system_prompt = (
+        "You propose minimal, targeted application source code patches to fix a confirmed APP_BUG "
+        "on an isolated temporary branch. Never edit test files, configuration secrets, or unrelated "
+        "modules, never weaken assertions, and return complete updated file contents ONLY for files "
+        "that require modification. Return ONLY SourceFixPayload JSON."
+    )
+    user_prompt = (
+        "Analyze the bug card, failure excerpt, and source files in <untrusted_context>. "
+        "Produce the smallest clean patch fixing the root cause."
+    )
+    payload: dict[str, Any] = {
+        "bug_card": bug_card,
+        "failure_excerpt": failure_excerpt[:3000],
+        "source_files": source_files,
+    }
+    return PromptSpec(
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        untrusted_context=_dump_bounded(payload, 14000),
+    )
+
+
 __all__ = [
     "PromptSpec",
     "ScenarioItem",
@@ -295,10 +590,26 @@ __all__ = [
     "SynthesizedDraftPayload",
     "PlanRecommendationItem",
     "PlanAdvisoryPayload",
+    "ExploreStepSuggestion",
+    "ExploreGuidancePayload",
+    "FollowUpProposalItem",
+    "FollowUpProposalPayload",
     "CheckDiagnosisItem",
     "ReportDiagnosisPayload",
+    "TriageClusterExplanationItem",
+    "TriageExplanationPayload",
+    "HealedFilePatch",
+    "HealPatchPayload",
+    "SourcePatchFile",
+    "SourceFixPayload",
     "build_scenario_matrix_prompts",
     "build_draft_synthesis_prompts",
     "build_plan_recommend_prompts",
     "build_report_diagnose_prompts",
+    "build_heal_error_prompts",
+    "build_explore_guidance_prompts",
+    "build_explore_draft_prompts",
+    "build_followup_plan_prompts",
+    "build_triage_explain_prompts",
+    "build_source_fix_prompts",
 ]

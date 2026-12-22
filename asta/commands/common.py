@@ -33,7 +33,11 @@ KNOWN_TOP_LEVEL_COMMANDS = frozenset(
         "init",
         "suggest",
         "draft",
+        "explore",
+        "fix",
+        "heal",
         "diff",
+        "ai",
         "mcp",
         "ui",
     }
@@ -332,6 +336,8 @@ def _infer_command_name(raw_args: list[str]) -> str:
         return f"project.{tokens[1]}"
     if first == "mcp" and len(tokens) >= 2:
         return f"mcp.{tokens[1]}"
+    if first == "ai" and len(tokens) >= 2 and tokens[1] in {"setup", "status", "disable"}:
+        return f"ai.{tokens[1]}"
     if first in KNOWN_TOP_LEVEL_COMMANDS:
         return first
     return "cli"

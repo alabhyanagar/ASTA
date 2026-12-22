@@ -225,11 +225,11 @@ class SecretRedactor:
     ]
 
     INLINE_KEY_VALUE_RE = __import__("re").compile(
-        r"(?i)(\b(?:password|passwd|pwd|secret|token|apikey|api_key|private_key|privkey|ssh_key|sshkey|database_url|db_url|connection_string|conn_str|authorization|auth|secret_key|access_key)\b\s*[=:]\s*)([^\s\"'<>]+)"
+        r"(?i)(\b(?:password|passwd|pwd|secret|token|apikey|api_key|private_key|privkey|ssh_key|sshkey|database_url|db_url|connection_string|conn_str|authorization|auth|secret_key|access_key)\b[\"']?\s*[=:]\s*[\"']?)([^\s\"'<>]+)"
     )
     INLINE_BEARER_RE = __import__("re").compile(r"(?i)(\b(?:bearer|basic)\s+)([^\s\"'<>]+)")
     INLINE_PREFIX_RE = __import__("re").compile(
-        r"\b(?:sk-|pk-|ghp_|gho_|ghu_|ghs_|ghr_|AKIA)[A-Za-z0-9_-]{4,}\b"
+        r"\b(?:sk-|pk-|ghp_|gho_|ghu_|ghs_|ghr_|AKIA|AIza)[A-Za-z0-9_-]{4,}\b"
     )
     CANARY_RE = __import__("re").compile(r"\bASTA_TEST_SECRET_CANARY_[A-Za-z0-9_-]*\b")
 

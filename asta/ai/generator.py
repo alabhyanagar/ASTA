@@ -3,16 +3,12 @@
 from __future__ import annotations
 
 import ast
-import hashlib
 import logging
 import re
 from collections.abc import Callable, Sequence
-from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 from urllib.parse import urlsplit
-
-from pydantic import BaseModel, ConfigDict, Field
 
 from asta.ai.data_factory import (
     SyntheticDataset,
@@ -34,10 +30,19 @@ from asta.ai.prompts import (
 )
 from asta.ai.provider import AITask
 from asta.audit import SecretRedactor
+from asta.draft_manifest import (
+    DRAFT_MANIFEST_FILENAME,
+    DraftFileEntry,
+    DraftManifest,
+    compute_draft_dir_hashes,
+    load_and_verify_draft_dir,
+)
+from asta.draft_manifest import (
+    sha256_bytes as _sha256_bytes,
+)
 
 logger = logging.getLogger(__name__)
 
-DRAFT_MANIFEST_FILENAME = "draft_manifest.json"
 _URL_RE = re.compile(r"https?://[^\s'\"`<>)]+")
 _TEST_FILE_PATTERNS = (
     re.compile(r"^(.+/)?test_[^/]+\.py$"),
@@ -47,123 +52,6 @@ _TEST_FILE_PATTERNS = (
     re.compile(r"^(.+/)?[^/]+Tests?\.java$"),
     re.compile(r"^(.+/)?[^/]+Tests?\.cs$"),
 )
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
-
-
-def _sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-class DraftFileEntry(BaseModel):
-    """Single validated draft test file recorded in ``draft_manifest.json``."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    path: str
-    sha256: str
-    size_bytes: int
-    stack: str
-    test_type: str = "unit"
-    scenario_ids: list[str] = Field(default_factory=list)
-    oracle_ids: list[str] = Field(default_factory=list)
-    assertion_count: int = 0
-    validated: bool = True
-    synthetic_data_used: bool = False
-
-
-class DraftManifest(BaseModel):
-    """Tamper-evident manifest binding all files inside a draft bundle directory."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    schema_version: str = "1.0"
-    plan_hash: str = "unplanned"
-    project_id: str | None = None
-    created_at: str = Field(default_factory=_utc_now_iso)
-    generator_mode: Literal["ai_draft", "deterministic_fallback"] = "deterministic_fallback"
-    model: str | None = None
-    focus: str | None = None
-    max_files: int = 5
-    ai_enabled: bool = False
-    expectation_source: str = "ai_inferred"
-    bundle_sha256: str = ""
-    all_file_hashes: dict[str, str] = Field(default_factory=dict)
-    files: list[DraftFileEntry] = Field(default_factory=list)
-    synthetic_datasets: list[str] = Field(default_factory=list)
-    validation_warnings: list[str] = Field(default_factory=list)
-
-
-def compute_draft_dir_hashes(draft_dir: Path) -> tuple[dict[str, str], str]:
-    """Compute SHA-256 hashes of every regular non-symlink file under ``draft_dir`` except manifest."""
-    root = Path(draft_dir)
-    if root.is_symlink():
-        raise ValueError(f"Symlink draft directory rejected: {root}")
-    if not root.exists() or not root.is_dir():
-        raise ValueError(f"Draft directory does not exist: {root}")
-
-    resolved_root = root.resolve()
-    file_hashes: dict[str, str] = {}
-    for candidate in sorted(resolved_root.rglob("*")):
-        if candidate.is_symlink():
-            raise ValueError(f"Symlink entry not allowed in draft directory: {candidate}")
-        if not candidate.is_file():
-            continue
-        rel = candidate.relative_to(resolved_root).as_posix()
-        if rel == DRAFT_MANIFEST_FILENAME:
-            continue
-        file_hashes[rel] = _sha256_bytes(candidate.read_bytes())
-
-    digest_input = "".join(f"{rel}:{file_hashes[rel]}\n" for rel in sorted(file_hashes))
-    return file_hashes, _sha256_bytes(digest_input.encode("utf-8"))
-
-
-def load_and_verify_draft_dir(
-    draft_dir: Path,
-    *,
-    expected_hashes: dict[str, str] | None = None,
-    expected_bundle_sha256: str | None = None,
-) -> DraftManifest:
-    """Load ``draft_manifest.json`` and fail closed on any missing, extra, symlink, or edited file."""
-    root = Path(draft_dir)
-    if root.is_symlink() or not root.exists() or not root.is_dir():
-        raise ValueError(f"Draft directory invalid or missing: {root}")
-
-    manifest_path = root / DRAFT_MANIFEST_FILENAME
-    if manifest_path.is_symlink() or not manifest_path.is_file():
-        raise ValueError(f"Missing {DRAFT_MANIFEST_FILENAME} in draft directory: {root}")
-
-    manifest = DraftManifest.model_validate_json(manifest_path.read_text(encoding="utf-8"))
-    actual_hashes, actual_bundle = compute_draft_dir_hashes(root)
-
-    if not manifest.files and not actual_hashes:
-        raise ValueError(f"Draft directory contains no verified draft files: {root}")
-
-    manifest_test_hashes = {entry.path: entry.sha256 for entry in manifest.files}
-    for rel, digest in manifest_test_hashes.items():
-        if rel not in actual_hashes:
-            raise ValueError(f"Draft file missing from directory: {rel}")
-        if actual_hashes[rel] != digest:
-            raise ValueError(f"Draft file SHA-256 mismatch for {rel}")
-
-    if manifest.all_file_hashes:
-        if actual_hashes != manifest.all_file_hashes:
-            raise ValueError("Draft directory file inventory or hashes do not match manifest")
-    elif set(actual_hashes.keys()) - set(manifest_test_hashes.keys()) - set(manifest.synthetic_datasets):
-        raise ValueError("Unmanifested file detected in draft directory")
-
-    if manifest.bundle_sha256 and actual_bundle != manifest.bundle_sha256:
-        raise ValueError("Draft bundle SHA-256 mismatch against manifest")
-
-    if expected_hashes is not None and actual_hashes != expected_hashes:
-        raise ValueError("Draft directory hashes differ from approved binding")
-
-    if expected_bundle_sha256 is not None and actual_bundle != expected_bundle_sha256:
-        raise ValueError("Draft bundle SHA-256 differs from approved binding")
-
-    return manifest
 
 
 def _is_balanced(content: str) -> bool:
@@ -273,8 +161,16 @@ def validate_generated_draft(
 ) -> tuple[bool, int, list[str]]:
     """Validate path safety, syntax, concrete assertions, and target URL scope (FR-GEN-003)."""
     errors: list[str] = []
-    normalized = rel_path.replace("\\", "/").strip()
-    if not normalized or normalized.startswith("/") or ".." in normalized.split("/"):
+    raw_clean = rel_path.strip()
+    if not raw_clean or "\\" in raw_clean or ":" in raw_clean:
+        return False, 0, [f"Invalid relative draft path: {rel_path}"]
+    normalized = raw_clean.replace("\\", "/")
+    rel_obj = Path(normalized)
+    if (
+        normalized.startswith("/")
+        or ".." in rel_obj.parts
+        or rel_obj.is_absolute()
+    ):
         return False, 0, [f"Invalid relative draft path: {rel_path}"]
     if not any(pat.match(normalized) for pat in _TEST_FILE_PATTERNS):
         return False, 0, [f"Draft filename does not match supported test patterns: {normalized}"]
@@ -439,12 +335,17 @@ class DraftGenerator:
             if not valid:
                 warnings.extend(val_errors)
                 continue
-            target_file = output_dir / draft_file.filename
+            clean_rel = draft_file.filename.replace("\\", "/").strip()
+            resolved_out_dir = output_dir.resolve()
+            target_file = (resolved_out_dir / clean_rel).resolve()
+            if not target_file.is_relative_to(resolved_out_dir) or target_file == resolved_out_dir:
+                warnings.append(f"Rejected out-of-bounds draft path: {draft_file.filename}")
+                continue
             target_file.parent.mkdir(parents=True, exist_ok=True)
             target_file.write_text(scrubbed_content, encoding="utf-8", newline="\n")
             entries.append(
                 DraftFileEntry(
-                    path=draft_file.filename.replace("\\", "/"),
+                    path=clean_rel,
                     sha256=_sha256_bytes(scrubbed_content.encode("utf-8")),
                     size_bytes=len(scrubbed_content.encode("utf-8")),
                     stack=draft_file.stack,
@@ -629,7 +530,20 @@ class DraftGenerator:
             rel = str(item.get("file") or "tests/test_generated.py")
             test_type = str(item.get("type") or "unit")
             content = str(item.get("content") or "")
-            stack = "playwright" if rel.endswith((".ts", ".js")) else "python"
+            explicit_stack = str(item.get("stack") or "").lower()
+            if explicit_stack in {"python", "javascript", "typescript", "playwright", "go", "java", "dotnet"}:
+                stack = explicit_stack
+            elif test_type in {"jest_unit", "jest_integration"} or (
+                rel.endswith((".ts", ".tsx", ".js", ".jsx"))
+                and ".spec." not in rel
+                and "playwright" not in test_type.lower()
+                and "/e2e/" not in rel
+            ):
+                stack = "typescript" if rel.endswith((".ts", ".tsx")) else "javascript"
+            elif rel.endswith((".ts", ".tsx", ".js", ".jsx", ".mjs")):
+                stack = "playwright"
+            else:
+                stack = "python"
             files.append(
                 SynthesizedTestFile(
                     filename=rel,

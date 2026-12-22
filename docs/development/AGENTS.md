@@ -1,7 +1,7 @@
 # AGENTS.md — ASTA Development & Environment Guide
 
-## Project Overview (`v1.3.2`)
-ASTA (Autonomous Software Testing Platform) is a local-first software testing platform (M1–M2c implemented, M3 next) that inspects codebases, generates deterministic reviewable test plans, executes tests in isolated Docker workers, and produces consolidated evidence-backed reports. See root [CLAUDE.md](../../CLAUDE.md) and [AGENTS.md](../../AGENTS.md) for the full canonical specification.
+## Project Overview (`v1.8.0`)
+ASTA (Autonomous Software Testing Platform) is a local-first software testing platform (M1–M2d + M3a–M3d implemented, M4 next) that inspects codebases, generates deterministic reviewable test plans, executes tests in isolated Docker workers, and produces consolidated evidence-backed reports. See root [CLAUDE.md](../../CLAUDE.md) and [AGENTS.md](../../AGENTS.md) for the full canonical specification.
 
 ---
 

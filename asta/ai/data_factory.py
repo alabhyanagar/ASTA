@@ -19,7 +19,7 @@ from asta.audit import SecretRedactor
 
 logger = logging.getLogger(__name__)
 
-SYNTHETIC_CATEGORIES: tuple[str, ...] = (
+SYNTHETIC_CATEGORIES: tuple[SyntheticCategory, ...] = (
     "happy_path",
     "boundary",
     "empty_null",
@@ -194,7 +194,7 @@ def fields_from_openapi_schema(schema_obj: dict[str, Any]) -> list[SyntheticFiel
 
     _collect_object(schema_obj)
 
-    for schema in (schema_obj.get("components") or {}).get("schemas", {}).values():
+    for schema in ((schema_obj.get("components") or {}).get("schemas") or {}).values():
         if isinstance(schema, dict):
             _collect_object(schema)
 
@@ -375,7 +375,10 @@ def validate_row_against_fields(row: SyntheticDataRow, fields: list[SyntheticFie
                 return False
 
         if field_item.pattern and isinstance(value, str):
-            if not re.match(field_item.pattern, value):
+            try:
+                if not re.match(field_item.pattern, value):
+                    return False
+            except re.error:
                 return False
 
     return True

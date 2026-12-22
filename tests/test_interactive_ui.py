@@ -11,6 +11,7 @@ from prompt_toolkit.completion import CompleteEvent
 from prompt_toolkit.document import Document
 from rich.console import Console
 
+from asta import __version__
 from asta.cli import cli
 from asta.evaluator import AttemptEvaluation, AttemptStatus
 from asta.ui.shell import AstaInteractiveShell, AstaSlashCompleter
@@ -165,7 +166,7 @@ def test_interactive_shell_header_help_pickers_run_and_diff(tmp_path: Path, monk
     assert rc == 0
 
     rendered = out.getvalue()
-    assert "ASTA Interactive Shell v1.3.2" in rendered
+    assert f"ASTA Interactive Shell v{__version__}" in rendered
     assert "ASTA Interactive Commands" in rendered
     assert "Unknown slash command '/unknown-cmd'" in rendered
     assert "Active project: proj_two" in rendered

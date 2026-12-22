@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -107,6 +108,26 @@ class RunExecutionSummary:
         return asdict(self)
 
 
+_TRANSIENT_RUN_CANARIES: dict[str, tuple[str, ...]] = {}
+
+
+def set_transient_run_canaries(run_id: str, canaries: tuple[str, ...]) -> None:
+    """Keep ephemeral in-process run canaries outside RunExecutionSummary.__dict__."""
+    cleaned = tuple(c for c in canaries if c)
+    if not cleaned:
+        _TRANSIENT_RUN_CANARIES.pop(run_id, None)
+        return
+    if len(_TRANSIENT_RUN_CANARIES) >= 64:
+        oldest_key = next(iter(_TRANSIENT_RUN_CANARIES))
+        _TRANSIENT_RUN_CANARIES.pop(oldest_key, None)
+    _TRANSIENT_RUN_CANARIES[run_id] = cleaned
+
+
+def get_transient_run_canaries(run_id: str) -> tuple[str, ...]:
+    """Return ephemeral in-process canaries recorded for ``run_id``."""
+    return _TRANSIENT_RUN_CANARIES.get(run_id, ())
+
+
 def serialize_adapter_output(adapter_output: Any) -> dict[str, Any] | None:
     """Serialize supported adapter result contracts for persisted attempts."""
     if adapter_output is None:
@@ -153,6 +174,7 @@ def analyze_pytest_assertions(
     *,
     source_path: Path,
     check_details: list[dict[str, Any]],
+    extra_roots: Sequence[str | Path] = (),
 ) -> AssertionAnalysisResult | None:
     """Analyze executed pytest cases statically to detect assertion-free tests."""
     pytest_cases: list[dict[str, Any]] = []
@@ -166,7 +188,10 @@ def analyze_pytest_assertions(
                 break
     if not pytest_cases:
         return None
-    return analyze_executed_pytest_assertions(source_path, pytest_cases)
+    resolved_extras = tuple(Path(r) for r in extra_roots if r)
+    return analyze_executed_pytest_assertions(
+        source_path, pytest_cases, extra_roots=resolved_extras
+    )
 
 
 def parse_non_api_adapter_output(

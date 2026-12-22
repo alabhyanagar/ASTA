@@ -554,13 +554,18 @@ class DockerSandbox(BaseSandbox):
         if adapter_id == "security_adapter":
             # Phase 1 (networked) syncs vulnerability DBs into the project
             # env cache; Phase-2 scans mount it read-only and run offline.
+            # Bound the OSV download step in a staging directory so a slow/blocked
+            # GCS download cannot exceed the container watchdog, discard pip-audit
+            # cache warmup, or leave half-written ZIP files in osv-home.
             quoted_pkg = shlex.quote(pkg_root)
             return [
                 "sh",
                 "-c",
-                "mkdir -p /workspace/env_cache/vuln_db/pip-audit /workspace/env_cache/osv-home; "
+                "mkdir -p /workspace/env_cache/vuln_db/pip-audit; "
                 "cp -r /opt/asta-vuln/pip-audit/. /workspace/env_cache/vuln_db/pip-audit/ 2>/dev/null || true; "
-                "cp -r /opt/asta-vuln/osv-home/. /workspace/env_cache/osv-home/ 2>/dev/null || true; "
+                "rm -rf /workspace/env_cache/osv-home /workspace/env_cache/osv-home.tmp; "
+                "mkdir -p /workspace/env_cache/osv-home.tmp; "
+                "cp -r /opt/asta-vuln/osv-home/. /workspace/env_cache/osv-home.tmp/ 2>/dev/null || true; "
                 "REQ_FILE=/workspace/source/requirements.txt; "
                 "if [ ! -f \"$REQ_FILE\" ]; then "
                 "for cand in /workspace/source/*/requirements.txt; do "
@@ -574,9 +579,19 @@ class DockerSandbox(BaseSandbox):
                 "pip-audit --cache-dir /workspace/env_cache/vuln_db/pip-audit "
                 "--format json --output /workspace/env_cache/vuln_db/pip_audit_sync.json || true; "
                 "fi; "
-                f"HOME=/workspace/env_cache/osv-home osv-scanner scan --experimental-offline --experimental-download-offline-databases --recursive {quoted_pkg} && touch /workspace/env_cache/vuln_db/osv_sync_ok || true; "
+                f"HOME=/workspace/env_cache/osv-home.tmp timeout -k 5 30 osv-scanner scan --experimental-offline --experimental-download-offline-databases --recursive {quoted_pkg} >/dev/null 2>&1; "
+                "OSV_RC=$?; "
+                "if [ \"$OSV_RC\" -eq 0 ] || [ \"$OSV_RC\" -eq 1 ]; then "
+                "mv /workspace/env_cache/osv-home.tmp /workspace/env_cache/osv-home && "
+                "touch /workspace/env_cache/vuln_db/osv_sync_ok; "
+                "else "
+                "rm -rf /workspace/env_cache/osv-home.tmp; "
+                "mkdir -p /workspace/env_cache/osv-home; "
+                "cp -r /opt/asta-vuln/osv-home/. /workspace/env_cache/osv-home/ 2>/dev/null || true; "
+                "fi; "
                 "test -f /workspace/env_cache/vuln_db/pip_audit_sync.json "
-                "|| test -f /workspace/env_cache/vuln_db/osv_sync_ok",
+                "|| test -f /workspace/env_cache/vuln_db/osv_sync_ok "
+                "|| test -d /workspace/env_cache/osv-home/.cache/osv-scanner",
             ]
 
         if adapter_id == "pytest_adapter" or any("requirements" in f or "pyproject.toml" in f for f in lockfiles):
@@ -810,6 +825,18 @@ class DockerSandbox(BaseSandbox):
 
             if ".." in Path(mount.target).parts:
                 raise ValueError(f"Mount target path traversal disallowed: {mount.target}")
+
+            if target_lower.rstrip("/") == "/workspace/drafts":
+                if not mount.read_only:
+                    raise ValueError("/workspace/drafts mount must be read-only (read_only=True)")
+                if Path(mount.source).is_symlink():
+                    raise ValueError(
+                        f"Symlink /workspace/drafts mount source is disallowed: {mount.source}"
+                    )
+                if not source_path.is_dir():
+                    raise ValueError(
+                        f"/workspace/drafts mount must reference a directory: {source_path}"
+                    )
 
             if not source_path.exists():
                 raise ValueError(f"Mount source does not exist: {source_path}")

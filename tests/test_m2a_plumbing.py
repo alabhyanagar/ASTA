@@ -616,7 +616,7 @@ def test_worker_runner_orchestrates_service_sidecars_zookeeper_reset_and_ro_cach
     assert len(cache_mounts) == 1
     assert cache_mounts[0].read_only is True
     assert recorded_env.get("KAFKA_BOOTSTRAP_SERVERS") == "kafka:9092"
-    assert recorded_env.get("PYTHONPATH") == "/workspace/env_cache/py:/workspace/source"
+    assert recorded_env.get("PYTHONPATH") == "/workspace/env_cache/py:/workspace/source:/opt/asta"
     assert recorded_req.env == {}  # Scrubbed in runner finally block
 
 

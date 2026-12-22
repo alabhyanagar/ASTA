@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import click
 
-from asta.ai.gap_analysis import analyze_and_draft
+from asta.ai.generator import DraftGenerator
+from asta.ai.healer import SelfHealingEngine
+from asta.commands import common as cmd_common
 from asta.commands.common import (
     EXIT_BLOCKED_OR_INVALID,
     EXIT_SUCCESS,
     AstaCliError,
     finish_command,
-    maybe_init_llm_client,
     resolve_project_for_cli,
 )
+from asta.draft_manifest import load_and_verify_draft_dir
 from asta.models import resolve_workspace_path
 
 
@@ -37,11 +40,49 @@ from asta.models import resolve_workspace_path
 )
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON")
 @click.option(
-    "--ai",
+    "--ai/--no-ai",
     "ai_enabled",
+    default=None,
+    help="Enable or disable AI oracle normalization and draft synthesis (default: auto when .asta/ai.toml is enabled).",
+)
+@click.option(
+    "--model",
+    "model_override",
+    type=str,
+    default=None,
+    help="Override configured AI model for this command.",
+)
+@click.option(
+    "--focus",
+    type=str,
+    default=None,
+    help="Focus test synthesis on a module, route, or capability.",
+)
+@click.option(
+    "--max-files",
+    type=click.IntRange(1, 50),
+    default=5,
+    show_default=True,
+    help="Maximum number of draft files to synthesize.",
+)
+@click.option(
+    "--auto-heal",
     is_flag=True,
     default=False,
-    help="Use AI to normalize spec oracles and enhance draft generation (requires [ai].enabled=true in asta.toml).",
+    help="Run bounded ERROR-only self-healing in Docker after generating drafts (M3a).",
+)
+@click.option(
+    "--max-heal-attempts",
+    type=click.IntRange(1, 5),
+    default=3,
+    show_default=True,
+    help="Maximum bounded repair attempts when --auto-heal is enabled.",
+)
+@click.option(
+    "--allow-assertion-update",
+    is_flag=True,
+    default=False,
+    help="Allow assertion updates or SUT mocks during --auto-heal (disabled by default).",
 )
 def sta_draft(
     path: str | None,
@@ -49,7 +90,13 @@ def sta_draft(
     spec_files: tuple[Path, ...],
     import_specs: tuple[Path, ...],
     json_mode: bool,
-    ai_enabled: bool,
+    ai_enabled: bool | None = None,
+    model_override: str | None = None,
+    focus: str | None = None,
+    max_files: int = 5,
+    auto_heal: bool = False,
+    max_heal_attempts: int = 3,
+    allow_assertion_update: bool = False,
 ) -> None:
     """Generate test drafts from gap analysis for review and approval."""
     workspace_path = resolve_workspace_path()
@@ -57,12 +104,13 @@ def sta_draft(
         path, workspace_path, json_mode=json_mode, command="draft"
     )
 
-    llm_client, effective_ai = maybe_init_llm_client(
+    llm_client, effective_ai, confirm_remote_cb = cmd_common.maybe_init_llm_client_with_consent(
         workspace_path,
         Path(resolved_path),
         ai_enabled=ai_enabled,
         json_mode=json_mode,
         purpose="AI enhancement",
+        model_override=model_override,
     )
 
     oracles = []
@@ -75,6 +123,7 @@ def sta_draft(
                 llm_client=llm_client,
                 ai_enabled=effective_ai,
                 project_id=project.id,
+                confirm_remote_cb=confirm_remote_cb,
             )
             save_project_oracles(workspace_path, project.id, bundle)
             oracles = bundle.oracles
@@ -123,18 +172,36 @@ def sta_draft(
     )
     effective_out = output_dir or default_out
 
-    # Run gap analysis and generate drafts
+    from asta.configuration import load_project_configuration
+
+    cfg_data = load_project_configuration(Path(resolved_path)) or {}
+    raw_allowed = list((cfg_data.get("api") or {}).get("allowed_targets") or [])
+    if getattr(project, "target_url", None):
+        raw_allowed.append(str(project.target_url))
+
+    # Run 4-step gap analysis + scenario matrix + draft synthesis pipeline
+    cur_plan = project.get_current_plan(workspace_path)
+    plan_hash = cur_plan.content_hash[:12] if cur_plan is not None else "unplanned"
     try:
-        gap_analysis, draft_result = analyze_and_draft(
-            str(resolved_path),
-            str(effective_out),
+        gap_analysis, manifest, bundle_dir = DraftGenerator().run_four_step_pipeline(
+            project_path=Path(resolved_path),
+            workspace_path=workspace_path,
+            output_base_dir=effective_out,
+            project_id=project.id,
             oracles=oracles,
             page_contexts=page_contexts,
             context_bundle=context_bundle,
-            intake_mode=getattr(project, "intake_mode", "local"),
-            target_url=getattr(project, "target_url", None),
+            allowed_targets=raw_allowed or None,
+            plan_hash=plan_hash,
+            focus=focus,
+            max_files=max_files,
+            model_override=model_override,
             llm_client=llm_client,
             ai_enabled=effective_ai,
+            confirm_remote_cb=confirm_remote_cb,
+            intake_mode=getattr(project, "intake_mode", "local"),
+            target_url=getattr(project, "target_url", None),
+            ai_sub_dir=bool(effective_ai and output_dir is None),
         )
     except Exception as exc:
         raise AstaCliError(
@@ -145,6 +212,41 @@ def sta_draft(
             command="draft",
         ) from exc
 
+    heal_payload: dict[str, Any] | None = None
+    if auto_heal:
+        heal_res = SelfHealingEngine(workspace_path).heal_draft_bundle(
+            project=project,
+            draft_dir=bundle_dir,
+            max_attempts=max_heal_attempts,
+            allow_assertion_update=allow_assertion_update,
+            llm_client=llm_client,
+            ai_enabled=effective_ai,
+            confirm_remote_cb=confirm_remote_cb,
+        )
+        heal_payload = heal_res.model_dump(mode="json")
+        if heal_res.bundle_sha256_after != manifest.bundle_sha256:
+            manifest = load_and_verify_draft_dir(bundle_dir)
+
+    draft_items = [
+        {
+            "type": entry.test_type,
+            "file": entry.path,
+            "stack": entry.stack,
+            "description": (
+                f"{entry.stack} {entry.test_type} draft ({entry.assertion_count} assertions)"
+            ),
+            "sha256": entry.sha256,
+            "size_bytes": entry.size_bytes,
+            "assertion_count": entry.assertion_count,
+            "synthetic_data_used": entry.synthetic_data_used,
+        }
+        for entry in manifest.files
+    ]
+    drafts_payload = {
+        "project_path": str(resolved_path),
+        "drafts": draft_items,
+    }
+
     if json_mode:
         finish_command(
             json_mode=json_mode,
@@ -153,39 +255,50 @@ def sta_draft(
             exit_code=EXIT_SUCCESS,
             data={
                 "gap_analysis": gap_analysis.to_dict(),
-                "drafts": draft_result.to_dict(),
+                "drafts": drafts_payload,
+                "draft_dir": str(bundle_dir),
+                "bundle_sha256": manifest.bundle_sha256,
+                "manifest": manifest.model_dump(),
                 "oracles_count": len(oracles),
                 "page_contexts_count": len(page_contexts),
                 "imported_specs": imported_specs,
+                **({"heal": heal_payload} if heal_payload is not None else {}),
             },
         )
         return
 
-    output_path = effective_out
+    output_path = bundle_dir
     click.echo(f"Test Draft Generation for {resolved_path}")
     click.echo(f"Output directory: {output_path}")
+    click.echo(f"Generator mode: {manifest.generator_mode}")
     if imported_specs:
         click.echo(f"Imported workspace Playwright spec(s): {', '.join(imported_specs)}")
     click.echo()
 
-    if not draft_result.drafts:
+    if not draft_items:
         click.echo("No drafts generated (no gaps found or no suggestions).")
         finish_command(
             json_mode=json_mode,
             command="draft",
             status="completed",
             exit_code=EXIT_SUCCESS,
-            data={"drafts": []},
+            data={"drafts": [], "draft_dir": str(bundle_dir)},
         )
         return
 
-    click.echo(f"Generated {len(draft_result.drafts)} draft(s):")
-    for i, draft in enumerate(draft_result.drafts, 1):
+    click.echo(f"Generated {len(draft_items)} draft(s):")
+    for i, draft in enumerate(draft_items, 1):
         click.echo(f"  {i}. {draft['type']} → {draft['file']}")
         click.echo(f"     {draft.get('description', 'No description')}")
 
     click.echo()
     click.echo(f"Drafts written to: {output_path.resolve()}")
+    if manifest.bundle_sha256:
+        click.echo(f"Bundle SHA-256: {manifest.bundle_sha256}")
+    if heal_payload is not None:
+        click.echo(
+            f"Auto-Heal ({heal_payload.get('outcome')}): {heal_payload.get('message', '')}"
+        )
     click.echo("Review drafts before adding to your project.")
 
     finish_command(
@@ -193,5 +306,10 @@ def sta_draft(
         command="draft",
         status="completed",
         exit_code=EXIT_SUCCESS,
-        data={"drafts": draft_result.to_dict()},
+        data={
+            "drafts": drafts_payload,
+            "draft_dir": str(bundle_dir),
+            "bundle_sha256": manifest.bundle_sha256,
+            **({"heal": heal_payload} if heal_payload is not None else {}),
+        },
     )

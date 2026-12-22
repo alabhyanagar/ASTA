@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import re
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -229,6 +230,7 @@ def extract_oracles_from_file(
     llm_client: Any = None,
     ai_enabled: bool = False,
     project_id: str | None = None,
+    confirm_remote_cb: Callable[[Any], bool] | None = None,
 ) -> OracleBundle:
     """Parse one PRD, user story, Markdown/text, YAML, or Jira/GitHub JSON spec file."""
     path = Path(spec_path)
@@ -269,6 +271,7 @@ def extract_oracles_from_file(
                 user_prompt="Normalize requirements into {requirements: [{id, title, description, acceptance_criteria, priority, tags}]}.",
                 response_model=_AIOracleListPayload,
                 untrusted_context=text[:12_000],
+                confirm_remote_cb=confirm_remote_cb,
             )
             ai_items = res.parsed.requirements if isinstance(res.parsed, _AIOracleListPayload) else []
             normalized: list[RequirementOracle] = []
@@ -296,13 +299,18 @@ def extract_oracles_from_files(
     llm_client: Any = None,
     ai_enabled: bool = False,
     project_id: str | None = None,
+    confirm_remote_cb: Callable[[Any], bool] | None = None,
 ) -> OracleBundle:
     """Extract and merge RequirementOracle entries across multiple spec files."""
     merged: list[RequirementOracle] = []
     seen_ids: set[str] = set()
     for p in spec_paths:
         sub = extract_oracles_from_file(
-            p, llm_client=llm_client, ai_enabled=ai_enabled, project_id=project_id
+            p,
+            llm_client=llm_client,
+            ai_enabled=ai_enabled,
+            project_id=project_id,
+            confirm_remote_cb=confirm_remote_cb,
         )
         for orc in sub.oracles:
             if orc.oracle_id not in seen_ids:

@@ -1,6 +1,6 @@
-# CLAUDE.md — ASTA Repository Guide (`v1.3.2` -> `v1.4.0` M2d)
+# CLAUDE.md — ASTA Repository Guide (`v1.8.0`)
 
-> **Stage:** Implementing **M2d (`v1.4.0`)** per [docs/plans/current_plan.md](docs/plans/current_plan.md) on top of the verified **M1–M2c (`v1.3.2`)** baseline.  
+> **Stage:** **M1 + M2a–M2d + M3a–M3d (`v1.8.0`)** implemented (last executed plan: [docs/plans/executed-plans/last-implemented-plan.md](docs/plans/executed-plans/last-implemented-plan.md); next milestone status in [docs/plans/current_plan.md](docs/plans/current_plan.md)).  
 > **Guardrails:** Always follow [.claude/rules/execution-guardrails.md](.claude/rules/execution-guardrails.md) (keep your session understanding, verify exact line numbers/signatures/counts on disk, inspect `git diff --name-only` after every wave).  
 > **Never modify `polycalc/`** (`polycalc/backend/app.py` is intentionally kept with OpenAPI contract flaws for testing demonstrations).
 
@@ -14,7 +14,7 @@
   .\.venv\Scripts\python.exe -m pytest tests/test_planner.py -q -o addopts= -p no:cacheprovider --basetemp $env:TEMP\asta-t-1
   .\.venv\Scripts\python.exe -m pytest tests/test_planner.py -k <test_name> -q -o addopts= -p no:cacheprovider --basetemp $env:TEMP\asta-t-2
   ```
-- **Full test verification suite** (use a fresh `$env:TEMP\asta-tests-<id>` per run; verified `v1.3.2` baseline: **495 passed, 22 skipped**, where skips are Windows/POSIX or stopped-Docker daemon gates, plus live Docker E2E):
+- **Full test verification suite** (use a fresh `$env:TEMP\asta-tests-<id>` per run; latest `v1.8.0` sandboxed host run: **540 passed, 28 skipped** (`22` Docker-daemon skips + `6` Windows-host/symlink skips); prior `v1.4.0` baseline with live Docker Desktop + built worker images: **529 passed, 6 skipped**):
   ```powershell
   $testBase = Join-Path $env:TEMP ("asta-tests-" + [guid]::NewGuid().ToString("N"))
   .\.venv\Scripts\python.exe -m pytest -q -o addopts= -p no:cacheprovider --basetemp $testBase
@@ -40,9 +40,9 @@
 ## 3. Codebase Layout (Real Runtime vs Stubs vs Fixtures)
 
 - **`asta/`** (only shipped package via `pyproject.toml`):
-  - **CLI & TUI:** `cli.py`, `commands/` (`project_add.py`, `project_lifecycle.py`, `inspect.py`, `plan.py`, `approve.py`, `run.py`, `rerun.py`, `status.py`, `cancel.py`, `diff.py`, `report.py`, `suggest.py`, `draft.py`, `test.py`, `common.py`), `ui/shell.py`.
+  - **CLI & TUI:** `cli.py`, `commands/` (`project_add.py`, `project_lifecycle.py`, `inspect.py`, `plan.py`, `approve.py`, `run.py`, `rerun.py`, `status.py`, `cancel.py`, `diff.py`, `report.py`, `suggest.py`, `draft.py`, `explore.py`, `fix.py`, `heal.py`, `test.py`, `common.py`), `ui/shell.py`.
   - **Core Engine:** `models.py`, `schema.py`, `configuration.py`, `capability.py`, `inspection.py`, `scope.py`, `planner.py`, `planner_selectors.py`, `planner_specs.py`, `recommendation.py`, `evaluator.py`, `reporting.py`, `coverage.py`, `persistence.py`, `state_machine.py`, `audit.py`, `credentials.py`, `taxonomy.py`, `toml_validator.py`.
-  - **M2c Intelligence & Interfaces:** `context_extractor.py`, `oracle_extractor.py`, `ai/` (`gap_analysis.py`, `provider.py` Ollama-first `LLMClient`), `mcp_server.py`.
+  - **M2c–M3d Intelligence & Interfaces:** `context_extractor.py`, `oracle_extractor.py`, `draft_manifest.py`, `ai/` (`gap_analysis.py`, `generator.py`, `healer.py`, `explorer.py`, `triage.py`, `fixer.py`, `data_factory.py`, `advisor.py`, `prompts.py`, `provider.py` `LLMClient`), `mcp_server.py`.
   - **Adapters (`asta/adapters/`):** `manifest.py` + `pytest_adapter.py`, `httpx_adapter.py`, `schemathesis_adapter.py`, `jest_adapter.py`, `go_test_adapter.py`, `junit_adapter.py`, `dotnet_test_adapter.py`, `playwright_adapter.py`, `playwright_crawler.py`, `security_adapter.py`.
   - **Docker Runtime (`asta/worker/`):** `runner.py`, `docker_sandbox.py`, `egress.py`, `env_prep.py`, `sidecars.py`, `preflight.py`, `result_parser.py`, `auth_session.py`, `api_worker.py`, `black_box_web_worker.py`, `entrypoint.py`, plus `Dockerfile*`.
 - **`apps/`:**

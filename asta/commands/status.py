@@ -149,6 +149,25 @@ def sta_status(
             return
 
         summary, proj = target_run
+        triage_summary: dict | None = None
+        if summary.get("checks") or summary.get("findings"):
+            from asta.ai.triage import build_triage_report
+
+            triage_rep = build_triage_report(summary)
+            if triage_rep.clusters:
+                triage_summary = {
+                    "cluster_count": triage_rep.cluster_count,
+                    "deduplicated_count": triage_rep.deduplicated_count,
+                    "bug_cards": [
+                        {
+                            "bug_id": c.bug_id,
+                            "category": c.category,
+                            "severity": c.severity,
+                            "title": c.title,
+                        }
+                        for c in triage_rep.bug_cards
+                    ],
+                }
         if not json_mode:
             click.echo("--- Run State ---")
             if summary.get("run_name"):
@@ -166,6 +185,11 @@ def sta_status(
             click.echo(f"  Passed: {summary.get('passed_count', 0)}")
             click.echo(f"  Failed: {summary.get('failed_count', 0)}")
             click.echo(f"  Blocked: {summary.get('blocked_count', 0)}")
+            if triage_summary is not None:
+                click.echo(
+                    f"  Root-Cause Clusters: {triage_summary['cluster_count']} "
+                    f"({triage_summary['deduplicated_count']} deduplicated)"
+                )
         finish_command(
             json_mode=json_mode,
             command="status",
@@ -184,6 +208,7 @@ def sta_status(
                 "passed_count": summary.get("passed_count", 0),
                 "failed_count": summary.get("failed_count", 0),
                 "blocked_count": summary.get("blocked_count", 0),
+                **({"triage": triage_summary} if triage_summary is not None else {}),
             },
         )
         return

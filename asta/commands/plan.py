@@ -16,6 +16,7 @@ from asta.commands.common import (
     AstaCliError,
     ensure_project_mutable,
     finish_command,
+    maybe_init_llm_client_with_consent,
     resolve_changed_since,
     resolve_project_for_cli,
 )
@@ -23,7 +24,7 @@ from asta.configuration import load_project_configuration
 from asta.inspection import inspect_project
 from asta.models import resolve_workspace_path, validate_user_label
 from asta.persistence import PersistenceManager
-from asta.planner import create_plan
+from asta.planner import create_plan, observe_and_propose_next_plan
 from asta.scope import normalize_scope_types, propose_scope_from_nl
 
 MAX_OPENAPI_BYTES = 2 * 1024 * 1024
@@ -335,7 +336,7 @@ def _resolve_api_plan_inputs(
     return api_execution, fact_list
 
 
-def summarize_project_plans(project, workspace_path: Path) -> list[dict]:
+def summarize_project_plans(project: Any, workspace_path: Path) -> list[dict[str, Any]]:
     """Return structured metadata for all saved plans of a project."""
     from asta.capability import CapabilityRegistry
     from asta.recommendation import RecommendationReviewWorkflow
@@ -381,7 +382,7 @@ def summarize_project_plans(project, workspace_path: Path) -> list[dict]:
     return rows
 
 
-def _render_plan_list(project, rows: list[dict]) -> None:
+def _render_plan_list(project: Any, rows: list[dict[str, Any]]) -> None:
     import io
     import sys
 
@@ -521,6 +522,39 @@ def _render_plan_list(project, rows: list[dict]) -> None:
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
     help="Import manual/codegen Playwright .spec.ts/.spec.js file(s) into workspace black-box specs (repeatable).",
 )
+@click.option(
+    "--include-drafts",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    default=None,
+    help="Bind verified draft bundle directory (.asta/drafts[/<hash>]) into plan checks.",
+)
+@click.option(
+    "--propose-next",
+    "propose_next",
+    is_flag=True,
+    default=False,
+    help="Observe prior run/exploration evidence and propose follow-up checks as pending recommendations.",
+)
+@click.option(
+    "--from-run",
+    "from_run_id",
+    type=str,
+    default=None,
+    help="Specific run ID or run name to observe when --propose-next is set.",
+)
+@click.option(
+    "--ai/--no-ai",
+    "ai_enabled",
+    default=None,
+    help="Enable or disable AI plan advisory and NL scope normalization (default: auto when .asta/ai.toml is enabled).",
+)
+@click.option(
+    "--model",
+    "model_override",
+    type=str,
+    default=None,
+    help="Override configured AI model for this command.",
+)
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON.")
 def sta_plan(
     path: str | None,
@@ -543,12 +577,26 @@ def sta_plan(
     select_plan_selector: str | None,
     import_specs: tuple[Path, ...],
     json_mode: bool,
+    include_drafts: Path | None = None,
+    propose_next: bool = False,
+    from_run_id: str | None = None,
+    ai_enabled: bool | None = None,
+    model_override: str | None = None,
 ) -> None:
     """Create and persist a versioned plan from the explicit project scope."""
     workspace_path = resolve_workspace_path()
     project, resolved_path = resolve_project_for_cli(
         path, workspace_path, json_mode=json_mode, command="plan"
     )
+
+    if from_run_id is not None and not propose_next:
+        raise AstaCliError(
+            "Option --from-run requires --propose-next.",
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="invalid_usage",
+            error_code="conflicting_options",
+            command="plan",
+        )
 
     if list_plans_mode and select_plan_selector is not None:
         raise AstaCliError(
@@ -656,17 +704,25 @@ def sta_plan(
     ensure_project_mutable(project, command="plan", action="create a new plan revision")
 
     old_scope_types = list(project.scope.types)
+    llm_client, effective_ai, confirm_remote_cb = maybe_init_llm_client_with_consent(
+        workspace_path,
+        Path(resolved_path),
+        ai_enabled=ai_enabled,
+        json_mode=json_mode,
+        purpose="AI plan enhancement",
+        model_override=model_override,
+    )
     try:
         config_data = load_project_configuration(Path(resolved_path)) or {}
         configured_scope = config_data.get("scope", {})
         if scope_types:
             project.scope.types = normalize_scope_types(list(scope_types))
         elif nl_scope:
-            from asta.ai.provider import AIConfig, LLMClient
-
-            ai_cfg = AIConfig.from_project_config(config_data)
-            llm_client = LLMClient(ai_cfg, db_path=workspace_path / ".asta" / "asta.db") if ai_cfg.enabled else None
-            proposal = propose_scope_from_nl(nl_scope, llm_client=llm_client)
+            proposal = propose_scope_from_nl(
+                nl_scope,
+                llm_client=llm_client if effective_ai else None,
+                confirm_remote_cb=confirm_remote_cb,
+            )
             proposed = list(proposal.get("proposed_types") or [])
             if not proposed:
                 raise AstaCliError(
@@ -828,49 +884,115 @@ def sta_plan(
                 error_code="invalid_plan_name",
                 command="plan",
             ) from exc
-        if any(
-            (p.plan_name or "").lower() == normalized_plan_name.lower() for p in existing_plans
+        norm_plan_name = normalized_plan_name
+        if norm_plan_name is not None and any(
+            (p.plan_name or "").lower() == norm_plan_name.lower() for p in existing_plans
         ):
             raise AstaCliError(
-                f"Plan name '{normalized_plan_name}' already exists for project '{project.name}'.",
+                f"Plan name '{norm_plan_name}' already exists for project '{project.name}'.",
                 exit_code=EXIT_BLOCKED_OR_INVALID,
                 status="duplicate_plan_name",
                 error_code="duplicate_plan_name",
                 command="plan",
             )
 
+    advisory_payload: dict | None = None
+    if effective_ai and llm_client is not None:
+        from asta.ai.advisor import recommend_plan_with_ai
+        from asta.inspection import load_project_context
+        from asta.oracle_extractor import load_project_oracles
+
+        detected_stacks = list(
+            dict.fromkeys(
+                str(f.get("name") or "")
+                for f in inspection_facts
+                if f.get("category") in {"language", "framework"} and f.get("name")
+            )
+        )
+        stored_oracles_bundle = load_project_oracles(workspace_path, project.id)
+        stored_oracles = stored_oracles_bundle.oracles if stored_oracles_bundle is not None else []
+        stored_context = load_project_context(workspace_path, project.id)
+        advisory = recommend_plan_with_ai(
+            stacks=detected_stacks,
+            oracles=stored_oracles,
+            context_bundle=stored_context,
+            llm_client=llm_client,
+            ai_enabled=True,
+            confirm_remote_cb=confirm_remote_cb,
+        )
+        if advisory is not None:
+            advisory_payload = advisory.model_dump()
+
     previous_plan = project.get_current_plan(workspace_path)
     max_existing_rev = max((p.plan_revision for p in existing_plans), default=0)
     plan_revision = max_existing_rev + 1
-    plan = create_plan(
-        project,
-        inspection_facts,
-        project.scope,
-        {
-            "allowed_targets": api_execution["allowed_targets"],
-            "authorized_risks": [],
-            "api_assertions": api_execution["assertions"],
-            "api_execution": api_execution,
-            "black_box_execution": bb_execution_cfg,
-            "service_sidecars": resolved_service_sidecars,
-            "security_tools": (config_data.get("security") or {}).get("tools"),
-            "security_fail_on_severity": (config_data.get("security") or {}).get(
-                "fail_on_severity", "high"
-            ),
-            "auth_session": _resolve_auth_plan_inputs(
-                config_data.get("auth") or {}, config_data.get("api") or {}
-            ),
-            "quality_gates": config_data.get("quality_gates") or {},
-            "playwright_shard": shard,
-            "has_requirement_oracles": has_requirement_oracles,
-        },
-        plan_revision=plan_revision,
-        previous_plan_hash=previous_plan.content_hash if previous_plan else None,
-        changed_mapping=changed_mapping,
-        changed_result=changed_result,
-        full_suite=full_suite,
-        plan_name=normalized_plan_name,
-    )
+    auth_manifest = {
+        "allowed_targets": api_execution["allowed_targets"],
+        "authorized_risks": [],
+        "api_assertions": api_execution["assertions"],
+        "api_execution": api_execution,
+        "black_box_execution": bb_execution_cfg,
+        "service_sidecars": resolved_service_sidecars,
+        "security_tools": (config_data.get("security") or {}).get("tools"),
+        "security_fail_on_severity": (config_data.get("security") or {}).get(
+            "fail_on_severity", "high"
+        ),
+        "auth_session": _resolve_auth_plan_inputs(
+            config_data.get("auth") or {}, config_data.get("api") or {}
+        ),
+        "quality_gates": config_data.get("quality_gates") or {},
+        "playwright_shard": shard,
+        "has_requirement_oracles": has_requirement_oracles,
+        **({"include_drafts": str(include_drafts.resolve())} if include_drafts is not None else {}),
+        **({"ai_advisory_used": True} if advisory_payload is not None else {}),
+    }
+    proposed_recommendations: list[dict[str, Any]] = []
+    follow_up_observations: dict[str, Any] | None = None
+    try:
+        if propose_next:
+            plan, proposed_recommendations, follow_up_observations = observe_and_propose_next_plan(
+                workspace_path=workspace_path,
+                project=project,
+                inspection_facts=inspection_facts,
+                project_scope=project.scope,
+                authorization_manifest=auth_manifest,
+                plan_revision=plan_revision,
+                previous_plan_hash=previous_plan.content_hash if previous_plan else None,
+                plan_name=normalized_plan_name,
+                from_run_id=from_run_id,
+                llm_client=llm_client if effective_ai else None,
+                ai_enabled=bool(effective_ai),
+                confirm_remote_cb=confirm_remote_cb,
+            )
+        else:
+            plan = create_plan(
+                project,
+                inspection_facts,
+                project.scope,
+                auth_manifest,
+                plan_revision=plan_revision,
+                previous_plan_hash=previous_plan.content_hash if previous_plan else None,
+                changed_mapping=changed_mapping,
+                changed_result=changed_result,
+                full_suite=full_suite,
+                plan_name=normalized_plan_name,
+            )
+    except ValueError as exc:
+        if propose_next and "not found" in str(exc).lower():
+            raise AstaCliError(
+                str(exc),
+                exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="not_found",
+                error_code="run_not_found",
+                command="plan",
+            ) from exc
+        raise AstaCliError(
+            f"Draft bundle verification failed while creating plan: {exc}",
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="invalid_drafts",
+            error_code="draft_integrity_failed",
+            command="plan",
+        ) from exc
 
     # Persist selected scope, active revision selection, and the exact plan to review.
     project.selected_plan_revision = plan.plan_revision
@@ -961,12 +1083,48 @@ def sta_plan(
             click.echo(f"    Reason: {check.reason}")
             click.echo("")
 
+        pending_rec_checks = plan.get_pending_recommendation_checks()
+        if pending_rec_checks:
+            click.echo("--- Pending Recommendations (Approval Required) ---")
+            for check in pending_rec_checks:
+                click.echo(
+                    f"  [PENDING] {check.capability_id}: {check.title} (risk={check.risk_level})"
+                )
+                click.echo(f"    Reason: {check.reason}")
+                if check.evidence:
+                    click.echo(f"    Evidence: {', '.join(check.evidence[:3])}")
+            click.echo(
+                '  Hint: Run `asta approve "<path>" --approve-recommendation <capability_id>` to promote.'
+            )
+            click.echo("")
+
         click.echo("--- Plan Provenance ---")
         click.echo(f"  Generated: {plan.provenance.generated_at}")
         click.echo(f"  Scope: {plan.provenance.scope_types}")
         click.echo(f"  Plan revision: {plan.provenance.plan_revision}")
         click.echo(f"  Content hash: {plan.provenance.content_hash}")
         click.echo(f"  AI-off: {plan.provenance.ai_off}")
+        if plan.provenance.draft_dir:
+            click.echo(f"  Draft dir: {plan.provenance.draft_dir}")
+            if plan.provenance.draft_bundle_sha256:
+                click.echo(f"  Draft SHA-256: {plan.provenance.draft_bundle_sha256[:12]}...")
+        if advisory_payload is not None:
+            click.echo("")
+            click.echo("--- AI Plan Advisory (Inferred) ---")
+            if advisory_payload.get("recommended_scope_types"):
+                click.echo(
+                    "  Recommended types: "
+                    + ", ".join(str(t) for t in advisory_payload["recommended_scope_types"])
+                )
+            if advisory_payload.get("recommended_focus"):
+                click.echo(f"  Recommended focus: {advisory_payload['recommended_focus']}")
+            if advisory_payload.get("rationale"):
+                click.echo(f"  Rationale: {advisory_payload['rationale']}")
+            for item in advisory_payload.get("priorities") or []:
+                click.echo(
+                    f"  - [{item.get('risk_level', 'low')}] {item.get('capability_id', '')}: "
+                    f"{item.get('title', '')} — {item.get('rationale', '')}"
+                )
 
     data = {
         "project_id": project.id,
@@ -978,13 +1136,33 @@ def sta_plan(
         "scope_types": list(plan.scope_types),
         "risk_approval": plan.risk_approval,
         "ai_off": plan.ai_off,
+        **(
+            {
+                "draft_dir": plan.provenance.draft_dir,
+                "draft_bundle_sha256": plan.provenance.draft_bundle_sha256,
+            }
+            if plan.provenance.draft_dir
+            else {}
+        ),
+        **({"ai_advisory": advisory_payload} if advisory_payload is not None else {}),
         "included_checks": [c.capability_id for c in plan.get_included_checks()],
         "excluded_checks": [c.capability_id for c in plan.get_excluded_checks()],
         "blocked_checks": [c.capability_id for c in plan.get_blocked_checks()],
         "unsupported_checks": [c.capability_id for c in plan.get_unsupported_checks()],
+        "pending_recommendations": [
+            c.capability_id for c in plan.get_pending_recommendation_checks()
+        ],
         "awaiting_authorization_checks": [
             c.capability_id for c in plan.get_awaiting_authorization_checks()
         ],
+        **(
+            {
+                "proposed_recommendations": proposed_recommendations,
+                "observations": follow_up_observations,
+            }
+            if propose_next
+            else {}
+        ),
     }
     finish_command(
         json_mode=json_mode,

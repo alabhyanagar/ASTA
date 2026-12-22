@@ -367,3 +367,308 @@ def test_validate_generated_draft_and_four_step_generator_tamper_detection(tmp_p
     first_file.write_text("# tampered\nassert False\n", encoding="utf-8")
     with pytest.raises(ValueError):
         load_and_verify_draft_dir(draft_dir)
+
+
+def test_m2d_audit_regression_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify M2d bug fixes: oracle dict serialization, remote consent wiring, path traversal, JS/TS drafts, auth header."""
+    from click.testing import CliRunner
+
+    from asta.ai.gap_analysis import analyze_and_draft
+    from asta.ai.prompts import PlanAdvisoryPayload
+    from asta.cli import cli
+    from asta.configuration import load_effective_ai_dict, workspace_ai_config_path
+    from asta.models import Project
+    from asta.oracle_extractor import RequirementOracle, extract_oracles_from_files
+    from asta.planner import create_plan
+    from asta.scope import propose_scope_from_nl
+
+    # 1) recommend_plan_with_ai serializes RequirementOracle instances to JSON dicts, not repr strings
+    seen_contexts: list[str] = []
+
+    class _CaptureLLM:
+        config = type("Cfg", (), {"enabled": True, "model": "mock-m"})()
+
+        def generate_structured(self, *, untrusted_context: str = "", **kwargs: Any) -> Any:
+            seen_contexts.append(untrusted_context)
+            return type(
+                "Res",
+                (),
+                {
+                    "parsed": PlanAdvisoryPayload(
+                        recommended_scope_types=["unit"],
+                        recommended_risk_approval="low",
+                        recommended_focus="calc",
+                        should_generate_drafts=False,
+                        rationale="Unit tests sufficient",
+                        priorities=[],
+                    )
+                },
+            )()
+
+    oracle = RequirementOracle(
+        oracle_id="ORC-99",
+        source_file="req.md",
+        source_format="markdown",
+        content_hash="abc123deadbeef",
+        title="Discount calculation",
+        description="Apply percentage discount accurately.",
+        acceptance_criteria=["10% off 100 yields 90"],
+    )
+    adv = recommend_plan_with_ai(
+        stacks=["python"],
+        oracles=[oracle],
+        llm_client=_CaptureLLM(),
+        ai_enabled=True,
+    )
+    assert adv is not None
+    assert '"oracle_id": "ORC-99"' in seen_contexts[0]
+    assert "RequirementOracle(" not in seen_contexts[0]
+
+    # 2) extract_oracles_from_files and propose_scope_from_nl enforce confirm_remote_cb on remote endpoints
+    remote_cfg = AIConfig(
+        enabled=True,
+        provider="openai",
+        model="gpt-test",
+        endpoint="https://api.example.test/v1",
+        credential_ref="env:ASTA_TEST_AI_KEY",
+        allow_remote=True,
+        require_preview_confirmation=True,
+    )
+    monkeypatch.setenv("ASTA_TEST_AI_KEY", "sk-remote-secret-9999")
+    called_remote = False
+
+    def _remote_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal called_remote
+        called_remote = True
+        return httpx.Response(500, json={"error": "should not reach network without consent"})
+
+    remote_client = LLMClient(remote_cfg, http_client=httpx.Client(transport=httpx.MockTransport(_remote_handler)))
+    spec_file = tmp_path / "req.md"
+    spec_file.write_text("# Login\n- Must validate password\n", encoding="utf-8")
+
+    # Consent denied -> must NOT invoke remote HTTP endpoint and must fall back cleanly
+    consent_calls: list[str] = []
+
+    def _deny_cb(preview: Any) -> bool:
+        consent_calls.append(getattr(preview, "task", ""))
+        return False
+
+    bundle = extract_oracles_from_files(
+        [spec_file],
+        llm_client=remote_client,
+        ai_enabled=True,
+        confirm_remote_cb=_deny_cb,
+    )
+    assert bundle.oracles and bundle.oracles[0].extraction_mode != "ai_normalized"
+    assert called_remote is False
+    assert len(consent_calls) >= 1
+
+    # propose_scope_from_nl with ambiguous request hitting AI fallback respects confirm_remote_cb
+    proposal = propose_scope_from_nl(
+        "verify xyzzy foobar frobnicator behavior",
+        llm_client=remote_client,
+        confirm_remote_cb=_deny_cb,
+    )
+    assert proposal["proposed_types"] == []
+    assert called_remote is False
+
+    # 3) _dispatch_http without api_key does NOT send "Authorization: Bearer None"
+    seen_auth_headers: list[str | None] = []
+
+    def _no_auth_handler(request: httpx.Request) -> httpx.Response:
+        seen_auth_headers.append(request.headers.get("Authorization"))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "recommended_scope_types": ["unit"],
+                                    "recommended_risk_approval": "low",
+                                    "recommended_focus": None,
+                                    "should_generate_drafts": False,
+                                    "rationale": "ok",
+                                    "priorities": [],
+                                }
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    no_auth_cfg = AIConfig(
+        enabled=True,
+        provider="openai",
+        model="local-ollama",
+        endpoint="http://127.0.0.1:11434/v1",
+        credential_ref=None,
+        allow_remote=True,
+        require_preview_confirmation=False,
+    )
+    no_auth_client = LLMClient(
+        no_auth_cfg, http_client=httpx.Client(transport=httpx.MockTransport(_no_auth_handler))
+    )
+    no_auth_client.generate_structured(
+        task=AITask.PLAN_RECOMMEND,
+        system_prompt="s",
+        user_prompt="u",
+        response_model=PlanAdvisoryPayload,
+    )
+    assert seen_auth_headers == [None]
+
+    # 4) analyze_and_draft blocks path traversal filenames from drafts
+    ws, proj = _write_project(tmp_path / "trav", name="trav_app")
+    escaped_file = tmp_path / "trav" / "pwned.py"
+    monkeypatch.setattr(
+        "asta.ai.gap_analysis.generate_test_drafts",
+        lambda *_a, **_kw: type(
+            "D",
+            (),
+            {
+                "drafts": [
+                    {
+                        "file": "../../pwned.py",
+                        "content": "assert True\n",
+                        "type": "pytest_unit",
+                        "description": "bad",
+                    }
+                ]
+            },
+        )(),
+    )
+    with pytest.raises(ValueError):
+        analyze_and_draft(str(proj), output_dir=str(ws / "drafts_out"))
+    assert not escaped_file.exists()
+
+    # 5) JS/TS draft templates have valid JS comments (no Python docstring) and bind to jest_unit
+    js_repo = tmp_path / "js_only"
+    (js_repo / "src").mkdir(parents=True)
+    (js_repo / "package.json").write_text(
+        json.dumps({"name": "js-only", "devDependencies": {"vitest": "^2.0.0"}}),
+        encoding="utf-8",
+    )
+    (js_repo / "src" / "index.ts").write_text("export const x = 1;\n", encoding="utf-8")
+    js_ws = tmp_path / "js_ws"
+    js_ws.mkdir()
+    _, js_manifest, js_draft_dir = DraftGenerator().run_four_step_pipeline(
+        project_path=js_repo,
+        workspace_path=js_ws,
+        output_base_dir=js_repo / ".asta" / "drafts",
+        plan_hash="jsplan123",
+        ai_enabled=False,
+    )
+    js_unit_entries = [e for e in js_manifest.files if "example.test" in e.path or e.stack in ("javascript", "typescript")]
+    assert js_unit_entries, js_manifest.files
+    for entry in js_unit_entries:
+        assert entry.stack in ("javascript", "typescript")
+        content = (js_draft_dir / entry.path).read_text(encoding="utf-8")
+        assert '"""' not in content
+
+    js_proj = Project.create(str(js_repo), js_ws, scope_types=["unit"])
+    js_plan = create_plan(
+        js_proj,
+        [
+            {"category": "language", "name": "typescript", "value": "typescript", "evidence": ["package.json"]},
+            {"category": "test_framework", "name": "vitest", "value": "vitest", "evidence": ["package.json"]},
+        ],
+        js_proj.scope,
+        {"allowed_targets": [], "authorized_risks": [], "include_drafts": str(js_draft_dir)},
+    )
+    included_ids = {c.capability_id for c in js_plan.get_included_checks()}
+    assert "jest_unit" in included_ids
+
+    # 6) Non-dict [ai] in .asta/ai.toml does not crash load_effective_ai_dict
+    bad_ws = tmp_path / "bad_ai_ws"
+    bad_ai = workspace_ai_config_path(bad_ws)
+    bad_ai.parent.mkdir(parents=True, exist_ok=True)
+    bad_ai.write_text('ai = "not-a-table"\n', encoding="utf-8")
+    assert load_effective_ai_dict(bad_ws) == {}
+
+    # 7) CLI inspect --spec --ai forwards confirm_remote_cb (no unhandled exception, respects remote gate)
+    runner = CliRunner()
+    monkeypatch.chdir(bad_ws)
+    bad_ai.write_text(
+        '[ai]\nenabled = true\nprovider = "openai"\nmodel = "m"\n'
+        'endpoint = "https://api.example.test/v1"\ncredential_ref = "env:ASTA_TEST_AI_KEY"\n'
+        'allow_remote = true\nrequire_preview_confirmation = true\n',
+        encoding="utf-8",
+    )
+    assert (
+        runner.invoke(cli, ["project", "add", str(proj), "--confirm-ownership", "--json"]).exit_code == 0
+    )
+    ins = runner.invoke(cli, ["inspect", str(proj), "--spec", str(spec_file), "--ai", "--json"])
+    assert ins.exit_code == 0, ins.output
+
+    # 8) JSON-quoted secrets & AIza keys are redacted; Windows drive paths rejected; HTML/JUnit/PDF safe
+    from asta.audit import SecretRedactor
+    from asta.reporting import ReportComposer
+
+    raw_ctx = '{"api_key": "secret_token_val_123", "google": "AIzaSyD1234567890abcdefg"}'
+    red_ctx, _ = SecretRedactor.redact_text(raw_ctx)
+    assert "secret_token_val_123" not in red_ctx
+    assert "AIzaSyD1234567890abcdefg" not in red_ctx
+
+    for win_bad in ("C:/tmp/test_evil.py", "C:test_evil.py"):
+        ok_win, _, _ = validate_generated_draft(win_bad, "def test_x(): assert 1 == 1\n", stack="python")
+        assert ok_win is False
+
+    rep_payload = {
+        "schema_version": "1.0.0",
+        "run_id": "run_xss_<tag>",
+        "project": {"id": "p1", "name": "Demo & <Co>", "source_path": str(proj)},
+        "timestamps": {"started_at": "2026-01-01T00:00:00Z", "completed_at": None},
+        "scope": {"types": ["unit"]},
+        "verdict": "Passed & verified",
+        "run_status": "completed",
+        "quality_disposition": "Passed",
+        "checks": [
+            {
+                "check_id": "chk_1",
+                "check_key": "check_<1>",
+                "test_type": "unit",
+                "domain": "python",
+                "status": "Passed",
+                "reason": "</script><script>alert(1)</script>",
+                "attempts": [
+                    {
+                        "status": "Passed",
+                        "exit_code": 0,
+                        "duration_seconds": None,
+                        "evidence": [
+                            {
+                                "artifact_id": "<img src=x onerror=alert(1)>",
+                                "sha256": "abc",
+                                "integrity": "verified",
+                            }
+                        ],
+                    }
+                ],
+            }
+        ],
+    }
+    html_out = ReportComposer.render_html(rep_payload)
+    assert "</script><script>alert(1)" not in html_out
+    assert 'onclick="showDetails' not in html_out
+    assert 'data-check-id=' in html_out
+    assert "\\u003c/script\\u003e" in html_out
+    junit_out = ReportComposer.render_junit_xml(rep_payload)
+    assert 'timestamp=""' in junit_out and 'time="0.000"' in junit_out
+    pdf_out = ReportComposer.render_pdf(rep_payload)
+    assert pdf_out
+
+    # 9) Archived project cannot be mutated via `asta test`
+    archived_proj = Project.create(str(js_repo), bad_ws, scope_types=["unit"], name="archived_demo")
+    archived_proj.status = "archived"
+    archived_proj.save(bad_ws)
+    res_arch = runner.invoke(cli, ["test", str(js_repo), "--types", "unit", "--dry-run", "--json"])
+    assert res_arch.exit_code == 2
+
+    # 10) _suggest_python_api_tests has valid syntax without bare @given
+    from asta.ai.gap_analysis import _suggest_python_api_tests
+
+    api_draft = _suggest_python_api_tests(proj)["content"]
+    ast.parse(api_draft)
+    assert "@given" not in api_draft

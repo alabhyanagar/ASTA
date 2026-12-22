@@ -567,7 +567,7 @@ class DeterministicPlanner:
         }:
             return test_type
         if stack == "python":
-            if test_type == "unit":
+            if test_type in ("unit", "acceptance", "requirement_oracle"):
                 return "pytest_unit"
             elif test_type == "integration":
                 return "pytest_integration"
@@ -576,12 +576,12 @@ class DeterministicPlanner:
             elif test_type == "system":
                 return "pytest_system"
         elif stack in ("javascript", "typescript"):
-            if test_type == "unit":
+            if test_type in ("unit", "acceptance", "requirement_oracle"):
                 return "jest_unit"
             elif test_type == "integration":
                 return "jest_integration"
         elif stack == "playwright":
-            if test_type == "ui":
+            if test_type in ("ui", "acceptance", "requirement_oracle"):
                 return "playwright_ui"
             elif test_type == "accessibility":
                 return "playwright_accessibility"
@@ -881,6 +881,342 @@ class RecommendationEngine:
             return "high"
 
 
+def collect_run_and_explore_observations(
+    workspace_path: Path,
+    project: Project,
+    *,
+    from_run_id: str | None = None,
+) -> dict[str, Any]:
+    """Collect deterministic Observe inputs from completed runs, explorations, crawls, and oracles."""
+    from asta.adapters.playwright_crawler import load_page_contexts
+    from asta.ai.explorer import load_latest_exploration_report
+    from asta.oracle_extractor import load_project_oracles
+
+    ws = Path(workspace_path)
+    project_runs = [r for r in Project.get_runs(ws) if r.get("project_id") == project.id]
+    selected_run: dict[str, Any] | None = None
+    if from_run_id:
+        for r in reversed(project_runs):
+            if r.get("run_id") == from_run_id or r.get("run_name") == from_run_id:
+                selected_run = r
+                break
+        if selected_run is None:
+            raise ValueError(f"Run '{from_run_id}' not found for project '{project.name}'.")
+    elif project_runs:
+        selected_run = project_runs[-1]
+
+    failed_checks: list[dict[str, str]] = []
+    endpoint_errors: list[dict[str, Any]] = []
+    not_run_checks: list[dict[str, str]] = []
+    if selected_run is not None:
+        for chk in selected_run.get("checks") or []:
+            if not isinstance(chk, dict):
+                continue
+            status = str(chk.get("status") or "")
+            cap_id = str(chk.get("capability_id") or chk.get("check_id") or "")
+            reason = str(chk.get("reason") or "")
+            if status in ("Failed", "Error", "Blocked"):
+                failed_checks.append(
+                    {"capability_id": cap_id, "status": status, "reason": reason[:240]}
+                )
+            elif status in ("Unsupported", "Not applicable", "Skipped"):
+                not_run_checks.append({"capability_id": cap_id, "status": status, "reason": reason[:240]})
+            if "5xx" in reason.lower() or " 500" in reason or " 502" in reason or " 503" in reason:
+                endpoint_errors.append(
+                    {"source": f"run:{selected_run.get('run_id')}", "status": 500, "detail": reason[:240]}
+                )
+
+    latest_explore = load_latest_exploration_report(ws, project.id)
+    explore_findings: list[dict[str, Any]] = []
+    discovered_routes: list[str] = []
+    explore_draft_dir: str | None = None
+    if latest_explore is not None:
+        discovered_routes.extend(latest_explore.discovered_routes or latest_explore.visited_urls)
+        explore_draft_dir = latest_explore.draft_dir
+        for f in latest_explore.findings:
+            explore_findings.append(f.model_dump())
+            if f.category == "http_5xx":
+                endpoint_errors.append(
+                    {
+                        "source": f"explore:{latest_explore.explore_id}",
+                        "url": f.url,
+                        "status": f.status_code or 500,
+                        "detail": f.detail,
+                    }
+                )
+
+    pages = load_page_contexts(ws, project.id)
+    for page in pages:
+        for route in [page.url, *(page.routes_discovered or [])]:
+            if route not in discovered_routes:
+                discovered_routes.append(route)
+
+    oracle_bundle = load_project_oracles(ws, project.id)
+    return {
+        "run_id": selected_run.get("run_id") if selected_run else None,
+        "run_verdict": selected_run.get("verdict") if selected_run else None,
+        "failed_checks": failed_checks,
+        "not_run_checks": not_run_checks,
+        "endpoint_errors": endpoint_errors,
+        "explore_id": latest_explore.explore_id if latest_explore else None,
+        "explore_findings": explore_findings,
+        "explore_draft_dir": explore_draft_dir,
+        "discovered_routes": discovered_routes[:40],
+        "crawl_pages_count": len(pages),
+        "oracles_count": len(oracle_bundle.oracles) if oracle_bundle else 0,
+    }
+
+
+def observe_and_propose_next_plan(
+    *,
+    workspace_path: Path,
+    project: Project,
+    inspection_facts: list[dict[str, Any]],
+    project_scope: ProjectScope,
+    authorization_manifest: dict[str, Any],
+    plan_revision: int = 1,
+    previous_plan_hash: str | None = None,
+    plan_name: str | None = None,
+    from_run_id: str | None = None,
+    llm_client: Any = None,
+    ai_enabled: bool = False,
+    confirm_remote_cb: Any = None,
+) -> tuple[Plan, list[dict[str, Any]], dict[str, Any]]:
+    """Observe prior run/exploration evidence and propose Pending follow-up checks on a new Plan.
+
+    Follow-up proposals strictly enter as ``pending_recommendation`` checks with
+    empty ``execution_spec`` and persisted ``Recommendation(status="pending")`` rows.
+    They never auto-promote to ``included`` or execute without explicit user approval.
+    """
+    from asta.ai.prompts import FollowUpProposalPayload, build_followup_plan_prompts
+    from asta.capability import CapabilityRegistry
+    from asta.recommendation import Recommendation, RecommendationReviewWorkflow
+
+    ws = Path(workspace_path)
+    observations = collect_run_and_explore_observations(ws, project, from_run_id=from_run_id)
+    registry = CapabilityRegistry()
+    planner = DeterministicPlanner(registry)
+    plan = planner.create_plan(
+        project=project,
+        inspection_facts=inspection_facts,
+        project_scope=project_scope,
+        authorization_manifest=authorization_manifest,
+        plan_revision=plan_revision,
+        previous_plan_hash=previous_plan_hash,
+        plan_name=plan_name,
+    )
+
+    candidate_specs: dict[str, dict[str, Any]] = {}
+
+    def _propose(
+        cap_id: str,
+        *,
+        rationale: str,
+        evidence: list[str],
+        draft_dir: str | None = None,
+    ) -> None:
+        cap = registry.get(cap_id)
+        if cap is None:
+            return
+        entry = candidate_specs.setdefault(
+            cap_id,
+            {
+                "capability_id": cap_id,
+                "title": cap.name,
+                "description": cap.description,
+                "risk_level": cap.risk_level,
+                "prerequisites": list(cap.prerequisites),
+                "test_types": list(cap.test_types),
+                "rationales": [],
+                "evidence": [],
+                "suggested_draft_dir": draft_dir,
+            },
+        )
+        if rationale not in entry["rationales"]:
+            entry["rationales"].append(rationale)
+        for ev in evidence:
+            if ev and ev not in entry["evidence"]:
+                entry["evidence"].append(ev)
+        if draft_dir and not entry.get("suggested_draft_dir"):
+            entry["suggested_draft_dir"] = draft_dir
+
+    run_id = observations.get("run_id")
+    explore_id = observations.get("explore_id")
+    explore_draft_dir = observations.get("explore_draft_dir")
+    endpoint_errors = observations.get("endpoint_errors") or []
+    explore_findings = observations.get("explore_findings") or []
+    failed_checks = observations.get("failed_checks") or []
+    discovered_routes = observations.get("discovered_routes") or []
+
+    if endpoint_errors:
+        ev_refs = [
+            f"{e.get('source', 'obs')}:{e.get('url', '')} ({e.get('status', 500)})"
+            for e in endpoint_errors[:5]
+        ]
+        _propose(
+            "schemathesis_api",
+            rationale="Observed 5xx endpoint error(s); run OpenAPI/API contract fuzzing against affected endpoint.",
+            evidence=ev_refs,
+        )
+        _propose(
+            "httpx_api_assert",
+            rationale="Observed 5xx endpoint error(s); add targeted HTTP endpoint regression assertions.",
+            evidence=ev_refs,
+        )
+
+    a11y_findings = [f for f in explore_findings if f.get("category") == "a11y_violation"]
+    if a11y_findings:
+        _propose(
+            "playwright_accessibility",
+            rationale=f"Exploration recorded {len(a11y_findings)} accessibility violation(s); follow up with WCAG axe-core checks.",
+            evidence=[
+                f"{explore_id}:{f.get('finding_id')}:{f.get('url')}" for f in a11y_findings[:5]
+            ],
+            draft_dir=explore_draft_dir,
+        )
+
+    ui_findings = [
+        f
+        for f in explore_findings
+        if f.get("category") in ("console_error", "page_error", "http_4xx", "http_5xx", "broken_asset", "layout_overflow", "nav_error")
+    ]
+    if ui_findings or explore_draft_dir or (discovered_routes and "playwright_ui" not in [c.capability_id for c in plan.get_included_checks()]):
+        ev_list = [f"{explore_id}:{f.get('finding_id')}:{f.get('url')}" for f in ui_findings[:4]]
+        if not ev_list and discovered_routes:
+            ev_list = [f"route:{u}" for u in discovered_routes[:4]]
+        if explore_draft_dir:
+            ev_list.append(f"draft_dir:{explore_draft_dir}")
+        _propose(
+            "playwright_ui",
+            rationale="Exploratory findings/discovered routes or candidate Playwright drafts await approval.",
+            evidence=ev_list,
+            draft_dir=explore_draft_dir,
+        )
+
+    for fc in failed_checks:
+        cid = str(fc.get("capability_id") or "")
+        if cid in ("pytest_unit", "schemathesis_api", "httpx_api_assert"):
+            _propose(
+                "pytest_integration",
+                rationale=f"Prior check '{cid}' reported {fc.get('status')}; propose integration follow-up.",
+                evidence=[f"{run_id}:{cid}:{fc.get('reason', '')[:120]}"],
+            )
+            break
+        if cid == "jest_unit":
+            _propose(
+                "jest_integration",
+                rationale=f"Prior check '{cid}' reported {fc.get('status')}; propose JS integration follow-up.",
+                evidence=[f"{run_id}:{cid}:{fc.get('reason', '')[:120]}"],
+            )
+            break
+
+    # Check if AI adds grounded follow-up rationale (advisory only, constrained to registry)
+    if ai_enabled and llm_client is not None:
+        from asta.ai.provider import AITask
+
+        prompt_spec = build_followup_plan_prompts(
+            observations=observations,
+            candidate_capabilities=sorted(registry.capabilities.keys()),
+        )
+        try:
+            ai_res = llm_client.generate_structured(
+                task=AITask.PLAN_RECOMMEND,
+                system_prompt=prompt_spec.system_prompt,
+                user_prompt=prompt_spec.user_prompt,
+                response_model=FollowUpProposalPayload,
+                untrusted_context=prompt_spec.untrusted_context,
+                confirm_remote_cb=confirm_remote_cb,
+            )
+            if isinstance(ai_res.parsed, FollowUpProposalPayload):
+                for prop in ai_res.parsed.proposals:
+                    if registry.get(prop.capability_id):
+                        _propose(
+                            prop.capability_id,
+                            rationale=f"AI follow-up advisory: {prop.rationale}",
+                            evidence=[
+                                *( [f"run:{run_id}"] if run_id else [] ),
+                                *( [f"explore:{explore_id}"] if explore_id else [] ),
+                            ],
+                        )
+        except Exception:
+            pass
+
+    existing_by_cap = {c.capability_id: c for c in plan.checks}
+    workflow = RecommendationReviewWorkflow(registry, ws)
+    pending_records: list[Recommendation] = []
+    proposed_payloads: list[dict[str, Any]] = []
+
+    for cap_id, item in sorted(candidate_specs.items()):
+        existing_chk = existing_by_cap.get(cap_id)
+        if existing_chk is not None and existing_chk.state == CheckState.INCLUDED.value:
+            continue
+        rationale_text = " ".join(item["rationales"])
+        ev_list = list(item["evidence"])
+        rec_seed = f"{project.id}:{cap_id}:{run_id or ''}:{explore_id or ''}"
+        rec_id = f"rec_{hashlib.sha256(rec_seed.encode('utf-8')).hexdigest()[:12]}"
+        rec = Recommendation(
+            recommendation_id=rec_id,
+            type="additional_check",
+            capability_id=cap_id,
+            title=item["title"],
+            description=item["description"],
+            rationale=rationale_text,
+            evidence=ev_list,
+            risk_level=item["risk_level"],
+            prerequisites=item["prerequisites"],
+            estimated_effort="medium",
+            test_types=item["test_types"],
+            status="pending",
+            project_id=project.id,
+            source_run_id=run_id,
+            source_explore_id=explore_id,
+            suggested_draft_dir=item.get("suggested_draft_dir"),
+            suggested_scope_types=item["test_types"],
+        )
+        pending_records.append(rec)
+
+        if existing_chk is not None:
+            existing_chk.state = CheckState.PENDING_RECOMMENDATION.value
+            existing_chk.reason = f"Pending recommendation ({rec_id}): {rationale_text}"
+            existing_chk.evidence = ev_list
+            existing_chk.execution_spec = {}
+        else:
+            cap_obj = registry.get(cap_id)
+            assert cap_obj is not None
+            canonical = planner._build_canonical_check_id(cap_obj)
+            plan.checks.append(
+                PlanCheck(
+                    key=f"Check(test_level={canonical.test_level.value}, capability={cap_id})",
+                    title=cap_obj.name,
+                    description=cap_obj.description,
+                    capability_id=cap_id,
+                    test_type=cap_obj.test_types[0] if cap_obj.test_types else "unknown",
+                    domain=canonical.domain.value if canonical.domain else None,
+                    protocol=canonical.protocol.value if canonical.protocol else None,
+                    technique=canonical.technique.value if canonical.technique else None,
+                    validation_intent=canonical.validation_intent.value if canonical.validation_intent else None,
+                    state=CheckState.PENDING_RECOMMENDATION.value,
+                    reason=f"Pending recommendation ({rec_id}): {rationale_text}",
+                    prerequisites=list(cap_obj.prerequisites),
+                    risk_level=cap_obj.risk_level,
+                    target=planner._get_target(cap_obj),
+                    limits=dict(cap_obj.limits),
+                    evidence=ev_list,
+                    adapter_id=cap_obj.adapter_id,
+                    tool_versions=dict(cap_obj.tool_versions),
+                    execution_spec={},
+                )
+            )
+
+    if pending_records:
+        persisted = workflow.rec_manager.upsert_pending_recommendations(pending_records)
+        workflow._save_to_workspace()
+        proposed_payloads = [r.to_dict() for r in persisted]
+
+    plan.recompute_content_hash()
+    return plan, proposed_payloads, observations
+
+
 # ==============================================================================
 # Public API
 # ==============================================================================
@@ -892,12 +1228,12 @@ def create_plan(
     project_scope: ProjectScope,
     authorization_manifest: dict,
     plan_revision: int = 1,
-    previous_plan_hash: str = None,
+    previous_plan_hash: str | None = None,
     changed_mapping: Any = None,
     changed_result: Any = None,
     full_suite: bool = False,
     plan_name: str | None = None,
-) -> dict:
+) -> Plan:
     """Main entry point for plan creation."""
     from asta.capability import CapabilityRegistry
 

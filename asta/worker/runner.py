@@ -12,16 +12,18 @@ import os
 import re
 import uuid
 import xml.etree.ElementTree as ET
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from asta.adapters.manifest import AdapterRegistry
+from asta.adapters.manifest import AdapterRegistry, validate_draft_selector
 from asta.adapters.pytest_adapter import PytestAdapter, PytestExecutionOutput
 from asta.audit import AuditActorType, AuditEventType, AuditFacade, AuditSeverity, SecretRedactor
 from asta.coverage import CoverageReport, merge_coverage_reports
 from asta.credentials import CredentialInjectionManager
+from asta.draft_manifest import DRAFT_MANIFEST_FILENAME, load_and_verify_draft_dir
 from asta.evaluator import (
     AssertionAnalysisResult,
     AttemptEvaluation,
@@ -31,6 +33,7 @@ from asta.evaluator import (
     QualityDisposition,
     RetryPolicy,
     RunEvaluation,
+    analyze_executed_pytest_assertions,
 )
 from asta.models import Plan, Project, validate_run_name_available
 from asta.persistence import PersistenceManager
@@ -230,6 +233,38 @@ def compute_source_tree_hash(source_path: Path) -> str:
                     hasher.update(chunk)
         hasher.update(b"\x00")
     return hasher.hexdigest()
+
+
+@dataclass(frozen=True)
+class DraftDiagnosticResult:
+    """Ephemeral Docker diagnostic outcome returned for self-healing (no run history)."""
+
+    docker_ready: bool
+    pytest_output: PytestExecutionOutput | None = None
+    stdout: str = ""
+    stderr: str = ""
+    duration_seconds: float = 0.0
+    timed_out: bool = False
+    killed: bool = False
+    sandbox_error: str | None = None
+    assertion_analysis: AssertionAnalysisResult | None = None
+
+
+@dataclass(frozen=True)
+class FixRegressionResult:
+    """Ephemeral Docker regression verification outcome for an isolated branch fix."""
+
+    docker_ready: bool
+    passed: bool = False
+    exit_code: int | None = None
+    duration_seconds: float = 0.0
+    stdout: str = ""
+    stderr: str = ""
+    timed_out: bool = False
+    killed: bool = False
+    sandbox_error: str | None = None
+    selectors_run: tuple[str, ...] = ()
+    pytest_output: PytestExecutionOutput | None = None
 
 
 class WorkerRunner:
@@ -1298,9 +1333,14 @@ class WorkerRunner:
         *,
         source_path: Path,
         check_details: list[dict[str, Any]],
+        extra_roots: Sequence[str | Path] = (),
     ) -> AssertionAnalysisResult | None:
         """Analyze executed pytest cases statically to detect assertion-free tests."""
-        return _analyze_pytest_assertions_fn(source_path=source_path, check_details=check_details)
+        return _analyze_pytest_assertions_fn(
+            source_path=source_path,
+            check_details=check_details,
+            extra_roots=extra_roots,
+        )
 
     def _finalize_execution_summary(
         self,
@@ -1326,8 +1366,37 @@ class WorkerRunner:
         flake_check: bool = False,
     ) -> RunExecutionSummary:
         """Evaluate check outputs, generate reports atomically, and handle Partial recovery."""
+        _prov = plan.provenance
+        extra_draft_roots: list[Path] = []
+        for plan_chk in getattr(plan, "checks", []) or []:
+            chk_spec = getattr(plan_chk, "execution_spec", None) or {}
+            d_dir = chk_spec.get("draft_dir")
+            if isinstance(d_dir, str) and d_dir:
+                d_path = Path(d_dir)
+                if d_path not in extra_draft_roots:
+                    extra_draft_roots.append(d_path)
+        prov_binding = (
+            _prov.get("draft_binding")
+            if isinstance(_prov, dict)
+            else getattr(_prov, "draft_binding", None)
+        )
+        if isinstance(prov_binding, dict) and isinstance(prov_binding.get("draft_dir"), str):
+            d_path = Path(prov_binding["draft_dir"])
+            if d_path not in extra_draft_roots:
+                extra_draft_roots.append(d_path)
+        prov_draft_dir = (
+            _prov.get("draft_dir")
+            if isinstance(_prov, dict)
+            else getattr(_prov, "draft_dir", None)
+        )
+        if isinstance(prov_draft_dir, str) and prov_draft_dir:
+            d_path = Path(prov_draft_dir)
+            if d_path not in extra_draft_roots:
+                extra_draft_roots.append(d_path)
         assertion_analysis = self._analyze_pytest_assertions(
-            source_path=source_path, check_details=check_details
+            source_path=source_path,
+            check_details=check_details,
+            extra_roots=extra_draft_roots,
         )
         # Aggregate measured coverage from attempt records (ASTA-210). Absent
         # or malformed coverage stays unmeasured — never estimated.
@@ -1344,7 +1413,6 @@ class WorkerRunner:
         # Quality gates come from the approved plan provenance (bound into
         # the content hash at plan time), never the mutable config at run
         # time — loosening asta.toml after approval cannot change verdicts.
-        _prov = plan.provenance
         if isinstance(_prov, dict):
             gates_config = dict(_prov.get("quality_gates") or {})
         else:
@@ -1497,6 +1565,9 @@ class WorkerRunner:
                 pass  # metrics table is supplementary; run summary remains authoritative
 
         canary_tuple = tuple(c for c in (run_canaries or []) if c)
+        from asta.worker.result_parser import set_transient_run_canaries
+
+        set_transient_run_canaries(run_id, canary_tuple)
         try:
             write_run_json_summary(self.workspace_path, project, summary.to_dict())
             ReportComposer(self.workspace_path).generate(
@@ -2334,6 +2405,27 @@ class WorkerRunner:
             mounts.append(
                 MountSpec(source=str(env_cache_dir), target="/workspace/env_cache", read_only=True)
             )
+        draft_dir_raw = spec.get("draft_dir")
+        if draft_dir_raw:
+            draft_path = Path(str(draft_dir_raw))
+            try:
+                load_and_verify_draft_dir(
+                    draft_path,
+                    expected_hashes=spec.get("draft_file_hashes"),
+                    expected_bundle_sha256=spec.get("draft_bundle_sha256"),
+                )
+            except (ValueError, OSError) as exc:
+                raise PreflightError(
+                    f"Draft integrity check failed before container launch for '{plan_check.capability_id}': {exc}",
+                    exit_code=2,
+                ) from exc
+            mounts.append(
+                MountSpec(
+                    source=str(draft_path.resolve()),
+                    target="/workspace/drafts",
+                    read_only=True,
+                )
+            )
 
         req_env: dict[str, str] = {}
         if credential and is_api_check:
@@ -2348,6 +2440,14 @@ class WorkerRunner:
             # coverage.py erases/writes its data file in CWD; /workspace/source
             # is read-only, so keep the data file in the outputs scratch.
             req_env["COVERAGE_FILE"] = "/workspace/outputs/.coverage"
+            if draft_dir_raw or "PYTHONPATH" in req_env:
+                raw_py = [seg for seg in req_env.get("PYTHONPATH", "").split(":") if seg]
+                for seg in ("/workspace/source", "/workspace/drafts", "/opt/asta"):
+                    if seg == "/workspace/drafts" and not draft_dir_raw:
+                        continue
+                    if seg not in raw_py:
+                        raw_py.append(seg)
+                req_env["PYTHONPATH"] = ":".join(raw_py)
         if plan_check.adapter_id == "go_test_adapter":
             # /tmp tmpfs may be mounted noexec in hardened Docker engines; keep
             # compiled Go test binaries and build cache inside writable outputs.
@@ -3106,4 +3206,347 @@ class WorkerRunner:
             killed=killed,
             cancelled=cancelled,
             artifact_refs=artifact_refs,
+        )
+
+    def execute_draft_diagnostic(
+        self,
+        *,
+        project: Project,
+        draft_dir: Path,
+        draft_file_paths: Sequence[str],
+        timeout_seconds: int = 120,
+        prepare_env: bool = True,
+    ) -> DraftDiagnosticResult:
+        """Execute draft pytest files in an isolated read-only Docker worker without writing run history."""
+        diag_id = f"diag_{uuid.uuid4().hex[:12]}"
+        ready, ready_reason, _ = self._check_docker_worker_ready(diag_id)
+        if not ready:
+            return DraftDiagnosticResult(docker_ready=False, sandbox_error=ready_reason)
+
+        source_path = Path(project.source_path).resolve()
+        raw_draft = Path(draft_dir)
+        if raw_draft.is_symlink() or not raw_draft.exists() or not raw_draft.is_dir():
+            return DraftDiagnosticResult(
+                docker_ready=True,
+                sandbox_error=f"Invalid draft directory for diagnostic execution: {raw_draft}",
+            )
+        draft_path = raw_draft.resolve()
+        if (draft_path / DRAFT_MANIFEST_FILENAME).exists():
+            try:
+                load_and_verify_draft_dir(draft_path)
+            except (ValueError, OSError) as exc:
+                return DraftDiagnosticResult(docker_ready=True, sandbox_error=str(exc))
+
+        draft_selectors: list[str] = []
+        for rel in draft_file_paths:
+            norm_rel = rel.replace("\\", "/").strip()
+            candidate = (draft_path / norm_rel).resolve()
+            if not norm_rel or candidate.is_symlink() or not candidate.is_file():
+                continue
+            try:
+                candidate.relative_to(draft_path)
+            except ValueError:
+                return DraftDiagnosticResult(
+                    docker_ready=True,
+                    sandbox_error=f"Draft file escapes draft directory: {rel}",
+                )
+            draft_selectors.append(validate_draft_selector(f"/workspace/drafts/{norm_rel}"))
+
+        if not draft_selectors:
+            return DraftDiagnosticResult(
+                docker_ready=True,
+                sandbox_error="No executable Python draft files found in draft directory",
+            )
+
+        from asta.evaluator import _discover_python_subroots
+        from asta.planner_selectors import resolve_subproject_dir
+
+        pkg_rel = resolve_subproject_dir(
+            source_path,
+            ("pyproject.toml", "pytest.ini", "requirements.txt", "setup.py", "setup.cfg"),
+        )
+        env_cache_dir: Path | None = None
+        env_cache_vars: dict[str, str] = {}
+        if prepare_env:
+            prep_check = PlanCheck(
+                key="pytest:unit:diag",
+                title="Draft diagnostic env preparation",
+                description="Prepare optional dependency cache for draft diagnostics",
+                capability_id="pytest_unit",
+                test_type="unit",
+                adapter_id="pytest_adapter",
+                risk_level="low",
+                state="included",
+                reason="Draft diagnostic dependency preparation",
+                execution_spec={"package_dir": pkg_rel or "."},
+            )
+            try:
+                prepared = self._prepare_environments(project, [prep_check], source_path)
+                if "pytest_adapter" in prepared:
+                    env_cache_dir, env_cache_vars = prepared["pytest_adapter"]
+            except Exception as exc:
+                logger.warning("Draft diagnostic env preparation skipped (%s).", exc)
+
+        command_argv = self.pytest_adapter.build_command(
+            selectors=[],
+            draft_selectors=draft_selectors,
+            flags=["-v", "--tb=short"],
+            coverage=False,
+        )
+        mounts = [
+            MountSpec(source=str(source_path), target="/workspace/source", read_only=True),
+            MountSpec(source=str(draft_path), target="/workspace/drafts", read_only=True),
+        ]
+        if env_cache_dir is not None and env_cache_dir.exists():
+            mounts.append(
+                MountSpec(source=str(env_cache_dir), target="/workspace/env_cache", read_only=True)
+            )
+
+        req_env: dict[str, str] = {"COVERAGE_FILE": "/workspace/outputs/.coverage"}
+        if env_cache_vars:
+            req_env.update(env_cache_vars)
+        py_parts = [seg for seg in req_env.get("PYTHONPATH", "").split(":") if seg]
+        subroot_entries: list[str] = []
+        if pkg_rel and pkg_rel != ".":
+            subroot_entries.append(f"/workspace/source/{pkg_rel}")
+        for subroot in _discover_python_subroots(source_path):
+            try:
+                rel_sub = subroot.relative_to(source_path).as_posix()
+            except ValueError:
+                continue
+            if rel_sub and rel_sub != ".":
+                subroot_entries.append(f"/workspace/source/{rel_sub}")
+        for seg in ("/workspace/source", *subroot_entries, "/workspace/drafts", "/opt/asta"):
+            if seg not in py_parts:
+                py_parts.append(seg)
+        req_env["PYTHONPATH"] = ":".join(py_parts)
+
+        effective_timeout = max(5, int(timeout_seconds))
+        req = ExecutionRequest(
+            command=command_argv,
+            workdir="/workspace/source",
+            env=req_env,
+            resource_limits=ResourceLimits(
+                cpu_cores=2.0,
+                memory_mb=2048,
+                disk_mb=512,
+                max_processes=50,
+                wall_clock_seconds=effective_timeout,
+                output_mb=5,
+            ),
+            network_policy=NetworkPolicy(enabled=False, allowed_hosts=[], allow_dns=False),
+            mounts=mounts,
+            timeout_seconds=effective_timeout,
+        )
+
+        extra_env_keys = set(req_env.keys()) - {"ASTA_API_CREDENTIAL"}
+        sandbox = self._create_sandbox(
+            run_id=diag_id,
+            image=self.worker_image,
+            extra_allowed_env_keys=extra_env_keys or None,
+        )
+        try:
+            sandbox.prepare(req)
+            exec_res = sandbox.execute(req)
+            junit_bytes = sandbox.read_output_file("junit.xml")
+            worker_meta_bytes = sandbox.read_output_file("worker_meta.json")
+        except Exception as exc:
+            return DraftDiagnosticResult(docker_ready=True, sandbox_error=str(exc))
+        finally:
+            req.env.clear()
+            sandbox.cleanup()
+
+        redacted_stdout, _ = SecretRedactor.redact_text(exec_res.stdout or "")
+        redacted_stderr, _ = SecretRedactor.redact_text(exec_res.stderr or "")
+        redacted_junit = (
+            SecretRedactor.redact_bytes(junit_bytes)[0] if junit_bytes is not None else None
+        )
+        pytest_out = self.pytest_adapter.parse_output(
+            exit_code=exec_res.exit_code,
+            duration_seconds=exec_res.duration_seconds,
+            stdout=redacted_stdout,
+            stderr=redacted_stderr,
+            junit_xml_bytes=redacted_junit,
+            timed_out=exec_res.timed_out,
+            killed=exec_res.killed,
+            cancelled=exec_res.cancelled,
+            worker_meta_bytes=worker_meta_bytes,
+        )
+        analysis = (
+            analyze_executed_pytest_assertions(
+                source_path, pytest_out.cases, extra_roots=(draft_path,)
+            )
+            if pytest_out.cases
+            else None
+        )
+        return DraftDiagnosticResult(
+            docker_ready=True,
+            pytest_output=pytest_out,
+            stdout=redacted_stdout,
+            stderr=redacted_stderr,
+            duration_seconds=exec_res.duration_seconds,
+            timed_out=exec_res.timed_out,
+            killed=exec_res.killed,
+            assertion_analysis=analysis,
+        )
+
+    def execute_source_fix_regression(
+        self,
+        *,
+        project: Project,
+        isolated_source_dir: Path,
+        selectors: Sequence[str],
+        timeout_seconds: int = 120,
+        prepare_env: bool = True,
+    ) -> FixRegressionResult:
+        """Re-run impacted checks in DockerSandbox against an isolated patched branch copy."""
+        reg_id = f"fixreg_{uuid.uuid4().hex[:12]}"
+        ready, ready_reason, _ = self._check_docker_worker_ready(reg_id)
+        if not ready:
+            return FixRegressionResult(docker_ready=False, sandbox_error=ready_reason)
+
+        raw_iso = Path(isolated_source_dir)
+        if raw_iso.is_symlink() or not raw_iso.exists() or not raw_iso.is_dir():
+            return FixRegressionResult(
+                docker_ready=True,
+                sandbox_error=f"Invalid isolated branch directory: {raw_iso}",
+            )
+        iso_path = raw_iso.resolve()
+        primary_path = Path(project.source_path).resolve()
+        if iso_path == primary_path:
+            return FixRegressionResult(
+                docker_ready=True,
+                sandbox_error="Refusing to run fix regression gate directly on primary source checkout.",
+            )
+
+        clean_selectors = [
+            s.replace("\\", "/").strip() for s in selectors if s and s.strip()
+        ] or ["."]
+        from asta.evaluator import _discover_python_subroots
+        from asta.planner_selectors import resolve_subproject_dir
+
+        pkg_rel = resolve_subproject_dir(
+            iso_path,
+            ("pyproject.toml", "pytest.ini", "requirements.txt", "setup.py", "setup.cfg"),
+        )
+        env_cache_dir: Path | None = None
+        env_cache_vars: dict[str, str] = {}
+        if prepare_env:
+            prep_check = PlanCheck(
+                key="pytest:fix:regression",
+                title="Source fix regression env preparation",
+                description="Prepare optional dependency cache for fix regression check",
+                capability_id="pytest_unit",
+                test_type="unit",
+                adapter_id="pytest_adapter",
+                risk_level="low",
+                state="included",
+                reason="Source fix regression dependency preparation",
+                execution_spec={"package_dir": pkg_rel or "."},
+            )
+            try:
+                prepared = self._prepare_environments(project, [prep_check], iso_path)
+                if "pytest_adapter" in prepared:
+                    env_cache_dir, env_cache_vars = prepared["pytest_adapter"]
+            except Exception as exc:
+                logger.warning("Fix regression env preparation skipped (%s).", exc)
+
+        command_argv = self.pytest_adapter.build_command(
+            selectors=clean_selectors,
+            flags=["-v", "--tb=short"],
+            coverage=False,
+        )
+        mounts = [MountSpec(source=str(iso_path), target="/workspace/source", read_only=True)]
+        if env_cache_dir is not None and env_cache_dir.exists():
+            mounts.append(
+                MountSpec(source=str(env_cache_dir), target="/workspace/env_cache", read_only=True)
+            )
+        req_env: dict[str, str] = {"COVERAGE_FILE": "/workspace/outputs/.coverage"}
+        if env_cache_vars:
+            req_env.update(env_cache_vars)
+        py_parts = [seg for seg in req_env.get("PYTHONPATH", "").split(":") if seg]
+        subroot_entries: list[str] = []
+        if pkg_rel and pkg_rel != ".":
+            subroot_entries.append(f"/workspace/source/{pkg_rel}")
+        for subroot in _discover_python_subroots(iso_path):
+            try:
+                rel_sub = subroot.relative_to(iso_path).as_posix()
+            except ValueError:
+                continue
+            if rel_sub and rel_sub != ".":
+                subroot_entries.append(f"/workspace/source/{rel_sub}")
+        for seg in ("/workspace/source", *subroot_entries, "/opt/asta"):
+            if seg not in py_parts:
+                py_parts.append(seg)
+        req_env["PYTHONPATH"] = ":".join(py_parts)
+
+        effective_timeout = max(5, int(timeout_seconds))
+        req = ExecutionRequest(
+            command=command_argv,
+            workdir="/workspace/source",
+            env=req_env,
+            resource_limits=ResourceLimits(
+                cpu_cores=2.0,
+                memory_mb=2048,
+                disk_mb=512,
+                max_processes=50,
+                wall_clock_seconds=effective_timeout,
+                output_mb=5,
+            ),
+            network_policy=NetworkPolicy(enabled=False, allowed_hosts=[], allow_dns=False),
+            mounts=mounts,
+            timeout_seconds=effective_timeout,
+        )
+        extra_env_keys = set(req_env.keys()) - {"ASTA_API_CREDENTIAL"}
+        sandbox = self._create_sandbox(
+            run_id=reg_id,
+            image=self.worker_image,
+            extra_allowed_env_keys=extra_env_keys or None,
+        )
+        try:
+            sandbox.prepare(req)
+            exec_res = sandbox.execute(req)
+            junit_bytes = sandbox.read_output_file("junit.xml")
+            worker_meta_bytes = sandbox.read_output_file("worker_meta.json")
+        except Exception as exc:
+            return FixRegressionResult(docker_ready=True, sandbox_error=str(exc))
+        finally:
+            req.env.clear()
+            sandbox.cleanup()
+
+        redacted_stdout, _ = SecretRedactor.redact_text(exec_res.stdout or "")
+        redacted_stderr, _ = SecretRedactor.redact_text(exec_res.stderr or "")
+        redacted_junit = (
+            SecretRedactor.redact_bytes(junit_bytes)[0] if junit_bytes is not None else None
+        )
+        pytest_out = self.pytest_adapter.parse_output(
+            exit_code=exec_res.exit_code,
+            duration_seconds=exec_res.duration_seconds,
+            stdout=redacted_stdout,
+            stderr=redacted_stderr,
+            junit_xml_bytes=redacted_junit,
+            timed_out=exec_res.timed_out,
+            killed=exec_res.killed,
+            cancelled=exec_res.cancelled,
+            worker_meta_bytes=worker_meta_bytes,
+        )
+        passed = bool(
+            exec_res.exit_code == 0
+            and not exec_res.timed_out
+            and not exec_res.killed
+            and not exec_res.cancelled
+            and pytest_out.cases
+            and all(getattr(c, "status", "") not in ("failed", "error") for c in pytest_out.cases)
+        )
+        return FixRegressionResult(
+            docker_ready=True,
+            passed=passed,
+            exit_code=exec_res.exit_code,
+            duration_seconds=exec_res.duration_seconds,
+            stdout=redacted_stdout,
+            stderr=redacted_stderr,
+            timed_out=exec_res.timed_out,
+            killed=exec_res.killed,
+            selectors_run=tuple(clean_selectors),
+            pytest_output=pytest_out,
         )

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from asta.adapters.manifest import AdapterRegistry, validate_command_args
+from asta.draft_manifest import load_and_verify_draft_dir
 from asta.language_boundary import LanguageBoundaryEngine
 from asta.models import Plan, Project
 from asta.planner import PlanCheck
@@ -37,6 +38,83 @@ class BlockedExecutionError(RuntimeError):
 
 class SecurityIntegrityError(RuntimeError):
     """Raised when source tree mutates unexpectedly during an isolated run."""
+
+
+def _validate_draft_spec_binding(check: PlanCheck, spec: dict[str, Any]) -> bool:
+    """Validate approved SHA-256 draft bindings on an execution spec (fail-closed)."""
+    selectors = [str(s) for s in spec.get("selectors", [])]
+    argv = [str(a) for a in spec.get("command_argv", [])]
+    draft_specs = [str(s) for s in (spec.get("draft_specs") or [])]
+    draft_sel_refs = [s for s in selectors if s.startswith("/workspace/drafts/")] + [
+        a for a in argv if a.startswith("/workspace/drafts/")
+    ]
+    has_draft_fields = bool(
+        spec.get("draft_dir")
+        or spec.get("draft_file_hashes")
+        or spec.get("draft_bundle_sha256")
+        or draft_specs
+        or draft_sel_refs
+    )
+    if not has_draft_fields:
+        return False
+
+    if check.adapter_id not in {"pytest_adapter", "jest_adapter", "playwright_adapter"}:
+        raise PreflightError(
+            f"Check '{check.capability_id}' ({check.adapter_id}) does not support drafted test execution."
+        )
+
+    draft_dir_raw = spec.get("draft_dir")
+    draft_hashes = spec.get("draft_file_hashes")
+    draft_bundle = spec.get("draft_bundle_sha256")
+    if (
+        not isinstance(draft_dir_raw, str)
+        or not draft_dir_raw
+        or not isinstance(draft_hashes, dict)
+        or not draft_hashes
+        or not isinstance(draft_bundle, str)
+        or len(draft_bundle) != 64
+    ):
+        raise PreflightError(
+            f"Check '{check.capability_id}' contains incomplete draft SHA-256 bindings. "
+            "Regenerate the plan with '--include-drafts' and re-approve."
+        )
+    if spec.get("expectation_source") != "ai_draft_human_approved":
+        raise PreflightError(
+            f"Check '{check.capability_id}' draft expectation_source must be 'ai_draft_human_approved'."
+        )
+
+    try:
+        load_and_verify_draft_dir(
+            Path(draft_dir_raw),
+            expected_hashes=draft_hashes,
+            expected_bundle_sha256=draft_bundle,
+        )
+    except (ValueError, OSError) as exc:
+        raise PreflightError(
+            f"Check '{check.capability_id}' draft integrity verification failed: {exc}. "
+            "Re-plan and re-approve before execution.",
+            exit_code=2,
+        ) from exc
+
+    for ref in draft_sel_refs:
+        rel = ref[len("/workspace/drafts/") :].split("::", 1)[0]
+        if rel not in draft_hashes:
+            raise PreflightError(
+                f"Check '{check.capability_id}' references unverified draft selector '{ref}'."
+            )
+
+    for ds in draft_specs:
+        if (
+            not ds
+            or ds.startswith("/")
+            or "\\" in ds
+            or ".." in Path(ds).parts
+            or ds not in draft_hashes
+        ):
+            raise PreflightError(
+                f"Check '{check.capability_id}' references unverified or unsafe draft Playwright spec '{ds}'."
+            )
+    return True
 
 
 def validate_approval_and_execution_bindings(
@@ -166,6 +244,7 @@ def validate_approval_and_execution_bindings(
                 "binding this adapter cannot honor; refusing silent unauthenticated execution."
             )
         net_policy = spec.get("network_policy", {})
+        allow_drafts = _validate_draft_spec_binding(check, spec)
         manifest = adapter_registry.get(check.adapter_id)
         if manifest is None:
             raise PreflightError(f"Adapter '{check.adapter_id}' is not registered.")
@@ -180,7 +259,11 @@ def validate_approval_and_execution_bindings(
                 raise PreflightError(
                     f"Check '{check.capability_id}' ({check.adapter_id}) must enforce network disabled (network_policy.enabled=False)."
                 )
-            validate_command_args(manifest, list(spec.get("command_argv", [])))
+            validate_command_args(
+                manifest,
+                list(spec.get("command_argv", [])),
+                allow_draft_selectors=allow_drafts,
+            )
         elif check.adapter_id == "security_adapter":
             if net_policy.get("enabled", False):
                 raise PreflightError(
@@ -244,7 +327,11 @@ def validate_approval_and_execution_bindings(
                         f"Playwright black-box check '{check.capability_id}' workspace specs lack valid SHA-256 binding."
                     )
             else:
-                validate_command_args(manifest, list(spec.get("command_argv", [])))
+                validate_command_args(
+                    manifest,
+                    list(spec.get("command_argv", [])),
+                    allow_draft_selectors=allow_drafts,
+                )
             _pw_auth = spec.get("auth_session")
             if isinstance(_pw_auth, dict) and _pw_auth.get("mode"):
                 if _pw_auth.get("mode") not in {"header_token", "token_exchange", "storage_state"}:
@@ -457,10 +544,27 @@ def check_target_prerequisites(project: Project, checks: list[PlanCheck]) -> str
         if spec.get("execution_mode") == "black_box_web":
             if not spec.get("target_url"):
                 return f"Black-box web check '{check.capability_id}' is missing target_url"
+            draft_specs = list(spec.get("draft_specs") or [])
+            if draft_specs:
+                draft_dir_raw = spec.get("draft_dir")
+                if not draft_dir_raw:
+                    return f"Black-box web check '{check.capability_id}' has draft_specs without draft_dir"
+                draft_root = Path(str(draft_dir_raw))
+                for ds in draft_specs:
+                    if not (draft_root / ds).exists():
+                        return f"Approved drafted spec '{ds}' is missing from draft directory"
             continue
         pkg_dir = str(spec.get("package_dir") or ".").strip("/") or "."
         check_root = source_root if pkg_dir == "." else (source_root / pkg_dir)
         for sel in spec.get("selectors", []):
+            if str(sel).startswith("/workspace/drafts/"):
+                draft_dir_raw = spec.get("draft_dir")
+                if not draft_dir_raw:
+                    return f"Draft selector '{sel}' is missing draft_dir binding"
+                rel = str(sel)[len("/workspace/drafts/") :].split("::", 1)[0]
+                if not (Path(str(draft_dir_raw)) / rel).exists():
+                    return f"Approved draft test selector '{sel}' does not exist in draft directory"
+                continue
             sel_path = sel.split("::", 1)[0]
             if sel_path == "./...":
                 if not check_root.exists() or not check_root.is_dir():

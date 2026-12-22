@@ -148,12 +148,15 @@ class LLMCallResult(BaseModel):
     raw_text: str
 
 
+def _is_loopback_endpoint(endpoint: str) -> bool:
+    host = (urlsplit(endpoint).hostname or "").lower()
+    return host in _LOCAL_HOSTS
+
+
 def _is_remote_target(provider: str, endpoint: str) -> bool:
     if provider != "ollama":
         return True
-    parsed = urlsplit(endpoint)
-    host = (parsed.hostname or "").lower()
-    return host not in _LOCAL_HOSTS
+    return not _is_loopback_endpoint(endpoint)
 
 
 def _extract_json_text(raw: str) -> str:
@@ -194,16 +197,20 @@ class LLMClient:
         else:
             model = (route.model if route and route.model else None) or self.config.model
         default_endpoint = self.config.endpoint
-        if provider == "openai" and self.config.endpoint.startswith("http://127.0.0.1:11434"):
+        is_bare_default = self.config.endpoint.rstrip("/") == "http://127.0.0.1:11434"
+        if provider == "openai" and is_bare_default:
             default_endpoint = "https://api.openai.com/v1/chat/completions"
-        elif provider == "anthropic" and self.config.endpoint.startswith("http://127.0.0.1:11434"):
+        elif provider == "anthropic" and is_bare_default:
             default_endpoint = "https://api.anthropic.com/v1/messages"
-        elif provider == "gemini" and self.config.endpoint.startswith("http://127.0.0.1:11434"):
+        elif provider == "gemini" and is_bare_default:
             default_endpoint = "https://generativelanguage.googleapis.com/v1beta"
         endpoint = (route.endpoint if route and route.endpoint else None) or default_endpoint
         # Normalize OpenAI-compatible endpoint to include /chat/completions
-        if provider == "openai" and not endpoint.rstrip("/").endswith("/chat/completions"):
-            endpoint = endpoint.rstrip("/") + "/chat/completions"
+        if provider == "openai":
+            parsed_ep = urlsplit(endpoint)
+            if not parsed_ep.path.rstrip("/").endswith("/chat/completions"):
+                new_path = parsed_ep.path.rstrip("/") + "/chat/completions"
+                endpoint = parsed_ep._replace(path=new_path).geturl()
         return provider, model, endpoint
 
     def _resolve_api_key(self, provider: ProviderName) -> str | None:
@@ -321,7 +328,7 @@ class LLMClient:
                         "Remote AI payload preview confirmation was required and declined/omitted."
                     )
             api_key = self._resolve_api_key(provider)
-            if not api_key:
+            if not api_key and not _is_loopback_endpoint(endpoint):
                 raise RemoteOptInRequiredError(
                     f"Remote AI provider '{provider}' requires a resolvable ai.credential_ref."
                 )
@@ -416,7 +423,10 @@ class LLMClient:
         user_prompt: str,
     ) -> tuple[str, LLMUsage]:
         owns_client = self._http_client is None
-        client = self._http_client or httpx.Client(timeout=float(self.config.timeout_seconds))
+        client = self._http_client or httpx.Client(
+            timeout=float(self.config.timeout_seconds),
+            trust_env=not _is_loopback_endpoint(endpoint),
+        )
         try:
             if provider == "ollama":
                 url = endpoint.rstrip("/")
@@ -454,10 +464,11 @@ class LLMClient:
                     }
                     if use_response_format:
                         payload["response_format"] = {"type": "json_object"}
+                    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
                     try:
                         resp = client.post(
                             endpoint,
-                            headers={"Authorization": f"Bearer {api_key}"},
+                            headers=headers,
                             json=payload,
                         )
                         resp.raise_for_status()

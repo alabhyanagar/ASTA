@@ -9,6 +9,7 @@ into canonical CheckIDs with alias resolution and unrecognized handling.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from typing import Any
 
 # Import from taxonomy
@@ -100,6 +101,7 @@ def propose_scope_from_nl(
     nl_request: str,
     *,
     llm_client: Any = None,
+    confirm_remote_cb: Callable[[Any], bool] | None = None,
 ) -> dict[str, Any]:
     """Map natural-language scope request into proposed canonical types and checks (ASTA-222).
 
@@ -155,6 +157,7 @@ def propose_scope_from_nl(
                 user_prompt="Map this test request into valid test_types.",
                 response_model=_AIScopePayload,
                 untrusted_context=raw,
+                confirm_remote_cb=confirm_remote_cb,
             )
             ai_payload = ai_res.parsed
             assert isinstance(ai_payload, _AIScopePayload)

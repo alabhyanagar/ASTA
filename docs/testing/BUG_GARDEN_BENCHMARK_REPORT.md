@@ -124,7 +124,26 @@ Per `FR-EVAL-010`, `NFR-PERF-002`, and Gate D honesty requirements, the followin
 
 ---
 
-## 6. Reproducing the Acceptance Suite Locally
+## 6. M2d Proof & Benchmark Gate Evidence (`v1.4.0`)
+
+Measured against live `asta-worker:1.0` Docker containers (`--no-ai` deterministic baseline vs `--ai` single-API endpoint with local OpenAI-compatible stub and `ASTA_AI_API_KEY`) on isolated temporary copies of `passing_python`, `controlled_failure_python`, and a 3-defect `bug_garden_m2d` target (off-by-one discount, zero-division contract, upper-bound score clamp):
+
+| Target / Flow | Deterministic (`--no-ai`) Exit / Verdict / Time | AI (`--ai`) Exit / Verdict / Time | `ai_diagnosis` (`advisory_only`) | `report --replay` AI Calls / Diag | Verdict Parity | Source Hash Immutable |
+|---|---|---|---|---|---|---|
+| `passing_python` (`--types unit`) | `0` / `Passed in tested scope` / `7.14s` | `0` / `Passed in tested scope` / `5.44s` | Absent (`0` calls on pass) | `0` / Excluded | Yes | Yes |
+| `controlled_failure_python` (`--types unit`) | `1` / `Failures found` / `6.33s` | `1` / `Failures found` / `4.95s` | Present (`True`, `1` call) | `0` / Excluded | Yes | Yes |
+| `bug_garden_m2d` (3 planted defects, `--types unit`) | `1` / `Failures found` / `23.33s` (cold cache) | `1` / `Failures found` / `7.57s` (warm cache) | Present (`True`, `1` call) | `0` / Excluded | Yes | Yes |
+
+### M2d Hash-Bound Draft Pipeline & Approval Gate (`passing_python`)
+
+- **`asta draft ... --ai --max-files 1`:** Generated draft bundle (`bundle_sha256`: `203886ae896661e6d35facf380035ec008b33161272acede4c5cf48497f38077`) in `7.17s`.
+- **Approval enforcement (`--include-drafts` without `--allow-ai-drafts`):** Blocked with exit code `2` (`error.code = "ai_draft_approval_required"`).
+- **Approved `/workspace/drafts:ro` Docker execution (`--include-drafts ... --allow-ai-drafts --no-ai`):** Exit `0`, verdict `Passed in tested scope`, completed in `4.97s`.
+- **Benchmark gate suite (`tests/test_m2d_proof_benchmark_gate.py`, `tests/test_m2d_ai_draft_pipeline.py`, `tests/test_m2d_draft_approval_and_execution.py`):** Verifies single-API gateway normalization, offline deterministic fallback, HTML/Markdown diagnosis escaping (`advisory_only: true`), `report --replay` AI bypass, shell & MCP parity, and hash-bound `/workspace/drafts:ro` worker isolation (`bundle_sha256` + TOCTOU re-verification).
+
+---
+
+## 7. Reproducing the Acceptance Suite Locally
 
 With Python 3.12 (`venv/`) and Docker Desktop Linux Engine running plus `asta-worker:1.0` built:
 

@@ -1,7 +1,7 @@
 ================================================================================
 ASTA COMPLETE CLI COMMANDS, OPTIONS & USAGE REFERENCE
 ================================================================================
-Version       : v1.3.2 (M1 + M2a + M2b + M2c + Interactive UX & Black-Box Execution)
+Version       : v1.8.0 (M1 + M2a–M2d + M3a–M3d Branch-Isolated Fix Mode)
 Entrypoints   : asta, python -m asta.cli, python -m apps.mcp.server
 Requirements  : Python >= 3.12, Docker Desktop / Linux Docker Engine (for workers)
 ================================================================================
@@ -14,6 +14,7 @@ TABLE OF CONTENTS
 3. Root & Group Commands
    - asta
    - asta ui
+   - asta ai (setup | status | disable)
    - asta project
    - asta mcp
 4. Project Lifecycle Commands
@@ -27,6 +28,9 @@ TABLE OF CONTENTS
    - asta init
    - asta suggest
    - asta draft
+   - asta explore
+   - asta fix
+   - asta heal
 6. Planning & Approval Commands
    - asta plan
    - asta approve
@@ -348,9 +352,9 @@ Options :
                          (collects PageContext routes, forms, ARIA & errors).
   --max-pages INT        [default: 15] Max same-origin pages visited when --crawl.
   --max-depth INT        [default: 2] Max BFS link traversal depth when --crawl.
-  --ai                   [FLAG, default: False] Opt in to AI normalization when
-                         extracting --spec RequirementOracles (requires
-                         [ai].enabled=true in asta.toml).
+  --ai / --no-ai         [FLAG, default: auto] Enable or opt out of AI normalization
+                         when extracting --spec RequirementOracles.
+  --model TEXT           Override configured AI model for this command.
   --json                 [FLAG] Emit structured JSON (command="inspect").
   -h, --help             Show help.
 Examples:
@@ -391,7 +395,16 @@ Usage   :
 Arguments:
   PATH                   [optional, STRING] Registered path, URL, or project ID.
 Options :
+  --ai / --no-ai         [FLAG, default: auto] Enable or opt out of AI test gap analysis.
+  --model TEXT           Override configured AI model for this command.
   --json                 [FLAG] Emit structured JSON (command="suggest").
+
+COMMAND: asta ai setup | status | disable
+--------------------------------------------------------------------------------
+Usage   :
+  asta ai setup --endpoint URL --model NAME [--provider openai] [--api-key-env ASTA_AI_API_KEY] [--yes] [--verify] [--json]
+  asta ai status [--path PATH] [--json]
+  asta ai disable [--json]
   -h, --help             Show help.
 Examples:
   asta suggest D:\repos\my-app
@@ -417,15 +430,92 @@ Options :
   --import-spec FILE     [MULTI, PATH (existing file)] Import recorded/manual
                          Playwright .spec.ts/.spec.js/.spec.mjs scripts
                          into .asta/projects/<id>/specs/ for Docker replay.
-  --ai                   [FLAG, default: False] Opt in to AI spec normalization
-                         and AI-enhanced gap/draft suggestions (requires
-                         [ai].enabled=true in asta.toml; deterministic fallback).
+  --ai / --no-ai         [FLAG, default: auto] Enable or opt out of AI 4-step draft synthesis
+                         and spec normalization (with deterministic fallback + draft_manifest.json).
+  --model TEXT           Override configured AI model for this command.
+  --focus TEXT           Focus test synthesis on a module, route, or capability.
+  --max-files INT        [1-50, default: 5] Maximum number of draft files to synthesize.
+  --auto-heal            [FLAG, M3a] Run bounded ERROR-only self-healing in Docker after generating drafts.
+  --max-heal-attempts INT [1-5, default: 3] Maximum bounded repair attempts under --auto-heal.
+  --allow-assertion-update [FLAG] Allow assertion updates or SUT mocks during --auto-heal.
   --json                 [FLAG] Emit structured JSON (command="draft").
   -h, --help             Show help.
 Examples:
   asta draft D:\repos\my-app
+  asta draft D:\repos\my-app --ai --auto-heal
   asta draft D:\repos\my-app --spec docs\PRD.md -o D:\tmp\drafts --json
   asta draft http://localhost:3000 --import-spec .\calculator.spec.ts
+
+
+--------------------------------------------------------------------------------
+COMMAND: asta explore
+--------------------------------------------------------------------------------
+Purpose : Run bounded exploratory Playwright browser agent in Docker
+          (`asta-worker-playwright:1.1`, same-origin proxy allowlist, strict
+          --max-steps / wall-clock caps) to capture findings, screenshots/traces,
+          and signed candidate .spec.ts drafts with verdict=Inconclusive.
+Usage   :
+  asta explore [PATH] [OPTIONS]
+Options :
+  --target-url TEXT      Authorized HTTP(S) target URL.
+  --max-steps INT        [1-30, default: 10] Hard step bound.
+  --max-wall-clock INT   [15-600, default: 120] Hard wall-clock budget (s).
+  --max-files INT        [1-10, default: 3] Max candidate .spec.ts drafts.
+  --focus TEXT           Optional exploration goal or route focus.
+  -o, --output-dir DIR   Optional custom output directory for draft bundle.
+  --sidecar              [FLAG] Boot app sidecar container alongside worker.
+  --start-cmd TEXT       Shell-free start command for app sidecar.
+  --health-url TEXT      Readiness health URL/path (/health).
+  --sidecar-port INT     [default: 8000] Sidecar TCP port (1-65535).
+  --model TEXT           Override configured AI model.
+  --ai / --no-ai         Enable or opt out of AI guidance/draft synthesis.
+  --yes                  Confirm remote AI payload preview non-interactively.
+  --json                 [FLAG] Emit structured JSON (command="explore").
+  -h, --help             Show help.
+
+
+--------------------------------------------------------------------------------
+COMMAND: asta fix
+--------------------------------------------------------------------------------
+Purpose : Opt-in branch-isolated APP_BUG patching inside .asta/fixes/<fix_id>/
+          with DockerSandbox regression gate blocking export on failure
+          (ASTA-307, ASTA-308). Disabled by default.
+Usage   :
+  asta fix [PATH] --allow-source-fix [OPTIONS]
+Options :
+  --allow-source-fix     [FLAG] Explicitly enable branch-isolated source fixing.
+  --run-id TEXT          Saved run ID/name containing the confirmed app_bug.
+  --bug-id TEXT          Specific BugCard ID or cluster ID to target.
+  --selector TEXT        [MULTI] Impacted pytest selector(s) to verify in Docker.
+  --export PATH          Export verified unified diff patch (gated on proof).
+  --max-wall-clock INT   [15-600, default: 180] Docker regression wall-clock (s).
+  --model TEXT           Override configured AI model.
+  --ai / --no-ai         Enable or opt out of AI patch synthesis.
+  --yes                  Confirm remote AI payload preview non-interactively.
+  --json                 [FLAG] Emit structured JSON (command="fix").
+  -h, --help             Show help.
+
+
+--------------------------------------------------------------------------------
+COMMAND: asta heal
+--------------------------------------------------------------------------------
+Purpose : Verify and repair AttemptStatus.ERROR issues (imports, syntax, fixtures)
+          inside .asta/drafts/ using DockerSandbox while enforcing AST assertion-
+          integrity and anti-mocking guardrails (ASTA-301, ASTA-302).
+Usage   :
+  asta heal [PATH] [OPTIONS]
+Options :
+  --draft-dir DIR        Draft bundle directory (defaults to active project drafts).
+  -o, --output-dir DIR   Optional output dir (default: update and re-sign --draft-dir).
+  --max-attempts INT     [1-5, default: 3] Maximum bounded repair attempts.
+  --max-wall-clock INT   [5-900, default: 180] Hard wall-clock budget in seconds.
+  --max-tokens INT       Optional token limit across heal calls.
+  --allow-assertion-update [FLAG] Allow assertion/SUT mock edits (default: disabled).
+  --model TEXT           Override configured AI model.
+  --ai / --no-ai         Enable or opt out of AI repairs.
+  --yes                  Confirm remote AI payload preview non-interactively.
+  --json                 [FLAG] Emit structured JSON (command="heal").
+  -h, --help             Show help.
 
 
 ================================================================================
@@ -480,6 +570,12 @@ Options :
   --name TEXT            Optional unique memorable label for this plan revision
                          (cannot be purely numeric).
   --list                 [FLAG] List all saved plan revisions and exit (read-only).
+  --include-drafts DIR   Verify and bind SHA-256 draft bundle (.asta/drafts) into checks.
+  --propose-next         [FLAG] Observe prior run/exploration evidence & propose
+                         follow-up checks strictly as Pending recommendations.
+  --from-run TEXT        Specific run ID/name to observe with --propose-next.
+  --ai / --no-ai         [FLAG, default: auto] Enable/disable AI plan advisory & NL scope.
+  --model TEXT           Override configured AI model for this command.
   --select TEXT          Switch active plan selection to an existing revision
                          number or plan name (cannot combine with --list).
   --json                 [FLAG] Emit structured JSON
@@ -515,6 +611,9 @@ Options :
   --exclude TEXT         [MULTI] Exclude check ID or canonical key from execution.
   --plan TEXT            Target plan revision number or plan name (defaults to
                          active selected plan).
+  --include-drafts DIR   Verify draft bundle hashes against active plan & bind approval.
+  --approve-recommendation TEXT [MULTI] Promote a pending recommendation ID/capability.
+  --decline-recommendation TEXT [MULTI] Decline a pending recommendation ID/capability.
   --json                 [FLAG] Emit structured JSON (command="approve").
   -h, --help             Show help.
 Examples:
@@ -563,6 +662,13 @@ Options :
   -v, --verbose          [FLAG] Print high-confidence inspection facts & progress.
   --name, --run-name TEXT Optional unique label for this run (used with
                          'asta diff' / 'asta report'; unique per project).
+  --generate-drafts      [FLAG] Synthesize draft tests into .asta/drafts/<plan_hash>/.
+  --allow-ai-drafts      [FLAG] Explicitly allow executing verified drafts in /workspace/drafts:ro.
+  --include-drafts DIR   Bind & execute verified draft bundle (requires --allow-ai-drafts).
+  --focus TEXT           Focus synthesized drafts on module, route, or capability.
+  --max-files INT        [1-50, default: 5] Max draft files for --generate-drafts.
+  --ai / --no-ai         [FLAG, default: auto] Enable/disable AI drafts & failure diagnosis.
+  --model TEXT           Override configured AI model for this command.
   --json                 [FLAG] Emit structured JSON (command="test").
   -h, --help             Show help.
 Examples:
@@ -686,10 +792,13 @@ Options :
   --run-id TEXT          Target run ID, prefix, or run name (defaults to latest
                          matching run; required when --replay is passed).
   --format TEXT          [default: 'all'] Output format(s), comma-separated allowed:
-                         all, markdown, json, html, junit, sarif, csv, pdf.
+                         all, markdown, json, html, junit, sarif, csv, pdf, bug-cards.
   --output-dir DIR       Custom directory to write generated report files.
   --replay               [FLAG] Rebuild report from persisted results and verify
-                         every stored artifact integrity hash; never starts worker.
+                         every stored artifact integrity hash; forces AI OFF.
+  --ai / --no-ai         [FLAG, default: auto] Enable/disable AI failure diagnosis when
+                         non-passing checks exist (disabled when --replay is set).
+  --model TEXT           Override configured AI model for this command.
   --json                 [FLAG] Emit structured JSON (command="report").
   -h, --help             Show help.
 Examples:
@@ -730,17 +839,22 @@ Usage   :
 Options :
   -h, --help             Show help.
 Exposed MCP Tools:
-  - asta_inspect(path_or_url, spec_files, include_context)
-  - asta_plan(path_or_url, scope_types, nl_request, confirm_nl_scope,
-              target_url, openapi_spec, changed_since, full_suite, plan_name)
+  - asta_inspect(path_or_url, spec_files, include_context, crawl, no_ai, model)
+  - asta_plan(..., include_drafts, propose_next, from_run_id, no_ai, model)
   - asta_list_plans(path_or_url)
   - asta_select_plan(path_or_url, plan_selector)
-  - asta_approve(path_or_url, plan_hash, confirm_human_approval, exclude_checks, plan_selector)
+  - asta_approve(path_or_url, plan_hash, confirm_human_approval, exclude_checks, approve_recommendations, decline_recommendations, plan_selector, include_drafts)
   - asta_run(path_or_url, types, fail_fast, timeout_override, plan_selector, run_name)
+  - asta_test(path_or_url, types, include_drafts, generate_drafts, allow_ai_drafts, no_ai, model, confirm_human_approval)
   - asta_status(path_or_url)
   - asta_cancel(path_or_url)
-  - asta_report(path_or_url, run_id, report_format, replay)
+  - asta_report(path_or_url, run_id, report_format, replay, no_ai, model)
   - asta_diff(run_a, run_b, path_or_url)
+  - asta_suggest(path_or_url, no_ai, model)
+  - asta_draft(path_or_url, output_dir, spec_files, import_specs, no_ai, model, focus, max_files, auto_heal)
+  - asta_explore(path_or_url, target_url, max_steps, max_wall_clock_seconds, max_files, focus, output_dir, no_ai, model)
+  - asta_fix(path_or_url, allow_source_fix, run_id, bug_id, selectors, export_path, max_wall_clock_seconds, no_ai, model)
+  - asta_heal(path_or_url, draft_dir, output_dir, max_attempts, max_wall_clock_seconds, max_tokens, allow_assertion_update, no_ai, model)
 Example :
   asta mcp serve
 
@@ -781,7 +895,11 @@ Interactive Slash Commands:
   /report [opts]           Generate or --replay run reports (--run-id <name|id>)
   /cancel [path]           Cancel active test run and trigger sandbox cleanup
   /suggest [path]          Run AI-free gap analysis for active or specified project
-  /draft [path]            Generate starter/requirement test drafts in .asta/drafts/
+  /draft [path]            Generate validated test drafts & manifest in .asta/
+  /explore [path|url]      Run bounded exploratory Playwright agent in Docker
+  /fix [path] --allow-source-fix Draft & Docker-verify isolated APP_BUG patch
+  /heal [path]             Heal broken imports/syntax/fixtures in .asta/drafts/
+  /ai [setup|status|disable] Configure or inspect workspace .asta/ai.toml AI settings
   /clear                   Clear terminal screen and reprint ASTA header panel
   /help                    Show Rich slash-command reference table
   /exit, /quit             Exit the interactive shell
@@ -804,7 +922,7 @@ Multi-Plan + Named-Run Workflow Example:
   asta diff baseline after-fix --project D:\repos\my-app
   asta report D:\repos\my-app --run-id after-fix --format markdown,json
 
-Black-Box PolyCalc & Manual Playwright Recording Workflow (v1.3.2):
+Black-Box PolyCalc & Manual Playwright Recording Workflow (v1.4.0):
   # Live PolyCalc API (:8000) OpenAPI auto-discovery + Schemathesis
   asta project add http://localhost:8000 --black-box --confirm-ownership --types api
   asta plan http://localhost:8000 --types api --openapi-spec auto --name polycalc-api

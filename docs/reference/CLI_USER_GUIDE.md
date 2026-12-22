@@ -1,6 +1,6 @@
 # ASTA CLI User Guide & Command Manual
 
-**Latest ASTA Version:** `v1.3.2` *(Package metadata: `asta 1.3.2` · Milestone baseline: `M1 + M2a + M2b + M2c + Interactive UX & Black-Box Execution`)*  
+**Latest ASTA Version:** `v1.8.0` *(Package metadata: `asta 1.8.0` · Milestone baseline: `M1 + M2a–M2d + M3a–M3d Branch-Isolated Fix Mode`)*  
 **CLI Entrypoints:** `asta` (`python -m asta.cli`)  
 **Required Runtime:** Python `>= 3.12`, Docker Desktop / Linux Docker Engine (for isolated test execution)
 
@@ -14,6 +14,7 @@
 4. [Global Behavior, Exit Codes & `--json` Contract](#4-global-behavior-exit-codes--json-contract)
 5. [Root Entrypoint & Group Commands](#5-root-entrypoint--group-commands)
    - [`asta` & `asta ui`](#asta--asta-ui)
+   - [`asta ai`](#asta-ai)
    - [`asta project`](#asta-project)
 6. [Project Lifecycle Commands](#6-project-lifecycle-commands)
    - [`asta project add`](#asta-project-add)
@@ -26,6 +27,9 @@
    - [`asta init`](#asta-init)
    - [`asta suggest`](#asta-suggest)
    - [`asta draft`](#asta-draft)
+   - [`asta explore`](#asta-explore)
+   - [`asta fix`](#asta-fix)
+   - [`asta heal`](#asta-heal)
 8. [Planning & Approval Commands](#8-planning--approval-commands)
    - [`asta plan`](#asta-plan)
    - [`asta approve`](#asta-approve)
@@ -39,7 +43,7 @@
     - [`asta report`](#asta-report)
     - [`asta diff`](#asta-diff)
     - [`asta mcp serve`](#asta-mcp-serve)
-11. [Black-Box Web/API & Manual Web-Page Testing Guide (`v1.3.2`)](#11-black-box-webapi--manual-web-page-testing-guide-v132)
+11. [Black-Box Web/API & Manual Web-Page Testing Guide (`v1.4.0`)](#11-black-box-webapi--manual-web-page-testing-guide-v140)
     - [Testing `polycalc` End-to-End (Live API + React UI)](#testing-polycalc-end-to-end-live-api--react-ui)
     - [Testing Any Web Page with Manual Playwright Scripts (`codegen` -> `--import-spec`)](#testing-any-web-page-with-manual-playwright-scripts-codegen----import-spec)
 12. [Appendix A: `asta.toml` Configuration Reference](#12-appendix-a-astatoml-configuration-reference)
@@ -401,7 +405,8 @@ Command group for managing project registrations and lifecycle state inside ASTA
   - `--crawl` *(flag, M2c)* — Run the isolated `asta-worker-playwright:1.1` DOM/form/ARIA crawler against a registered `--black-box` project URL.
   - `--max-pages INTEGER` *(default: `15`, M2c)* — Max same-origin pages visited during `--crawl`.
   - `--max-depth INTEGER` *(default: `2`, M2c)* — Max BFS crawl depth during `--crawl`.
-  - `--ai` *(flag)* — Opt in to AI normalization when extracting `--spec` oracles (requires `[ai].enabled = true` in `asta.toml`; deterministically falls back on error).
+  - `--ai / --no-ai` *(default: auto when `.asta/ai.toml` or `[ai].enabled=true`)* — Enable or opt out of AI normalization when extracting `--spec` oracles (deterministically falls back on error).
+  - `--model TEXT` — Override the configured AI model for this command.
   - `--json` *(flag)* — Emit structured JSON (`command: "inspect"`, `status: "ok"`).
   - `-h`, `--help` — Show command help.
 - **Examples:**
@@ -453,8 +458,21 @@ Command group for managing project registrations and lifecycle state inside ASTA
 - **Arguments:**
   - `PATH` *(optional, text)* — Registered project path. Prompts if omitted unless `--json` is set.
 - **Options:**
+  - `--ai / --no-ai` *(default: auto when `.asta/ai.toml` is enabled)* — Enable or opt out of AI test gap enhancement.
+  - `--model TEXT` — Override the configured AI model for this command.
   - `--json` *(flag)* — Emit structured JSON (`command: "suggest"`, `status: "completed"`).
   - `-h`, `--help` — Show command help.
+
+---
+
+### `asta ai`
+
+**Purpose:** Configure, inspect, or disable workspace `.asta/ai.toml` single-API AI integration (`setup`, `status`, `disable`). Never writes literal API key values to disk.
+
+- **Subcommands:**
+  - `asta ai setup --endpoint URL --model NAME [--provider openai] [--api-key-env ASTA_AI_API_KEY] [--yes] [--verify] [--json]`
+  - `asta ai status [--path PROJECT_PATH] [--json]`
+  - `asta ai disable [--json]`
 - **Examples:**
   ```powershell
   asta suggest D:\repos\my-app
@@ -478,16 +496,88 @@ Command group for managing project registrations and lifecycle state inside ASTA
   - `-o`, `--output-dir PATH` — Output directory for generated drafts (default: `<resolved_project_path>/.asta/drafts`). For `--black-box` URL projects, drafts are written under `<workspace>/.asta/projects/<id>/drafts/`.
   - `--spec PATH` *(repeatable, M2c)* — Extract `RequirementOracle` gaps from PRDs/stories/Jira JSON and emit acceptance stub drafts under `tests/requirements/`.
   - `--import-spec PATH` *(repeatable, `v1.3.2`)* — Import external/recorded Playwright `.spec.ts`/`.spec.js`/`.spec.mjs` files (e.g., from `npx playwright codegen`) into `.asta/projects/<id>/specs/` for sandboxed black-box execution.
-  - `--ai` *(flag)* — Opt in to AI spec normalization and AI-enhanced gap/draft generation (requires `[ai].enabled = true` in `asta.toml`; preserves deterministic drafts on fallback).
+  - `--ai / --no-ai` *(default: auto when `.asta/ai.toml` is enabled)* — Enable or opt out of AI oracle normalization, scenario matrix, and 4-step draft synthesis (deterministic fallback + SHA-256 `draft_manifest.json`).
+  - `--model TEXT` — Override the configured AI model for this command.
+  - `--focus TEXT` — Focus test synthesis on a specific module, route, or capability.
+  - `--max-files INTEGER` *(1–50, default: `5`)* — Maximum number of draft files to synthesize.
+  - `--auto-heal` *(flag, M3a)* — Run bounded `ERROR`-only self-healing in Docker after generating drafts.
+  - `--max-heal-attempts INTEGER` *(1–5, default: `3`)* — Maximum bounded repair attempts under `--auto-heal`.
+  - `--allow-assertion-update` *(flag)* — Explicitly allow assertion or SUT mock changes during `--auto-heal` (disabled by default).
   - `--json` *(flag)* — Emit structured JSON (`command: "draft"`, `status: "completed"`).
   - `-h`, `--help` — Show command help.
 - **Note (`v1.3.2` Crawl-to-Draft):** When `context/page_contexts.json` exists from `asta inspect <url> --crawl`, `asta draft` automatically emits `tests/e2e/crawled_web.spec.ts` covering the discovered routes, forms, and buttons.
 - **Examples:**
   ```powershell
   asta draft D:\repos\my-app --spec PRD.md
+  asta draft D:\repos\my-app --ai --auto-heal
   asta draft http://localhost:3000 --import-spec .\calculator.spec.ts
   asta draft D:\repos\my-app -o D:\tmp\review-drafts --json
   ```
+
+---
+
+### `asta explore`
+
+**Purpose:** Launch the bounded exploratory Playwright browser agent inside isolated Docker (`asta-worker-playwright:1.1`) against an authorized same-origin HTTP(S) target (`ASTA-303`), capturing screenshots, traces, console/page/HTTP/asset/layout/a11y findings and signed candidate `.spec.ts` drafts into `.asta/drafts/` with verdict `Inconclusive` (no automatic pass/fail without an explicit oracle).
+
+- **When to use:** To explore a running web UI or sidecar service safely inside Docker, discover routes and UI/accessibility issues, and generate human-reviewable Playwright test drafts for follow-up planning (`asta plan --propose-next`).
+- **Syntax:**
+  ```text
+  asta explore [PATH] [OPTIONS]
+  ```
+- **Options:**
+  - `--target-url TEXT` — Authorized HTTP(S) target URL (defaults to registered black-box URL or project config).
+  - `--max-steps INTEGER` *(1–30, default: `10`)* — Hard bound on exploratory browser interactions.
+  - `--max-wall-clock INTEGER` *(15–600, default: `120`)* — Hard Docker wall-clock budget in seconds.
+  - `--max-files INTEGER` *(1–10, default: `3`)* — Maximum candidate Playwright `.spec.ts` draft files to emit.
+  - `--focus TEXT` — Focus goal or route area to prioritize during exploration.
+  - `-o`, `--output-dir PATH` — Custom output directory for signed candidate drafts.
+  - `--sidecar` / `--start-cmd` / `--health-url` / `--sidecar-port` — Optional Docker sidecar service settings for local web apps.
+  - `--ai / --no-ai`, `--model TEXT`, `--yes` — Optional bounded AI step guidance and `.spec.ts` draft synthesis (falls back deterministically when disabled/unavailable).
+  - `--json` — Emit structured JSON (`command: "explore"`).
+
+---
+
+### `asta fix`
+
+**Purpose:** Draft a minimal application source patch for a confirmed `app_bug` finding on an isolated temporary branch copy under `.asta/fixes/<fix_id>/repo_copy/` (never modifying the primary checkout or its `.git/`), run impacted checks inside `DockerSandbox`, and gate unified-diff export strictly on passing regression proof (`ASTA-307`, `ASTA-308`).
+
+- **When to use:** Only when you explicitly opt in with `--allow-source-fix` after reviewing a triaged `app_bug` card from `asta report --format bug-cards` or `asta status --run-id`.
+- **Syntax:**
+  ```text
+  asta fix [PATH] --allow-source-fix [OPTIONS]
+  ```
+- **Options:**
+  - `--allow-source-fix` *(flag, default: disabled)* — Explicitly opt in to branch-isolated source patching.
+  - `--run-id TEXT` — Target saved run ID or run name containing the `app_bug`.
+  - `--bug-id TEXT` — Specific `BugCard` ID or `cluster_id` to target.
+  - `--selector TEXT` *(repeatable)* — Impacted pytest selector(s) verified inside Docker.
+  - `--export PATH` — Export verified `.patch` file (blocked unless Docker regression checks pass cleanly).
+  - `--max-wall-clock INTEGER` *(15–600, default: `180`)* — Hard Docker regression timeout in seconds.
+  - `--ai / --no-ai`, `--model TEXT`, `--yes`, `--json` — AI model/consent and JSON output controls.
+
+---
+
+### `asta heal`
+
+**Purpose:** Run bounded `AttemptStatus.ERROR`-only self-healing on `.asta/drafts/` inside isolated Docker (`asta-worker:1.0`), repairing broken imports, syntax, or fixture wiring while enforcing AST assertion-integrity and anti-mocking guardrails (`ASTA-301`, `ASTA-302`).
+
+- **When to use:** After `asta draft --ai` produces drafts that fail collection/syntax/import setup in Docker, without modifying application source or weakening test assertions. Halts immediately on application bugs (`APP_BUG`).
+- **Syntax:**
+  ```text
+  asta heal [PATH] [OPTIONS]
+  ```
+- **Options:**
+  - `--draft-dir PATH` — Draft bundle directory containing `draft_manifest.json` (defaults to the active project draft bundle).
+  - `-o`, `--output-dir PATH` — Optional output directory for healed bundle (default: atomically update `--draft-dir` and re-sign `draft_manifest.json`).
+  - `--max-attempts INTEGER` *(1–5, default: `3`)* — Maximum bounded self-healing attempts.
+  - `--max-wall-clock INTEGER` *(5–900, default: `180`)* — Hard wall-clock budget in seconds.
+  - `--max-tokens INTEGER` — Optional cumulative token limit across heal calls.
+  - `--allow-assertion-update` *(flag)* — Explicitly permit assertion updates or SUT mocks during healing (disabled by default).
+  - `--model TEXT` — Override configured AI model.
+  - `--ai / --no-ai` — Enable or disable AI repair proposals (no-AI runs deterministic baseline classification inside Docker).
+  - `--yes` — Confirm remote AI payload preview non-interactively.
+  - `--json` — Emit structured JSON (`command: "heal"`).
 
 ---
 
@@ -520,6 +610,11 @@ Command group for managing project registrations and lifecycle state inside ASTA
   - `--service-sidecar TEXT` *(repeatable)* — Ephemeral infrastructure sidecar(s) to start for `integration` / `system` / API checks: `postgres`, `redis`, `mysql`, `kafka` (repeatable or comma-separated).
   - `--nl TEXT` *(M2c)* — Natural-language test scope description normalized via deterministic rules first (and optional `[ai]` fallback) into proposed test types (requires confirmation).
   - `--confirm-scope` *(flag, M2c)* — Confirm the `--nl` scope proposal without interactive prompting (**required** with `--nl --json`).
+  - `--include-drafts DIR` *(M2d)* — Verify `draft_manifest.json` SHA-256 digests and bind validated draft tests into `/workspace/drafts:ro` (`ai_draft_human_approved`).
+  - `--propose-next` *(flag, M3b)* — Inspect prior run results, exploration findings, and oracles to propose follow-up checks strictly as `Pending` recommendations with evidence links (never auto-included).
+  - `--from-run TEXT` *(M3b)* — Target a specific run ID or run name when `--propose-next` is set.
+  - `--ai / --no-ai` *(default: auto when `.asta/ai.toml` is enabled)* — Enable or opt out of non-authoritative `AI Plan Advisory (Inferred)` and NL scope normalization.
+  - `--model TEXT` — Override the configured AI model for this command.
   - `--name TEXT` — Optional human-readable label for the new plan revision (e.g., `smoke-unit`, `full-pr`).
   - `--list` *(flag)* — List all saved plan revisions, names, scopes, hashes, and approval status without creating a plan.
   - `--select TEXT` — Switch the active selected plan revision (by integer revision or `--name` label) and synchronize project scope.
@@ -556,6 +651,9 @@ Command group for managing project registrations and lifecycle state inside ASTA
   - `--show-plan` *(flag)* — Display the plan checks, commands, limits, and network policies without prompting or recording an approval (preview-only).
   - `--exclude TEXT` *(repeatable)* — Exclude a check ID or canonical check key (e.g., `--exclude playwright_ui`) from approval and execution.
   - `--plan TEXT` — Target a specific plan revision number or plan name (defaults to active selected plan).
+  - `--include-drafts DIR` *(M2d)* — Re-verify draft bundle hashes against the active plan and bind them into the `ApprovalBinding`.
+  - `--approve-recommendation TEXT` *(repeatable, M3b)* — Promote a pending follow-up recommendation ID or capability ID into included checks (respecting `--risk-approval` and recomputing `content_hash`).
+  - `--decline-recommendation TEXT` *(repeatable, M3b)* — Explicitly decline a pending follow-up recommendation ID or capability ID.
   - `--json` *(flag)* — Non-interactive JSON output (`command: "approve"`). Note: in `--json` mode, also pass `--confirm-all` (or `--show-plan`) because interactive prompting is disabled.
   - `-h`, `--help` — Show command help.
 - **Examples:**
@@ -603,7 +701,12 @@ Command group for managing project registrations and lifecycle state inside ASTA
   - `--confirm-ownership` *(flag)* — Confirm ownership/authorization non-interactively if the folder is not registered yet (required when auto-initializing with `--json`).
   - `-v`, `--verbose` *(flag)* — Print detected high-confidence inspection facts during Step 1.
   - `--name`, `--run-name TEXT` — Assign a memorable unique label to this run (usable directly with `asta diff` and `asta report --run-id`).
-  - `--json` *(flag)* — Emit structured JSON (`command: "test"`, `status: "completed"` or `"plan_created"` in `--dry-run`).
+  - `--generate-drafts` *(flag, M2d)* — Run 4-step draft synthesis into `.asta/drafts/<plan_hash>/` (not executed unless `--allow-ai-drafts` is also set).
+  - `--allow-ai-drafts` *(flag, M2d)* — Explicitly opt in to binding/executing verified drafts in `/workspace/drafts:ro` (`--include-drafts` fails closed without this flag).
+  - `--include-drafts DIR` *(M2d)* — Bind and execute a verified draft bundle directory (requires `--allow-ai-drafts`).
+  - `--focus TEXT`, `--max-files INT` *(1–50, default: `5`)* — Configure draft synthesis when `--generate-drafts` is set.
+  - `--ai / --no-ai`, `--model TEXT` *(M2d)* — Control zero-flag AI draft synthesis and post-run failure diagnosis.
+  - `--json` *(flag)* — Emit structured JSON (`command: "test"`, `status: "completed"`, `"drafts_generated"`, or `"plan_created"` in `--dry-run`).
   - `-h`, `--help` — Show command help.
 - **Examples:**
   ```powershell
@@ -748,9 +851,10 @@ Command group for managing project registrations and lifecycle state inside ASTA
   - `PATH` *(optional, text)* — Registered project path (may be `archived` or `active`). If omitted, selects across all runs in the workspace (use `--run-id` to target a specific run).
 - **Options:**
   - `--run-id TEXT` — Target run ID, prefix, or user-assigned `--name` label (defaults to latest matching run; **required** when `--replay` is passed).
-  - `--format TEXT` *(default: `all`)* — Output format(s): `all`, `markdown`, `json`, `html`, `junit`, `sarif`, `csv`, `pdf` (comma-separated list allowed, e.g., `--format markdown,sarif,junit`).
+  - `--format TEXT` *(default: `all`)* — Output format(s): `all`, `markdown`, `json`, `html`, `junit`, `sarif`, `csv`, `pdf`, `bug-cards` (comma-separated list allowed, e.g., `--format markdown,sarif,bug-cards`).
   - `--output-dir PATH` — Directory to write generated reports (defaults to `reports/<run_id>/` inside workspace).
-  - `--replay` *(flag)* — Rebuild reports from saved results and verify stored evidence integrity; never starts a worker (**requires `--run-id`**).
+  - `--replay` *(flag)* — Rebuild reports from saved results and verify stored evidence integrity; never starts a worker (**requires `--run-id`**; forces AI OFF unconditionally).
+  - `--ai / --no-ai`, `--model TEXT` *(M2d/M3c)* — Enable or opt out of non-authoritative `AI Failure Diagnosis` and strictly evidence-cited triage explanations in JSON/Markdown/HTML/bug cards when non-passing checks exist (disabled when `--replay` is passed; summaries citing nonexistent evidence IDs are rejected/omitted).
   - `--json` *(flag)* — Emit structured JSON metadata including file paths, SHA-256 digests, and artifact IDs (`command: "report"`).
   - `-h`, `--help` — Show command help.
 - **Examples:**
@@ -795,7 +899,7 @@ Command group for managing project registrations and lifecycle state inside ASTA
 
 **Purpose:** Launch the Phase 2 Model Context Protocol (MCP) stdio server (`IF-MCP-001`) built on the official MIT-licensed `mcp` Python SDK (`asta.mcp_server` / `apps/mcp/server.py`).
 
-- **Exposed MCP Tools:** `asta_inspect`, `asta_plan`, `asta_list_plans`, `asta_select_plan`, `asta_approve`, `asta_run`, `asta_status`, `asta_cancel`, `asta_report`, `asta_diff`.
+- **Exposed MCP Tools:** `asta_inspect`, `asta_plan`, `asta_list_plans`, `asta_select_plan`, `asta_approve`, `asta_run`, `asta_rerun`, `asta_test`, `asta_status`, `asta_cancel`, `asta_report`, `asta_diff`, `asta_suggest`, `asta_draft`, `asta_explore`, `asta_fix`, `asta_heal`, `asta_init`, and `asta_project_*`.
 - **Safety Guarantees:** Shares the exact core engine and `ApprovalBinding` checks with the CLI; `asta_approve` refuses unconfirmed automatic approvals (`confirm_human_approval=false`) and directs the host back to human CLI confirmation when needed.
 - **Examples:**
   ```powershell
@@ -806,9 +910,9 @@ Command group for managing project registrations and lifecycle state inside ASTA
 
 ---
 
-## 11. Black-Box Web/API & Manual Web-Page Testing Guide (`v1.3.2`)
+## 11. Black-Box Web/API & Manual Web-Page Testing Guide (`v1.4.0`)
 
-ASTA `v1.3.2` supports live black-box testing against running local (`localhost` / `127.0.0.1`) or authorized staging HTTP(S) servers without modifying the target repository, alongside manual Playwright script recording and Dockerized replay.
+ASTA `v1.4.0` supports live black-box testing against running local (`localhost` / `127.0.0.1`) or authorized staging HTTP(S) servers without modifying the target repository, alongside manual Playwright script recording and Dockerized replay.
 
 ### Testing `polycalc` End-to-End (Live API + React UI)
 
