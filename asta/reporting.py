@@ -1480,7 +1480,7 @@ class ReportComposer:
         }
         # Redact BEFORE triage clustering so raw secrets never leak into signatures or bug cards.
         report = _redact(report, extra_canaries)
-        from asta.ai.triage import TriageReport, build_triage_report
+        from asta.triage import TriageReport, build_triage_report
 
         det_triage = build_triage_report(report)
         triage_obj = det_triage
@@ -1671,7 +1671,7 @@ class ReportComposer:
                 self.render_csv(report).encode("utf-8"),
             ))
         if "bug_cards" in selected_formats:
-            from asta.ai.triage import (
+            from asta.triage import (
                 BugCard,
                 TriageReport,
                 render_bug_card_markdown,
@@ -1734,24 +1734,42 @@ class ReportComposer:
                     pdf_bytes,
                 ))
             except Exception:
-                # Fallback: generate a minimal valid PDF using built-in libraries
-                # so that report.pdf always exists as a valid PDF file
-                minimal_pdf = (
-                    b"%PDF-1.4\n"
-                    b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
-                    b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
-                    b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
-                    b"/Contents 4 0 R /Resources << >> >>\nendobj\n"
-                    b"4 0 obj\n<< /Length 55 >>\nstream\nBT /F1 12 Tf 100 700 Td "
-                    b"(ASTA Report - PDF generation requires 'reportlab' package) Tj ET\nendstream\nendobj\n"
-                    b"xref\n0 5\n0000000000 65535 f \n0000000010 00000 n \n0000000060 00000 n \n0000000117 00000 n \n0000000217 00000 n \n"
-                    b"trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n320\n%%EOF"
+                # Fallback: generate a minimal valid PDF with Helvetica font & exact byte offsets.
+                pdf_stream = (
+                    b"BT /F1 12 Tf 72 720 Td "
+                    b"(ASTA Report - PDF generation requires reportlab package) Tj ET"
                 )
-                outputs.append((
-                    "report.pdf",
-                    "report_pdf",
-                    minimal_pdf,
-                ))
+                objs = [
+                    b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+                    b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+                    (
+                        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                        b"/Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n"
+                    ),
+                    (
+                        f"4 0 obj\n<< /Length {len(pdf_stream)} >>\nstream\n".encode("ascii")
+                        + pdf_stream
+                        + b"\nendstream\nendobj\n"
+                    ),
+                    b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+                ]
+                buf = bytearray(b"%PDF-1.4\n")
+                offsets = [0]
+                for obj in objs:
+                    offsets.append(len(buf))
+                    buf.extend(obj)
+                xref_offset = len(buf)
+                buf.extend(f"xref\n0 {len(objs) + 1}\n".encode("ascii"))
+                buf.extend(b"0000000000 65535 f \n")
+                for off in offsets[1:]:
+                    buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+                buf.extend(
+                    (
+                        f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\n"
+                        f"startxref\n{xref_offset}\n%%EOF\n"
+                    ).encode("ascii")
+                )
+                outputs.append(("report.pdf", "report_pdf", bytes(buf)))
 
         generated: list[GeneratedReport] = []
         for filename, artifact_type, content in outputs:
@@ -2334,11 +2352,11 @@ class ReportComposer:
             )
             if status == "Failed":
                 lines.append('      <failure message="Test failed">')
-                lines.append(f'        <![CDATA[{html.escape(reason)}]]>')
+                lines.append(f'        <![CDATA[{reason.replace("]]>", "]]]]><![CDATA[>")}]]>')
                 lines.append('      </failure>')
             elif status == "Error":
                 lines.append('      <error message="Execution error">')
-                lines.append(f'        <![CDATA[{html.escape(reason)}]]>')
+                lines.append(f'        <![CDATA[{reason.replace("]]>", "]]]]><![CDATA[>")}]]>')
                 lines.append('      </error>')
             elif status == "Skipped":
                 lines.append(f'      <skipped message="Skipped: {html.escape(reason or "No reason")}"/>')
@@ -2450,6 +2468,11 @@ class ReportComposer:
             "Evidence Count", "JUnit Valid", "Tool Versions", "Severity", "Finding"
         ])
 
+        def _csv_safe(val: Any) -> Any:
+            if isinstance(val, str) and val and val[0] in ("=", "+", "-", "@", "\t", "\r"):
+                return f"'{val}"
+            return val
+
         for check in report["checks"]:
             finding = next((f for f in report["findings"] if f["check_id"] == check["check_id"]), None)
             attempts = check.get("attempts", [])
@@ -2460,22 +2483,22 @@ class ReportComposer:
             junit_valid = last_attempt.get("junit_valid", "")
 
             writer.writerow([
-                report["run_id"],
-                report["project"]["name"],
-                check["check_key"],
-                check["check_id"],
-                check["test_type"],
-                domain,
-                check["status"],
-                check["reason"] or "",
+                _csv_safe(report["run_id"]),
+                _csv_safe(report["project"]["name"]),
+                _csv_safe(check["check_key"]),
+                _csv_safe(check["check_id"]),
+                _csv_safe(check["test_type"]),
+                _csv_safe(domain),
+                _csv_safe(check["status"]),
+                _csv_safe(check["reason"] or ""),
                 last_attempt.get("exit_code", ""),
                 last_attempt.get("duration_seconds", ""),
                 len(attempts),
                 evidence_count,
                 junit_valid,
-                tool_versions,
-                finding["severity"] if finding else "",
-                finding["title"] if finding else "",
+                _csv_safe(tool_versions),
+                _csv_safe(finding["severity"] if finding else ""),
+                _csv_safe(finding["title"] if finding else ""),
             ])
 
         return output.getvalue()

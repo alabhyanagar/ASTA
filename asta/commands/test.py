@@ -382,6 +382,7 @@ def sta_test(
     existing_plan = project.get_current_plan(workspace_path)
     existing_digest = None
     existing_draft_dir = None
+    existing_scoping_mode = None
     if existing_plan is not None and existing_plan.provenance is not None:
         existing_digest = (
             existing_plan.provenance.get("config_digest")
@@ -392,6 +393,11 @@ def sta_test(
             existing_plan.provenance.get("draft_dir")
             if isinstance(existing_plan.provenance, dict)
             else getattr(existing_plan.provenance, "draft_dir", None)
+        )
+        existing_scoping_mode = (
+            existing_plan.provenance.get("scoping_mode")
+            if isinstance(existing_plan.provenance, dict)
+            else getattr(existing_plan.provenance, "scoping_mode", None)
         )
 
     # Check if we need to create a new plan or can reuse existing.
@@ -408,6 +414,7 @@ def sta_test(
         and not health_url
         and sidecar_port == 8000
         and existing_plan
+        and existing_scoping_mode == "full"
         and set(existing_plan.scope_types) == set(test_types)
         and existing_digest == config_digest
     ):
@@ -441,16 +448,9 @@ def sta_test(
                 command="test",
             ) from exc
 
-    # Save project scope and plan
-    project.selected_plan_revision = plan.plan_revision
-    persistence = PersistenceManager(workspace_path)
-    project.save(workspace_path)
-    persistence.sync_project_record(project)
-    plan.save(workspace_path, project.id)
-
     if dry_run:
         if not json_mode:
-            click.echo("Plan created (dry-run mode, not executing):")
+            click.echo("Plan preview (dry-run mode, not persisted or executed):")
             for check in plan.checks:
                 click.echo(f"  - {check.capability_id}: {check.title}")
         finish_command(
@@ -460,10 +460,19 @@ def sta_test(
             exit_code=EXIT_SUCCESS,
             data={
                 "plan_revision": plan.plan_revision,
+                "dry_run": True,
+                "persisted": False,
                 **({"drafts_generated": drafts_generated_info} if drafts_generated_info else {}),
             },
         )
         return
+
+    # Save project scope and plan
+    project.selected_plan_revision = plan.plan_revision
+    persistence = PersistenceManager(workspace_path)
+    project.save(workspace_path)
+    persistence.sync_project_record(project)
+    plan.save(workspace_path, project.id)
 
     if not plan.get_included_checks() and drafts_generated_info is not None and not allow_ai_drafts:
         if not json_mode:

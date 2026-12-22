@@ -50,6 +50,7 @@ class AITask(StrEnum):
     DRAFT_CODE = "draft_code"
     EXPLORE_VISION = "explore_vision"
     HEAL_ERROR = "heal_error"
+    FIX_SOURCE = "fix_source"
     PLAN_RECOMMEND = "plan_recommend"
     REPORT_DIAGNOSE = "report_diagnose"
 

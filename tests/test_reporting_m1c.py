@@ -176,3 +176,164 @@ def test_report_and_adapters_have_no_ai_imports() -> None:
             elif isinstance(node, ast.ImportFrom) and node.module:
                 imported.append(node.module.lower())
         assert not any(any(name in module for name in forbidden) for module in imported), path
+
+
+def test_report_replay_and_triage_do_not_import_ai_provider(tmp_path: Path) -> None:
+    """Confirm deterministic report generation, triage, and `report --replay` never load AI."""
+    import subprocess
+    import sys
+
+    script = r"""
+import json
+import os
+import sys
+import types
+from pathlib import Path
+from click.testing import CliRunner
+
+class _BlockAI:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname in {"asta.ai.provider", "asta.ai.triage"} or fullname.startswith("asta.ai.provider."):
+            raise AssertionError(f"AI module must not be imported during replay: {fullname}")
+        return None
+
+sys.meta_path.insert(0, _BlockAI())
+
+# Stub `asta.commands` package so importing `asta.commands.report` tests report/common directly
+# without eager sibling imports (`draft`/`explore`/`fix`/`heal`) from `asta/commands/__init__.py`.
+pkg = types.ModuleType("asta.commands")
+pkg.__path__ = [str(Path("asta/commands").resolve())]
+sys.modules["asta.commands"] = pkg
+
+import asta.triage  # noqa: F401
+from asta.commands.report import sta_report
+from asta.models import Project
+from asta.reporting import ReportComposer
+
+ws = Path(sys.argv[1]) / "ws"
+repo = Path(sys.argv[1]) / "repo"
+ws.mkdir(parents=True, exist_ok=True)
+repo.mkdir(parents=True, exist_ok=True)
+
+proj_obj = Project.create(str(repo), ws, scope_types=["unit"], name="report-fixture")
+summary = {
+    "run_id": "run_replay_ai_free",
+    "project_id": proj_obj.id,
+    "project_name": proj_obj.name,
+    "status": "completed",
+    "verdict": "Failures found",
+    "quality_disposition": "Rejected",
+    "started_at": "2026-11-30T10:00:00Z",
+    "completed_at": "2026-11-30T10:00:03Z",
+    "plan_revision": 1,
+    "content_hash": "a" * 64,
+    "binding_id": "bind_replay",
+    "scope_types": ["unit"],
+    "source_hash_before": "b" * 64,
+    "source_hash_after": "b" * 64,
+    "source_unchanged": True,
+    "unmeasured": {"coverage": "not measured", "mutation_score": "not measured"},
+    "checks": [{
+        "check_id": "check_1",
+        "check_key": "pytest_unit_1",
+        "capability_id": "pytest_unit",
+        "test_type": "unit",
+        "status": "Failed",
+        "reason": "assert 1 == 2",
+        "attempts": [{
+            "attempt_id": "att_1",
+            "attempt_number": 1,
+            "status": "Failed",
+            "exit_code": 1,
+            "duration_seconds": 0.1,
+            "artifacts": {},
+        }],
+    }],
+}
+composer = ReportComposer(ws)
+composer.generate(summary, proj_obj.to_dict(), report_format="all")
+assert "asta.ai.provider" not in sys.modules
+
+runs_dir = ws / ".asta" / "projects" / proj_obj.id / "runs"
+runs_dir.mkdir(parents=True, exist_ok=True)
+(runs_dir / "run_1.json").write_text(json.dumps(summary), encoding="utf-8")
+
+import os
+os.chdir(ws)
+res = CliRunner().invoke(
+    sta_report,
+    [str(repo), "--run-id", summary["run_id"], "--replay", "--json"],
+)
+assert res.exit_code == 0, res.output
+assert "asta.ai.provider" not in sys.modules
+print("REPLAY_AI_FREE_OK")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "REPLAY_AI_FREE_OK" in proc.stdout
+
+
+def test_csv_formula_neutralization_junit_cdata_and_minimal_pdf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify CSV formula prefixing, JUnit CDATA escaping, and fallback PDF xref validity."""
+    import builtins
+    import re
+
+    summary = _summary()
+    summary["project_name"] = "=SUM(A1:A2)"
+    summary["checks"][0]["reason"] = "+cmd <tag> & ]]> tail"
+    summary["checks"][1]["reason"] = "@at_formula"
+    summary["checks"][2]["reason"] = "-neg_formula"
+    summary["checks"][3]["reason"] = "\ttab_formula"
+    summary["checks"][4]["reason"] = "\rcr_formula"
+    # Ensure check 0 and its last attempt are Failed so JUnit emits <failure><![CDATA[...]]></failure>.
+    summary["checks"][0]["status"] = "Failed"
+    summary["checks"][0]["attempts"][0]["status"] = "Failed"
+
+    proj = _project()
+    proj["name"] = "=SUM(A1:A2)"
+    composer = ReportComposer(tmp_path)
+    report = composer.build_report(summary, proj)
+
+    csv_text = composer.render_csv(report)
+    assert "'=SUM(A1:A2)" in csv_text
+    assert "'+cmd <tag> & ]]> tail" in csv_text
+    assert "'@at_formula" in csv_text
+    assert "'-neg_formula" in csv_text
+    assert "'\ttab_formula" in csv_text
+    assert "'\rcr_formula" in csv_text
+
+    junit_text = composer.render_junit_xml(report)
+    assert "<![CDATA[+cmd <tag> & ]]]]><![CDATA[> tail]]>" in junit_text
+    assert "&lt;tag&gt;" not in junit_text.split("<failure", 1)[1].split("</failure>", 1)[0]
+
+    # Force fallback minimal PDF path by blocking reportlab import.
+    real_import = builtins.__import__
+
+    def _no_reportlab(name: str, *args: object, **kwargs: object) -> object:
+        if name == "reportlab" or name.startswith("reportlab."):
+            raise ImportError("reportlab disabled for fallback test")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _no_reportlab)
+    generated = composer.generate(summary, proj, report_format="pdf")
+    pdf_bytes = generated[0].path.read_bytes()
+    assert pdf_bytes.startswith(b"%PDF-1.4\n")
+    assert b"/Font << /F1 5 0 R >>" in pdf_bytes
+    assert b"/BaseFont /Helvetica" in pdf_bytes
+
+    m_start = re.search(rb"startxref\n(\d+)\n%%EOF", pdf_bytes)
+    assert m_start is not None
+    xref_pos = int(m_start.group(1))
+    assert pdf_bytes[xref_pos : xref_pos + 5] == b"xref\n"
+    xref_entries = re.findall(rb"(\d{10}) 00000 n \n", pdf_bytes[xref_pos:])
+    assert len(xref_entries) == 5
+    for idx, raw_off in enumerate(xref_entries, start=1):
+        off = int(raw_off)
+        assert pdf_bytes[off : off + 6] == f"{idx} 0 ob".encode("ascii")

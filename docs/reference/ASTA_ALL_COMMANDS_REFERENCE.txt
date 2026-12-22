@@ -3,7 +3,8 @@ ASTA COMPLETE CLI COMMANDS, OPTIONS & USAGE REFERENCE
 ================================================================================
 Version       : v1.8.0 (M1 + M2a–M2d + M3a–M3d Branch-Isolated Fix Mode)
 Entrypoints   : asta, python -m asta.cli, python -m apps.mcp.server
-Requirements  : Python >= 3.12, Docker Desktop / Linux Docker Engine (for workers)
+Requirements  : Host Python >= 3.12 (.venv/), Docker Desktop / Linux Docker Engine
+                (worker containers run Python 3.12 inside asta-worker:1.0)
 ================================================================================
 
 
@@ -101,6 +102,7 @@ TABLE OF CONTENTS
 Root / Groups:
   asta [COMMAND]                   Unified CLI entrypoint (interactive TUI when run in TTY)
   asta ui [PROJECT_PATH]           Launch interactive ASTA terminal UI shell directly
+  asta ai <SUBCOMMAND>             Single-API AI config group (setup | status | disable)
   asta project <SUBCOMMAND>        Project lifecycle group
   asta mcp <SUBCOMMAND>            Phase 2 MCP server group
 
@@ -111,11 +113,14 @@ Project Lifecycle:
   asta project archive [PATH]        Set project read-only ('archived')
   asta project delete [PATH]         Delete ASTA metadata/reports only (never source files)
 
-Discovery & Drafting:
+Discovery, Drafting & Agent Commands:
   asta inspect [PATH]                Inspect repo profile, --context AST, --spec oracles, --crawl DOM
   asta init [PATH]                   Generate validated schema-v1 asta.toml starter config
-  asta suggest [PATH]                List static coverage gaps and recommended test types
-  asta draft [PATH]                  Write starter/requirement-oracle test drafts to .asta/drafts
+  asta suggest [PATH]                Gap analysis (auto-uses AI when .asta/ai.toml enabled; --no-ai)
+  asta draft [PATH]                  Write starter/requirement-oracle/AI test drafts to .asta/drafts
+  asta explore [PATH]                Bounded exploratory Playwright browser agent in Docker
+  asta heal [PATH]                   Bounded ERROR-only self-healing on .asta/drafts in Docker
+  asta fix [PATH] --allow-source-fix Opt-in branch-isolated APP_BUG patch + Docker regression gate
 
 Planning & Approval:
   asta plan [PATH]                   Generate revisioned, content-hashed deterministic plan
@@ -172,6 +177,24 @@ Options :
 Examples:
   asta ui
   asta ui D:\repos\my-app
+
+--------------------------------------------------------------------------------
+COMMAND: asta ai
+--------------------------------------------------------------------------------
+Purpose : Configure, inspect, or disable workspace .asta/ai.toml single-API AI
+          integration (never writes literal API keys to disk). Loopback ollama
+          keeps allow_remote=false; remote endpoints require --allow-remote and
+          keep require_preview_confirmation=true unless --no-preview-confirm.
+Usage   :
+  asta ai setup --endpoint URL --model NAME [--provider openai]
+                [--api-key-env ASTA_AI_API_KEY] [--allow-remote]
+                [--no-preview-confirm] [--yes] [--verify] [--json]
+  asta ai status [--path PATH] [--json]
+  asta ai disable [--json]
+Examples:
+  asta ai setup --endpoint https://api.openai.com/v1 --model gpt-4o-mini --allow-remote --yes
+  asta ai status --json
+  asta ai disable
 
 --------------------------------------------------------------------------------
 COMMAND: asta project
@@ -387,8 +410,10 @@ Examples:
 --------------------------------------------------------------------------------
 COMMAND: asta suggest
 --------------------------------------------------------------------------------
-Purpose : Run AI-free static gap analysis on a registered project and list
-          uncovered test layers and severity-ranked recommendations.
+Purpose : Run static gap analysis on a registered project and list uncovered
+          test layers and severity-ranked recommendations. Auto-enhances with
+          AI when .asta/ai.toml (or [ai].enabled=true) is active; pass --no-ai
+          for strictly AI-free output.
 When    : Deciding what tests to add before writing test drafts.
 Usage   :
   asta suggest [PATH] [OPTIONS]
@@ -398,17 +423,10 @@ Options :
   --ai / --no-ai         [FLAG, default: auto] Enable or opt out of AI test gap analysis.
   --model TEXT           Override configured AI model for this command.
   --json                 [FLAG] Emit structured JSON (command="suggest").
-
-COMMAND: asta ai setup | status | disable
---------------------------------------------------------------------------------
-Usage   :
-  asta ai setup --endpoint URL --model NAME [--provider openai] [--api-key-env ASTA_AI_API_KEY] [--yes] [--verify] [--json]
-  asta ai status [--path PATH] [--json]
-  asta ai disable [--json]
   -h, --help             Show help.
 Examples:
   asta suggest D:\repos\my-app
-  asta suggest D:\repos\my-app --json
+  asta suggest D:\repos\my-app --no-ai --json
 
 --------------------------------------------------------------------------------
 COMMAND: asta draft
@@ -894,12 +912,14 @@ Interactive Slash Commands:
   /diff [run_a] [run_b]    Compare two runs (opens interactive 2-run picker when omitted)
   /report [opts]           Generate or --replay run reports (--run-id <name|id>)
   /cancel [path]           Cancel active test run and trigger sandbox cleanup
-  /suggest [path]          Run AI-free gap analysis for active or specified project
+  /suggest [path]          Run gap analysis (auto-uses AI if enabled; --no-ai)
   /draft [path]            Generate validated test drafts & manifest in .asta/
   /explore [path|url]      Run bounded exploratory Playwright agent in Docker
   /fix [path] --allow-source-fix Draft & Docker-verify isolated APP_BUG patch
   /heal [path]             Heal broken imports/syntax/fixtures in .asta/drafts/
   /ai [setup|status|disable] Configure or inspect workspace .asta/ai.toml AI settings
+  /init [path] [opts]      Generate schema-v1 asta.toml from inspection
+  /mcp                     Launch ASTA MCP stdio server
   /clear                   Clear terminal screen and reprint ASTA header panel
   /help                    Show Rich slash-command reference table
   /exit, /quit             Exit the interactive shell
@@ -922,7 +942,7 @@ Multi-Plan + Named-Run Workflow Example:
   asta diff baseline after-fix --project D:\repos\my-app
   asta report D:\repos\my-app --run-id after-fix --format markdown,json
 
-Black-Box PolyCalc & Manual Playwright Recording Workflow (v1.4.0):
+Black-Box PolyCalc & Manual Playwright Recording Workflow (v1.8.0):
   # Live PolyCalc API (:8000) OpenAPI auto-discovery + Schemathesis
   asta project add http://localhost:8000 --black-box --confirm-ownership --types api
   asta plan http://localhost:8000 --types api --openapi-spec auto --name polycalc-api

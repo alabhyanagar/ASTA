@@ -108,7 +108,7 @@ class ProjectDependencies:
 
     pytest: str = ">=8.2.0,<9.0.0"
     requests: str = "==2.32.3"
-    schemathesis: str = "==5.6.0"
+    schemathesis: str = ">=4.0.0"
     httpx: str = "==0.27.0"
 
     def to_dict(self) -> dict:
@@ -124,7 +124,7 @@ class ProjectDependencies:
         return cls(
             pytest=data.get("pytest", ">=8.2.0,<9.0.0"),
             requests=data.get("requests", "==2.32.3"),
-            schemathesis=data.get("schemathesis", "==5.6.0"),
+            schemathesis=data.get("schemathesis", ">=4.0.0"),
             httpx=data.get("httpx", "==0.27.0"),
         )
 

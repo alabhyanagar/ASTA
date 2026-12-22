@@ -731,7 +731,18 @@ def run_allowlisted_proxy_server(policy: TargetPolicy, host: str = "0.0.0.0", po
                 upstream.close()
 
         def _forward_http(self) -> None:
-            length = int(self.headers.get("Content-Length", "0") or 0)
+            raw_len = self.headers.get("Content-Length", "0") or "0"
+            try:
+                length = int(raw_len)
+            except ValueError:
+                self._deny(400, "Invalid Content-Length header")
+                return
+            if length < 0:
+                self._deny(400, "Invalid Content-Length header")
+                return
+            if length > 10 * 1024 * 1024:
+                self._deny(413, "Request body exceeds proxy limit (10 MiB)")
+                return
             body = self.rfile.read(length) if length > 0 else None
             # Reject mismatched Host headers (HTTP request smuggling guard), then strip
             # hop-by-hop + Host headers so request_http_checked controls Host cleanly.

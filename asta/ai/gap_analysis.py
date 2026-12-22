@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -513,8 +514,33 @@ def _analyze_stack_gaps(
             suggestions.append(_suggest_python_integration_tests(project_root))
 
         if not existing_tests.get("api"):
-            # Check if this is a web API project
-            if any(f.name in ("fastapi", "django", "flask") for f in project_root.rglob("*.py")):
+            # Check if this is a web API project by scanning Python source contents (pruned).
+            is_web_api = False
+            for dirpath, dirnames, filenames in os.walk(project_root):
+                dirnames[:] = [d for d in dirnames if d not in _SCAN_IGNORE_DIRS]
+                for fname in filenames:
+                    if not fname.endswith(".py"):
+                        continue
+                    try:
+                        text = (Path(dirpath) / fname).read_text(encoding="utf-8", errors="ignore").lower()
+                    except OSError:
+                        continue
+                    if any(
+                        token in text
+                        for token in (
+                            "import fastapi",
+                            "from fastapi",
+                            "import django",
+                            "from django",
+                            "import flask",
+                            "from flask",
+                        )
+                    ):
+                        is_web_api = True
+                        break
+                if is_web_api:
+                    break
+            if is_web_api:
                 gaps.append({
                     "type": "missing_api_tests",
                     "stack": "python",
@@ -523,8 +549,21 @@ def _analyze_stack_gaps(
                 })
                 suggestions.append(_suggest_python_api_tests(project_root))
 
-        # Check for mutation testing
-        if not any(f.name == "mutmut" for f in project_root.rglob("pyproject.toml")):
+        # Check for mutation testing in pyproject.toml contents (pruned).
+        has_mutmut = False
+        for dirpath, dirnames, filenames in os.walk(project_root):
+            dirnames[:] = [d for d in dirnames if d not in _SCAN_IGNORE_DIRS]
+            if "pyproject.toml" in filenames:
+                try:
+                    content = (Path(dirpath) / "pyproject.toml").read_text(
+                        encoding="utf-8", errors="ignore"
+                    )
+                except OSError:
+                    continue
+                if "mutmut" in content.lower():
+                    has_mutmut = True
+                    break
+        if not has_mutmut:
             gaps.append({
                 "type": "no_mutation_testing",
                 "stack": "python",
@@ -630,9 +669,16 @@ def _analyze_general_gaps(
 def _suggest_python_unit_tests(project_root: Path) -> dict[str, Any]:
     """Generate Python unit test draft."""
     # Find a simple module to create a test for
-    modules = list(project_root.glob("*.py"))
+    modules = [p for p in project_root.glob("*.py") if p.is_file()]
     if not modules:
-        modules = list(project_root.rglob("*.py"))
+        for dirpath, dirnames, filenames in os.walk(project_root):
+            dirnames[:] = sorted(d for d in dirnames if d not in _SCAN_IGNORE_DIRS)
+            for fname in sorted(filenames):
+                if fname.endswith(".py"):
+                    modules.append(Path(dirpath) / fname)
+                    break
+            if modules:
+                break
     if not modules:
         return {}
 
@@ -667,6 +713,7 @@ def _suggest_python_integration_tests(project_root: Path) -> dict[str, Any]:
 import pytest
 from httpx import AsyncClient
 
+@pytest.mark.asyncio
 @pytest.mark.integration
 async def test_api_health():
     """Test API health endpoint."""

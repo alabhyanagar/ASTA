@@ -2,7 +2,7 @@
 
 **Latest ASTA Version:** `v1.8.0` *(Package metadata: `asta 1.8.0` · Milestone baseline: `M1 + M2a–M2d + M3a–M3d Branch-Isolated Fix Mode`)*  
 **CLI Entrypoints:** `asta` (`python -m asta.cli`)  
-**Required Runtime:** Python `>= 3.12`, Docker Desktop / Linux Docker Engine (for isolated test execution)
+**Required Runtime:** Host Python `>= 3.12` (`.venv/`), Docker Desktop / Linux Docker Engine (worker containers run Python `3.12` inside `asta-worker:1.0`)
 
 ---
 
@@ -43,7 +43,7 @@
     - [`asta report`](#asta-report)
     - [`asta diff`](#asta-diff)
     - [`asta mcp serve`](#asta-mcp-serve)
-11. [Black-Box Web/API & Manual Web-Page Testing Guide (`v1.4.0`)](#11-black-box-webapi--manual-web-page-testing-guide-v140)
+11. [Black-Box Web/API & Manual Web-Page Testing Guide (`v1.8.0`)](#11-black-box-webapi--manual-web-page-testing-guide-v180)
     - [Testing `polycalc` End-to-End (Live API + React UI)](#testing-polycalc-end-to-end-live-api--react-ui)
     - [Testing Any Web Page with Manual Playwright Scripts (`codegen` -> `--import-spec`)](#testing-any-web-page-with-manual-playwright-scripts-codegen----import-spec)
 12. [Appendix A: `asta.toml` Configuration Reference](#12-appendix-a-astatoml-configuration-reference)
@@ -81,7 +81,7 @@ ASTA (**Autonomous Software Testing Platform**) is a local-first CLI tool that i
 | Register a repository explicitly | `asta project add <path>` | Required before step-by-step `plan` / `approve` / `run`. |
 | Inspect detected stack/frameworks without registering | `asta inspect <path>` | Deterministic, fast, read-only check of languages & manifests. |
 | Generate an `asta.toml` (or legacy YAML/JSON) starter config | `asta init [path]` | Writes `asta.toml` by default into the target project folder. |
-| Find missing test coverage areas | `asta suggest <path>` | Static, AI-free test gap analysis. |
+| Find missing test coverage areas | `asta suggest <path>` | Static gap analysis; auto-uses AI when `.asta/ai.toml` is enabled (`--no-ai` forces AI-free). |
 | Generate starter draft test files for review | `asta draft <path>` | Writes template drafts to `.asta/drafts/` (or `--output-dir`). |
 | Create or update a versioned execution plan | `asta plan <path>` | Computes content-hashed checks, commands, limits, and network policy. |
 | Review and approve checks before execution | `asta approve <path>` | Binds approval to the exact plan revision hash. |
@@ -219,7 +219,7 @@ On failure, `"error"` contains `{"code": "<error_code>", "message": "<details>"}
 
 Root CLI group (`ASTA - Autonomous Software Testing Platform`). Running `asta` with no subcommand inside an interactive terminal (TTY) launches ASTA's Antigravity / Claude Code-inspired interactive terminal UI (`asta ui`); in non-TTY / scripted environments or with `--help`, it prints standard CLI help.
 
-- **Interactive UI Slash Commands:** `/projects`, `/add`, `/inspect`, `/plans`, `/plan`, `/approve`, `/run`, `/rerun`, `/test`, `/runs`, `/status`, `/diff`, `/report`, `/cancel`, `/suggest`, `/draft`, `/clear`, `/help`, `/exit`
+- **Interactive UI Slash Commands:** `/projects`, `/add`, `/inspect`, `/plans`, `/plan`, `/approve`, `/run`, `/rerun`, `/test`, `/runs`, `/status`, `/diff`, `/report`, `/cancel`, `/suggest`, `/draft`, `/explore`, `/fix`, `/heal`, `/ai`, `/init`, `/mcp`, `/clear`, `/help`, `/exit`
 - **Syntax:**
   ```text
   asta [COMMAND] [ARGS]...
@@ -448,7 +448,7 @@ Command group for managing project registrations and lifecycle state inside ASTA
 
 ### `asta suggest`
 
-**Purpose:** Run AI-free static gap analysis against a registered project to list detected stacks, existing test counts, missing test types/coverage gaps (classified by severity `high` / `medium` / `low`), and suggested test drafts.
+**Purpose:** Run static gap analysis against a registered project to list detected stacks, existing test counts, missing test types/coverage gaps (classified by severity `high` / `medium` / `low`), and suggested test drafts. Auto-enhances with AI when `.asta/ai.toml` (or `[ai].enabled = true`) is active; pass `--no-ai` for deterministic AI-free output.
 
 - **When to use:** After registering a repository (`asta project add`), when you want recommendations on which missing test layers (unit, integration, API, UI, etc.) to add next without writing any files yet.
 - **Syntax:**
@@ -462,6 +462,11 @@ Command group for managing project registrations and lifecycle state inside ASTA
   - `--model TEXT` — Override the configured AI model for this command.
   - `--json` *(flag)* — Emit structured JSON (`command: "suggest"`, `status: "completed"`).
   - `-h`, `--help` — Show command help.
+- **Examples:**
+  ```powershell
+  asta suggest D:\repos\my-app
+  asta suggest D:\repos\my-app --no-ai --json
+  ```
 
 ---
 
@@ -470,13 +475,15 @@ Command group for managing project registrations and lifecycle state inside ASTA
 **Purpose:** Configure, inspect, or disable workspace `.asta/ai.toml` single-API AI integration (`setup`, `status`, `disable`). Never writes literal API key values to disk.
 
 - **Subcommands:**
-  - `asta ai setup --endpoint URL --model NAME [--provider openai] [--api-key-env ASTA_AI_API_KEY] [--yes] [--verify] [--json]`
+  - `asta ai setup --endpoint URL --model NAME [--provider openai] [--api-key-env ASTA_AI_API_KEY] [--allow-remote] [--no-preview-confirm] [--yes] [--verify] [--json]`
   - `asta ai status [--path PROJECT_PATH] [--json]`
   - `asta ai disable [--json]`
+- **Remote consent defaults:** Loopback `ollama` keeps `allow_remote = false` and `require_preview_confirmation = true`. Remote providers require explicit `--allow-remote` (or interactive prompt) to set `allow_remote = true`, and keep payload preview confirmation enabled unless `--no-preview-confirm` is explicitly supplied.
 - **Examples:**
   ```powershell
-  asta suggest D:\repos\my-app
-  asta suggest D:\repos\my-app --json
+  asta ai setup --endpoint https://api.openai.com/v1 --model gpt-4o-mini --allow-remote --yes
+  asta ai status --json
+  asta ai disable
   ```
 
 ---
@@ -910,9 +917,9 @@ Command group for managing project registrations and lifecycle state inside ASTA
 
 ---
 
-## 11. Black-Box Web/API & Manual Web-Page Testing Guide (`v1.4.0`)
+## 11. Black-Box Web/API & Manual Web-Page Testing Guide (`v1.8.0`)
 
-ASTA `v1.4.0` supports live black-box testing against running local (`localhost` / `127.0.0.1`) or authorized staging HTTP(S) servers without modifying the target repository, alongside manual Playwright script recording and Dockerized replay.
+ASTA `v1.8.0` (capability introduced in `v1.4.0`) supports live black-box testing against running local (`localhost` / `127.0.0.1`) or authorized staging HTTP(S) servers without modifying the target repository, alongside manual Playwright script recording and Dockerized replay.
 
 ### Testing `polycalc` End-to-End (Live API + React UI)
 

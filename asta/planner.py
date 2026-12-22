@@ -17,8 +17,6 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from asta.ai.generator import DraftFileEntry, load_and_verify_draft_dir
-
 # Import from other modules
 from asta.capability import (
     ApplicabilityEvaluator,
@@ -26,6 +24,7 @@ from asta.capability import (
     Capability,
     CapabilityRegistry,
 )
+from asta.draft_manifest import DraftFileEntry, load_and_verify_draft_dir
 from asta.models import Project, ProjectScope, validate_user_label
 from asta.planner_selectors import (
     js_coverage_supported as _js_coverage_supported_fn,

@@ -22,7 +22,7 @@ from asta.ai.provider import AITask
 logger = logging.getLogger(__name__)
 
 _VALID_SCOPE_TYPES = frozenset({"unit", "integration", "api", "ui", "accessibility", "security"})
-_VALID_RISK_LEVELS = frozenset({"low", "medium", "high"})
+_VALID_RISK_LEVELS = frozenset({"low", "medium", "high", "critical"})
 
 
 def _collect_valid_report_evidence_ids(report_dict: dict[str, Any]) -> set[str]:

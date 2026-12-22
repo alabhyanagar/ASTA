@@ -10,7 +10,7 @@ Local-first testing platform (`v1.8.0` M1–M2d verified, M3a–M3d implemented;
 - Lint: `ruff`/`black`/`mypy` are in the `[dev]` extra + `uv.lock` but may be absent from `.venv` (synced `--no-dev`); use `uv run --no-sync ruff check asta/ tests/` (line-length 100, py312, config in `pyproject.toml`). Run `uv lock --check` after touching dependencies.
 - CLI: `.\.venv\Scripts\python.exe -m asta.cli --help`, or installed `asta` (`asta.cli:cli` in `pyproject.toml`). Keep the same CWD for the whole `project add → inspect → plan → approve → run → status → report` chain — state lives in `.asta/` under the CWD/workspace.
 - Install: `.\.venv\Scripts\python.exe -m pip install -e ".[dev]"` or `uv sync --locked`.
-- Dependencies are declared in BOTH `pyproject.toml` and `requirements.txt` (and they already drift, e.g. `rich` only in `requirements.txt`); check/update both when adding one.
+- Dependencies are declared in BOTH `pyproject.toml` and `requirements.txt`; keep both updated when adding or removing one.
 
 ## Docker & tests
 
@@ -38,6 +38,6 @@ Local-first testing platform (`v1.8.0` M1–M2d verified, M3a–M3d implemented;
 
 ## Docs worth reading before changing behavior
 
-- `docs/reference/README.md` and `docs/plans/current_plan.md` — `v1.5.0` M1–M3a baseline, executed plan links (`docs/plans/executed-plans/last-implemented-plan.md`), and CLI workflow.
+- `docs/reference/README.md` and `docs/plans/current_plan.md` — `v1.8.0` M1–M3d baseline, executed plan links (`docs/plans/executed-plans/last-implemented-plan.md`), and CLI workflow.
 - `CLAUDE.md`, `docs/development/AGENTS.md`, `docs/development/CLAUDE.md`, `docs/reference/CLAUDE.md` — aligned environment, editing, and verification rules.
 - `docs/stakeholder/decisions/RISKS_ASSUMPTIONS_OPEN_DECISIONS.md` — open decisions/release blockers; don't redistribute or claim release-ready status against it.

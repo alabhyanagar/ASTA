@@ -1,6 +1,7 @@
 # Current Plan — ASTA (`v1.8.0` Remediation Waves 1–4)
 
 **Baseline:** Commit `e7ad951` (`m1d-3-migration`, `v1.8.0`) — `540 passed, 28 skipped` host, `36 passed, 1 skipped` live Docker E2E + `18 passed` `test_sandbox.py`.  
+**Status:** Waves 1–3 committed (`151fdfa`, `05341d7`, `79164f3`); Wave 4 implemented & host-verified (`555 passed, 28 skipped, 2 warnings`; `ruff` clean; `uv lock --check --offline` passed).  
 **Source Plan:** Mirrored from approved `remediation_plan_waves_1_4.md` (with finalized defaults below).  
 **Last Feature Milestone:** [executed-plans/m3d-v1.8.0-plan.md](executed-plans/m3d-v1.8.0-plan.md) (`M1 + M2a–M2d + M3a–M3d`).  
 **Invariants:** Deterministic AI-free verdicts, `DockerSandbox`-only target execution, `:ro` source/draft mounts, zero edits to `polycalc/`, `apps/api/`, or `apps/web/`.
@@ -35,7 +36,12 @@
   - 3.4 `docker_sandbox.py`, `draft_manifest.py`, `preflight.py`, `generator.py`, `planner.py`, `recommendation.py`, `draft.py`: `/workspace/drafts/<subpath>` `read_only`, fail-closed empty `bundle_sha256`, preflight bare path & `is_relative_to`, `FR-GEN-003` tautology/comment/empty-test/origin/redaction/`confirm_remote_cb` fixes, `draft.py:204` `ai_sub_dir`, planner `draft_binding`/rebind fidelity/`upsert_pending_recommendations`/stale hash/substring fixes.
   - 3.5 `shell.py`: `/diff` flags, `/runs` forwarding, retry run-name validation, bare-token dispatch, Rich escaping, add `/init` & `/mcp`.
 
-- **Wave 4 — Benchmark/Docs Accuracy, AI-Free Boundary, Dead Code & Cleanup**
-  - 4.1 Extract AI-free `asta/triage.py` from `asta/ai/triage.py`; update deterministic callers.
-  - 4.2 Fix `gap_analysis.py` dead checks/templates, unpruned `rglob`s, `advisor.py` `"critical"`, `commands/test.py` reuse/`--dry-run`, `reporting.py` CSV/JUnit/PDF, `egress.py` `Content-Length` cap, `models.py` duplicates/version, dead `tomli`, `AITask.FIX_SOURCE`.
-  - 4.3 Align `BUG_GARDEN_BENCHMARK_REPORT.md` §6, `AGENTS.md`, `docs/reference/*`, and `m3a-v1.5.0-plan.md`.
+- **Wave 4 — Benchmark/Docs Accuracy, AI-Free Boundary, Dead Code & Cleanup** *(host-verified: `555 passed, 28 skipped, 2 warnings`; Docker-gated tests last run on Wave 3 `79164f3` at `57 passed, 1 skipped`, `0` leaked `asta-` networks)*
+  - 4.1 Extract AI-free `asta/triage.py` from `asta/ai/triage.py`; update deterministic callers (`planner.py`, `recommendation.py`, `commands/status.py`, `commands/report.py`, `reporting.py`). Verified `asta.triage`, `asta.reporting`, `asta.commands.common`, and `asta.commands.report --replay` do not import `asta.ai.provider` or `asta.ai.triage` (`asta.cli` still eagerly imports `draft`/`explore`/`fix`/`heal` via `asta/commands/__init__.py`).
+  - 4.2 Fix `gap_analysis.py` dead checks/pruned walks/`@pytest.mark.asyncio`, unpruned `rglob`s (`planner_specs.py`, `evaluator.py`), `advisor.py` `"critical"`, `commands/test.py` `scoping_mode == "full"` reuse & non-persisting `--dry-run`, `reporting.py` CSV/JUnit/PDF, `egress.py` `Content-Length` `400`/`413` caps, `models.py` `schemathesis>=4.0.0` (`asta.models.Plan` retained because `preflight.py` and `runner.py` import it), dead `tomli` dropped from `pyproject.toml`/`requirements.txt`/`uv.lock`, `AITask.FIX_SOURCE` added and wired in `fixer.py`.
+  - 4.3 Align `BUG_GARDEN_BENCHMARK_REPORT.md` §6 (manual live run vs. mocked `test_m2d_proof_benchmark_gate.py`), `AGENTS.md`, `docs/reference/*`, and `m3a-v1.5.0-plan.md`.
+
+## Deferred Follow-Ups
+
+- Refactor-only PR: split oversized modules (`runner.py`, `reporting.py`, `mcp_server.py`, `evaluator.py`, `explorer.py`) and switch `asta/commands/__init__.py` to lazy command loading so bare `asta report --replay` avoids importing `draft`/`explore`/`fix`/`heal` at CLI startup.
+- Re-run the 22 Docker-gated E2E tests against Wave 4 HEAD when Docker Desktop is running (not re-run inside Wave 4 sandbox).

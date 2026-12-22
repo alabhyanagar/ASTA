@@ -9,7 +9,6 @@ schemathesis>=4.0.0
 requests>=2.32.3
 keyring>=25.2.0
 pytest>=8.2.0
-tomli>=2.0.1; python_version < '3.11'
 rich>=13.7.0
 prompt-toolkit>=3.0.48
 mcp>=1.2.0

@@ -151,8 +151,8 @@ def sta_report(
             command="report",
         )
 
-    from asta.ai.triage import build_triage_report, explain_triage_with_ai
     from asta.persistence import PersistenceManager
+    from asta.triage import build_triage_report
 
     summary, project = selected
     ai_diagnosis_dict: dict | None = None
@@ -200,6 +200,8 @@ def sta_report(
             if diag is not None:
                 ai_diagnosis_dict = diag.model_dump()
             if det_triage.clusters:
+                from asta.ai.triage import explain_triage_with_ai
+
                 final_triage = explain_triage_with_ai(
                     det_triage,
                     provisional_report,

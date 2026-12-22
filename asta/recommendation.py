@@ -893,7 +893,7 @@ def approve_command_impl(
     """Review and approve checks; high-risk checks await separate authorization."""
     import click
 
-    from asta.ai.generator import load_and_verify_draft_dir
+    from asta.draft_manifest import load_and_verify_draft_dir
     from asta.models import Project, resolve_workspace_path
     from asta.persistence import PersistenceManager
 

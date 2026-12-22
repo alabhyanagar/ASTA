@@ -554,7 +554,7 @@ class SourceFixEngine:
         )
         try:
             ai_res = llm_client.generate_structured(
-                task=AITask.HEAL_ERROR,
+                task=AITask.FIX_SOURCE,
                 system_prompt=spec.system_prompt,
                 user_prompt=spec.user_prompt,
                 response_model=SourceFixPayload,

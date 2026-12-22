@@ -1128,29 +1128,35 @@ def extract_sut_module_names(source_root: Path) -> frozenset[str]:
         search_bases.append(src_dir)
     search_bases.extend(r for r in subroots if r not in search_bases)
     modules: set[str] = set()
+    import os
+
     for base in search_bases:
-        for py_file in base.rglob("*.py"):
-            try:
-                rel = py_file.relative_to(base)
-            except ValueError:
-                continue
-            parts = rel.parts
-            if not parts:
-                continue
-            if any(
-                part in _IGNORED_SUBROOT_DIRS or part in _TEST_ROOT_DIRS
-                for part in parts[:-1]
-            ):
-                continue
-            if parts[0].startswith("test_") or (
-                len(parts) == 1 and (py_file.stem.startswith("test_") or py_file.stem.endswith("_test"))
-            ):
-                continue
-            mod_parts = list(parts[:-1])
-            if py_file.stem != "__init__":
-                mod_parts.append(py_file.stem)
-            for idx in range(1, len(mod_parts) + 1):
-                modules.add(".".join(mod_parts[:idx]))
+        for cur_root, dirs, files in os.walk(base):
+            dirs[:] = sorted(
+                d for d in dirs if d not in _IGNORED_SUBROOT_DIRS and d not in _TEST_ROOT_DIRS
+            )
+            cur_path = Path(cur_root)
+            for fname in sorted(files):
+                if not fname.endswith(".py"):
+                    continue
+                py_file = cur_path / fname
+                try:
+                    rel = py_file.relative_to(base)
+                except ValueError:
+                    continue
+                parts = rel.parts
+                if not parts:
+                    continue
+                if parts[0].startswith("test_") or (
+                    len(parts) == 1
+                    and (py_file.stem.startswith("test_") or py_file.stem.endswith("_test"))
+                ):
+                    continue
+                mod_parts = list(parts[:-1])
+                if py_file.stem != "__init__":
+                    mod_parts.append(py_file.stem)
+                for idx in range(1, len(mod_parts) + 1):
+                    modules.add(".".join(mod_parts[:idx]))
     return frozenset(modules)
 
 

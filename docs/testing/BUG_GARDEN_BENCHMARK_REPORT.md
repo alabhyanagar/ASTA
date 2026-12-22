@@ -19,7 +19,7 @@ All live execution runs in this report ran on `2026-12-02` against an unmodified
 | Component | Exact Verified Version / Identifier | Notes |
 |---|---|---|
 | Host OS | `Windows-11-10.0.26300-SP0` (`Windows 10.0.26300.10075`) | Native CLI execution in editable venv |
-| Host Python & CLI | Python `3.12.6` (MSC v.1940 64-bit), `asta 1.0.0` | Installed in editable mode in `venv/` |
+| Host Python & CLI | Python `3.12.6` (MSC v.1940 64-bit), `asta 1.0.0` *(historical M1 snapshot; repo is now `v1.8.0`)* | Originally installed in `venv/` (current repo uses `.venv/`) |
 | WSL2 Subsystem | WSL `2.6.3.0`, Kernel `6.6.87.2-microsoft-standard-WSL2` | Distros: `Ubuntu` (v2), `docker-desktop` (v2) |
 | Docker Engine | Client & Server `29.8.1` (`linux x86_64`, `desktop-linux`) | Docker Desktop WSL2 backend |
 | Worker Container Image | `asta-worker:1.0` (`sha256:e70e57d96efbad1ee949ad12a7b8753d2d4c72fe4e0c6a9e3fb0cc56ee6e962b`) | Built `2026-12-02T05:49:13Z` (`11:19:13 IST`) from [asta/worker/Dockerfile](../asta/worker/Dockerfile) |
@@ -113,8 +113,8 @@ Per `FR-EVAL-010`, `NFR-PERF-002`, and Gate D honesty requirements, the followin
 
 | Metric / Benchmark Dimension | Recorded Value | Reason / Target Gate |
 |---|---|---|
-| `unmeasured_metrics.coverage` | `"not measured"` | `pytest-cov` / branch coverage parsing is not integrated into M1 `pytest_adapter` execution (`M2+`). |
-| `unmeasured_metrics.mutation_score` | `"not measured"` | No mutation-testing adapter implemented in M1 (`M2+`). |
+| `unmeasured_metrics.coverage` | `"not measured"` | `pytest-cov` / branch coverage parsing was not integrated in the M1 `1.0.0` snapshot above (later added in M2b `v1.2.0`; still reported as `"not measured"` whenever uncollected). |
+| `unmeasured_metrics.mutation_score` | `"not measured"` | No mutation-testing adapter implemented (`"not measured"` — never estimated). |
 | `timings.planning_seconds` | `"not measured"` | Phase timing instrumentation in `asta/reporting.py` currently populates only `execution_seconds`. |
 | `timings.queue_seconds` | `"not measured"` | Not measured in M1 (`reporting.py` placeholder). |
 | `timings.evaluation_seconds` | `"not measured"` | Not measured in M1 (`reporting.py` placeholder). |
@@ -124,7 +124,12 @@ Per `FR-EVAL-010`, `NFR-PERF-002`, and Gate D honesty requirements, the followin
 
 ---
 
-## 6. M2d Proof & Benchmark Gate Evidence (`v1.4.0`)
+## 6. M2d Proof & Benchmark Gate Evidence (`v1.4.0` Manual Run vs. Mocked Automated Harness)
+
+> [!NOTE]
+> **Evidence provenance distinction:** The timing table and `bundle_sha256` below are from a **separately recorded manual live Docker run** (`asta-worker:1.0`, local OpenAI-compatible stub, `v1.4.0`). The automated regression test `tests/test_m2d_proof_benchmark_gate.py::test_m2d_proof_benchmark_deterministic_vs_ai_parity` is a **mocked-Docker harness** (it monkeypatches `WorkerRunner._check_docker_worker_ready`, `_prepare_environments`, and `_execute_single_attempt`, using a synthetic single-test `bug_garden_m2d` fixture containing `assert 2 + 2 == 5`) that verifies CLI parity, verdict invariance, and `advisory_only` diagnosis wiring without launching containers.
+
+### 6.1 Separately Recorded Manual Live Docker Run (`v1.4.0`)
 
 Measured against live `asta-worker:1.0` Docker containers (`--no-ai` deterministic baseline vs `--ai` single-API endpoint with local OpenAI-compatible stub and `ASTA_AI_API_KEY`) on isolated temporary copies of `passing_python`, `controlled_failure_python`, and a 3-defect `bug_garden_m2d` target (off-by-one discount, zero-division contract, upper-bound score clamp):
 
@@ -139,20 +144,20 @@ Measured against live `asta-worker:1.0` Docker containers (`--no-ai` determinist
 - **`asta draft ... --ai --max-files 1`:** Generated draft bundle (`bundle_sha256`: `203886ae896661e6d35facf380035ec008b33161272acede4c5cf48497f38077`) in `7.17s`.
 - **Approval enforcement (`--include-drafts` without `--allow-ai-drafts`):** Blocked with exit code `2` (`error.code = "ai_draft_approval_required"`).
 - **Approved `/workspace/drafts:ro` Docker execution (`--include-drafts ... --allow-ai-drafts --no-ai`):** Exit `0`, verdict `Passed in tested scope`, completed in `4.97s`.
-- **Benchmark gate suite (`tests/test_m2d_proof_benchmark_gate.py`, `tests/test_m2d_ai_draft_pipeline.py`, `tests/test_m2d_draft_approval_and_execution.py`):** Verifies single-API gateway normalization, offline deterministic fallback, HTML/Markdown diagnosis escaping (`advisory_only: true`), `report --replay` AI bypass, shell & MCP parity, and hash-bound `/workspace/drafts:ro` worker isolation (`bundle_sha256` + TOCTOU re-verification).
+- **Automated test harness (`tests/test_m2d_proof_benchmark_gate.py`, `tests/test_m2d_ai_draft_pipeline.py`, `tests/test_m2d_draft_approval_and_execution.py`):** `test_m2d_proof_benchmark_gate.py` uses monkeypatched Docker runner hooks (plus `assert 2 + 2 == 5` for `bug_garden_m2d`) to verify single-API gateway normalization, offline deterministic fallback, HTML/Markdown diagnosis escaping (`advisory_only: true`), `report --replay` AI bypass, and shell/MCP parity; live `/workspace/drafts:ro` container execution is covered separately by Docker-gated tests in `tests/test_m2d_draft_approval_and_execution.py` and `tests/test_m3a_docker_e2e.py`.
 
 ---
 
 ## 7. Reproducing the Acceptance Suite Locally
 
-With Python 3.12 (`venv/`) and Docker Desktop Linux Engine running plus `asta-worker:1.0` built:
+With host Python `>=3.12` (`.venv/`) and Docker Desktop Linux Engine running plus `asta-worker:1.0` built (worker containers run Linux Python `3.12` inside `asta-worker:1.0`):
 
 ```powershell
-# Run full verified M1 test suite (includes Bug Garden, E2E smoke fixtures, and live Gate C isolation):
-D:\agent_software_testing\ASTA-main\venv\Scripts\python.exe -m pytest -v --tb=short
+# Run full suite (includes Bug Garden, E2E smoke fixtures, and live Gate C isolation):
+.\.venv\Scripts\python.exe -m pytest -q -o addopts= -p no:cacheprovider --basetemp $env:TEMP\asta-acceptance
 
 # Or run only the live Docker acceptance tests (fixtures run in isolated temporary workspaces):
-D:\agent_software_testing\ASTA-main\venv\Scripts\python.exe -m pytest -v tests/test_m1_bug_garden_e2e.py tests/test_execution_e2e.py tests/test_gate_c_docker.py
+.\.venv\Scripts\python.exe -m pytest -v tests/test_m1_bug_garden_e2e.py tests/test_execution_e2e.py tests/test_gate_c_docker.py
 ```
 
 Note that running against `tests/test_execution_e2e.py` uses [ASTA_Smoke_Fixtures](../../ASTA_Smoke_Fixtures/README.md) (`passing_python` directly read-only without mutating its source tree, and a temporary copy of `controlled_failure_python`).

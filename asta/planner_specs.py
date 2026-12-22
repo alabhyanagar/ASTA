@@ -241,14 +241,20 @@ def bind_execution_specs(
                     selectors = list(sel_info.get("selectors", []))
                     ignore_paths = list(sel_info.get("ignore_paths", []))
                     if draft_py_paths and selectors == ["."]:
+                        import os
+
                         from asta.planner_selectors import IGNORED_DIRS
 
-                        has_repo_py_tests = any(
-                            p.is_file()
-                            and not any(part in IGNORED_DIRS for part in p.relative_to(source_path).parts)
-                            and (p.name.startswith("test_") or p.name.endswith("_test.py"))
-                            for p in source_path.rglob("*.py")
-                        )
+                        has_repo_py_tests = False
+                        for _cur_root, dirs, files in os.walk(source_path):
+                            dirs[:] = [d for d in dirs if d not in IGNORED_DIRS]
+                            if any(
+                                fn.endswith(".py")
+                                and (fn.startswith("test_") or fn.endswith("_test.py"))
+                                for fn in files
+                            ):
+                                has_repo_py_tests = True
+                                break
                         if not has_repo_py_tests:
                             selectors = []
             else:
