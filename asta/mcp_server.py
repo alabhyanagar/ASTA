@@ -100,13 +100,21 @@ class AstaMCPService:
                 purpose="AI normalization",
                 model_override=model,
             )
-            oracle_bundle = extract_oracles_from_files(
-                paths,
-                llm_client=llm_client,
-                ai_enabled=effective_ai,
-                project_id=registered.id if registered else None,
-                confirm_remote_cb=confirm_cb,
-            )
+            try:
+                oracle_bundle = extract_oracles_from_files(
+                    paths,
+                    llm_client=llm_client,
+                    ai_enabled=effective_ai,
+                    project_id=registered.id if registered else None,
+                    confirm_remote_cb=confirm_cb,
+                )
+            except (ValueError, OSError, RuntimeError) as exc:
+                return {
+                    "ok": False,
+                    "status": "invalid_spec",
+                    "error_code": "oracle_extraction_failed",
+                    "error": str(exc),
+                }
             if registered is not None:
                 save_project_oracles(self.workspace_path, registered.id, oracle_bundle)
             payload["oracles"] = oracle_bundle.model_dump()
@@ -416,6 +424,12 @@ class AstaMCPService:
                 advisory_payload = advisory.model_dump()
 
         sec_cfg = config_data.get("security") or {}
+        has_req_oracles = (
+            registered_oracles := (
+                self.workspace_path / ".asta" / "projects" / project.id / "context" / "oracles.json"
+            )
+        ).is_file()
+        del registered_oracles
         auth_manifest = {
             "allowed_targets": list(api_execution.get("allowed_targets") or []),
             "api_assertions": list(api_execution.get("assertions") or []),
@@ -428,6 +442,7 @@ class AstaMCPService:
                 config_data.get("auth") or {}, config_data.get("api") or {}
             ),
             "quality_gates": config_data.get("quality_gates") or {},
+            "has_requirement_oracles": has_req_oracles,
             "playwright_shard": shard,
             **(
                 {"include_drafts": str(Path(include_drafts).resolve())}
@@ -493,17 +508,25 @@ class AstaMCPService:
                     plan_name=plan_name,
                 )
         except ValueError as exc:
-            if propose_next and "not found" in str(exc).lower():
+            err_lower = str(exc).lower()
+            if propose_next and "not found" in err_lower:
                 return {
                     "ok": False,
                     "status": "not_found",
                     "error_code": "run_not_found",
                     "error": str(exc),
                 }
+            if include_drafts or "draft" in err_lower:
+                return {
+                    "ok": False,
+                    "status": "invalid_drafts",
+                    "error_code": "draft_integrity_failed",
+                    "error": str(exc),
+                }
             return {
                 "ok": False,
-                "status": "invalid_drafts",
-                "error_code": "draft_integrity_failed",
+                "status": "invalid_usage",
+                "error_code": "invalid_plan_input",
                 "error": str(exc),
             }
         plan.save(self.workspace_path, project.id)
@@ -676,6 +699,8 @@ class AstaMCPService:
             quiet=True,
             plan_selector=plan_selector,
             include_drafts=include_drafts,
+            actor_id="mcp-client",
+            actor_source="mcp",
         )
         return dict(res)
 
@@ -1023,10 +1048,10 @@ class AstaMCPService:
 
         try:
             data_a = _load_run(composer, run_a, project_arg)
-            if data_a is None:
+            if data_a is None and path_or_url is None:
                 data_a, _ = _load_run_with_project(composer, run_a)
             data_b = _load_run(composer, run_b, project_arg)
-            if data_b is None:
+            if data_b is None and path_or_url is None:
                 data_b, _ = _load_run_with_project(composer, run_b)
         except ReportError as exc:
             return {"ok": False, "status": "ambiguous", "error": str(exc)}
@@ -1220,7 +1245,7 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
         path_or_url: str,
         scope_types: list[str] | None = None,
         risk_approval: str | None = None,
-        confirm_ownership: bool = True,
+        confirm_ownership: bool = False,
         black_box: bool = False,
         storage_state_ref: str | None = None,
     ) -> dict[str, Any]:
@@ -1288,6 +1313,15 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
         project = Project.load(path_or_url, service.workspace_path)
         if project is None:
             return {"ok": False, "status": "not_found", "error": "Project not found."}
+        reactivating = status is not None and status.strip().lower() == "active"
+        if getattr(project, "status", "active") == "archived" and not reactivating:
+            return {
+                "ok": False,
+                "status": "blocked",
+                "error_code": "project_archived",
+                "error": f"Project '{project.name}' is archived and read-only; pass status='active' to reactivate.",
+            }
+        material_change = False
         if status is not None:
             norm_status = status.strip().lower()
             if norm_status not in {"active", "archived"}:
@@ -1304,18 +1338,58 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
         if scope_types is not None:
             from asta.scope import normalize_scope_types
 
-            project.scope.types = normalize_scope_types(scope_types)
+            try:
+                new_types = normalize_scope_types(scope_types)
+            except ValueError as exc:
+                return {"ok": False, "status": "invalid_usage", "error": str(exc)}
+            if new_types != project.scope.types:
+                material_change = True
+            project.scope.types = new_types
         if risk_approval is not None:
-            project.scope.risk_approval = risk_approval
+            norm_risk = risk_approval.strip().lower()
+            if norm_risk not in {"low", "medium", "high", "critical"}:
+                return {
+                    "ok": False,
+                    "status": "invalid_usage",
+                    "error": f"Invalid risk_approval {risk_approval!r}. Choose from: low, medium, high, critical.",
+                }
+            if norm_risk != project.scope.risk_approval:
+                material_change = True
+            project.scope.risk_approval = norm_risk
         if storage_state_ref is not None:
             from asta.models import save_project_storage_state_ref
 
             try:
                 save_project_storage_state_ref(project, storage_state_ref)
+                material_change = True
             except ValueError as exc:
                 return {"ok": False, "status": "invalid_usage", "error": str(exc)}
+        project.updated_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
         project.save(service.workspace_path)
         PersistenceManager(service.workspace_path).sync_project_record(project)
+        if material_change:
+            from asta.capability import CapabilityRegistry
+            from asta.recommendation import RecommendationReviewWorkflow
+
+            wf = RecommendationReviewWorkflow(CapabilityRegistry(), service.workspace_path)
+            for b in wf.binding_manager.bindings.values():
+                if b.project_name == project.name and b.valid:
+                    wf.binding_manager.invalidate_binding(
+                        b.binding_id, "Project scope/risk/auth updated via MCP"
+                    )
+            wf._save_to_workspace()
+        service._audit().logger.log_event(
+            event_type=AuditEventType.PROJECT_UPDATED,
+            severity=AuditSeverity.INFO,
+            actor_type=AuditActorType.USER,
+            actor_id="mcp-client",
+            actor_source="mcp",
+            entity_type="project",
+            entity_id=project.id,
+            action="update_project",
+            reason="Project configuration updated via MCP",
+            metadata={"material_change": material_change, "status": project.status},
+        )
         return {
             "ok": True,
             "status": "ok",
@@ -1332,19 +1406,52 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
         project = Project.load(path_or_url, service.workspace_path)
         if project is None:
             return {"ok": False, "status": "not_found", "error": "Project not found."}
+        db_path = service.workspace_path / ".asta" / "asta.db"
+        if db_path.exists():
+            pm = PersistenceManager(service.workspace_path)
+            if pm.has_active_run_for_project(project.id):
+                return {
+                    "ok": False,
+                    "status": "blocked",
+                    "error": "Cannot archive project while an active run is in progress.",
+                }
         project.status = "archived"
         project.archived_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        project.updated_at = project.archived_at
         project.save(service.workspace_path)
+        PersistenceManager(service.workspace_path).sync_project_record(project)
+        service._audit().logger.log_event(
+            event_type=AuditEventType.PROJECT_ARCHIVED,
+            severity=AuditSeverity.INFO,
+            actor_type=AuditActorType.USER,
+            actor_id="mcp-client",
+            actor_source="mcp",
+            entity_type="project",
+            entity_id=project.id,
+            action="archive_project",
+            reason="Project archived via MCP",
+        )
         return {"ok": True, "status": "ok", "project_id": project.id, "project_name": project.name}
 
     @mcp.tool()
     def asta_project_delete(
         path_or_url: str,
+        confirm_delete: bool = False,
     ) -> dict[str, Any]:
         """Delete all ASTA-owned project state, runs, reports, and bindings without modifying target source."""
         project = Project.load(path_or_url, service.workspace_path)
         if project is None:
             return {"ok": False, "status": "not_found", "error": "Project not found."}
+        if not confirm_delete:
+            return {
+                "ok": False,
+                "status": "confirmation_required",
+                "error": (
+                    "Deleting ASTA project state is destructive. Pass confirm_delete=true after explicit confirmation."
+                ),
+                "project_id": project.id,
+                "project_name": project.name,
+            }
         from asta.commands.project_lifecycle import delete_project_state
 
         try:
@@ -1425,7 +1532,20 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
 
         written_path: str | None = None
         if output_path is not None:
-            dest = Path(output_path)
+            raw_dest = Path(output_path).expanduser()
+            if raw_dest.is_symlink():
+                return {"ok": False, "status": "invalid_usage", "error": "output_path cannot be a symlink."}
+            dest = raw_dest.resolve()
+            if not (
+                dest.is_relative_to(service.workspace_path.resolve())
+                or dest.is_relative_to(target_path)
+            ):
+                return {
+                    "ok": False,
+                    "status": "invalid_usage",
+                    "error_code": "invalid_output_path",
+                    "error": "output_path must stay inside workspace_path or target project directory.",
+                }
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text(content, encoding="utf-8")
             written_path = str(dest)
@@ -1588,7 +1708,23 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
             if getattr(project, "intake_mode", "local") == "black_box"
             else Path(project.source_path) / ".asta" / "drafts"
         )
-        effective_base = Path(output_dir) if output_dir else default_out
+        if output_dir is not None:
+            raw_out = Path(output_dir).expanduser()
+            if raw_out.is_symlink():
+                return {"ok": False, "status": "invalid_usage", "error": "output_dir cannot be a symlink."}
+            resolved_out = raw_out.resolve()
+            ws_asta = (service.workspace_path / ".asta").resolve()
+            proj_asta = (Path(project.source_path) / ".asta").resolve()
+            if not (resolved_out.is_relative_to(ws_asta) or resolved_out.is_relative_to(proj_asta)):
+                return {
+                    "ok": False,
+                    "status": "invalid_usage",
+                    "error_code": "invalid_output_dir",
+                    "error": "output_dir must stay inside workspace .asta/ or project .asta/.",
+                }
+            effective_base = resolved_out
+        else:
+            effective_base = default_out
         cur_plan = project.get_current_plan(service.workspace_path)
         plan_hash = cur_plan.content_hash[:12] if cur_plan is not None else "unplanned"
         raw_allowed = list((load_project_configuration(Path(project.source_path)) or {}).get("api", {}).get("allowed_targets") or [])
@@ -1613,7 +1749,10 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
                 confirm_remote_cb=confirm_remote_cb,
                 intake_mode=getattr(project, "intake_mode", "local"),
                 target_url=getattr(project, "target_url", None),
-                ai_sub_dir=bool(effective_ai and output_dir is None),
+                ai_sub_dir=bool(
+                    (effective_ai or focus is not None or model is not None)
+                    and output_dir is None
+                ),
             )
         except Exception as exc:
             return {
@@ -1692,17 +1831,41 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
 
         cur_plan = project.get_current_plan(service.workspace_path)
         plan_hash = cur_plan.content_hash[:12] if cur_plan is not None else None
-        target_draft_dir = (
-            Path(draft_dir)
-            if draft_dir
-            else _resolve_default_draft_dir(
+        ws_asta = (service.workspace_path / ".asta").resolve()
+        proj_asta = (Path(project.source_path) / ".asta").resolve()
+        if draft_dir is not None:
+            dd_raw = Path(draft_dir).expanduser()
+            if dd_raw.is_symlink():
+                return {"ok": False, "status": "invalid_usage", "error": "draft_dir cannot be a symlink."}
+            dd_res = dd_raw.resolve()
+            if not (dd_res.is_relative_to(ws_asta) or dd_res.is_relative_to(proj_asta)):
+                return {
+                    "ok": False,
+                    "status": "invalid_usage",
+                    "error_code": "invalid_draft_dir",
+                    "error": "draft_dir must stay inside workspace .asta/ or project .asta/.",
+                }
+            target_draft_dir = dd_res
+        else:
+            target_draft_dir = _resolve_default_draft_dir(
                 service.workspace_path,
                 Path(project.source_path),
                 project.id,
                 plan_hash,
                 getattr(project, "intake_mode", "local"),
             )
-        )
+        if output_dir is not None:
+            od_raw = Path(output_dir).expanduser()
+            if od_raw.is_symlink():
+                return {"ok": False, "status": "invalid_usage", "error": "output_dir cannot be a symlink."}
+            od_res = od_raw.resolve()
+            if not (od_res.is_relative_to(ws_asta) or od_res.is_relative_to(proj_asta)):
+                return {
+                    "ok": False,
+                    "status": "invalid_usage",
+                    "error_code": "invalid_output_dir",
+                    "error": "output_dir must stay inside workspace .asta/ or project .asta/.",
+                }
         if not (target_draft_dir / DRAFT_MANIFEST_FILENAME).is_file():
             return {
                 "ok": False,
@@ -1928,6 +2091,8 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
         no_ai: bool = False,
         model: str | None = None,
         confirm_human_approval: bool = False,
+        expected_plan_hash: str | None = None,
+        expected_draft_bundle_sha256: str | None = None,
         fail_fast: bool = False,
         timeout_override: int | None = None,
         run_name: str | None = None,
@@ -1989,12 +2154,40 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
                 "error": "Executing tests requires confirm_human_approval=true against the plan content_hash.",
                 "plan_revision": plan_res.get("plan_revision"),
                 "content_hash": plan_res.get("content_hash"),
+                **(
+                    {"draft_bundle_sha256": plan_res.get("draft_bundle_sha256")}
+                    if plan_res.get("draft_bundle_sha256")
+                    else {}
+                ),
+                **({"drafts_generated": drafts_generated} if drafts_generated else {}),
+            }
+
+        plan_hash_actual = str(plan_res.get("content_hash") or "")
+        draft_sha_actual = plan_res.get("draft_bundle_sha256")
+        if expected_plan_hash != plan_hash_actual or (
+            draft_sha_actual is not None and expected_draft_bundle_sha256 != draft_sha_actual
+        ):
+            return {
+                "ok": False,
+                "status": "confirmation_required",
+                "error": (
+                    "Refusing to auto-approve a freshly generated plan/draft bundle. "
+                    "Review and re-invoke with matching expected_plan_hash"
+                    + (" and expected_draft_bundle_sha256." if draft_sha_actual is not None else ".")
+                ),
+                "plan_revision": plan_res.get("plan_revision"),
+                "content_hash": plan_hash_actual,
+                **(
+                    {"draft_bundle_sha256": draft_sha_actual}
+                    if draft_sha_actual is not None
+                    else {}
+                ),
                 **({"drafts_generated": drafts_generated} if drafts_generated else {}),
             }
 
         approve_res = service.approve(
             path_or_url,
-            str(plan_res["content_hash"]),
+            plan_hash_actual,
             confirm_human_approval=True,
             include_drafts=effective_include,
         )

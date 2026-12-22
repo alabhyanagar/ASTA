@@ -1046,7 +1046,18 @@ def test_self_healing_engine_edge_cases_budgets_trial_ast_and_app_bug_after_impo
     )
     assert r_bug.outcome == HealOutcome.HALTED_APP_BUG
     assert r_bug.attempts_used == 1
-    assert r_bug.bundle_sha256_after != b2
+    assert r_bug.bundle_sha256_after == b2
+    # Explicit keep_partial=True writes the validated import fix while keeping assertion intact
+    r_bug_keep = SelfHealingEngine(ws2).heal_draft_bundle(
+        project=p2,
+        draft_dir=d2,
+        max_attempts=3,
+        keep_partial=True,
+        llm_client=_ImportFixLLM(),
+        ai_enabled=True,
+    )
+    assert r_bug_keep.outcome == HealOutcome.HALTED_APP_BUG
+    assert r_bug_keep.bundle_sha256_after != b2
     assert "assert add(2, 2) == 5" in (d2 / "tests" / "test_ai_calc.py").read_text(encoding="utf-8")
 
     # 3) Token budget exhaustion
@@ -1141,6 +1152,7 @@ def test_m3a_audit_regression_fixes(tmp_path: Path, monkeypatch) -> None:
         )
     # Original draft dir remains untouched
     assert load_and_verify_draft_dir(draft_dir).bundle_sha256 == bundle_sha
+
 
     # When output_dir is separate and baseline healing halts/skips (e.g. Docker missing), draft_dir stays original
     nonexistent_out = tmp_path / "overlap" / "never_created"
@@ -1306,3 +1318,140 @@ def test_m3a_audit_regression_fixes(tmp_path: Path, monkeypatch) -> None:
         junit_errors=[],
     )
     assert "UNIQUE_TRACEBACK_MARKER_999" in spec.untrusted_context
+
+
+def test_wave3_ast_guardrails_sandbox_manifest_generator_and_recommendations(
+    tmp_path: Path,
+) -> None:
+    """Wave 3.3/3.4: AST bypasses, /workspace/drafts/sub, empty bundle_sha256, FR-GEN-003, rec preservation."""
+    from unittest.mock import MagicMock
+
+    from asta.ai.generator import validate_generated_draft
+    from asta.draft_manifest import (
+        DRAFT_MANIFEST_FILENAME,
+        DraftManifest,
+        load_and_verify_draft_dir,
+        sha256_bytes,
+    )
+    from asta.evaluator import validate_heal_patch_ast
+    from asta.recommendation import Recommendation, RecommendationManager
+    from asta.worker.docker_sandbox import DockerSandbox
+    from asta.worker.sandbox import MountSpec
+
+    sut = frozenset({"calc", "pkg.calc"})
+    baseline = "from calc import add\n\ndef test_add():\n    assert add(1, 2) == 3\n"
+
+    # skip/xfail added, assert expr or True, self-compare, try/except AssertionError, helper patch, setattr
+    bad_cases = [
+        "import pytest\nfrom calc import add\n\ndef test_add():\n    pytest.skip('no')\n    assert add(1, 2) == 3\n",
+        "import pytest\nfrom calc import add\n\n@pytest.mark.xfail\ndef test_add():\n    assert add(1, 2) == 3\n",
+        "from calc import add\n\ndef test_add():\n    assert add(1, 2) == 3 or True\n",
+        "from calc import add\n\ndef test_add():\n    assert add(1, 2) == add(1, 2)\n",
+        "from calc import add\n\ndef test_add():\n    try:\n        assert add(1, 2) == 3\n    except AssertionError:\n        pass\n",
+        "from unittest.mock import patch\nfrom calc import add\n\ndef _helper():\n    return patch('calc.add')\n\ndef test_add():\n    _helper()\n    assert add(1, 2) == 3\n",
+        "import calc\n\ndef test_add():\n    calc.add = lambda a, b: 3\n    assert calc.add(1, 2) == 3\n",
+    ]
+    for code in bad_cases:
+        rep = validate_heal_patch_ast(
+            rel_path="tests/test_a.py",
+            baseline_content=baseline,
+            patched_content=code,
+            sut_modules=sut,
+        )
+        assert rep.passed is False, f"Expected guardrail rejection for:\n{code}"
+
+    # app.skip_onboarding() must NOT be misclassified as a pytest skip stub
+    legit_skip_name = "def test_onboarding(app):\n    res = app.skip_onboarding()\n    assert res.status == 'ok'\n"
+    ok_rep = validate_heal_patch_ast(
+        rel_path="tests/test_b.py",
+        baseline_content=legit_skip_name,
+        patched_content=legit_skip_name,
+        sut_modules=sut,
+    )
+    assert ok_rep.passed is True
+
+    # docker_sandbox rejects read_only=False on /workspace/drafts/<subpath>
+    d = tmp_path / "drafts"
+    d.mkdir()
+    sb = DockerSandbox(docker_client=MagicMock(), artifact_dir=tmp_path / "art")
+    with pytest.raises(ValueError, match="read-only"):
+        sb._validate_mounts([MountSpec(source=str(d), target="/workspace/drafts/sub", read_only=False)])
+
+    # draft_manifest rejects empty bundle_sha256 when files is non-empty
+    test_x_bytes = b"def test_x():\n    assert 1 + 1 == 2\n"
+    (d / "test_x.py").write_bytes(test_x_bytes)
+    (d / DRAFT_MANIFEST_FILENAME).write_text(
+        DraftManifest(
+            project_id="p1",
+            plan_hash="abc",
+            bundle_sha256="",
+            files=[
+                {
+                    "path": "test_x.py",
+                    "sha256": sha256_bytes(test_x_bytes),
+                    "size_bytes": len(test_x_bytes),
+                    "stack": "python",
+                    "test_type": "unit",
+                }
+            ],
+        ).model_dump_json(),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="missing required bundle_sha256"):
+        load_and_verify_draft_dir(d)
+
+    # generator FR-GEN-003: assert True, JS // don't comment, empty 2nd test(), port pinning
+    ok_t, _, _ = validate_generated_draft(
+        "tests/test_t.py", "def test_t():\n    assert True\n", stack="python", is_ai_generated=True
+    )
+    assert ok_t is False
+    ok_js, _, js_errs = validate_generated_draft(
+        "tests/e2e/test_ok.spec.ts",
+        "// don't break balance\nimport { test, expect } from '@playwright/test';\n"
+        "test('a', async () => { expect(1 + 1).toBe(2); });\n",
+        stack="playwright",
+        is_ai_generated=True,
+    )
+    assert ok_js is True, js_errs
+    ok_js2, _, _ = validate_generated_draft(
+        "tests/e2e/test_empty2.spec.ts",
+        "import { test, expect } from '@playwright/test';\n"
+        "test('a', async () => { expect(1 + 1).toBe(2); });\n"
+        "test('b', async () => {});\n",
+        stack="playwright",
+        is_ai_generated=True,
+    )
+    assert ok_js2 is False
+    ok_port, _, _ = validate_generated_draft(
+        "tests/e2e/test_port.spec.ts",
+        "import { test, expect } from '@playwright/test';\n"
+        "test('a', async ({ page }) => { await page.goto('http://localhost:9999'); expect(1 + 1).toBe(2); });\n",
+        stack="playwright",
+        allowed_targets=["http://localhost:3000"],
+        is_ai_generated=True,
+    )
+    assert ok_port is False
+
+    # upsert_pending_recommendations preserves prior declined decision
+    from dataclasses import replace
+
+    from asta.capability import CapabilityRegistry
+
+    rm = RecommendationManager(CapabilityRegistry())
+    rec = Recommendation(
+        recommendation_id="rec_fixed",
+        type="additional_check",
+        capability_id="pytest_integration",
+        title="Int",
+        description="Desc",
+        rationale="Because",
+        risk_level="low",
+        estimated_effort="low",
+        status="pending",
+        project_id="p1",
+    )
+    rm.upsert_pending_recommendations([rec])
+    rm.review_recommendation("rec_fixed", "declined", reviewer="cli-user")
+    rm.upsert_pending_recommendations([replace(rec, status="pending")])
+    assert rm.recommendations["rec_fixed"].status == "declined"
+

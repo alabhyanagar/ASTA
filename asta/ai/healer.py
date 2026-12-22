@@ -202,6 +202,7 @@ class SelfHealingEngine:
         max_wall_clock_seconds: int = 180,
         max_tokens: int | None = None,
         allow_assertion_update: bool = False,
+        keep_partial: bool = False,
         llm_client: Any = None,
         ai_enabled: bool = False,
         confirm_remote_cb: Callable[[Any], bool] | None = None,
@@ -335,6 +336,11 @@ class SelfHealingEngine:
             return res
 
         # Baseline Docker diagnostic before calling any AI repair
+        allowed_dest_roots: tuple[Path, ...] = (
+            (src_root / ".asta" / "drafts").resolve(),
+            (self.workspace_path / ".asta" / "projects" / project.id / "drafts").resolve(),
+            *((dest_dir,) if output_dir is not None else ()),
+        )
         diag_timeout = max(5, min(120, int(max_wall_clock_seconds)))
         current_diag = self.worker_runner.execute_draft_diagnostic(
             project=project,
@@ -387,6 +393,8 @@ class SelfHealingEngine:
                     python_updates={},
                     heal_id=heal_id,
                     heal_attempts=0,
+                    allowed_roots=allowed_dest_roots,
+                    expected_project_id=project.id,
                 )
                 written_dir = dest_dir
                 after_sha = final_manifest.bundle_sha256
@@ -448,6 +456,9 @@ class SelfHealingEngine:
             nonlocal written_dir
             if not patched_any:
                 return bundle_before
+            # Never overwrite raw_draft in place on unconverged outcomes unless keep_partial=True.
+            if dest_dir == raw_draft and not keep_partial:
+                return bundle_before
             committed = self._write_bundle_copy(
                 src_dir=raw_draft,
                 dest_dir=dest_dir,
@@ -455,6 +466,8 @@ class SelfHealingEngine:
                 python_updates=working_contents,
                 heal_id=heal_id,
                 heal_attempts=attempts_count,
+                allowed_roots=allowed_dest_roots,
+                expected_project_id=project.id,
             )
             written_dir = dest_dir
             return committed.bundle_sha256
@@ -704,6 +717,8 @@ class SelfHealingEngine:
                         python_updates=working_contents,
                         heal_id=heal_id,
                         heal_attempts=attempt_idx,
+                        allowed_roots=allowed_dest_roots,
+                        expected_project_id=project.id,
                     )
                     written_dir = dest_dir
                     attempts.append(
@@ -730,17 +745,23 @@ class SelfHealingEngine:
                     )
 
                 if trial_cls == "APP_BUG" and trial_diag.pytest_output is not None:
-                    # Commit valid import/wiring fix so assertion bug is surfaced cleanly, then halt!
+                    # Only write unconverged wiring fix to a separate output_dir or when keep_partial=True.
                     working_contents.update(candidate_updates)
-                    committed = self._write_bundle_copy(
-                        src_dir=raw_draft,
-                        dest_dir=dest_dir,
-                        manifest=stage_manifest,
-                        python_updates=working_contents,
-                        heal_id=heal_id,
-                        heal_attempts=attempt_idx,
-                    )
-                    written_dir = dest_dir
+                    if dest_dir != raw_draft or keep_partial:
+                        committed = self._write_bundle_copy(
+                            src_dir=raw_draft,
+                            dest_dir=dest_dir,
+                            manifest=stage_manifest,
+                            python_updates=working_contents,
+                            heal_id=heal_id,
+                            heal_attempts=attempt_idx,
+                            allowed_roots=allowed_dest_roots,
+                            expected_project_id=project.id,
+                        )
+                        written_dir = dest_dir
+                        bug_bundle_after = committed.bundle_sha256
+                    else:
+                        bug_bundle_after = bundle_before
                     bugs = _extract_app_bug_findings(trial_diag.pytest_output)
                     attempts.append(
                         HealAttemptRecord(
@@ -758,7 +779,7 @@ class SelfHealingEngine:
                         outcome=HealOutcome.HALTED_APP_BUG,
                         converged=False,
                         attempts_used=attempt_idx,
-                        bundle_after=committed.bundle_sha256,
+                        bundle_after=bug_bundle_after,
                         message=(
                             "Repaired wiring error and halted on application assertion/runtime failure "
                             "without altering assertions."
@@ -817,23 +838,68 @@ class SelfHealingEngine:
         python_updates: dict[str, str],
         heal_id: str,
         heal_attempts: int,
+        allowed_roots: tuple[Path, ...] | None = None,
+        expected_project_id: str | None = None,
     ) -> DraftManifest:
+        import os
+
         src_resolved = Path(src_dir).resolve()
-        dest_resolved = Path(dest_dir).resolve()
+        dest_raw = Path(dest_dir).expanduser()
+        check = Path(os.path.normpath(str(dest_raw if dest_raw.is_absolute() else Path.cwd() / dest_raw)))
+        anc = Path(check.anchor)
+        for part in check.parts[1:]:
+            anc = anc / part
+            if anc.is_symlink():
+                raise ValueError(f"Refusing to write healed bundle through symlink path: {dest_dir}")
+        dest_resolved = dest_raw.resolve()
         if dest_resolved != src_resolved:
             if dest_resolved.is_relative_to(src_resolved) or src_resolved.is_relative_to(dest_resolved):
                 raise ValueError(
                     f"Destination directory '{dest_resolved}' cannot overlap source '{src_resolved}'"
                 )
             if dest_resolved.exists():
-                if not (dest_resolved / DRAFT_MANIFEST_FILENAME).is_file() and any(
-                    dest_resolved.iterdir()
+                if allowed_roots is not None and not any(
+                    dest_resolved.is_relative_to(r) and dest_resolved != r
+                    for r in allowed_roots
                 ):
                     raise ValueError(
-                        f"Refusing to overwrite non-empty directory without {DRAFT_MANIFEST_FILENAME}: {dest_resolved}"
+                        f"Refusing to overwrite directory outside allowlisted roots: {dest_resolved}"
                     )
+                existing_manifest_path = dest_resolved / DRAFT_MANIFEST_FILENAME
+                if any(dest_resolved.iterdir()):
+                    if not existing_manifest_path.is_file():
+                        raise ValueError(
+                            f"Refusing to overwrite non-empty directory without {DRAFT_MANIFEST_FILENAME}: {dest_resolved}"
+                        )
+                    if expected_project_id is not None:
+                        existing_m = DraftManifest.model_validate_json(
+                            existing_manifest_path.read_text(encoding="utf-8")
+                        )
+                        if existing_m.project_id and existing_m.project_id != expected_project_id:
+                            raise ValueError(
+                                f"Refusing to overwrite draft bundle belonging to project '{existing_m.project_id}'."
+                            )
                 shutil.rmtree(dest_resolved)
-            shutil.copytree(src_resolved, dest_resolved, symlinks=False)
+
+            def _ignore_ext_symlinks(directory: str, names: list[str]) -> list[str]:
+                ignored: list[str] = []
+                for n in names:
+                    p = Path(directory) / n
+                    if p.is_symlink():
+                        try:
+                            if not p.resolve().is_relative_to(src_resolved):
+                                ignored.append(n)
+                        except (OSError, ValueError):
+                            ignored.append(n)
+                return ignored
+
+            shutil.copytree(
+                src_resolved,
+                dest_resolved,
+                ignore=_ignore_ext_symlinks,
+                symlinks=True,
+                ignore_dangling_symlinks=True,
+            )
         for rel, content in python_updates.items():
             target = (dest_resolved / rel).resolve()
             target.relative_to(dest_resolved)

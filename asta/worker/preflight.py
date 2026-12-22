@@ -45,8 +45,10 @@ def _validate_draft_spec_binding(check: PlanCheck, spec: dict[str, Any]) -> bool
     selectors = [str(s) for s in spec.get("selectors", [])]
     argv = [str(a) for a in spec.get("command_argv", [])]
     draft_specs = [str(s) for s in (spec.get("draft_specs") or [])]
-    draft_sel_refs = [s for s in selectors if s.startswith("/workspace/drafts/")] + [
-        a for a in argv if a.startswith("/workspace/drafts/")
+    draft_sel_refs = [
+        s for s in selectors if s == "/workspace/drafts" or s.startswith("/workspace/drafts/")
+    ] + [
+        a for a in argv if a == "/workspace/drafts" or a.startswith("/workspace/drafts/")
     ]
     has_draft_fields = bool(
         spec.get("draft_dir")
@@ -97,6 +99,8 @@ def _validate_draft_spec_binding(check: PlanCheck, spec: dict[str, Any]) -> bool
         ) from exc
 
     for ref in draft_sel_refs:
+        if ref == "/workspace/drafts":
+            continue
         rel = ref[len("/workspace/drafts/") :].split("::", 1)[0]
         if rel not in draft_hashes:
             raise PreflightError(
@@ -549,21 +553,28 @@ def check_target_prerequisites(project: Project, checks: list[PlanCheck]) -> str
                 draft_dir_raw = spec.get("draft_dir")
                 if not draft_dir_raw:
                     return f"Black-box web check '{check.capability_id}' has draft_specs without draft_dir"
-                draft_root = Path(str(draft_dir_raw))
+                draft_root = Path(str(draft_dir_raw)).resolve()
                 for ds in draft_specs:
-                    if not (draft_root / ds).exists():
-                        return f"Approved drafted spec '{ds}' is missing from draft directory"
+                    cand = (draft_root / ds).resolve()
+                    if not cand.is_relative_to(draft_root) or not cand.exists():
+                        return f"Approved drafted spec '{ds}' is missing or escapes draft directory"
             continue
         pkg_dir = str(spec.get("package_dir") or ".").strip("/") or "."
         check_root = source_root if pkg_dir == "." else (source_root / pkg_dir)
         for sel in spec.get("selectors", []):
-            if str(sel).startswith("/workspace/drafts/"):
+            if str(sel) == "/workspace/drafts" or str(sel).startswith("/workspace/drafts/"):
                 draft_dir_raw = spec.get("draft_dir")
                 if not draft_dir_raw:
                     return f"Draft selector '{sel}' is missing draft_dir binding"
+                if str(sel) == "/workspace/drafts":
+                    if not Path(str(draft_dir_raw)).is_dir():
+                        return f"Approved draft directory for '{sel}' does not exist"
+                    continue
+                draft_root = Path(str(draft_dir_raw)).resolve()
                 rel = str(sel)[len("/workspace/drafts/") :].split("::", 1)[0]
-                if not (Path(str(draft_dir_raw)) / rel).exists():
-                    return f"Approved draft test selector '{sel}' does not exist in draft directory"
+                cand = (draft_root / rel).resolve()
+                if not cand.is_relative_to(draft_root) or not cand.exists():
+                    return f"Approved draft test selector '{sel}' does not exist or escapes draft directory"
                 continue
             sel_path = sel.split("::", 1)[0]
             if sel_path == "./...":

@@ -333,3 +333,35 @@ def test_shell_boolean_flags_and_cross_project_report_run_id(tmp_path: Path, mon
         "report", ["--run-id", "other-project-run", "--format", "html"]
     )
     assert injected_report == ["report", "--run-id", "other-project-run", "--format", "html"]
+
+
+def test_wave3_shell_diff_runs_and_rich_escaping(tmp_path: Path) -> None:
+    """Wave 3.5: /diff filters --project, /runs forwards --json, Rich brackets escaped, /init & /mcp listed."""
+    from asta.models import Project
+    from asta.ui.shell import SLASH_COMMANDS, AstaInteractiveShell
+
+    cmds = {c for c, _, _ in SLASH_COMMANDS}
+    assert {"/init", "/mcp"} <= cmds
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    repo = tmp_path / "proj"
+    repo.mkdir()
+    proj = Project.create(str(repo), ws, scope_types=["unit"], name="demo")
+    proj.ownership_confirmed = True
+    proj.save(ws)
+
+    invoked: list[list[str]] = []
+    shell = AstaInteractiveShell(workspace_path=ws)
+    shell.active_project_id = proj.id
+    shell._invoke_cli = lambda argv: invoked.append(list(argv)) or 0  # type: ignore[method-assign]
+
+    shell._handle_diff(["--project", "p1", "run_a", "run_b", "--json"])
+    assert invoked[-1] == ["diff", "run_a", "run_b", "--project", "p1", "--json"]
+
+    shell._handle_runs(["--json"])
+    assert invoked[-1] == ["status", str(Path(proj.source_path)), "--list", "--json"]
+
+    # Rich markup in unknown slash command doesn't crash parser
+    shell.process_input("/[red]bad")
+

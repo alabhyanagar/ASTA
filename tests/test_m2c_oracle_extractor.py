@@ -183,7 +183,7 @@ def test_inspect_and_draft_ai_opt_in_wires_llm_client(tmp_path: Path, monkeypatc
                             "type": "pytest_unit",
                             "test_type": "unit",
                             "file": "tests/test_ai_edge.py",
-                            "content": "def test_edge(): assert True\n",
+                            "content": "from app import ping\n\ndef test_edge():\n    assert ping() == 'pong'\n",
                             "description": "AI edge test",
                         }
                     ],

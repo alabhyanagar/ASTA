@@ -378,11 +378,7 @@ class SecretRedactor:
             return result, redacted_paths
 
         elif isinstance(data, str):
-            redacted_str, inline_findings = cls.redact_text(data)
-            if inline_findings:
-                return redacted_str, [path]
-
-            # Check for secret patterns
+            # Check for secret patterns first so full header/token fields become "[REDACTED]".
             for pattern in cls.SECRET_PATTERNS:
                 import re
 
@@ -393,6 +389,11 @@ class SecretRedactor:
             for prefix in cls.SECRET_PREFIXES:
                 if data.startswith(prefix):
                     return "[REDACTED]", [path]
+
+            # Scrub inline tokens embedded mid-string (e.g. URLs, AKIA, AIza, sk-, PEM keys).
+            redacted_str, inline_findings = cls.redact_text(data)
+            if inline_findings:
+                return redacted_str, [path]
 
             # Check for long random strings (potential secrets)
             if (

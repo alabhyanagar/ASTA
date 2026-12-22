@@ -180,6 +180,7 @@ def compute_plan_content_hash(checks: list[PlanCheck], provenance: Any) -> str:
         "quality_gates": _prov("quality_gates"),
         **({"config_digest": _prov("config_digest")} if _prov("config_digest") is not None else {}),
         **({"ai_off": _prov("ai_off", True)} if _prov("ai_off", True) is False else {}),
+        **({"ai_advisory_used": True} if _prov("ai_advisory_used", False) else {}),
         **({"draft_dir": _prov("draft_dir")} if _prov("draft_dir") is not None else {}),
         **({"draft_bundle_sha256": _prov("draft_bundle_sha256")} if _prov("draft_bundle_sha256") is not None else {}),
         "checks": [
@@ -367,8 +368,6 @@ class DeterministicPlanner:
                 "draft_bundle_sha256": manifest.bundle_sha256,
                 "files": [f.model_dump() for f in manifest.files],
             }
-            # Store draft_binding in authorization_manifest for planner_specs
-            authorization_manifest["draft_binding"] = draft_binding
 
         # Apply user scope filtering
         checks = self._apply_scope_filter(checks, project_scope)
@@ -378,19 +377,27 @@ class DeterministicPlanner:
         if draft_binding:
             for check in checks:
                 if check.state in ("not_applicable", "unsupported") and check.capability_id in draft_by_cap:
-                    reason_l = check.reason.lower()
-                    if check.state == "unsupported" and (
-                        "no java" in reason_l or "no .net" in reason_l or "no go" in reason_l
-                    ):
-                        continue
+                    if check.state == "unsupported":
+                        # Only promote unsupported checks whose capability actually matches a draft
+                        # and is not blocked by missing toolchain/runtime prerequisites.
+                        if any(
+                            tag in check.capability_id
+                            for tag in ("junit_", "dotnet_", "go_")
+                        ):
+                            continue
                     check.state = "included"
                     check.reason = "Included via verified human-reviewed draft bundle"
 
-        # Resolve non-overlapping pytest selectors and bind execution details
+        # Resolve non-overlapping pytest selectors and bind execution details without mutating caller dict.
+        spec_manifest = (
+            {**authorization_manifest, "draft_binding": draft_binding}
+            if draft_binding
+            else authorization_manifest
+        )
         checks = self._bind_execution_specs(
             project,
             checks,
-            authorization_manifest,
+            spec_manifest,
             changed_mapping=changed_mapping,
             changed_result=changed_result,
             full_suite=full_suite,
@@ -766,7 +773,6 @@ class PlanChangeDetector:
                 removed.append(key)
             elif (
                 _get_val(old, "state") != _get_val(new, "state")
-                or _get_val(old, "content_hash") != _get_val(new, "content_hash")
                 or _get_val(old, "execution_spec", {}) != _get_val(new, "execution_spec", {})
                 or _get_val(old, "limits", {}) != _get_val(new, "limits", {})
             ):
@@ -1138,8 +1144,12 @@ def observe_and_propose_next_plan(
                                 *( [f"explore:{explore_id}"] if explore_id else [] ),
                             ],
                         )
-        except Exception:
-            pass
+        except Exception as exc:
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "AI follow-up proposal skipped (%s); keeping deterministic recommendations.", exc
+            )
 
     existing_by_cap = {c.capability_id: c for c in plan.checks}
     workflow = RecommendationReviewWorkflow(registry, ws)

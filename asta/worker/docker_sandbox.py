@@ -826,7 +826,8 @@ class DockerSandbox(BaseSandbox):
             if ".." in Path(mount.target).parts:
                 raise ValueError(f"Mount target path traversal disallowed: {mount.target}")
 
-            if target_lower.rstrip("/") == "/workspace/drafts":
+            target_norm = target_lower.rstrip("/")
+            if target_norm == "/workspace/drafts" or target_norm.startswith("/workspace/drafts/"):
                 if not mount.read_only:
                     raise ValueError("/workspace/drafts mount must be read-only (read_only=True)")
                 if Path(mount.source).is_symlink():

@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
+from typing import Any
 
 from click.testing import CliRunner
 
 from apps.mcp.server import create_mcp_server as apps_create_mcp_server
 from asta.cli import cli
 from asta.mcp_server import AstaMCPService, create_mcp_server
-from asta.models import project_add_command
+from asta.models import Project, project_add_command
 
 
 def test_mcp_server_registers_all_core_tools(tmp_path: Path) -> None:
@@ -234,8 +236,10 @@ def test_mcp_lifecycle_init_suggest_draft_status_and_plan_parity(
     )
     assert updated["ok"] is True
 
-    # Delete removes project dir, reports dir, and removes project from asta_project_list without touching repo
-    deleted = _call("asta_project_delete", {"path_or_url": str(repo)})
+    # Delete requires explicit confirm_delete=True
+    del_blocked = _call("asta_project_delete", {"path_or_url": str(repo)})
+    assert del_blocked["ok"] is False and del_blocked["status"] == "confirmation_required"
+    deleted = _call("asta_project_delete", {"path_or_url": str(repo), "confirm_delete": True})
     assert deleted["ok"] is True
     assert not (ws / ".asta" / "projects" / proj_id).exists()
     assert not rep_dir.exists()
@@ -286,3 +290,108 @@ def test_mcp_lifecycle_init_suggest_draft_status_and_plan_parity(
     assert dft["page_contexts_count"] == 1
     assert Path(dft["output_dir"]).resolve() == (ws / ".asta" / "projects" / bb_id / "drafts").resolve()
     assert (Path(dft["output_dir"]) / "tests" / "e2e" / "crawled_web.spec.ts").exists()
+
+
+def test_wave3_mcp_security_guards_and_rerun_forwarding(tmp_path: Path, monkeypatch) -> None:
+    """Wave 3.1/3.2: MCP ownership/delete/path/hash guards, diff scoping, and rerun_project forwarding."""
+    from types import SimpleNamespace
+
+    from asta.worker.runner import WorkerRunner
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    repo = tmp_path / "repo"
+    (repo / "tests").mkdir(parents=True)
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname="r"\nversion="0.1.0"\ndependencies=["pytest>=8.0"]\n', encoding="utf-8"
+    )
+    (repo / "tests" / "test_ok.py").write_text("def test_ok():\n    assert 1 + 1 == 2\n", encoding="utf-8")
+
+    server = create_mcp_server(ws)
+
+    def _call(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        res = asyncio.run(server.call_tool(name, args))
+        assert res.is_error is False
+        assert res.structured_content is not None
+        return dict(res.structured_content)
+
+    # 1) asta_project_add defaults confirm_ownership=False
+    r_add_no_confirm = _call("asta_project_add", {"path_or_url": str(repo)})
+    assert r_add_no_confirm["ok"] is False
+    assert r_add_no_confirm["status"] == "confirmation_required"
+
+    assert _call("asta_project_add", {"path_or_url": str(repo), "confirm_ownership": True})["ok"]
+
+    # 2) asta_init / asta_draft confine output paths
+    r_init_esc = _call("asta_init", {"path": str(repo), "output_path": str(tmp_path / "escape.toml")})
+    assert r_init_esc["ok"] is False and r_init_esc["error_code"] == "invalid_output_path"
+    r_draft_esc = _call("asta_draft", {"path_or_url": str(repo), "output_dir": str(tmp_path / "escape_drafts")})
+    assert r_draft_esc["ok"] is False and r_draft_esc["error_code"] == "invalid_output_dir"
+
+    # 3) asta_test refuses auto-approving a fresh plan without matching expected_plan_hash
+    r_test = _call(
+        "asta_test",
+        {"path_or_url": str(repo), "types": ["unit"], "confirm_human_approval": True, "no_ai": True},
+    )
+    assert r_test["ok"] is False
+    assert r_test["status"] == "confirmation_required"
+    assert r_test["content_hash"]
+
+    # 4) asta_diff does NOT leak runs from other projects when path_or_url is supplied
+    other_repo = tmp_path / "other"
+    other_repo.mkdir()
+    assert _call("asta_project_add", {"path_or_url": str(other_repo), "confirm_ownership": True})["ok"]
+    other_proj = Project.load(str(other_repo), ws)
+    assert other_proj is not None
+    other_runs = other_proj.get_runs_dir(ws)
+    other_runs.mkdir(parents=True, exist_ok=True)
+    (other_runs / "run_other_a.json").write_text(json.dumps({"run_id": "run_other_a", "checks": []}), encoding="utf-8")
+    (other_runs / "run_other_b.json").write_text(json.dumps({"run_id": "run_other_b", "checks": []}), encoding="utf-8")
+    diff_res = _call("asta_diff", {"run_a": "run_other_a", "run_b": "run_other_b", "path_or_url": str(repo)})
+    assert diff_res["ok"] is False and diff_res["status"] == "not_found"
+
+    # 5) WorkerRunner.rerun_project forwards explicit_check_keys, prior_run_id, flake_check, fail_fast
+    proj = Project.load(str(repo), ws)
+    assert proj is not None
+    pln = _call("asta_plan", {"path_or_url": str(repo), "scope_types": ["unit"], "no_ai": True})
+    assert _call("asta_approve", {"path_or_url": str(repo), "plan_hash": pln["content_hash"], "confirm_human_approval": True})["ok"]
+    proj = Project.load(str(repo), ws)
+    assert proj is not None
+
+    p_runs = proj.get_runs_dir(ws)
+    p_runs.mkdir(parents=True, exist_ok=True)
+    plan_obj = proj.get_current_plan(ws)
+    assert plan_obj is not None
+    first_key = plan_obj.get_included_checks()[0].key
+    (p_runs / "run_run_prev.json").write_text(
+        json.dumps({"run_id": "run_prev", "project_id": proj.id, "checks": [{"check_key": first_key, "status": "Flaky"}]}),
+        encoding="utf-8",
+    )
+
+    seen_exec_kw: dict[str, Any] = {}
+
+    def _fake_exec_run(self, **kw: Any) -> Any:
+        seen_exec_kw.update(kw)
+        return SimpleNamespace(
+            exit_code=0,
+            to_dict=lambda: {"run_id": "run_new", "project_id": proj.id, "checks": []},
+        )
+
+    runner = WorkerRunner(ws)
+    monkeypatch.setattr(WorkerRunner, "execute_run", _fake_exec_run)
+    runner.rerun_project(
+        project=proj,
+        selected_types=["unit"],
+        prior_run_id="run_prev",
+        flake_check=True,
+        fail_fast=True,
+        timeout_override=42,
+        keep_artifacts_on_fail=True,
+    )
+    assert seen_exec_kw["explicit_check_keys"] == {first_key}
+    assert seen_exec_kw["prior_run_id"] == "run_prev"
+    assert seen_exec_kw["flake_check"] is True
+    assert seen_exec_kw["fail_fast"] is True
+    assert seen_exec_kw["timeout_override"] == 42
+    assert seen_exec_kw["keep_artifacts_on_fail"] is True
+

@@ -1739,6 +1739,14 @@ class WorkerRunner:
             progress_cb=progress_cb,
             plan_selector=plan_selector,
             run_name=normalized_run_name,
+            fail_fast=bool(kwargs.get("fail_fast", False)),
+            timeout_override=kwargs.get("timeout_override"),
+            keep_artifacts_on_fail=bool(kwargs.get("keep_artifacts_on_fail", False)),
+            explicit_check_keys=(
+                {c.key for c in included_checks} if flake_check and prior_run_id else None
+            ),
+            prior_run_id=prior_run_id,
+            flake_check=flake_check,
         )
         # Annotate link to prior run in persisted JSON without altering prior run files.
         summary_dict = summary.to_dict()

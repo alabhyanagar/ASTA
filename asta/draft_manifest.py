@@ -122,6 +122,9 @@ def load_and_verify_draft_dir(
     elif set(actual_hashes.keys()) - set(manifest_test_hashes.keys()) - set(manifest.synthetic_datasets):
         raise ValueError("Unmanifested file detected in draft directory")
 
+    if manifest.files and not manifest.bundle_sha256:
+        raise ValueError("Draft manifest is missing required bundle_sha256 for non-empty files")
+
     if manifest.bundle_sha256 and actual_bundle != manifest.bundle_sha256:
         raise ValueError("Draft bundle SHA-256 mismatch against manifest")
 

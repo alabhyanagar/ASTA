@@ -20,6 +20,7 @@ from prompt_toolkit.history import InMemoryHistory
 from prompt_toolkit.shortcuts import CompleteStyle, PromptSession
 from rich import box
 from rich.console import Console
+from rich.markup import escape as escape_markup
 from rich.panel import Panel
 from rich.table import Table
 
@@ -51,6 +52,8 @@ SLASH_COMMANDS: tuple[tuple[str, str, str], ...] = (
     ("/fix", "[path] --allow-source-fix", "Draft & Docker-verify isolated APP_BUG patch (opt-in)"),
     ("/heal", "[path] [opts]", "Heal broken imports/syntax/fixtures in .asta/drafts/"),
     ("/ai", "[setup|status|disable] [opts]", "Configure or inspect single-API AI integration"),
+    ("/init", "[path] [opts]", "Generate schema-v1 asta.toml from inspection"),
+    ("/mcp", "", "Launch ASTA MCP stdio server"),
     ("/clear", "", "Clear screen and reprint the ASTA header"),
     ("/help", "", "Show interactive slash commands and examples"),
     ("/exit", "", "Exit the interactive ASTA shell"),
@@ -711,44 +714,49 @@ class AstaInteractiveShell:
 
     def _handle_runs(self, args: list[str]) -> None:
         show_all = any(a.lower() in {"all", "--all"} for a in args)
+        extra_flags = [a for a in args if a.lower() not in {"all", "--all"}]
         proj = self.get_active_project()
         if proj is not None and not show_all:
             target = self._target_for_active_project() or proj.source_path
-            self._invoke_cli(["status", target, "--list"])
+            self._invoke_cli(["status", target, "--list", *extra_flags])
         else:
-            self._invoke_cli(["status", "--list"])
+            self._invoke_cli(["status", "--list", *extra_flags])
 
     def _handle_diff(self, args: list[str]) -> None:
         proj = self.get_active_project()
         target = self._target_for_active_project()
-        # Parse args to extract --project value and positional run_a/run_b
-        positional = []
-        skip_next = False
-        project_value = None
-        for token in args:
-            if skip_next:
-                skip_next = False
-                continue
+        # Separate positionals from flags, filtering out --project (and its value) when re-injecting.
+        positional: list[str] = []
+        extra_opts: list[str] = []
+        project_value: str | None = None
+        i = 0
+        while i < len(args):
+            token = args[i]
             if token.startswith("--project="):
                 project_value = token.split("=", 1)[1]
+                i += 1
                 continue
             if token == "--project":
-                skip_next = True
+                if i + 1 < len(args):
+                    project_value = args[i + 1]
+                    i += 2
+                else:
+                    i += 1
                 continue
             if token.startswith("-"):
-                # It's an option like --json, skip
+                extra_opts.append(token)
+                i += 1
                 continue
             positional.append(token)
+            i += 1
+
         if len(positional) >= 2:
             cli_args = ["diff", positional[0], positional[1]]
-            if target is not None and project_value is None:
-                cli_args.extend(["--project", target])
-            elif project_value is not None:
+            if project_value is not None:
                 cli_args.extend(["--project", project_value])
-            # Add remaining options
-            for token in args:
-                if token.startswith("-"):
-                    cli_args.append(token)
+            elif target is not None:
+                cli_args.extend(["--project", target])
+            cli_args.extend(extra_opts)
             self._invoke_cli(cli_args)
             return
 
@@ -768,10 +776,10 @@ class AstaInteractiveShell:
         for idx, (summary, _p) in enumerate(runs[:20], start=1):
             table.add_row(
                 str(idx),
-                summary.get("run_name") or "-",
-                str(summary.get("run_id") or ""),
+                escape_markup(str(summary.get("run_name") or "-")),
+                escape_markup(str(summary.get("run_id") or "")),
                 f"rev {summary['plan_revision']}" if summary.get("plan_revision") is not None else "-",
-                str(summary.get("verdict") or summary.get("status") or ""),
+                escape_markup(str(summary.get("verdict") or summary.get("status") or "")),
             )
         self.console.print(table)
 
@@ -785,15 +793,22 @@ class AstaInteractiveShell:
                     return str(s.get("run_name") or s.get("run_id") or "")
             return raw
 
-        first_pick = args[0] if len(args) == 1 else _resolve_pick(self._ask_optional("Run A (# / name / id): "))
+        first_pick = (
+            positional[0]
+            if len(positional) == 1
+            else _resolve_pick(self._ask_optional("Run A (# / name / id): "))
+        )
         if not first_pick:
             return
         second_pick = _resolve_pick(self._ask_optional("Run B (# / name / id): "))
         if not second_pick:
             return
         cli_args = ["diff", first_pick, second_pick]
-        if target is not None:
+        if project_value is not None:
+            cli_args.extend(["--project", project_value])
+        elif target is not None:
             cli_args.extend(["--project", target])
+        cli_args.extend(extra_opts)
         self._invoke_cli(cli_args)
 
     def _handle_run_or_rerun(self, cmd: str, args: list[str]) -> None:
@@ -816,10 +831,15 @@ class AstaInteractiveShell:
                     validate_run_name_available(self.workspace_path, proj, entered)
                     extra_args.extend(["--name", entered])
                 except ValueError as exc:
-                    self.console.print(f"[red]{exc}[/red]")
+                    self.console.print(f"[red]{escape_markup(str(exc))}[/red]")
                     retry = self._ask_optional("Enter a different Run Name (or Enter to run unnamed): ")
                     if retry:
-                        extra_args.extend(["--name", retry])
+                        try:
+                            validate_run_name_available(self.workspace_path, proj, retry)
+                            extra_args.extend(["--name", retry])
+                        except ValueError as retry_exc:
+                            self.console.print(f"[red]{escape_markup(str(retry_exc))}[/red]")
+                            return
 
         argv = self._inject_project_if_missing(cmd, extra_args)
         self._invoke_cli(argv)
@@ -830,7 +850,7 @@ class AstaInteractiveShell:
         if not proposed:
             self.console.print(
                 Panel(
-                    f"Could not interpret '{text}' as an ASTA command or test scope.\n"
+                    f"Could not interpret '{escape_markup(text)}' as an ASTA command or test scope.\n"
                     "Try [bold]/help[/bold] for commands or describe scope like 'run unit and integration tests'.",
                     border_style="yellow",
                     title="ASTA Assistant",
@@ -842,7 +862,7 @@ class AstaInteractiveShell:
         if proj is None:
             self.console.print(
                 Panel(
-                    f"Detected scope: [bold]{', '.join(proposed)}[/bold].\n"
+                    f"Detected scope: [bold]{escape_markup(', '.join(proposed))}[/bold].\n"
                     "No active project selected yet — run [bold]/add <path>[/bold] or [bold]/projects[/bold] first.",
                     border_style="cyan",
                     title="Scope Proposal",
@@ -852,7 +872,8 @@ class AstaInteractiveShell:
 
         self.console.print(
             Panel(
-                f"Detected test scope: [bold green]{', '.join(proposed)}[/bold green] for project [bold]{proj.name}[/bold].",
+                f"Detected test scope: [bold green]{escape_markup(', '.join(proposed))}[/bold green] "
+                f"for project [bold]{escape_markup(proj.name)}[/bold].",
                 border_style="cyan",
                 title="NL Scope Proposal",
             )
@@ -928,7 +949,9 @@ class AstaInteractiveShell:
                             self.active_project_id = loaded.id
                 return True
 
-            self.console.print(f"[red]Unknown slash command '{head}'. Type /help for available commands.[/red]")
+            self.console.print(
+                f"[red]Unknown slash command '{escape_markup(head)}'. Type /help for available commands.[/red]"
+            )
             return True
 
         # Non-slash raw CLI commands (only when syntax clearly matches CLI invocation,
@@ -940,13 +963,23 @@ class AstaInteractiveShell:
             self._invoke_cli(self._inject_project_if_missing(head, args))
             return True
 
-        # Also treat bare plan/run names as CLI commands (e.g. "plan_name" or "run_name")
-        if len(args) == 0 and self._looks_like_saved_name(head):
+        # Only route saved PLAN names (not run names) to `plan --select`.
+        if len(args) == 0 and self._looks_like_saved_plan_name(head):
             self._invoke_cli(self._inject_project_if_missing("plan", ["--select", head]))
             return True
 
         self._handle_natural_language(raw)
         return True
+
+    def _looks_like_saved_plan_name(self, name: str) -> bool:
+        """Check if name matches a saved plan name for the active project (excluding run names)."""
+        proj = self.get_active_project()
+        if not proj:
+            return False
+        for row in summarize_project_plans(proj, self.workspace_path):
+            if row.get("plan_name") == name:
+                return True
+        return False
 
     @staticmethod
     def _looks_like_cli_command(head: str, args: list[str]) -> bool:

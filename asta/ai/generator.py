@@ -43,7 +43,7 @@ from asta.draft_manifest import (
 
 logger = logging.getLogger(__name__)
 
-_URL_RE = re.compile(r"https?://[^\s'\"`<>)]+")
+_URL_RE = re.compile(r"(?:https?|wss?)://[^\s'\"`<>)]+", re.IGNORECASE)
 _TEST_FILE_PATTERNS = (
     re.compile(r"^(.+/)?test_[^/]+\.py$"),
     re.compile(r"^(.+/)?[^/]+_test\.py$"),
@@ -54,13 +54,54 @@ _TEST_FILE_PATTERNS = (
 )
 
 
+def _strip_js_comments(content: str) -> str:
+    """Strip // and /* */ comments outside string literals so quotes/expect() inside comments don't skew checks."""
+    out: list[str] = []
+    i = 0
+    n = len(content)
+    in_quote: str | None = None
+    escaped = False
+    while i < n:
+        ch = content[i]
+        if in_quote is not None:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            in_quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and content[i + 1] == "/":
+            i += 2
+            while i < n and content[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and content[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (content[i] == "*" and content[i + 1] == "/"):
+                i += 1
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _is_balanced(content: str) -> bool:
+    stripped = _strip_js_comments(content)
     pairs = {"(": ")", "{": "}", "[": "]"}
     closing = {v: k for k, v in pairs.items()}
     stack: list[str] = []
     in_quote: str | None = None
     escaped = False
-    for ch in content:
+    for ch in stripped:
         if escaped:
             escaped = False
             continue
@@ -106,7 +147,7 @@ def _check_urls_in_scope(
         host = (parsed.hostname or "").lower()
         origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
         if allowed_origins:
-            if origin not in allowed_origins and host not in {"localhost", "127.0.0.1", "::1"}:
+            if origin not in allowed_origins:
                 errors.append(f"Out-of-scope URL not in allowed targets: {raw_url}")
         elif is_ai_generated and host not in {
             "localhost",
@@ -124,11 +165,31 @@ def _count_python_assertions_and_stubs(tree: ast.AST) -> tuple[int, list[str]]:
     errors: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Assert):
-            assertions += 1
+            if isinstance(node.test, ast.Constant) and node.test.value is True:
+                errors.append("Tautological 'assert True' rejected")
+            elif (
+                isinstance(node.test, ast.Compare)
+                and len(node.test.ops) == 1
+                and isinstance(node.test.ops[0], ast.Eq)
+                and len(node.test.comparators) == 1
+                and ast.dump(node.test.left, include_attributes=False)
+                == ast.dump(node.test.comparators[0], include_attributes=False)
+            ):
+                errors.append("Tautological self-comparison assertion rejected")
+            else:
+                assertions += 1
         elif isinstance(node, ast.With):
             for item in node.items:
-                if "raises" in ast.unparse(item.context_expr):
-                    assertions += 1
+                ctx = item.context_expr
+                if isinstance(ctx, ast.Call):
+                    fn = ctx.func
+                    if (
+                        isinstance(fn, ast.Attribute)
+                        and fn.attr in {"raises", "assertRaises", "assertRaisesRegex"}
+                        and isinstance(fn.value, ast.Name)
+                        and fn.value.id in {"pytest", "self", "unittest"}
+                    ):
+                        assertions += 1
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Attribute) and node.func.attr.startswith("assert"):
                 assertions += 1
@@ -195,13 +256,27 @@ def validate_generated_draft(
     elif lower_stack in ("javascript", "typescript", "playwright") or normalized.endswith(
         (".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs")
     ):
+        cleaned_js = _strip_js_comments(content)
         if not _is_balanced(content):
             errors.append(f"Unbalanced brackets/braces in {normalized}")
-        if not re.search(r"\b(test|it)\s*\(", content):
+        test_matches = list(re.finditer(r"\b(?:test|it)\s*\(", cleaned_js))
+        if not test_matches:
             errors.append(f"Missing test()/it() block in {normalized}")
-        assertion_count = len(re.findall(r"\b(expect|assert)\s*\(", content))
+        if is_ai_generated and re.search(
+            r"\bexpect\s*\(\s*(true|1)\s*\)\s*\.\s*(toBe|toEqual|toStrictEqual)\s*\(\s*\1\s*\)",
+            cleaned_js,
+            flags=re.IGNORECASE,
+        ):
+            errors.append(f"Tautological expect() assertion rejected in {normalized}")
+        assertion_count = len(re.findall(r"\b(expect|assert)\s*\(", cleaned_js))
         if assertion_count < 1:
             errors.append(f"JS/TS draft has zero assertions: {normalized}")
+        elif len(test_matches) > 1:
+            for idx, m in enumerate(test_matches):
+                end_pos = test_matches[idx + 1].start() if idx + 1 < len(test_matches) else len(cleaned_js)
+                chunk = cleaned_js[m.start() : end_pos]
+                if not re.search(r"\b(expect|assert)\s*\(", chunk):
+                    errors.append(f"JS/TS test block #{idx + 1} has zero assertions in {normalized}")
     else:
         if not _is_balanced(content):
             errors.append(f"Unbalanced braces in {normalized}")
@@ -261,6 +336,7 @@ class DraftGenerator:
             target_url=target_url,
             llm_client=llm_client,
             ai_enabled=ai_enabled,
+            confirm_remote_cb=confirm_remote_cb,
         )
 
         fields: list[SyntheticFieldSpec] = []
@@ -365,9 +441,10 @@ class DraftGenerator:
             )
             used_ai = False
             for fb in fallback_files[:max_files]:
+                fb_content, _ = SecretRedactor.redact_text(fb.content)
                 valid, assertion_count, val_errors = validate_generated_draft(
                     fb.filename,
-                    fb.content,
+                    fb_content,
                     stack=fb.stack,
                     allowed_targets=allowed_targets,
                     is_ai_generated=False,
@@ -377,12 +454,12 @@ class DraftGenerator:
                     continue
                 target_file = output_dir / fb.filename
                 target_file.parent.mkdir(parents=True, exist_ok=True)
-                target_file.write_text(fb.content, encoding="utf-8", newline="\n")
+                target_file.write_text(fb_content, encoding="utf-8", newline="\n")
                 entries.append(
                     DraftFileEntry(
                         path=fb.filename.replace("\\", "/"),
-                        sha256=_sha256_bytes(fb.content.encode("utf-8")),
-                        size_bytes=len(fb.content.encode("utf-8")),
+                        sha256=_sha256_bytes(fb_content.encode("utf-8")),
+                        size_bytes=len(fb_content.encode("utf-8")),
                         stack=fb.stack,
                         test_type=fb.test_type,
                         scenario_ids=list(fb.scenario_ids),

@@ -201,7 +201,10 @@ def sta_draft(
             confirm_remote_cb=confirm_remote_cb,
             intake_mode=getattr(project, "intake_mode", "local"),
             target_url=getattr(project, "target_url", None),
-            ai_sub_dir=bool(effective_ai and output_dir is None),
+            ai_sub_dir=bool(
+                (effective_ai or focus is not None or model_override is not None)
+                and output_dir is None
+            ),
         )
     except Exception as exc:
         raise AstaCliError(

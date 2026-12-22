@@ -282,8 +282,13 @@ class RecommendationManager:
                 existing.suggested_scope_types = list(item.suggested_scope_types)
                 stored.append(existing)
             else:
-                self.recommendations[item.recommendation_id] = item
-                stored.append(item)
+                prior_decided = self.recommendations.get(item.recommendation_id)
+                if prior_decided is not None and prior_decided.status != "pending":
+                    # Preserve historical approved/declined decisions instead of overwriting them.
+                    stored.append(prior_decided)
+                else:
+                    self.recommendations[item.recommendation_id] = item
+                    stored.append(item)
         return stored
 
     def review_recommendation(
@@ -838,6 +843,8 @@ def approve_command(
     quiet: bool = False,
     plan_selector: int | str | None = None,
     include_drafts: str | Path | None = None,
+    actor_id: str = "cli-user",
+    actor_source: str = "cli",
 ) -> dict[str, Any]:
     """CLI command for reviewing and approving checks."""
     import click
@@ -880,6 +887,8 @@ def approve_command_impl(
     quiet: bool = False,
     plan_selector: int | str | None = None,
     include_drafts: str | Path | None = None,
+    actor_id: str = "cli-user",
+    actor_source: str = "cli",
 ) -> dict[str, Any]:
     """Review and approve checks; high-risk checks await separate authorization."""
     import click
@@ -1080,13 +1089,14 @@ def approve_command_impl(
         for chk, rec in approved_pairs:
             if rec is not None:
                 workflow.rec_manager.review_recommendation(
-                    rec.recommendation_id, "approved", reviewer="cli-user"
+                    rec.recommendation_id, "approved", reviewer=actor_id
                 )
                 promoted_rec_ids.append(rec.recommendation_id)
                 if rec.suggested_draft_dir and draft_override is None and not plan_draft_dir:
-                    cand_dir = Path(rec.suggested_draft_dir)
-                    if cand_dir.is_dir():
-                        draft_override = cand_dir
+                    if include_drafts:
+                        cand_dir = Path(rec.suggested_draft_dir).resolve()
+                        if cand_dir == Path(include_drafts).resolve() and cand_dir.is_dir():
+                            draft_override = cand_dir
             if chk is not None:
                 chk_rank = risk_order.get(str(chk.risk_level or "low").lower(), 0)
                 if chk_rank > approved_risk_rank:
@@ -1109,7 +1119,7 @@ def approve_command_impl(
         for chk, rec in declined_pairs:
             if rec is not None:
                 workflow.rec_manager.review_recommendation(
-                    rec.recommendation_id, "declined", reviewer="cli-user"
+                    rec.recommendation_id, "declined", reviewer=actor_id
                 )
                 declined_rec_ids.append(rec.recommendation_id)
             if chk is not None and chk.state == "pending_recommendation":
@@ -1124,17 +1134,39 @@ def approve_command_impl(
             from asta.planner import DeterministicPlanner
 
             cfg_data = load_project_configuration(Path(project.source_path)) or {}
-            eff_target = getattr(project, "target_url", None)
+            existing_target = getattr(project, "target_url", None)
+            existing_service_sidecars: list[str] = []
+            existing_sidecar: dict[str, Any] | None = None
+            existing_pw_shard: str | None = None
+            for prev_chk in plan.checks:
+                prev_spec = getattr(prev_chk, "execution_spec", None) or {}
+                if not existing_target and prev_spec.get("target_url"):
+                    existing_target = str(prev_spec["target_url"])
+                if not existing_service_sidecars and prev_spec.get("service_sidecars"):
+                    existing_service_sidecars = list(prev_spec["service_sidecars"])
+                if existing_sidecar is None and isinstance(prev_spec.get("sidecar"), dict):
+                    existing_sidecar = dict(prev_spec["sidecar"])
+                if existing_pw_shard is None and prev_spec.get("playwright_shard"):
+                    existing_pw_shard = str(prev_spec["playwright_shard"])
+
             api_exec, _ = _resolve_api_plan_inputs(
                 Path(project.source_path),
                 cfg_data.get("api") or {},
-                eff_target,
+                existing_target,
                 None,
                 project_runs_dir=project.get_runs_dir(ws_path),
                 black_box_mode=(getattr(project, "intake_mode", "local") == "black_box"),
             )
             _, bb_execution_cfg = prepare_black_box_plan_inputs(
                 ws_path, project, api_exec.get("target_url")
+            )
+            oracles_dir = ws_path / ".asta" / "projects" / project.id / "context" / "oracles.json"
+            has_req_oracles = oracles_dir.is_file()
+            prov = plan.provenance
+            prev_full_suite = bool(
+                prov.get("scoping_mode", "full") == "full"
+                if isinstance(prov, dict)
+                else getattr(prov, "scoping_mode", "full") == "full"
             )
             rebind_manifest: dict[str, Any] = {
                 "allowed_targets": api_exec["allowed_targets"],
@@ -1150,11 +1182,26 @@ def approve_command_impl(
                     cfg_data.get("auth") or {}, cfg_data.get("api") or {}
                 ),
                 "quality_gates": cfg_data.get("quality_gates") or {},
+                "has_requirement_oracles": has_req_oracles,
+                **(
+                    {"service_sidecars": existing_service_sidecars}
+                    if existing_service_sidecars
+                    else {}
+                ),
+                **({"sidecar": existing_sidecar} if existing_sidecar is not None else {}),
+                **({"playwright_shard": existing_pw_shard} if existing_pw_shard else {}),
             }
             active_draft = Path(plan_draft_dir) if plan_draft_dir else draft_override
             if active_draft is not None:
                 try:
-                    dm = load_and_verify_draft_dir(active_draft)
+                    expected_sha = (
+                        plan_draft_bundle_sha256
+                        if plan_draft_dir and active_draft == Path(plan_draft_dir)
+                        else None
+                    )
+                    dm = load_and_verify_draft_dir(
+                        active_draft, expected_bundle_sha256=expected_sha
+                    )
                     rebind_manifest["draft_binding"] = {
                         "draft_dir": str(active_draft.resolve()),
                         "draft_file_hashes": dict(dm.all_file_hashes),
@@ -1177,7 +1224,9 @@ def approve_command_impl(
                         "data": {"project_id": project.id, "project_name": project.name},
                     }
             planner_inst = DeterministicPlanner(registry)
-            plan.checks = planner_inst._bind_execution_specs(project, plan.checks, rebind_manifest)
+            plan.checks = planner_inst._bind_execution_specs(
+                project, plan.checks, rebind_manifest, full_suite=prev_full_suite
+            )
 
     new_hash = (
         plan.recompute_content_hash()
@@ -1344,7 +1393,7 @@ def approve_command_impl(
         risk_approval=plan.risk_approval,
         approved_checks=[c.capability_id for c in included],
         excluded_checks=[c.capability_id for c in excluded],
-        reviewer="cli-user",
+        reviewer=actor_id,
         source_path=str(Path(project.source_path).resolve()),
         execution_bindings=execution_bindings,
         project_id=project.id,
@@ -1370,8 +1419,8 @@ def approve_command_impl(
             event_type=AuditEventType.SCOPE_MODIFIED,
             severity=AuditSeverity.INFO,
             actor_type=AuditActorType.USER,
-            actor_id="cli-user",
-            actor_source="cli",
+            actor_id=actor_id,
+            actor_source=actor_source,
             entity_type="plan",
             entity_id=f"{project.id}:{plan.plan_revision}",
             action="exclude_checks",
@@ -1384,8 +1433,8 @@ def approve_command_impl(
             },
         )
     audit.plan_approved(
-        actor_id="cli-user",
-        actor_source="cli",
+        actor_id=actor_id,
+        actor_source=actor_source,
         plan_id=f"{project.id}:{plan.plan_revision}",
         plan_hash=plan.content_hash,
         approved_checks=[check.capability_id for check in included],

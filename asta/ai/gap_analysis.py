@@ -645,12 +645,12 @@ def _suggest_python_unit_tests(project_root: Path) -> dict[str, Any]:
         "stack": "python",
         "file": f"tests/unit/test_{module_name}.py",
         "content": f'''"""Unit tests for {module_name}."""
-import pytest
-from {module_name} import *
+import importlib
 
-def test_example():
-    """Example unit test - replace with actual tests."""
-    assert True  # Replace with actual assertions
+def test_module_imports():
+    """Verify {module_name} imports cleanly — replace with behavior assertions."""
+    mod = importlib.import_module("{module_name}")
+    assert mod.__name__ == "{module_name}"
 ''',
         "description": f"Unit test template for {module_name}",
     }

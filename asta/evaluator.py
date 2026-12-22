@@ -6,6 +6,7 @@ This module must never import or invoke any AI/LLM provider or gateway.
 from __future__ import annotations
 
 import ast
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -1180,15 +1181,41 @@ def _is_constant_expr(expr: ast.AST) -> bool:
 
 
 def _is_tautological_assert(expr: ast.expr) -> bool:
-    """Return True for vacuous constant assertions like ``assert True`` or ``assert 1 == 1``."""
+    """Return True for vacuous constant/boolean/self-compare assertions."""
     if _is_constant_expr(expr):
         if isinstance(expr, ast.Constant) and expr.value is False:
             return False
+        if isinstance(expr, ast.Compare):
+            try:
+                return bool(ast.literal_eval(expr))
+            except Exception:
+                return True
         return True
+    if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.Or):
+        for val in expr.values:
+            if _is_constant_expr(val):
+                try:
+                    if bool(ast.literal_eval(val)):
+                        return True
+                except Exception:
+                    pass
     if isinstance(expr, ast.Compare):
-        return _is_constant_expr(expr.left) and all(
+        if (
+            len(expr.ops) == 1
+            and len(expr.comparators) == 1
+            and isinstance(expr.ops[0], (ast.Eq, ast.Is, ast.GtE, ast.LtE, ast.In))
+            and ast.dump(expr.left, include_attributes=False)
+            == ast.dump(expr.comparators[0], include_attributes=False)
+        ):
+            return True
+        if _is_constant_expr(expr.left) and all(
             _is_constant_expr(comp) for comp in expr.comparators
-        )
+        ):
+            try:
+                # Only treat constant comparisons that evaluate to True as tautologies (not `assert 1 == 2`).
+                return bool(eval(compile(ast.Expression(expr), "<const>", "eval"), {"__builtins__": {}}, {}))
+            except Exception:
+                return True
     return False
 
 
@@ -1232,9 +1259,93 @@ def _function_is_stub(func_node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool
         for stmt in body
     ):
         return True
-    if len(body) == 1 and isinstance(body[0], ast.Expr) and "skip" in ast.unparse(body[0]).lower():
-        return True
+    if len(body) == 1 and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Call):
+        call_func = body[0].value.func
+        call_name = (
+            call_func.attr
+            if isinstance(call_func, ast.Attribute)
+            else (call_func.id if isinstance(call_func, ast.Name) else "")
+        )
+        call_base = (
+            call_func.value.id
+            if isinstance(call_func, ast.Attribute) and isinstance(call_func.value, ast.Name)
+            else ""
+        )
+        if call_name in {"skip", "xfail"} and call_base in {"", "pytest", "unittest", "self"}:
+            return True
     return False
+
+
+def _collect_skip_xfail_count(func_node: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+    """Count pytest/unittest skip or xfail markers/calls on a test function."""
+    count = 0
+    for dec in func_node.decorator_list:
+        dec_txt = ast.unparse(dec).lower()
+        if any(tok in dec_txt for tok in ("mark.skip", "mark.skipif", "mark.xfail", "unittest.skip")):
+            count += 1
+    for node in ast.walk(func_node):
+        if isinstance(node, ast.Call):
+            fn = node.func
+            if isinstance(fn, ast.Attribute) and fn.attr in {"skip", "xfail"}:
+                if isinstance(fn.value, ast.Name) and fn.value.id in {"pytest", "unittest", "self"}:
+                    count += 1
+            elif isinstance(fn, ast.Name) and fn.id in {"skip", "xfail"}:
+                count += 1
+    return count
+
+
+def _iter_effective_statements(node: ast.AST) -> list[ast.AST]:
+    """Walk statements excluding dead `if False:` branches and `try` bodies swallowing AssertionError."""
+    out: list[ast.AST] = []
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        stmts = node.body
+    else:
+        stmts = list(ast.iter_child_nodes(node))
+    stack: list[ast.AST] = list(reversed(stmts))
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(cur, ast.If):
+            is_dead = False
+            if _is_constant_expr(cur.test):
+                try:
+                    is_dead = not bool(ast.literal_eval(cur.test))
+                except Exception:
+                    is_dead = False
+            if is_dead:
+                stack.extend(reversed(cur.orelse))
+                continue
+        if isinstance(cur, ast.Try):
+            swallows = False
+            for handler in cur.handlers:
+                if handler.type is None:
+                    swallows = True
+                elif isinstance(handler.type, ast.Name) and handler.type.id in {
+                    "AssertionError",
+                    "Exception",
+                    "BaseException",
+                }:
+                    swallows = True
+                elif isinstance(handler.type, ast.Tuple):
+                    for elt in handler.type.elts:
+                        if isinstance(elt, ast.Name) and elt.id in {
+                            "AssertionError",
+                            "Exception",
+                            "BaseException",
+                        }:
+                            swallows = True
+            if swallows:
+                # Ignore assertions inside try body when handler swallows assertion failures.
+                for handler in cur.handlers:
+                    stack.extend(reversed(handler.body))
+                stack.extend(reversed(cur.orelse))
+                stack.extend(reversed(cur.finalbody))
+                continue
+        out.append(cur)
+        for child in reversed(list(ast.iter_child_nodes(cur))):
+            stack.append(child)
+    return out
 
 
 def _profile_function_assertions(
@@ -1258,7 +1369,7 @@ def _profile_function_assertions(
     tautologies = 0
     is_none_only = 0
 
-    for node in _iter_shallow_statements(func_node):
+    for node in _iter_effective_statements(func_node):
         if isinstance(node, ast.Assert):
             if _is_tautological_assert(node.test):
                 tautologies += 1
@@ -1338,6 +1449,21 @@ def _collect_sut_mock_targets(
                     local = alias.asname or alias.name
                     sut_local_symbols[local] = f"{node.module}.{alias.name}"
 
+    # Track simple aliases like `po = patch.object` or `mp_set = monkeypatch.setattr`.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Attribute):
+            val_txt = ast.unparse(node.value)
+            if any(val_txt == f"{pf}.object" for pf in patch_func_aliases) or any(
+                val_txt == f"{mm}.patch.object" for mm in mock_module_aliases
+            ) or val_txt in ("monkeypatch.setattr", "unittest.mock.patch.object"):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        patch_method_aliases.add(tgt.id)
+            elif any(val_txt == f"{mm}.patch" for mm in mock_module_aliases) or val_txt == "unittest.mock.patch":
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        patch_func_aliases.add(tgt.id)
+
     hits: list[tuple[str, str]] = []
 
     def _inspect_call(call: ast.Call, scope_name: str) -> None:
@@ -1346,8 +1472,22 @@ def _collect_sut_mock_targets(
         is_monkeypatch = False
         is_patch_object = False
 
+        if isinstance(func, ast.Name) and func.id == "setattr":
+            if call.args and isinstance(call.args[0], ast.Name) and call.args[0].id in sut_local_symbols:
+                attr_name = (
+                    call.args[1].value
+                    if len(call.args) >= 2 and isinstance(call.args[1], ast.Constant) and isinstance(call.args[1].value, str)
+                    else "<attr>"
+                )
+                hits.append((scope_name, f"{sut_local_symbols[call.args[0].id]}.{attr_name}"))
+            return
+        if isinstance(func, ast.Attribute) and func.attr == "import_module":
+            hits.append((scope_name, "importlib.import_module"))
+            return
+
         if isinstance(func, ast.Name) and (func.id in patch_func_aliases or func.id in patch_method_aliases):
             is_patch = True
+            is_patch_object = func.id in patch_method_aliases
         elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
             if func.value.id in mock_module_aliases and func.attr == "patch":
                 is_patch = True
@@ -1397,6 +1537,10 @@ def _collect_sut_mock_targets(
                 root_part = unparsed.split(".", 1)[0]
                 if root_part in sut_local_symbols:
                     target_name = f"{sut_local_symbols[root_part]}.{unparsed.split('.', 1)[1]}"
+            elif is_patch and not isinstance(arg0, ast.Name):
+                # Dynamic/non-constant patch() target expression bypasses static allowlisting.
+                hits.append((scope_name, "<dynamic_patch_target>"))
+                return
         if target_name and _target_matches_sut(target_name, sut_modules):
             hits.append((scope_name, target_name))
 
@@ -1404,12 +1548,30 @@ def _collect_sut_mock_targets(
         for child in ast.walk(node):
             if isinstance(child, ast.Call):
                 _inspect_call(child, scope_name)
+            elif isinstance(child, ast.Assign):
+                for tgt in child.targets:
+                    if isinstance(tgt, ast.Subscript) and ast.unparse(tgt.value).endswith("sys.modules"):
+                        key_s = tgt.slice.value if isinstance(tgt.slice, ast.Constant) else ""
+                        if not isinstance(key_s, str) or _target_matches_sut(key_s, sut_modules):
+                            hits.append((scope_name, f"sys.modules[{key_s or '<dynamic>'}]"))
+                    elif isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name):
+                        if tgt.value.id in sut_local_symbols:
+                            hits.append((scope_name, f"{sut_local_symbols[tgt.value.id]}.{tgt.attr}"))
+            elif isinstance(child, ast.AnnAssign) and isinstance(child.target, ast.Attribute):
+                if isinstance(child.target.value, ast.Name) and child.target.value.id in sut_local_symbols:
+                    hits.append((scope_name, f"{sut_local_symbols[child.target.value.id]}.{child.target.attr}"))
 
-    for scope_name, fn_node in _iter_test_functions(tree).items():
-        _walk_scope(fn_node, scope_name)
-
+    # Walk ALL top-level functions (tests, fixtures, helpers), classes, and module statements.
     for top_node in tree.body:
-        if not isinstance(top_node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        if isinstance(top_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            _walk_scope(top_node, top_node.name)
+        elif isinstance(top_node, ast.ClassDef):
+            for child in top_node.body:
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    _walk_scope(child, f"{top_node.name}.{child.name}")
+                else:
+                    _walk_scope(child, top_node.name)
+        else:
             _walk_scope(top_node, "<module>")
 
     return hits
@@ -1524,6 +1686,15 @@ def validate_heal_patch_ast(
                 approx_names=b_approx,
             )
             if not allow_assertion_update:
+                if _collect_skip_xfail_count(fn_node) > _collect_skip_xfail_count(base_fn):
+                    violations.append(
+                        HealGuardrailViolation(
+                            code="skip_or_xfail_added",
+                            file=norm_path,
+                            function_name=fn_name,
+                            detail="Heal patch added pytest.skip/skipif/xfail marker or call",
+                        )
+                    )
                 if prof.concrete_count < base_prof.concrete_count and prof.is_none_count > base_prof.is_none_count:
                     violations.append(
                         HealGuardrailViolation(
@@ -1549,13 +1720,47 @@ def validate_heal_patch_ast(
                             ),
                         )
                     )
-        elif not allow_assertion_update and prof.concrete_count == 0 and prof.is_none_count > 0:
+        elif not allow_assertion_update:
+            if _collect_skip_xfail_count(fn_node) > 0:
+                violations.append(
+                    HealGuardrailViolation(
+                        code="skip_or_xfail_added",
+                        file=norm_path,
+                        function_name=fn_name,
+                        detail="Heal patch introduced pytest.skip/skipif/xfail marker or call",
+                    )
+                )
+            if prof.concrete_count == 0 and prof.is_none_count > 0:
+                violations.append(
+                    HealGuardrailViolation(
+                        code="weakened_assertion",
+                        file=norm_path,
+                        function_name=fn_name,
+                        detail="Heal patch relies solely on weak 'is not None' / type checks",
+                    )
+                )
+
+    if not allow_assertion_update and baseline_tree is None:
+        base_assert_lines = len(re.findall(r"^\s*assert\b", baseline_content, flags=re.MULTILINE))
+        patched_meaningful_total = sum(
+            _profile_function_assertions(
+                fn_node,
+                pytest_modules=p_mods,
+                raise_warn_names=p_raises,
+                approx_names=p_approx,
+            ).meaningful_count
+            for fn_node in patched_funcs.values()
+        )
+        if patched_meaningful_total < base_assert_lines:
             violations.append(
                 HealGuardrailViolation(
-                    code="weakened_assertion",
+                    code="assertion_count_reduced",
                     file=norm_path,
-                    function_name=fn_name,
-                    detail="Heal patch relies solely on weak 'is not None' / type checks",
+                    function_name="<module>",
+                    detail=(
+                        f"Unparseable baseline had {base_assert_lines} assert line(s), "
+                        f"but healed draft has {patched_meaningful_total} meaningful assertion(s)"
+                    ),
                 )
             )
 
