@@ -165,14 +165,9 @@ def sta_report(
         int(summary.get(k, 0) or 0) > 0
         for k in ("failed_count", "flaky_count", "blocked_count", "error_count")
     )
-    provisional_report = composer.build_report(
-        summary,
-        project,
-        artifact_manager=PersistenceManager(workspace_path).artifact_manager,
-    )
-    det_triage = build_triage_report(provisional_report)
-    final_triage = det_triage
-    if not replay and has_non_passing:
+    provisional_report: dict | None = None
+    final_triage = None
+    if not replay and has_non_passing and ai_enabled is not False:
         diag_project_path = (
             Path(project["source_path"])
             if project_arg is None and isinstance(project, dict) and project.get("source_path")
@@ -189,6 +184,13 @@ def sta_report(
         if effective_ai and llm_client is not None:
             from asta.ai.advisor import diagnose_report_with_ai
 
+            provisional_report = composer.build_report(
+                summary,
+                project,
+                artifact_manager=PersistenceManager(workspace_path).artifact_manager,
+            )
+            det_triage = build_triage_report(provisional_report)
+            final_triage = det_triage
             diag = diagnose_report_with_ai(
                 provisional_report,
                 llm_client=llm_client,
@@ -208,46 +210,25 @@ def sta_report(
                 ai_triage_dict = final_triage.model_dump()
 
     try:
-        if "all" in requested_formats:
-            generated = composer.generate(
-                summary,
-                project,
-                report_format="all",
-                output_dir=output_dir,
-                ai_diagnosis=ai_diagnosis_dict,
-                ai_triage=ai_triage_dict,
-                replay=replay,
+        generated = composer.generate(
+            summary,
+            project,
+            report_formats=requested_formats,
+            output_dir=output_dir,
+            ai_diagnosis=ai_diagnosis_dict,
+            ai_triage=ai_triage_dict,
+            replay=replay,
+        )
+        if final_triage is None:
+            final_triage = build_triage_report(
+                composer.build_report(
+                    summary,
+                    project,
+                    artifact_manager=PersistenceManager(workspace_path).artifact_manager,
+                    ai_diagnosis=None if replay else ai_diagnosis_dict,
+                    ai_triage=None if replay else ai_triage_dict,
+                )
             )
-            if "bug_cards" in requested_formats:
-                seen_paths = {item.path for item in generated}
-                for item in composer.generate(
-                    summary,
-                    project,
-                    report_format="bug_cards",
-                    output_dir=output_dir,
-                    ai_diagnosis=ai_diagnosis_dict,
-                    ai_triage=ai_triage_dict,
-                    replay=replay,
-                ):
-                    if item.path not in seen_paths:
-                        seen_paths.add(item.path)
-                        generated.append(item)
-        else:
-            generated = []
-            seen_paths = set()
-            for fmt in requested_formats:
-                for item in composer.generate(
-                    summary,
-                    project,
-                    report_format=fmt,
-                    output_dir=output_dir,
-                    ai_diagnosis=ai_diagnosis_dict,
-                    ai_triage=ai_triage_dict,
-                    replay=replay,
-                ):
-                    if item.path not in seen_paths:
-                        seen_paths.add(item.path)
-                        generated.append(item)
     except (ReportError, OSError, ValueError, RuntimeError) as exc:
         raise AstaCliError(
             str(exc),

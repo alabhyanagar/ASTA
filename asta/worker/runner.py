@@ -1633,6 +1633,7 @@ class WorkerRunner:
             except Exception:
                 pass
         finally:
+            set_transient_run_canaries(run_id, ())
             if self._service_sidecar_manager is not None:
                 if progress_cb:
                     progress_cb("Cleaning up service sidecars...")

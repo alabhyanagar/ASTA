@@ -147,7 +147,7 @@ def test_m3a_live_docker_heal_broken_import_and_execute(
         assert (
             runner.invoke(
                 cli,
-                ["ai", "setup", "--endpoint", f"http://127.0.0.1:{port}/v1", "--model", "m3a-test", "--yes", "--json"],
+                ["ai", "setup", "--endpoint", f"http://127.0.0.1:{port}/v1", "--model", "m3a-test", "--yes", "--allow-remote", "--no-preview-confirm", "--json"],
             ).exit_code
             == 0
         )

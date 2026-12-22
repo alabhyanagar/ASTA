@@ -6,11 +6,12 @@ import csv
 import hashlib
 import html
 import json
+import logging
 import os
 import re
 import sqlite3
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
@@ -20,6 +21,8 @@ from jsonschema import Draft202012Validator, FormatChecker
 
 from asta.audit import SecretRedactor
 from asta.persistence import PersistenceManager
+
+logger = logging.getLogger(__name__)
 
 REPORT_SCHEMA_VERSION = "1.0.0"
 ATTEMPT_STATUSES = (
@@ -981,6 +984,7 @@ class ReportComposer:
         checks: list[dict[str, Any]] = []
         evidence_by_id: dict[str, dict[str, Any]] = {}
         integrity_issues: list[str] = []
+        raw_check_findings: list[tuple[str | None, str, list[Any]]] = []
 
         for raw in raw_checks:
             if not isinstance(raw, dict):
@@ -1086,6 +1090,14 @@ class ReportComposer:
                     "attempts": attempts,
                 }
             )
+            if isinstance(raw.get("findings"), list):
+                raw_check_findings.append(
+                    (
+                        str(check_id) if check_id is not None else None,
+                        expectation_source,
+                        raw["findings"],
+                    )
+                )
 
         profile = project.get("profile") if isinstance(project.get("profile"), dict) else {}
         types = (
@@ -1142,9 +1154,14 @@ class ReportComposer:
             )
 
         findings = []
+        checks_with_nested_findings = {
+            chk_id for chk_id, _exp, nlist in raw_check_findings if chk_id and nlist
+        }
         for check in checks:
             status = check["status"]
             if status not in ("Failed", "Flaky", "Error"):
+                continue
+            if check["check_id"] in checks_with_nested_findings:
                 continue
             kind = {"Failed": "test_failure", "Flaky": "flaky_result", "Error": "execution_error"}[
                 status
@@ -1210,6 +1227,75 @@ class ReportComposer:
             if sec.get("package_name"):
                 finding_obj["package_name"] = str(sec["package_name"])
             findings.append(finding_obj)
+
+        # Ingest nested check-level findings (deduping against top-level findings).
+        seen_finding_keys: set[tuple[Any, ...]] = {
+            (
+                f.get("kind"),
+                f.get("rule_id"),
+                f.get("file_path"),
+                f.get("line"),
+                f.get("title"),
+                f.get("actual"),
+            )
+            for f in findings
+        }
+        for chk_id, chk_exp_source, nested_list in raw_check_findings:
+            for nf in nested_list:
+                if not isinstance(nf, dict):
+                    continue
+                nf_title = str(nf.get("title") or nf.get("rule_id") or "Nested check finding")
+                nf_actual = str(nf.get("actual") or nf.get("detail") or nf_title)
+                nf_kind = str(nf.get("kind") or "test_failure")
+                if nf_kind not in {
+                    "test_failure",
+                    "flaky_result",
+                    "execution_error",
+                    "security_finding",
+                    "a11y_violation",
+                }:
+                    nf_kind = "test_failure"
+                nf_sev = _sev_map.get(
+                    str(nf.get("severity") or "unknown").lower(),
+                    str(nf.get("severity") or "unknown").lower(),
+                )
+                if nf_sev not in ("critical", "high", "medium", "low", "info", "unknown"):
+                    nf_sev = "unknown"
+                nf_line = nf.get("line")
+                if isinstance(nf_line, bool) or not isinstance(nf_line, int) or nf_line < 1:
+                    nf_line = None
+                nf_status = _canonical_status(nf.get("status") or "Failed")
+                nf_rule = str(nf["rule_id"]) if nf.get("rule_id") else None
+                nf_file = str(nf.get("file_path") or "")
+                dedup_key = (nf_kind, nf_rule, nf_file, nf_line, nf_title, nf_actual)
+                if dedup_key in seen_finding_keys:
+                    continue
+                seen_finding_keys.add(dedup_key)
+                nested_obj: dict[str, Any] = {
+                    "check_id": chk_id,
+                    "title": nf_title,
+                    "kind": nf_kind,
+                    "severity": nf_sev,
+                    "status": nf_status,
+                    "expected": str(nf["expected"]) if nf.get("expected") is not None else None,
+                    "actual": nf_actual,
+                    "reproduction_command": (
+                        str(nf["reproduction_command"]) if nf.get("reproduction_command") else None
+                    ),
+                    "expectation_source": str(nf.get("expectation_source") or chk_exp_source),
+                    "evidence": [],
+                }
+                if nf_rule:
+                    nested_obj["rule_id"] = nf_rule
+                if nf_file:
+                    nested_obj["file_path"] = nf_file
+                if nf_line is not None:
+                    nested_obj["line"] = nf_line
+                if nf.get("advisory_id"):
+                    nested_obj["advisory_id"] = str(nf["advisory_id"])
+                if nf.get("package_name"):
+                    nested_obj["package_name"] = str(nf["package_name"])
+                findings.append(nested_obj)
 
         unmeasured = (
             summary.get("unmeasured") if isinstance(summary.get("unmeasured"), dict) else {}
@@ -1392,15 +1478,64 @@ class ReportComposer:
             "recommendations": recommendations,
             "scope_notice": SCOPE_NOTICE,
         }
+        # Redact BEFORE triage clustering so raw secrets never leak into signatures or bug cards.
+        report = _redact(report, extra_canaries)
         from asta.ai.triage import TriageReport, build_triage_report
 
+        det_triage = build_triage_report(report)
+        triage_obj = det_triage
         if isinstance(ai_triage, dict):
             try:
-                triage_obj = TriageReport.model_validate(ai_triage)
-            except Exception:
-                triage_obj = build_triage_report(report)
-        else:
-            triage_obj = build_triage_report(report)
+                parsed_ai_triage = TriageReport.model_validate(ai_triage)
+                allowed_by_cid = {
+                    c.cluster_id: (
+                        {ref.artifact_id for ref in c.evidence_refs if ref.verified}
+                        | {cid for cid in c.check_ids if cid}
+                    )
+                    for c in det_triage.clusters
+                }
+                accepted_exp: dict[str, Any] = {}
+                for ai_cluster in parsed_ai_triage.clusters:
+                    exp = ai_cluster.ai_explanation
+                    allowed_ids = allowed_by_cid.get(ai_cluster.cluster_id)
+                    if exp is None or allowed_ids is None:
+                        continue
+                    cited = [
+                        eid.strip()
+                        for eid in exp.cited_evidence_ids
+                        if isinstance(eid, str) and eid.strip()
+                    ]
+                    if not cited or any(eid not in allowed_ids for eid in cited):
+                        continue
+                    accepted_exp[ai_cluster.cluster_id] = exp.model_copy(
+                        update={
+                            "inferred": True,
+                            "advisory_only": True,
+                            "cited_evidence_ids": list(dict.fromkeys(cited)),
+                        }
+                    )
+                if accepted_exp:
+                    triage_obj = det_triage.model_copy(
+                        update={
+                            "clusters": [
+                                c.model_copy(update={"ai_explanation": accepted_exp[c.cluster_id]})
+                                if c.cluster_id in accepted_exp
+                                else c
+                                for c in det_triage.clusters
+                            ],
+                            "bug_cards": [
+                                card.model_copy(update={"ai_explanation": accepted_exp[card.cluster_id]})
+                                if card.cluster_id in accepted_exp
+                                else card
+                                for card in det_triage.bug_cards
+                            ],
+                        }
+                    )
+            except Exception as exc:
+                logger.warning("Ignoring invalid ai_triage payload: %s", exc)
+                report["integrity_issues"].append(
+                    f"Invalid AI triage payload ignored; using deterministic triage ({type(exc).__name__})."
+                )
 
         if triage_obj.clusters:
             triage_dump = triage_obj.model_dump()
@@ -1408,6 +1543,7 @@ class ReportComposer:
             report["triage"] = triage_dump
             report["bug_cards"] = bug_cards_dump
 
+        # Re-redact after merging AI explanations so echoed secrets never escape.
         report = _redact(report, extra_canaries)
         errors = sorted(
             Draft202012Validator(REPORT_JSON_SCHEMA, format_checker=FormatChecker()).iter_errors(
@@ -1429,14 +1565,15 @@ class ReportComposer:
         project: dict[str, Any],
         *,
         report_format: str = "all",
+        report_formats: Sequence[str] | None = None,
         output_dir: str | Path | None = None,
         extra_canaries: Iterable[str] = (),
         ai_diagnosis: dict[str, Any] | None = None,
         ai_triage: dict[str, Any] | None = None,
         replay: bool = False,
+        prebuilt_report: dict[str, Any] | None = None,
     ) -> list[GeneratedReport]:
-        normalized_fmt = "bug_cards" if report_format == "bug-cards" else report_format
-        if normalized_fmt not in {
+        allowed_fmts = {
             "all",
             "markdown",
             "json",
@@ -1446,20 +1583,31 @@ class ReportComposer:
             "csv",
             "pdf",
             "bug_cards",
-        }:
+        }
+        raw_list = list(report_formats) if report_formats is not None else [report_format]
+        normalized_list = [
+            "bug_cards" if fmt.strip().lower() == "bug-cards" else fmt.strip().lower()
+            for fmt in raw_list
+        ]
+        if not normalized_list or any(fmt not in allowed_fmts for fmt in normalized_list):
             raise ValueError(
                 "report_format must be 'all', 'markdown', 'json', 'html', 'junit', 'sarif', 'csv', 'pdf', or 'bug-cards'"
             )
-        report_format = normalized_fmt
+        selected_formats = set(normalized_list)
+        include_all = "all" in selected_formats
         run_id = _safe_run_id(summary.get("run_id"))
         persistence = PersistenceManager(self.workspace_path)
-        report = self.build_report(
-            summary,
-            project,
-            extra_canaries=extra_canaries,
-            artifact_manager=persistence.artifact_manager,
-            ai_diagnosis=None if replay else ai_diagnosis,
-            ai_triage=None if replay else ai_triage,
+        report = (
+            prebuilt_report
+            if prebuilt_report is not None and replay
+            else self.build_report(
+                summary,
+                project,
+                extra_canaries=extra_canaries,
+                artifact_manager=persistence.artifact_manager,
+                ai_diagnosis=None if replay else ai_diagnosis,
+                ai_triage=None if replay else ai_triage,
+            )
         )
         base = (
             Path(output_dir).expanduser().resolve()
@@ -1472,12 +1620,12 @@ class ReportComposer:
         run_dir.mkdir(parents=True, exist_ok=True)
         outputs: list[tuple[str, str, bytes]] = []
 
-        if report_format in {"all", "json"}:
+        if include_all or "json" in selected_formats:
             content = (
                 json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
             ).encode("utf-8")
             outputs.append(("report.json", "report_json", content))
-        if report_format in {"all", "markdown"}:
+        if include_all or "markdown" in selected_formats:
             domains = sorted(
                 set(report["scope"]["types"]) or {check["test_type"] for check in report["checks"]}
             )
@@ -1498,31 +1646,31 @@ class ReportComposer:
                     self.render_markdown(report).encode("utf-8"),
                 )
             )
-        if report_format in {"all", "html"}:
+        if include_all or "html" in selected_formats:
             outputs.append((
                 "report.html",
                 "report_html",
                 self.render_html(report).encode("utf-8"),
             ))
-        if report_format in {"all", "junit"}:
+        if include_all or "junit" in selected_formats:
             outputs.append((
                 "junit.xml",
                 "report_junit",
                 self.render_junit_xml(report).encode("utf-8"),
             ))
-        if report_format in {"all", "sarif"}:
+        if include_all or "sarif" in selected_formats:
             outputs.append((
                 "report.sarif",
                 "report_sarif",
                 self.render_sarif(report).encode("utf-8"),
             ))
-        if report_format in {"all", "csv"}:
+        if include_all or "csv" in selected_formats:
             outputs.append((
                 "report.csv",
                 "report_csv",
                 self.render_csv(report).encode("utf-8"),
             ))
-        if report_format == "bug_cards":
+        if "bug_cards" in selected_formats:
             from asta.ai.triage import (
                 BugCard,
                 TriageReport,
@@ -1575,7 +1723,7 @@ class ReportComposer:
                     )
                 )
 
-        if report_format in {"all", "pdf"}:
+        if include_all or "pdf" in selected_formats:
             pdf_b64 = self.render_pdf(report)
             try:
                 import base64
@@ -1857,6 +2005,8 @@ class ReportComposer:
             checks_json.replace("&", "\\u0026")
             .replace("<", "\\u003c")
             .replace(">", "\\u003e")
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
         )
         _cov = report.get("coverage") if isinstance(report, dict) else None
         if isinstance(_cov, dict):
@@ -2109,9 +2259,12 @@ class ReportComposer:
         }});
 
         function escapeHtml(text) {{
-            const div = document.createElement('div');
-            div.textContent = text == null ? '' : String(text);
-            return div.innerHTML;
+            return String(text == null ? '' : text)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
         }}
 
         function showDetails(checkId) {{

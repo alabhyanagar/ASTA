@@ -8,11 +8,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from click.testing import CliRunner
 from jsonschema import Draft202012Validator, FormatChecker
 
 from asta.ai.prompts import TriageClusterExplanationItem, TriageExplanationPayload
 from asta.ai.triage import (
+    BugCard,
+    TriageReport,
     build_triage_report,
     explain_triage_with_ai,
     render_bug_card_markdown,
@@ -260,7 +263,7 @@ def test_cross_layer_sidecar_crash_clusters_preserve_all_evidence(tmp_path: Path
     assert len(sc.finding_indices) == 2
     assert len(sc.evidence_refs) == 3
     assert all(ref.verified and ref.content_hash for ref in sc.evidence_refs)
-    assert sc.severity == "high"
+    assert sc.severity == "critical"
     assert triage.deduplicated_count >= 2
 
     # Missing/corrupt evidence marks BugCard.evidence_integrity_ok=False
@@ -498,3 +501,217 @@ def test_cli_status_and_mcp_triage_parity(tmp_path: Path, monkeypatch: Any) -> N
     assert mcp_rep["ok"] is True, mcp_rep
     assert mcp_rep["triage"]["cluster_count"] == rep_json["data"]["triage"]["cluster_count"]
     assert len(mcp_rep["bug_cards"]) == len(rep_json["data"]["bug_cards"])
+
+
+def test_wave2_redaction_before_triage_xss_ai_triage_lock_and_ai_setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 2: redact before triage, ai_triage merge lock, XSS/Markdown escaping, SecretRedactor, ai setup."""
+    from asta.ai.triage import _index_verified_evidence
+    from asta.audit import SecretRedactor
+
+    summary, project = _make_multi_layer_summary(tmp_path)
+    canary = "MixedCase_Canary_Token_AbC123"
+    summary["checks"].append(
+        {
+            "check_id": "chk_secret",
+            "check_key": "pytest:secret",
+            "capability_id": "pytest_unit",
+            "test_type": "unit",
+            "domain": "unit",
+            "status": "Failed",
+            "reason": f"AssertionError leaking {canary}\u2028ls",
+            "attempts": [],
+            "findings": [
+                {
+                    "title": "Nested check issue",
+                    "kind": "security_finding",
+                    "severity": "high",
+                    "status": "Failed",
+                    "rule_id": "NESTED-001",
+                    "file_path": "src/a.py",
+                    "line": 12,
+                }
+            ],
+        }
+    )
+
+    composer = ReportComposer(tmp_path)
+    rep = composer.build_report(summary, project, extra_canaries=(canary,))
+    assert canary not in json.dumps(rep.get("triage") or {})
+    assert canary not in json.dumps(rep.get("bug_cards") or [])
+    assert any(f.get("rule_id") == "NESTED-001" for f in rep.get("findings") or [])
+
+    # Forged ai_triage cannot overwrite deterministic fields; invalid payload records integrity_issue
+    forged = json.loads(json.dumps(rep["triage"]))
+    forged["bug_cards"] = json.loads(json.dumps(rep["bug_cards"]))
+    forged["clusters"][0]["severity"] = "low"
+    forged["clusters"][0]["category"] = "selector_flake"
+    forged["bug_cards"][0]["severity"] = "low"
+    forged["bug_cards"][0]["evidence_integrity_ok"] = True
+    rep_forged = composer.build_report(summary, project, extra_canaries=(canary,), ai_triage=forged)
+    assert rep_forged["triage"]["clusters"][0]["severity"] == rep["triage"]["clusters"][0]["severity"]
+    assert rep_forged["triage"]["clusters"][0]["category"] == rep["triage"]["clusters"][0]["category"]
+
+    rep_invalid = composer.build_report(
+        summary, project, extra_canaries=(canary,), ai_triage={"not": "valid"}
+    )
+    assert any("Invalid AI triage payload" in s for s in rep_invalid["integrity_issues"])
+
+    # HTML escapeHtml escapes quotes; BugCard Markdown escapes HTML, pipes, and newlines
+    html_out = ReportComposer.render_html(rep)
+    assert ".replace(/\"/g, '&quot;')" in html_out
+    assert ".replace(/'/g, '&#39;')" in html_out
+    assert "\u2028" not in html_out
+    assert "\\u2028" in html_out
+
+    xss_card = BugCard(
+        bug_id="bug_xss",
+        cluster_id="rc_xss",
+        category="app_bug",
+        severity="high",
+        status="Failed",
+        title="<script>alert(1)</script>|line2\nline3",
+        affected_checks=["chk_1"],
+        affected_domains=["unit"],
+        expected="ok",
+        actual="<img src=x onerror=alert(1)>\nboom",
+        reproduction_steps=["Run | step\nnow"],
+    )
+    card_md = render_bug_card_markdown(xss_card)
+    assert "<script>" not in card_md and "&lt;script&gt;" in card_md
+    assert "<img" not in card_md and "&lt;img" in card_md
+    idx_md = render_bug_cards_index_markdown(
+        TriageReport(
+            run_id="r1",
+            total_findings=1,
+            total_non_passing_checks=1,
+            cluster_count=1,
+            deduplicated_count=0,
+            clusters=[],
+            bug_cards=[xss_card],
+        )
+    )
+    assert "<script>" not in idx_md and "\\|" in idx_md
+
+    # _index_verified_evidence fails closed on unlisted IDs and corrupt integrity
+    ev_idx = _index_verified_evidence(
+        {
+            "evidence": [
+                {"artifact_id": "a_ok", "content_hash": "h1", "integrity": "verified"},
+                {"artifact_id": "a_unlisted", "content_hash": "h2", "integrity": "verified"},
+                {"artifact_id": "a_corrupt", "content_hash": "h3", "integrity": "corrupt"},
+            ]
+        },
+        verified_evidence_hashes={"a_ok": "h1", "a_corrupt": "h3"},
+    )
+    assert ev_idx["a_ok"]["verified"] is True
+    assert ev_idx["a_unlisted"]["verified"] is False
+    assert ev_idx["a_corrupt"]["verified"] is False
+
+    # SecretRedactor.redact_json_text catches AKIA, AIza, mid-string sk-..., and PEM keys
+    raw_json = json.dumps(
+        {
+            "aws": "prefix AKIAIOSFODNN7EXAMPLE suffix",
+            "gcp": "AIzaSyD1234567890abcdef",
+            "oai": "https://api.example.com?key=sk-proj-abcdef123456",
+            "pem": "-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----",
+        }
+    )
+    red_json, red_paths = SecretRedactor.redact_json_text(raw_json)
+    parsed_red = json.loads(red_json)
+    assert "AKIAIOSFODNN7EXAMPLE" not in red_json
+    assert "AIzaSyD1234567890abcdef" not in red_json
+    assert "sk-proj-abcdef123456" not in red_json
+    assert "PRIVATE KEY" not in red_json
+    assert len(red_paths) >= 4
+    assert "[REDACTED]" in parsed_red["aws"]
+
+    # asta ai setup consent defaults: loopback ollama vs remote openai
+    ws = tmp_path / "ai_ws"
+    ws.mkdir()
+    monkeypatch.chdir(ws)
+    runner = CliRunner()
+
+    r_ollama = runner.invoke(
+        cli,
+        [
+            "ai",
+            "setup",
+            "--provider",
+            "ollama",
+            "--endpoint",
+            "http://127.0.0.1:11434",
+            "--model",
+            "qwen2.5-coder",
+            "--yes",
+            "--json",
+        ],
+    )
+    assert r_ollama.exit_code == 0, r_ollama.output
+    ollama_data = json.loads(r_ollama.output)["data"]
+    assert ollama_data["allow_remote"] is False
+    assert ollama_data["require_preview_confirmation"] is True
+
+    r_remote_blocked = runner.invoke(
+        cli,
+        [
+            "ai",
+            "setup",
+            "--provider",
+            "openai",
+            "--endpoint",
+            "https://api.openai.com/v1",
+            "--model",
+            "gpt-test",
+            "--yes",
+            "--json",
+        ],
+    )
+    assert r_remote_blocked.exit_code == 2
+    assert json.loads(r_remote_blocked.output)["error"]["code"] == "remote_consent_required"
+
+    r_remote_ok = runner.invoke(
+        cli,
+        [
+            "ai",
+            "setup",
+            "--provider",
+            "openai",
+            "--endpoint",
+            "https://api.openai.com/v1",
+            "--model",
+            "gpt-test",
+            "--yes",
+            "--allow-remote",
+            "--json",
+        ],
+    )
+    assert r_remote_ok.exit_code == 0, r_remote_ok.output
+    remote_data = json.loads(r_remote_ok.output)["data"]
+    assert remote_data["allow_remote"] is True
+    assert remote_data["require_preview_confirmation"] is True
+
+    # ai status handles project name without crashing
+    st_ai = runner.invoke(cli, ["ai", "status", "--path", "nonexistent_proj", "--json"])
+    assert st_ai.exit_code == 0
+
+    # report --replay never initializes LLM client
+    repo = tmp_path / "replay_repo"
+    repo.mkdir()
+    proj = Project.create(str(repo), ws, scope_types=["unit"], name="rep-proj")
+    proj.ownership_confirmed = True
+    proj.save(ws)
+    runs_dir = proj.get_runs_dir(ws)
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    (runs_dir / "run_1.json").write_text(json.dumps(summary), encoding="utf-8")
+
+    monkeypatch.setattr(
+        "asta.commands.report.maybe_init_llm_client_with_consent",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("LLM must not init on --replay")),
+    )
+    rep_replay = runner.invoke(
+        cli, ["report", str(repo), "--run-id", "run_m3c_001", "--replay", "--json"]
+    )
+    assert rep_replay.exit_code == 0, rep_replay.output
+

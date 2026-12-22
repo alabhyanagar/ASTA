@@ -140,6 +140,24 @@ def sta_ai() -> None:
     help="Environment variable name holding the API key (never pass the key itself)",
 )
 @click.option("--yes", "-y", is_flag=True, help="Skip confirmation prompt")
+@click.option(
+    "--allow-remote",
+    is_flag=True,
+    default=False,
+    help="Explicitly authorize sending bounded redacted context to a remote AI endpoint",
+)
+@click.option(
+    "--no-preview-confirm",
+    is_flag=True,
+    default=False,
+    help="Disable per-run payload preview prompts (opt-in; default keeps confirmation enabled)",
+)
+@click.option(
+    "--keep-routing",
+    is_flag=True,
+    default=False,
+    help="Preserve existing [ai.task_routing] entries when updating provider/model",
+)
 @click.option("--verify", is_flag=True, help="Send a minimal ping request to verify connectivity")
 @click.option(
     "--workspace",
@@ -154,6 +172,9 @@ def ai_setup(
     provider: str,
     api_key_env: str,
     yes: bool,
+    allow_remote: bool,
+    no_preview_confirm: bool,
+    keep_routing: bool,
     verify: bool,
     workspace: Path | None,
     json_mode: bool,
@@ -194,6 +215,35 @@ def ai_setup(
     env_var_name = _validate_env_var_name(api_key_env)
     credential_ref = f"env:{env_var_name}"
     normalized_provider = provider.lower()
+    endpoint_host = (urlsplit(clean_endpoint).hostname or "").lower()
+    is_loopback_ollama = normalized_provider == "ollama" and endpoint_host in {
+        "localhost",
+        "127.0.0.1",
+        "::1",
+    }
+
+    if is_loopback_ollama:
+        effective_allow_remote = False
+        effective_require_preview = True
+    else:
+        if not allow_remote:
+            if json_mode or yes:
+                raise AstaCliError(
+                    f"Remote provider '{normalized_provider}' ({clean_endpoint}) requires explicit "
+                    "--allow-remote consent.",
+                    exit_code=EXIT_BLOCKED_OR_INVALID,
+                    status="remote_consent_required",
+                    error_code="remote_consent_required",
+                    command="ai.setup",
+                )
+            click.confirm(
+                f"Allow sending bounded redacted project context to remote endpoint {clean_endpoint}?",
+                abort=True,
+            )
+            effective_allow_remote = True
+        else:
+            effective_allow_remote = True
+        effective_require_preview = not no_preview_confirm
 
     if not yes and not json_mode:
         click.confirm(
@@ -203,6 +253,8 @@ def ai_setup(
         )
 
     existing = load_effective_ai_dict(workspace_path)
+    if not keep_routing:
+        existing = {k: v for k, v in existing.items() if k != "task_routing"}
     ai_section = {
         **existing,
         "enabled": True,
@@ -210,8 +262,8 @@ def ai_setup(
         "endpoint": clean_endpoint,
         "model": clean_model,
         "credential_ref": credential_ref,
-        "allow_remote": True,
-        "require_preview_confirmation": False,
+        "allow_remote": effective_allow_remote,
+        "require_preview_confirmation": effective_require_preview,
     }
 
     verified: bool | None = None
@@ -249,8 +301,8 @@ def ai_setup(
         "model": clean_model,
         "credential_ref": credential_ref,
         "env_var_present": _credential_env_present(credential_ref),
-        "allow_remote": True,
-        "require_preview_confirmation": False,
+        "allow_remote": effective_allow_remote,
+        "require_preview_confirmation": effective_require_preview,
         **({"verified": verified, "verify_error": verify_error} if verify else {}),
     }
     if verify and not verified:
@@ -295,10 +347,25 @@ def ai_setup(
 @click.option("--json", "json_mode", is_flag=True, help="Emit structured JSON output")
 def ai_status(path: str | None, workspace: Path | None, json_mode: bool) -> None:
     """Display the merged AI configuration safely."""
+    from asta.configuration import ProjectConfigurationError
+    from asta.models import Project
+
     workspace_path = Path(workspace).resolve() if workspace else resolve_workspace_path()
     ai_toml_path = workspace_ai_config_path(workspace_path)
-    project_path = Path(path).resolve() if path else None
-    merged = load_effective_ai_dict(workspace_path, project_path)
+    project_path: Path | None = None
+    if path:
+        proj = Project.load(path, workspace_path)
+        project_path = Path(proj.source_path).resolve() if proj is not None else Path(path).resolve()
+    try:
+        merged = load_effective_ai_dict(workspace_path, project_path)
+    except ProjectConfigurationError as exc:
+        raise AstaCliError(
+            f"Invalid AI configuration: {exc}",
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="invalid_config",
+            error_code="invalid_ai_config",
+            command="ai.status",
+        ) from exc
 
     enabled = bool(merged.get("enabled", False))
     provider = merged.get("provider")

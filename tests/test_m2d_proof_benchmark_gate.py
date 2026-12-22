@@ -324,6 +324,8 @@ def test_ai_setup_status_disable_and_zero_flag_auto_enable(
                 "--api-key-env",
                 "ASTA_TEST_AI_KEY",
                 "--yes",
+                "--allow-remote",
+                "--no-preview-confirm",
                 "--verify",
                 "--json",
             ],
@@ -402,7 +404,7 @@ def test_uc06_unreachable_ai_fallback_across_all_five_commands(
         assert (
             runner.invoke(
                 cli,
-                ["ai", "setup", "--endpoint", f"http://127.0.0.1:{port}/v1", "--model", "m", "--yes", "--json"],
+                ["ai", "setup", "--endpoint", f"http://127.0.0.1:{port}/v1", "--model", "m", "--yes", "--allow-remote", "--no-preview-confirm", "--json"],
             ).exit_code
             == 0
         )
@@ -443,7 +445,7 @@ def test_report_ai_diagnosis_markdown_html_schema_and_replay_bypass(
         assert (
             runner.invoke(
                 cli,
-                ["ai", "setup", "--endpoint", f"http://127.0.0.1:{port}/v1", "--model", "m-diag", "--yes", "--json"],
+                ["ai", "setup", "--endpoint", f"http://127.0.0.1:{port}/v1", "--model", "m-diag", "--yes", "--allow-remote", "--no-preview-confirm", "--json"],
             ).exit_code
             == 0
         )
@@ -628,7 +630,7 @@ def test_m2d_proof_benchmark_deterministic_vs_ai_parity(
         assert (
             cli_runner.invoke(
                 cli,
-                ["ai", "setup", "--endpoint", f"http://127.0.0.1:{port}/v1", "--model", "m-bench", "--yes", "--json"],
+                ["ai", "setup", "--endpoint", f"http://127.0.0.1:{port}/v1", "--model", "m-bench", "--yes", "--allow-remote", "--no-preview-confirm", "--json"],
             ).exit_code
             == 0
         )

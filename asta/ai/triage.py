@@ -191,23 +191,23 @@ def _classify_item(
     sidecar_match = _SIDECAR_NAME_RE.search(blob)
     if (
         sidecar_match
-        and any(
-            tok in blob
-            for tok in (
-                "connection refused",
-                "econnrefused",
-                "unreachable",
-                "failed to connect",
-                "503",
-                "502",
-                "504",
-                "readiness",
-                "health check",
-                "crash",
-                "exit",
-                "not ready",
-                "could not connect",
+        and (
+            any(
+                tok in blob
+                for tok in (
+                    "connection refused",
+                    "econnrefused",
+                    "unreachable",
+                    "failed to connect",
+                    "readiness",
+                    "health check",
+                    "crash",
+                    "exit",
+                    "not ready",
+                    "could not connect",
+                )
             )
+            or bool(re.search(r"\b(?:502|503|504)\b", blob))
         )
     ) or (
         status == "Blocked"
@@ -352,10 +352,13 @@ def _index_verified_evidence(
         if not art_id:
             continue
         content_hash = ev.get("content_hash") or ev.get("sha256")
-        if verified_evidence_hashes is not None and art_id in verified_evidence_hashes:
-            verified = verified_evidence_hashes[art_id] == content_hash
-        elif ev.get("integrity") in ("missing", "corrupt"):
+        if ev.get("integrity") in ("missing", "corrupt"):
             verified = False
+        elif verified_evidence_hashes is not None:
+            verified = (
+                art_id in verified_evidence_hashes
+                and verified_evidence_hashes[art_id] == content_hash
+            )
         else:
             verified = bool(content_hash)
         index[art_id] = {
@@ -475,6 +478,15 @@ def build_triage_report(
             }
             clusters_acc[signature] = entry
         else:
+            _status_rank = {
+                "Failed": 5,
+                "Error": 4,
+                "Blocked": 3,
+                "Flaky": 2,
+                "Inconclusive": 1,
+            }
+            if _status_rank.get(status, 0) > _status_rank.get(entry["status"], 0):
+                entry["status"] = status
             entry["severity"] = _best_severity(entry["severity"], severity)
             if is_shared:
                 entry["is_shared_infrastructure"] = True
@@ -721,14 +733,13 @@ def explain_triage_with_ai(
     if not ai_enabled or llm_client is None or not triage_report.clusters:
         return triage_report
 
-    # Map each cluster_id to its verified evidence ID set (artifacts + check IDs).
+    # Map each cluster_id to its unique verified evidence ID set (artifacts + check IDs only).
     allowed_by_cluster: dict[str, set[str]] = {}
     prompt_clusters: list[dict[str, Any]] = []
     for cluster in triage_report.clusters:
         allowed_ids = {
             *(ref.artifact_id for ref in cluster.evidence_refs if ref.verified),
             *(cid for cid in cluster.check_ids if cid),
-            *(ck for ck in cluster.check_keys if ck),
         }
         allowed_by_cluster[cluster.cluster_id] = allowed_ids
         prompt_clusters.append(
@@ -763,14 +774,25 @@ def explain_triage_with_ai(
 
     accepted: dict[str, TriageAIExplanation] = {}
     rejected = 0
+    reject_reasons: dict[str, int] = {}
     for item in parsed.cluster_explanations:
+        if item.cluster_id in accepted:
+            rejected += 1
+            reject_reasons["duplicate_cluster"] = reject_reasons.get("duplicate_cluster", 0) + 1
+            continue
         allowed_ids = allowed_by_cluster.get(item.cluster_id)
         if allowed_ids is None:
             rejected += 1
+            reject_reasons["unknown_cluster"] = reject_reasons.get("unknown_cluster", 0) + 1
             continue
         cited = [cid.strip() for cid in item.cited_evidence_ids if isinstance(cid, str) and cid.strip()]
-        if not cited or any(cid not in allowed_ids for cid in cited):
+        if not cited:
             rejected += 1
+            reject_reasons["missing_citations"] = reject_reasons.get("missing_citations", 0) + 1
+            continue
+        if any(cid not in allowed_ids for cid in cited):
+            rejected += 1
+            reject_reasons["unverified_citation"] = reject_reasons.get("unverified_citation", 0) + 1
             continue
         accepted[item.cluster_id] = TriageAIExplanation(
             inferred=True,
@@ -781,6 +803,10 @@ def explain_triage_with_ai(
             recommended_fix_hint=item.recommended_fix_hint,
             cited_evidence_ids=list(dict.fromkeys(cited)),
             model=model_name,
+        )
+    if rejected:
+        logger.warning(
+            "Rejected %d AI triage explanation(s): %s", rejected, reject_reasons
         )
 
     updated_clusters = [
@@ -804,35 +830,51 @@ def explain_triage_with_ai(
     )
 
 
+def _md_line(text: Any) -> str:
+    """Neutralize raw HTML and line breaks inside Markdown list/heading text."""
+    return (
+        str(text)
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
+
+def _md_cell(text: Any) -> str:
+    """Neutralize raw HTML, line breaks, and pipes inside Markdown table cells."""
+    return _md_line(text).replace("|", "\\|")
+
+
 def render_bug_card_markdown(card: BugCard) -> str:
     """Render one standalone GitHub/Jira-ready Markdown issue card."""
     lines = [
-        f"# [{card.severity.upper()}] {card.title}",
+        f"# [{_md_line(card.severity.upper())}] {_md_line(card.title)}",
         "",
-        f"- **Bug ID:** `{card.bug_id}`",
-        f"- **Cluster ID:** `{card.cluster_id}`",
-        f"- **Category:** `{card.category}`",
-        f"- **Status:** `{card.status}`",
-        f"- **Domains:** {', '.join(card.affected_domains) or 'unknown'}",
+        f"- **Bug ID:** `{_md_line(card.bug_id)}`",
+        f"- **Cluster ID:** `{_md_line(card.cluster_id)}`",
+        f"- **Category:** `{_md_line(card.category)}`",
+        f"- **Status:** `{_md_line(card.status)}`",
+        f"- **Domains:** {_md_line(', '.join(card.affected_domains) or 'unknown')}",
         f"- **Evidence Integrity:** `{'verified' if card.evidence_integrity_ok else 'incomplete'}`",
     ]
     if card.rule_id:
-        lines.append(f"- **Rule ID:** `{card.rule_id}`")
+        lines.append(f"- **Rule ID:** `{_md_line(card.rule_id)}`")
     if card.advisory_id:
-        lines.append(f"- **Advisory ID:** `{card.advisory_id}`")
+        lines.append(f"- **Advisory ID:** `{_md_line(card.advisory_id)}`")
     if card.package_name:
-        lines.append(f"- **Package:** `{card.package_name}`")
+        lines.append(f"- **Package:** `{_md_line(card.package_name)}`")
     if card.file_path:
         loc = f"{card.file_path}:{card.line}" if card.line is not None else card.file_path
-        lines.append(f"- **Location:** `{loc}`")
+        lines.append(f"- **Location:** `{_md_line(loc)}`")
 
     lines.extend(["", "## Expected vs. Actual", ""])
-    lines.append(f"- **Expected:** {card.expected or 'not recorded'}")
-    lines.append(f"- **Actual:** {card.actual or 'not recorded'}")
+    lines.append(f"- **Expected:** {_md_line(card.expected or 'not recorded')}")
+    lines.append(f"- **Actual:** {_md_line(card.actual or 'not recorded')}")
 
     lines.extend(["", "## Reproduction Steps", ""])
     for idx, step in enumerate(card.reproduction_steps, start=1):
-        lines.append(f"{idx}. {step}")
+        lines.append(f"{idx}. {_md_line(step)}")
 
     lines.extend(["", "## Linked Evidence", ""])
     if card.evidence_refs:
@@ -840,7 +882,9 @@ def render_bug_card_markdown(card: BugCard) -> str:
             digest = ref.content_hash or "unhashed"
             kind = ref.artifact_type or "artifact"
             status_tag = "verified" if ref.verified else "unverified"
-            lines.append(f"- `{ref.artifact_id}` ({kind}, sha256=`{digest}`, {status_tag})")
+            lines.append(
+                f"- `{_md_line(ref.artifact_id)}` ({_md_line(kind)}, sha256=`{_md_line(digest)}`, {status_tag})"
+            )
     else:
         lines.append("- No linked artifact evidence.")
 
@@ -851,16 +895,16 @@ def render_bug_card_markdown(card: BugCard) -> str:
                 "",
                 "## AI Explanation (Inferred — Non-Authoritative)",
                 "",
-                f"> Advisory only (`inferred=true`, confidence=`{exp.confidence:.2f}`, model=`{exp.model or 'configured-model'}`).",
+                f"> Advisory only (`inferred=true`, confidence=`{exp.confidence:.2f}`, model=`{_md_line(exp.model or 'configured-model')}`).",
                 "",
-                f"- **Summary:** {exp.summary}",
-                f"- **Likely Root Cause:** {exp.likely_root_cause}",
+                f"- **Summary:** {_md_line(exp.summary)}",
+                f"- **Likely Root Cause:** {_md_line(exp.likely_root_cause)}",
             ]
         )
         if exp.recommended_fix_hint:
-            lines.append(f"- **Fix Hint:** {exp.recommended_fix_hint}")
+            lines.append(f"- **Fix Hint:** {_md_line(exp.recommended_fix_hint)}")
         lines.append(
-            f"- **Cited Evidence IDs:** {', '.join(f'`{eid}`' for eid in exp.cited_evidence_ids)}"
+            f"- **Cited Evidence IDs:** {', '.join(f'`{_md_line(eid)}`' for eid in exp.cited_evidence_ids)}"
         )
 
     return "\n".join(lines) + "\n"
@@ -869,7 +913,7 @@ def render_bug_card_markdown(card: BugCard) -> str:
 def render_bug_cards_index_markdown(triage: TriageReport) -> str:
     """Render an index Markdown document summarizing all triage clusters and bug cards."""
     lines = [
-        f"# Bug Cards & Root-Cause Triage — `{triage.run_id}`",
+        f"# Bug Cards & Root-Cause Triage — `{_md_line(triage.run_id)}`",
         "",
         f"- **Clusters:** {triage.cluster_count}",
         f"- **Total Findings:** {triage.total_findings}",
@@ -888,8 +932,8 @@ def render_bug_cards_index_markdown(triage: TriageReport) -> str:
     )
     for card in triage.bug_cards:
         lines.append(
-            f"| `{card.bug_id}` | {card.severity} | `{card.category}` | "
-            f"{card.title.replace('|', '/')} | {len(card.affected_checks)} | {len(card.evidence_refs)} |"
+            f"| `{_md_cell(card.bug_id)}` | {_md_cell(card.severity)} | `{_md_cell(card.category)}` | "
+            f"{_md_cell(card.title)} | {len(card.affected_checks)} | {len(card.evidence_refs)} |"
         )
     lines.append("")
     return "\n".join(lines) + "\n"

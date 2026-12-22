@@ -152,8 +152,14 @@ def sta_status(
         triage_summary: dict | None = None
         if summary.get("checks") or summary.get("findings"):
             from asta.ai.triage import build_triage_report
+            from asta.persistence import PersistenceManager
 
-            triage_rep = build_triage_report(summary)
+            canonical_report = ReportComposer(workspace_path).build_report(
+                summary,
+                proj.to_dict() if hasattr(proj, "to_dict") else proj,
+                artifact_manager=PersistenceManager(workspace_path).artifact_manager,
+            )
+            triage_rep = build_triage_report(canonical_report)
             if triage_rep.clusters:
                 triage_summary = {
                     "cluster_count": triage_rep.cluster_count,

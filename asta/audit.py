@@ -231,6 +231,9 @@ class SecretRedactor:
     INLINE_PREFIX_RE = __import__("re").compile(
         r"\b(?:sk-|pk-|ghp_|gho_|ghu_|ghs_|ghr_|AKIA|AIza)[A-Za-z0-9_-]{4,}\b"
     )
+    INLINE_PEM_RE = __import__("re").compile(
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+    )
     CANARY_RE = __import__("re").compile(r"\bASTA_TEST_SECRET_CANARY_[A-Za-z0-9_-]*\b")
 
     # Known secret prefixes
@@ -242,6 +245,8 @@ class SecretRedactor:
         "ghu_",
         "ghs_",
         "ghr_",
+        "AKIA",
+        "AIza",
         "aws_access_key_id",
         "aws_secret_access_key",
         "google_api_key",
@@ -277,6 +282,10 @@ class SecretRedactor:
         if cls.INLINE_BEARER_RE.search(redacted):
             redacted = cls.INLINE_BEARER_RE.sub(r"\1[REDACTED]", redacted)
             findings.append("bearer")
+
+        if cls.INLINE_PEM_RE.search(redacted):
+            redacted = cls.INLINE_PEM_RE.sub("[REDACTED]", redacted)
+            findings.append("pem_private_key")
 
         if cls.INLINE_PREFIX_RE.search(redacted):
             redacted = cls.INLINE_PREFIX_RE.sub("[REDACTED]", redacted)
@@ -369,6 +378,10 @@ class SecretRedactor:
             return result, redacted_paths
 
         elif isinstance(data, str):
+            redacted_str, inline_findings = cls.redact_text(data)
+            if inline_findings:
+                return redacted_str, [path]
+
             # Check for secret patterns
             for pattern in cls.SECRET_PATTERNS:
                 import re
