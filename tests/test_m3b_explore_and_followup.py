@@ -893,6 +893,7 @@ def test_live_docker_playwright_explore_smoke(
                 "90",
                 "--max-files",
                 "2",
+                "--allow-loopback",
                 "--no-ai",
                 "--yes",
                 "--json",
@@ -909,5 +910,183 @@ def test_live_docker_playwright_explore_smoke(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_wave1_explore_security_bounds(tmp_path: Path) -> None:
+    """Verify Wave 1.3 explore auth/origin/loopback/sidecar/focus/priority_paths hardening."""
+    from asta.ai.explorer import _build_deterministic_playwright_drafts
+    from asta.commands.explore import build_explore_config
+    from asta.mcp_server import create_mcp_server
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    repo = tmp_path / "app"
+    repo.mkdir()
+    (repo / "asta.toml").write_text(
+        'schema_version = 1\n'
+        '[project]\nname = "app"\nsource = "."\n'
+        '[scope]\ntypes = ["ui"]\nrisk_approval = "low"\n'
+        '[execution]\ntimeout_seconds = 120\nmax_workers = 1\n'
+        '[api]\ntarget_url = "https://app.example.com"\n'
+        '[auth]\nmode = "storage_state"\nstorage_state_ref = "env:ASTA_TEST_SS"\n',
+        encoding="utf-8",
+    )
+    proj = Project.create(str(repo), ws, scope_types=["ui"], name="sec-app")
+    proj.ownership_confirmed = True
+    proj.save(ws)
+
+    # 1) Cross-origin storage_state_ref binding fails closed
+    with pytest.raises(ValueError, match="unauthorized origin"):
+        build_explore_config(
+            project=proj,
+            resolved_path=repo,
+            target_url="https://attacker.example.com",
+        )
+
+    # 2) HTTPS -> HTTP downgrade for storage_state_ref fails closed
+    with pytest.raises(ValueError, match="HTTPS->HTTP downgrade"):
+        build_explore_config(
+            project=proj,
+            resolved_path=repo,
+            target_url="http://app.example.com",
+        )
+
+    # 3) Loopback is NOT auto-enabled merely from caller --target-url
+    no_auth_repo = tmp_path / "no_auth"
+    no_auth_repo.mkdir()
+    p_local = Project.create(str(no_auth_repo), ws, scope_types=["ui"], name="local-app")
+    cfg_default = build_explore_config(
+        project=p_local,
+        resolved_path=no_auth_repo,
+        target_url="http://127.0.0.1:8080",
+    )
+    assert cfg_default.allow_loopback_targets is False
+    cfg_explicit = build_explore_config(
+        project=p_local,
+        resolved_path=no_auth_repo,
+        target_url="http://127.0.0.1:8080",
+        allow_loopback=True,
+    )
+    assert cfg_explicit.allow_loopback_targets is True
+
+    # 4) --sidecar only flips allow_private_targets for the sidecar origin itself
+    cfg_sidecar_other = build_explore_config(
+        project=p_local,
+        resolved_path=no_auth_repo,
+        target_url="http://10.0.0.5:9000",
+        sidecar=True,
+        start_cmd="python -m http.server 8000",
+        sidecar_port=8000,
+    )
+    assert cfg_sidecar_other.allow_private_targets is False
+    cfg_sidecar_self = build_explore_config(
+        project=p_local,
+        resolved_path=no_auth_repo,
+        sidecar=True,
+        start_cmd="python -m http.server 8000",
+        sidecar_port=8000,
+    )
+    assert cfg_sidecar_self.allow_private_targets is True
+
+    # 5) Focus comment injection neutralized in deterministic Playwright draft
+    drafts = _build_deterministic_playwright_drafts(
+        target_url="https://app.example.com",
+        focus="login\nprocess.exit(1);//",
+        visited_urls=["https://app.example.com/login"],
+        findings=[],
+        max_files=1,
+    )
+    assert len(drafts) == 1
+    first_comment_line = drafts[0].content.splitlines()[2]
+    assert "\nprocess.exit" not in drafts[0].content
+    assert "process.exit(1);//" in first_comment_line
+
+    # 6) MCP asta_explore refuses unconfirmed arbitrary start_cmd
+    mcp = create_mcp_server(ws)
+    tools = getattr(getattr(mcp, "_tool_manager", None), "_tools", {})
+    mcp_res = tools["asta_explore"].fn(
+        path_or_url=str(no_auth_repo),
+        sidecar=True,
+        start_cmd="echo pwned",
+    )
+    assert mcp_res["ok"] is False
+    assert mcp_res["status"] == "confirmation_required"
+    assert mcp_res["error_code"] == "sidecar_cmd_confirmation_required"
+
+    # 7) Archived project rejected by MCP asta_explore
+    p_local.status = "archived"
+    p_local.save(ws)
+    arch_res = tools["asta_explore"].fn(
+        path_or_url=str(no_auth_repo), target_url="https://app.example.com"
+    )
+    assert arch_res["ok"] is False
+    assert arch_res["error_code"] == "project_archived"
+
+    # 8) priority_paths rejects protocol-relative '//evil.example'
+    seen_cfgs: list[dict[str, Any]] = []
+
+    class _CaptureSandbox(DockerSandbox):
+        def __init__(self, *, run_id: str, **_kw: Any) -> None:
+            super().__init__(
+                docker_client=MagicMock(),
+                artifact_dir=tmp_path / "cap_art",
+                labels={"run": run_id},
+            )
+            self._scratch_dir = tmp_path / "cap_scratch" / run_id
+
+        @property
+        def is_available(self) -> bool:
+            return True
+
+        def prepare(self, req: Any) -> None:
+            assert self._scratch_dir is not None
+            self._scratch_dir.mkdir(parents=True, exist_ok=True)
+
+        def execute(self, req: Any) -> ExecutionResult:
+            assert self._scratch_dir is not None
+            seen_cfgs.append(
+                json.loads((self._scratch_dir / "explore_config.json").read_text(encoding="utf-8"))
+            )
+            return ExecutionResult(
+                exit_code=0,
+                stdout="",
+                stderr="leak_canary_xyz",
+                timed_out=False,
+                killed=False,
+                duration_seconds=0.1,
+                resource_usage={},
+                artifacts=[],
+            )
+
+        def read_output_file(self, rel: str, max_bytes: int = 5 * 1024 * 1024) -> bytes | None:
+            return None
+
+        def cleanup(self) -> None:
+            pass
+
+    class _EvilHintLLM:
+        tokens_used = 0
+
+        def generate_structured(self, **_kw: Any) -> Any:
+            from asta.ai.prompts import ExploreGuidancePayload
+
+            return SimpleNamespace(
+                parsed=ExploreGuidancePayload(
+                    priority_paths=["//evil.example/pwn", "/\\evil.example", "/safe"]
+                )
+            )
+
+    p_active = Project.create("https://app.example.com", ws, black_box=True, scope_types=["ui"])
+    agent = ExploratoryBrowserAgent(ws, sandbox_factory=_CaptureSandbox)
+    rep = agent.explore(
+        project=p_active,
+        config=ExploreConfig(target_url="https://app.example.com", max_steps=3),
+        llm_client=_EvilHintLLM(),
+        ai_enabled=True,
+    )
+    assert rep.outcome == ExploreOutcome.BLOCKED
+    assert seen_cfgs
+    assert seen_cfgs[0]["priority_paths"] == ["https://app.example.com/safe"]
+
 
 

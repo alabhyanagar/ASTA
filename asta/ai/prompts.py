@@ -458,10 +458,10 @@ def build_explore_guidance_prompts(
     )
     user_prompt = (
         f"Authorized target origin URL: {target_url}\n"
-        f"Focus filter: {focus or 'all user flows'}\n"
         "Propose priority same-origin paths and UI interaction hints."
     )
     payload: dict[str, Any] = {
+        "focus": focus or "all user flows",
         "discovered_routes": list(discovered_routes)[:30],
     }
     if page_contexts:
@@ -492,11 +492,11 @@ def build_explore_draft_prompts(
     )
     user_prompt = (
         f"Authorized target base URL: {target_url}\n"
-        f"Focus: {focus or 'explored routes and findings'}\n"
         f"Max draft files: {max_files}\n"
         "Generate candidate Playwright `.spec.ts` files under `tests/e2e/`."
     )
     payload: dict[str, Any] = {
+        "focus": focus or "explored routes and findings",
         "visited_urls": list(visited_urls)[:25],
         "findings": list(findings or [])[:25],
     }

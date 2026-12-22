@@ -1761,16 +1761,39 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
         start_cmd: str | None = None,
         health_url: str | None = None,
         sidecar_port: int = 8000,
+        allow_loopback: bool = False,
+        confirm_sidecar_cmd: bool = False,
         no_ai: bool = False,
         model: str | None = None,
     ) -> dict[str, Any]:
         """Run bounded exploratory Playwright agent in Docker and emit signed candidate drafts."""
         from asta.ai.explorer import ExploratoryBrowserAgent, ExploreOutcome
         from asta.commands.explore import build_explore_config
+        from asta.configuration import load_project_configuration
 
         project = Project.load(path_or_url, service.workspace_path)
         if project is None:
             return {"ok": False, "status": "not_found", "error": "Project not found."}
+        if getattr(project, "status", "active") == "archived":
+            return {
+                "ok": False,
+                "status": "blocked",
+                "error_code": "project_archived",
+                "error": f"Project '{project.name}' is archived and read-only.",
+            }
+        if start_cmd:
+            cfg_data = load_project_configuration(Path(project.source_path)) or {}
+            configured_cmd = (cfg_data.get("sidecar") or {}).get("start_cmd")
+            if not confirm_sidecar_cmd and start_cmd != configured_cmd:
+                return {
+                    "ok": False,
+                    "status": "confirmation_required",
+                    "error_code": "sidecar_cmd_confirmation_required",
+                    "error": (
+                        "Arbitrary sidecar start_cmd must match configured [sidecar].start_cmd "
+                        "or pass confirm_sidecar_cmd=true."
+                    ),
+                }
 
         try:
             config = build_explore_config(
@@ -1786,6 +1809,7 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
                 start_cmd=start_cmd,
                 health_url=health_url,
                 sidecar_port=sidecar_port,
+                allow_loopback=allow_loopback,
             )
         except (ValueError, ProjectConfigurationError) as exc:
             return {
@@ -1834,6 +1858,13 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
         project = Project.load(path_or_url, service.workspace_path)
         if project is None:
             return {"ok": False, "status": "not_found", "error": "Project not found."}
+        if getattr(project, "status", "active") == "archived":
+            return {
+                "ok": False,
+                "status": "blocked",
+                "error_code": "project_archived",
+                "error": f"Project '{project.name}' is archived and read-only.",
+            }
         if not allow_source_fix:
             return {
                 "ok": False,
@@ -1854,20 +1885,31 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
             purpose="branch-isolated source patching",
             model_override=model,
         )
-        manifest = SourceFixEngine(service.workspace_path).propose_and_verify_fix(
-            project=project,
-            config=SourceFixConfig(
-                allow_source_fix=True,
-                run_id=run_id,
-                bug_id=bug_id,
-                selectors=list(selectors or []),
-                export_path=Path(export_path) if export_path else None,
-                max_wall_clock_seconds=max(15, min(600, int(max_wall_clock_seconds))),
-            ),
-            llm_client=llm_client,
-            ai_enabled=effective_ai,
-            confirm_remote_cb=confirm_remote_cb,
-        )
+        try:
+            manifest = SourceFixEngine(service.workspace_path).propose_and_verify_fix(
+                project=project,
+                config=SourceFixConfig(
+                    allow_source_fix=True,
+                    run_id=run_id,
+                    bug_id=bug_id,
+                    selectors=list(selectors or []),
+                    export_path=Path(export_path) if export_path else None,
+                    max_wall_clock_seconds=max(15, min(600, int(max_wall_clock_seconds))),
+                ),
+                llm_client=llm_client,
+                ai_enabled=effective_ai,
+                confirm_remote_cb=confirm_remote_cb,
+                actor_id="mcp-client",
+                actor_source="mcp",
+                export_allowed_roots=(service.workspace_path / ".asta" / "fixes",),
+            )
+        except ValueError as exc:
+            return {
+                "ok": False,
+                "status": "invalid_usage",
+                "error_code": "invalid_export_path",
+                "error": str(exc),
+            }
         return {
             "ok": manifest.outcome == FixOutcome.VERIFIED_READY,
             "status": manifest.outcome.value,

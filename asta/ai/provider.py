@@ -167,6 +167,15 @@ def _extract_json_text(raw: str) -> str:
     return text
 
 
+def _escape_untrusted_context_tags(text: str) -> str:
+    """Neutralize literal ``<untrusted_context>`` tags so injected data cannot break the fence."""
+    return re.sub(
+        r"(?i)(</?)\s*(untrusted_context)\s*>",
+        r"\1\2_escaped>",
+        text,
+    )
+
+
 def _estimate_tokens(text: str) -> int:
     return max(1, (len(text) + 3) // 4)
 
@@ -277,12 +286,14 @@ class LLMClient:
         redacted_user, findings_u = SecretRedactor.redact_text(
             user_prompt, extra_canaries=extra_canaries
         )
+        redacted_user = _escape_untrusted_context_tags(redacted_user)
         redacted_ctx = ""
         findings_c: list[str] = []
         if untrusted_context:
             redacted_ctx, findings_c = SecretRedactor.redact_text(
                 untrusted_context, extra_canaries=extra_canaries
             )
+            redacted_ctx = _escape_untrusted_context_tags(redacted_ctx)
 
         schema_json = json.dumps(response_model.model_json_schema(), indent=2, sort_keys=True)
         composed_user = redacted_user

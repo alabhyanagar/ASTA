@@ -406,16 +406,18 @@ def _ai_enrich_rows(
     try:
         field_summary = json.dumps([f.model_dump() for f in fields[:12]], indent=2)
         user_prompt = (
-            "Generate up to 2 additional synthetic edge-case rows for these fields.\n"
-            f"Fields:\n{field_summary}\n"
+            "Generate up to 2 additional synthetic edge-case rows for the fields provided in untrusted context.\n"
             "Every row MUST set synthetic=true and use placeholder values only."
         )
+        combined_untrusted = f"Fields:\n{field_summary}"
+        if untrusted_context:
+            combined_untrusted += f"\n\n{untrusted_context}"
         result = llm_client.generate_structured(
             task=AITask.DRAFT_SCENARIOS,
             system_prompt="You synthesize safe, strictly synthetic boundary test data.",
             user_prompt=user_prompt,
             response_model=_AIEnrichedRowsPayload,
-            untrusted_context=untrusted_context,
+            untrusted_context=combined_untrusted,
             confirm_remote_cb=confirm_remote_cb,
         )
         extra_rows = getattr(result.parsed, "rows", []) or []

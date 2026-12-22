@@ -13,6 +13,7 @@ from asta.commands.common import (
     EXIT_FAILED,
     EXIT_SUCCESS,
     AstaCliError,
+    ensure_project_mutable,
     finish_command,
     resolve_project_for_cli,
 )
@@ -95,6 +96,7 @@ def sta_fix(
     project, resolved_path = resolve_project_for_cli(
         path, workspace_path, json_mode=json_mode, command="fix"
     )
+    ensure_project_mutable(project, command="fix", action="generate source fix")
     if not allow_source_fix:
         raise AstaCliError(
             "Source fix mode is disabled by default (ASTA-307). "

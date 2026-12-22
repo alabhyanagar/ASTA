@@ -1,19 +1,41 @@
-# Current Plan — ASTA (`v1.8.0` M3a–M3d Complete · Next: M4 Planning)
+# Current Plan — ASTA (`v1.8.0` Remediation Waves 1–4)
 
-**Current Baseline:** `v1.8.0` (Milestones **M1 + M2a–M2d + M3a–M3d** implemented)  
-**Last Executed Plan:** [executed-plans/last-implemented-plan.md](executed-plans/last-implemented-plan.md) · Archived copy: [executed-plans/m3d-v1.8.0-plan.md](executed-plans/m3d-v1.8.0-plan.md)  
-**Latest Suite Verification (`v1.8.0` `.venv`, sandboxed host run):** `540 passed, 28 skipped` (`22` Docker-daemon skips with Docker unreachable in sandbox + `6` Windows-host/symlink-privilege skips, `0` failed)
+**Baseline:** Commit `e7ad951` (`m1d-3-migration`, `v1.8.0`) — `540 passed, 28 skipped` host, `36 passed, 1 skipped` live Docker E2E + `18 passed` `test_sandbox.py`.  
+**Source Plan:** Mirrored from approved `remediation_plan_waves_1_4.md` (with finalized defaults below).  
+**Last Feature Milestone:** [executed-plans/m3d-v1.8.0-plan.md](executed-plans/m3d-v1.8.0-plan.md) (`M1 + M2a–M2d + M3a–M3d`).  
+**Invariants:** Deterministic AI-free verdicts, `DockerSandbox`-only target execution, `:ro` source/draft mounts, zero edits to `polycalc/`, `apps/api/`, or `apps/web/`.
 
----
+## Finalized Decisions
 
-## Completed in `v1.8.0` (M3d Slices 1–3)
+1. **`asta ai setup` remote consent (Wave 2.5):**
+   - Loopback `ollama`: `allow_remote = false`, `require_preview_confirmation = true`.
+   - Remote providers (`openai`, `anthropic`, `gemini`, non-loopback `ollama`): require explicit `--allow-remote` (or interactive prompt) to set `allow_remote = true`; default `require_preview_confirmation = true` unless `--no-preview-confirm` is explicitly passed.
+2. **`fixer.py` `repo_copy` cleanup (Wave 1.2):** Delete `.asta/fixes/<fix_id>/repo_copy` automatically on terminal failure (`PATCH_REJECTED`, `NO_CHANGES`, `DOCKER_UNAVAILABLE`, `REGRESSION_FAILED`); retain only on `VERIFIED_READY`.
+3. **`draft.py` `ai_sub_dir` drift (Wave 3.4):** Set `ai_sub_dir=bool((effective_ai or focus is not None or model_override is not None) and output_dir is None)` so `--focus`/`--model` with AI disabled also writes into `.asta/drafts/<plan_hash>/`.
 
-- **Slice 1 (`ASTA-307`, `ASTA-308`):** `SourceFixEngine` (`asta/ai/fixer.py`), `SourceFixPayload` / `build_source_fix_prompts()` (`asta/ai/prompts.py`), and `WorkerRunner.execute_source_fix_regression()` (`asta/worker/runner.py`) with hard opt-in default, `app_bug`-only targeting, isolated `.asta/fixes/<fix_id>/repo_copy` branch copy, SHA-256 primary tree verification, Docker regression gate, and export blocking on failure/unavailability.
-- **Slice 2:** `asta fix` (`asta/commands/fix.py`), `/fix` shell parity (`asta/ui/shell.py`), and `asta_fix` MCP tool (`asta/mcp_server.py`).
-- **Slice 3:** [tests/test_m3d_source_fix.py](../../tests/test_m3d_source_fix.py), `v1.8.0` metadata/`uv.lock`/docs bump.
+## Wave Plan
 
-## Next Milestone (`M4a`, `v2.0.0` — Unscheduled / Planning Pending)
+- **Wave 1 — Critical Execution, Mutation & Prompt-Injection Blockers**
+  - 1.1 `runner.py`: `execute_source_fix_regression` prepares env on `primary_path` (not `iso_path`), rejects `iso_path.is_relative_to(primary_path)`, and enforces strict deterministic `PytestExecutionOutput` pass gate (`raw_outcome == "passed"`, `junit_valid`, `tests_executed > 0`, `failed_count == 0`, `error_count == 0`, dict `"outcome"` check).
+  - 1.2 `fixer.py`, `fix.py`, `mcp_server.py`: expand protected blocklist + source-extension/ADS allowlist, reuse `runner.compute_source_tree_hash`, symlink-safe copy (ignoring secrets & external symlinks), guard `bug_card.file_path`, confine `export_fix_patch` (`allowed_roots`, no symlinks/protected paths), patch bounds (`<=10` files, `<=200_000` bytes), redact diagnosis/exceptions & reject newly introduced secrets, fix `_is_test_file_path`, catch `ManifestValidationError`, `actor_id`/`actor_source` plumbing, `ensure_project_mutable`, delete `repo_copy` on terminal failure.
+  - 1.3 `explore.py`, `credentials.py`, `explorer.py`: origin allowlist + fail-closed `storage_state_ref` binding, explicit `--allow-loopback` (default `False`), sidecar-origin-scoped `allow_private_targets`, MCP `start_cmd` guard, `ensure_project_mutable`, sanitize `focus` comment, neutralize `//`/`/\` `priority_paths`, canary propagation + stderr redaction, `stepFindings` & PNG/trace caps (`5 MiB` PNG, `25 MiB` trace, max `30` shots, `50 MiB` total), preserve `https://` scheme.
+  - 1.4 `provider.py`, `prompts.py`, `gap_analysis.py`, `data_factory.py`: neutralize `<untrusted_context>` / `</untrusted_context>` tags, move `focus` / raw context bundle / `field_summary` strictly into `untrusted_context`.
 
-- **M4a (`ASTA-401`–`ASTA-402` — Parallel single-host worker pool):** Replace single global `active_worker` lock with per-check worker leases (`--max-workers N`), isolated concurrent scratch dirs/networks/dynamic ports, and leak-free cancellation cleanup.
-- **M4b (`v2.1.0`, `ASTA-403`–`ASTA-404`):** FastAPI REST API (`apps/api/`) with local HS256 JWT auth + React/TypeScript/Vite Web UI (`apps/web/`) with trace/video viewer.
-- **M4c (`v2.2.0`, `ASTA-405`–`ASTA-406`):** PR comments/status gates & Jira/GitHub/Linear deduplicated ticket sync (`asta publish`). See [`ASTA_M2_M6_IMPLEMENTATION_BACKLOG.md`](../planning/milestones/ASTA_M2_M6_IMPLEMENTATION_BACKLOG.md#L131-L162).
+- **Wave 2 — Reporting, Triage, Redaction, XSS & AI Consent**
+  - 2.1 `reporting.py`: redact before `build_triage_report`, deterministic-only `ai_triage` explanation merge with verified citation check + `integrity_issues` on invalid payload, ingest nested check `findings`, fix `escapeHtml` DOM XSS (`"`, `'`, `\u2028`, `\u2029`), single-pass multi-format build.
+  - 2.2 `ai/triage.py`: fail-closed `_index_verified_evidence`, escape Bug Card Markdown, tighten `explain_triage_with_ai` citation IDs & worst-status cluster merging, tighten `503` sidecar match.
+  - 2.3 `audit.py`, `runner.py`: add `AKIA`/`AIza`/PEM regexes, delegate `SecretRedactor.redact()` string leaves to `redact_text()`, clear transient run canaries in `_finalize_execution_summary` `finally:`.
+  - 2.4 `status.py`: build canonical report via `ReportComposer.build_report` before `build_triage_report`.
+  - 2.5 `commands/ai.py`: `--allow-remote`, `--no-preview-confirm`, loopback `ollama` safe default, drop stale `task_routing`, `ai status` project-name & config error handling.
+
+- **Wave 3 — MCP Guards, Healer, Generator, Planner, Sandbox & Shell**
+  - 3.1 `mcp_server.py`: `asta_test` hash confirmation gate, `asta_project_add` default `confirm_ownership=False`, `asta_project_delete` `confirm_delete=False`, path confinement, `asta_project_update`/`archive`/`diff`/`plan`/`inspect`/`approve`/`run`/`rerun`/`status`/`cancel` parity.
+  - 3.2 `runner.py`: fix `rerun_project` forwarding (`explicit_check_keys`, `prior_run_id`, `flake_check`, kwargs).
+  - 3.3 `evaluator.py`, `healer.py`: tighten `validate_heal_patch_ast` (skip/xfail, `or True`, self-compare, `try/except`, SUT mocks across helpers/fixtures/aliases/`sys.modules`/`setattr`, fail-closed baseline `SyntaxError`), prevent unconverged in-place `raw_draft` overwrite, confine `_write_bundle_copy` `rmtree`.
+  - 3.4 `docker_sandbox.py`, `draft_manifest.py`, `preflight.py`, `generator.py`, `planner.py`, `recommendation.py`, `draft.py`: `/workspace/drafts/<subpath>` `read_only`, fail-closed empty `bundle_sha256`, preflight bare path & `is_relative_to`, `FR-GEN-003` tautology/comment/empty-test/origin/redaction/`confirm_remote_cb` fixes, `draft.py:204` `ai_sub_dir`, planner `draft_binding`/rebind fidelity/`upsert_pending_recommendations`/stale hash/substring fixes.
+  - 3.5 `shell.py`: `/diff` flags, `/runs` forwarding, retry run-name validation, bare-token dispatch, Rich escaping, add `/init` & `/mcp`.
+
+- **Wave 4 — Benchmark/Docs Accuracy, AI-Free Boundary, Dead Code & Cleanup**
+  - 4.1 Extract AI-free `asta/triage.py` from `asta/ai/triage.py`; update deterministic callers.
+  - 4.2 Fix `gap_analysis.py` dead checks/templates, unpruned `rglob`s, `advisor.py` `"critical"`, `commands/test.py` reuse/`--dry-run`, `reporting.py` CSV/JUnit/PDF, `egress.py` `Content-Length` cap, `models.py` duplicates/version, dead `tomli`, `AITask.FIX_SOURCE`.
+  - 4.3 Align `BUG_GARDEN_BENCHMARK_REPORT.md` §6, `AGENTS.md`, `docs/reference/*`, and `m3a-v1.5.0-plan.md`.

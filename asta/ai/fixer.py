@@ -11,13 +11,13 @@ and gates patch export strictly on passing regression proof.
 from __future__ import annotations
 
 import difflib
-import hashlib
 import logging
+import os
 import shutil
 import subprocess
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -25,19 +25,62 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from asta.adapters.manifest import ManifestValidationError
 from asta.ai.prompts import SourceFixPayload, build_source_fix_prompts
 from asta.ai.provider import AITask
 from asta.ai.triage import BugCard, build_triage_report
 from asta.audit import AuditActorType, AuditEventType, AuditFacade, AuditSeverity, SecretRedactor
 from asta.models import Project
-from asta.worker.runner import FixRegressionResult, WorkerRunner
+from asta.worker.runner import FixRegressionResult, WorkerRunner, compute_source_tree_hash
 
 logger = logging.getLogger(__name__)
 
 _SKIP_COPY_DIRS = frozenset(
     {".git", ".asta", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", "dist", "build"}
 )
-_PROTECTED_FILENAMES = frozenset({"asta.toml", "asta.yaml", "asta.json", ".env"})
+_PROTECTED_DIRS = frozenset(
+    {".git", ".asta", ".venv", "venv", "node_modules", ".github", "polycalc"}
+)
+_PROTECTED_FILENAMES = frozenset(
+    {
+        "asta.toml",
+        "asta.yaml",
+        "asta.json",
+        ".env",
+        ".envrc",
+        ".npmrc",
+        ".pypirc",
+        ".gitignore",
+        ".gitattributes",
+        ".gitlab-ci.yml",
+        "pyproject.toml",
+        "setup.py",
+        "setup.cfg",
+        "pipfile",
+        "pipfile.lock",
+        "poetry.lock",
+        "uv.lock",
+        "package.json",
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "go.mod",
+        "go.sum",
+        "pom.xml",
+        "pytest.ini",
+        "tox.ini",
+        "sitecustomize.py",
+        "usercustomize.py",
+        "conftest.py",
+        "makefile",
+        "dockerfile",
+    }
+)
+_ALLOWED_PATCH_EXTENSIONS = frozenset(
+    {".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".go", ".java", ".cs", ".rs", ".rb"}
+)
+_MAX_PATCH_FILES = 10
+_MAX_PATCH_BYTES = 200_000
 
 
 def _utc_now_iso() -> str:
@@ -109,69 +152,95 @@ class FixManifest(BaseModel):
     created_at: str = Field(default_factory=_utc_now_iso)
 
 
-def compute_source_tree_hash(root: Path) -> str:
-    """Compute a deterministic SHA-256 digest of source files (excluding volatile/ignored dirs)."""
-    root = Path(root).resolve()
-    h = hashlib.sha256()
-    if not root.is_dir():
-        return h.hexdigest()
-    entries: list[Path] = []
-    for path in root.rglob("*"):
-        if path.is_symlink() or not path.is_file():
-            continue
-        rel = path.relative_to(root)
-        if any(part in _SKIP_COPY_DIRS for part in rel.parts):
-            continue
-        entries.append(path)
-    entries.sort(key=lambda p: p.relative_to(root).as_posix())
-    for path in entries:
-        rel_posix = path.relative_to(root).as_posix()
-        h.update(rel_posix.encode("utf-8"))
-        h.update(b"\0")
-        h.update(hashlib.sha256(path.read_bytes()).digest())
-        h.update(b"\n")
-    return h.hexdigest()
+def _is_sensitive_filename(name_lower: str) -> bool:
+    return (
+        name_lower == ".env"
+        or name_lower.startswith(".env.")
+        or name_lower in {".envrc", ".npmrc", ".pypirc"}
+        or name_lower.startswith("id_rsa")
+        or name_lower.endswith((".pem", ".key"))
+    )
 
 
-def _is_test_or_protected_path(rel_posix: str) -> str | None:
-    """Return rejection reason if ``rel_posix`` targets a test, config, or secret file."""
+def _is_protected_config_filename(name_lower: str) -> bool:
+    return (
+        name_lower in _PROTECTED_FILENAMES
+        or _is_sensitive_filename(name_lower)
+        or (name_lower.startswith("requirements") and name_lower.endswith(".txt"))
+        or (name_lower.startswith("constraints") and name_lower.endswith(".txt"))
+        or name_lower.startswith(("pipfile", "build.gradle", "dockerfile"))
+        or name_lower.endswith(".csproj")
+    )
+
+
+def _is_test_file_path(rel_posix: str) -> bool:
     lower = rel_posix.lower()
     parts = [p.lower() for p in Path(rel_posix).parts]
     name = Path(rel_posix).name.lower()
-    if any(p in (".git", ".asta", ".venv", "venv", "node_modules") for p in parts):
-        return f"Refusing to patch protected directory file: {rel_posix}"
-    if name in _PROTECTED_FILENAMES or name.startswith(".env."):
-        return f"Refusing to patch protected configuration/secret file: {rel_posix}"
-    if (
+    return (
         "tests" in parts
         or "test" in parts
         or "__tests__" in parts
         or name.startswith("test_")
-        or name.endswith("_test.py")
+        or name.endswith(("_test.py", "_test.go", "test.java", "tests.java", "test.cs", "tests.cs"))
         or ".spec." in lower
         or ".test." in lower
         or name == "conftest.py"
-    ):
+    )
+
+
+def _is_test_or_protected_path(rel_posix: str) -> str | None:
+    """Return rejection reason if ``rel_posix`` targets a test, config, or secret file."""
+    parts = [p.lower() for p in Path(rel_posix).parts]
+    name = Path(rel_posix).name.lower()
+    if any(p in _PROTECTED_DIRS for p in parts):
+        return f"Refusing to patch protected directory file: {rel_posix}"
+    if _is_protected_config_filename(name):
+        return f"Refusing to patch protected configuration/secret file: {rel_posix}"
+    if _is_test_file_path(rel_posix):
         return f"Refusing to modify test file during application source fix: {rel_posix}"
     return None
 
 
+def _has_symlink_ancestor(path: Path) -> bool:
+    """Return True if ``path`` or any existing ancestor component is a symlink."""
+    cur = path.expanduser()
+    if not cur.is_absolute():
+        cur = Path.cwd() / cur
+    cur_parts = Path(os.path.normpath(str(cur)))
+    check = Path(cur_parts.anchor)
+    for part in cur_parts.parts[1:]:
+        check = check / part
+        if check.is_symlink():
+            return True
+    return False
+
+
 def _validate_patch_relpath(repo_copy: Path, raw_path: str) -> tuple[str | None, Path | None, str | None]:
     """Validate candidate patch relative path strictly stays inside ``repo_copy``."""
+    if "\x00" in raw_path:
+        return None, None, f"NUL byte blocked in patch path: {raw_path!r}"
     norm = raw_path.replace("\\", "/").strip()
-    if not norm or norm.startswith("/") or ":" in norm.split("/")[0]:
-        return None, None, f"Invalid absolute patch path: {raw_path}"
-    if ".." in Path(norm).parts:
-        return None, None, f"Path traversal blocked in patch path: {raw_path}"
+    if not norm or norm.startswith("/") or ":" in norm:
+        return None, None, f"Invalid absolute or stream patch path: {raw_path}"
+    segments = norm.split("/")
+    if any(seg in ("", ".", "..") or seg.endswith((".", " ")) for seg in segments):
+        return None, None, f"Unsafe or traversal segment blocked in patch path: {raw_path}"
+    ext = Path(norm).suffix.lower()
+    if ext not in _ALLOWED_PATCH_EXTENSIONS:
+        return None, None, f"Disallowed patch file extension '{ext or '<none>'}': {raw_path}"
     blocked = _is_test_or_protected_path(norm)
     if blocked:
         return None, None, blocked
-    candidate = (repo_copy / norm)
-    if candidate.is_symlink():
-        return None, None, f"Symlink target blocked in patch path: {raw_path}"
+    repo_resolved = repo_copy.resolve()
+    cur = repo_resolved
+    for seg in segments:
+        cur = cur / seg
+        if cur.is_symlink():
+            return None, None, f"Symlink target blocked in patch path: {raw_path}"
     try:
-        resolved = candidate.resolve()
-        resolved.relative_to(repo_copy.resolve())
+        resolved = (repo_copy / norm).resolve()
+        resolved.relative_to(repo_resolved)
     except ValueError:
         return None, None, f"Patch path escapes isolated branch copy: {raw_path}"
     return norm, resolved, None
@@ -179,14 +248,33 @@ def _validate_patch_relpath(repo_copy: Path, raw_path: str) -> tuple[str | None,
 
 def _create_isolated_branch_copy(source_path: Path, dest_dir: Path, branch_name: str) -> None:
     """Copy source into ``dest_dir`` and initialize an isolated Git branch without touching source."""
+    source_resolved = source_path.resolve()
     dest_dir.parent.mkdir(parents=True, exist_ok=True)
     if dest_dir.exists():
         shutil.rmtree(dest_dir)
 
     def _ignore(directory: str, names: list[str]) -> list[str]:
-        return [n for n in names if n in _SKIP_COPY_DIRS]
+        ignored: list[str] = []
+        for n in names:
+            if n in _SKIP_COPY_DIRS or _is_sensitive_filename(n.lower()):
+                ignored.append(n)
+                continue
+            entry = Path(directory) / n
+            if entry.is_symlink():
+                try:
+                    if not entry.resolve().is_relative_to(source_resolved):
+                        ignored.append(n)
+                except (OSError, ValueError):
+                    ignored.append(n)
+        return ignored
 
-    shutil.copytree(source_path, dest_dir, ignore=_ignore, symlinks=False)
+    shutil.copytree(
+        source_path,
+        dest_dir,
+        ignore=_ignore,
+        symlinks=True,
+        ignore_dangling_symlinks=True,
+    )
 
     # Best-effort local git branch inside the isolated copy only (never mutates primary repo).
     if shutil.which("git"):
@@ -205,8 +293,8 @@ def _create_isolated_branch_copy(source_path: Path, dest_dir: Path, branch_name:
                 capture_output=True,
                 timeout=15,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Isolated git branch initialization failed (%s).", exc)
 
 
 def _collect_candidate_source_files(repo_copy: Path, bug_card: BugCard) -> dict[str, str]:
@@ -238,8 +326,16 @@ def _collect_candidate_source_files(repo_copy: Path, bug_card: BugCard) -> dict[
     if bug_card.file_path:
         norm = bug_card.file_path.replace("\\", "/").lstrip("./")
         cand = repo_copy / norm
-        if cand.exists() and cand.is_file():
-            _try_add(cand)
+        try:
+            if (
+                not cand.is_symlink()
+                and cand.resolve().is_relative_to(repo_copy.resolve())
+                and cand.exists()
+                and cand.is_file()
+            ):
+                _try_add(cand)
+        except (OSError, ValueError):
+            pass
 
     for path in sorted(repo_copy.rglob("*.py")):
         if len(collected) >= 6:
@@ -250,7 +346,12 @@ def _collect_candidate_source_files(repo_copy: Path, bug_card: BugCard) -> dict[
     return collected
 
 
-def export_fix_patch(manifest: FixManifest, export_path: Path) -> Path:
+def export_fix_patch(
+    manifest: FixManifest,
+    export_path: Path,
+    *,
+    allowed_roots: Sequence[Path] | None = None,
+) -> Path:
     """Export a verified unified diff only when ``manifest.export_allowed`` is True (ASTA-308)."""
     if not manifest.export_allowed or not manifest.unified_diff.strip():
         raise FixExportBlockedError(
@@ -258,7 +359,18 @@ def export_fix_patch(manifest: FixManifest, export_path: Path) -> Path:
             f"(outcome={manifest.outcome.value}, original_failing_passed={manifest.original_failing_passed}, "
             f"regression_passed={manifest.regression_passed})."
         )
-    dest = Path(export_path).expanduser().resolve()
+    raw_dest = Path(export_path).expanduser()
+    if raw_dest.is_symlink() or _has_symlink_ancestor(raw_dest):
+        raise ValueError(f"Refusing to export patch through symlink path: {export_path}")
+    dest = raw_dest.resolve()
+    if any(part.lower() == ".git" for part in dest.parts):
+        raise ValueError(f"Refusing to export patch inside .git directory: {export_path}")
+    if _is_protected_config_filename(dest.name.lower()):
+        raise ValueError(f"Refusing to overwrite protected file on patch export: {export_path}")
+    if allowed_roots is not None:
+        resolved_roots = [Path(r).resolve() for r in allowed_roots]
+        if not any(dest.is_relative_to(root) for root in resolved_roots):
+            raise ValueError(f"Patch export path escapes allowed directory roots: {export_path}")
     dest.parent.mkdir(parents=True, exist_ok=True)
     redacted, _ = SecretRedactor.redact_text(manifest.unified_diff)
     dest.write_text(redacted, encoding="utf-8", newline="\n")
@@ -327,12 +439,17 @@ class SourceFixEngine:
         llm_client: Any = None,
         ai_enabled: bool = False,
         confirm_remote_cb: Callable[[Any], bool] | None = None,
+        actor_id: str = "cli-user",
+        actor_source: str = "cli",
+        export_allowed_roots: Sequence[Path] | None = None,
     ) -> FixManifest:
         """Draft minimal source patch on an isolated branch copy and verify in Docker."""
         started = time.monotonic()
         fix_id = f"fix_{uuid.uuid4().hex[:12]}"
         source_path = Path(project.source_path).resolve()
-        source_hash_before = compute_source_tree_hash(source_path)
+        source_hash_before = (
+            compute_source_tree_hash(source_path) if source_path.is_dir() else ""
+        )
 
         # ASTA-307 hard opt-in gate: disabled by default.
         if not config.allow_source_fix:
@@ -350,6 +467,22 @@ class SourceFixEngine:
                     "Source fix mode is disabled by default (ASTA-307). "
                     "Pass --allow-source-fix (or allow_source_fix=true) to opt in."
                 ),
+            )
+            self._save_manifest(manifest)
+            return manifest
+
+        if getattr(project, "intake_mode", "local") == "black_box" or not source_path.is_dir():
+            manifest = FixManifest(
+                fix_id=fix_id,
+                project_id=project.id,
+                source_run_id=config.run_id,
+                bug_id=config.bug_id,
+                outcome=FixOutcome.NO_CHANGES,
+                source_hash_before=source_hash_before,
+                source_hash_after=source_hash_before,
+                source_unchanged=True,
+                duration_seconds=round(time.monotonic() - started, 3),
+                message="Source fix mode requires a local source directory (not black_box mode).",
             )
             self._save_manifest(manifest)
             return manifest
@@ -432,6 +565,8 @@ class SourceFixEngine:
             if not isinstance(parsed, SourceFixPayload):
                 parsed = SourceFixPayload.model_validate(parsed)
         except Exception as exc:
+            redacted_exc, _ = SecretRedactor.redact_text(str(exc))
+            shutil.rmtree(repo_copy, ignore_errors=True)
             manifest = FixManifest(
                 fix_id=fix_id,
                 project_id=project.id,
@@ -439,12 +574,41 @@ class SourceFixEngine:
                 bug_id=bug_card.bug_id,
                 cluster_id=bug_card.cluster_id,
                 branch_name=branch_name,
-                repo_copy_dir=str(repo_copy),
+                repo_copy_dir=None,
                 outcome=FixOutcome.NO_CHANGES,
                 source_hash_before=source_hash_before,
                 source_hash_after=compute_source_tree_hash(source_path),
                 duration_seconds=round(time.monotonic() - started, 3),
-                message=f"Source patch generation failed cleanly: {exc}",
+                message=f"Source patch generation failed cleanly: {redacted_exc}",
+            )
+            self._save_manifest(manifest)
+            return manifest
+
+        redacted_diagnosis, _ = SecretRedactor.redact_text(parsed.diagnosis_summary)
+        if len(parsed.patches) > _MAX_PATCH_FILES or any(
+            len(p.content.encode("utf-8")) > _MAX_PATCH_BYTES for p in parsed.patches
+        ):
+            shutil.rmtree(repo_copy, ignore_errors=True)
+            source_hash_after = compute_source_tree_hash(source_path)
+            manifest = FixManifest(
+                fix_id=fix_id,
+                project_id=project.id,
+                source_run_id=source_run_id,
+                bug_id=bug_card.bug_id,
+                cluster_id=bug_card.cluster_id,
+                branch_name=branch_name,
+                repo_copy_dir=None,
+                outcome=FixOutcome.PATCH_REJECTED,
+                rejected_files=["Patch payload exceeded file-count or byte-size bounds."],
+                source_hash_before=source_hash_before,
+                source_hash_after=source_hash_after,
+                source_unchanged=(source_hash_before == source_hash_after),
+                diagnosis_summary=redacted_diagnosis,
+                duration_seconds=round(time.monotonic() - started, 3),
+                message=(
+                    f"Proposed patch rejected: exceeds bounds (max {_MAX_PATCH_FILES} files, "
+                    f"{_MAX_PATCH_BYTES} bytes per file)."
+                ),
             )
             self._save_manifest(manifest)
             return manifest
@@ -465,6 +629,11 @@ class SourceFixEngine:
             )
             if original_text == patch.content:
                 continue
+            _, orig_secret_findings = SecretRedactor.redact_text(original_text)
+            _, new_secret_findings = SecretRedactor.redact_text(patch.content)
+            if set(new_secret_findings) - set(orig_secret_findings):
+                rejected.append(f"Rejected patch introducing secret-like token in: {norm_rel}")
+                continue
             target_file.parent.mkdir(parents=True, exist_ok=True)
             target_file.write_text(patch.content, encoding="utf-8", newline="\n")
             modified.append(norm_rel)
@@ -477,6 +646,7 @@ class SourceFixEngine:
             diff_chunks.append("".join(diff_lines))
 
         if rejected and not modified:
+            shutil.rmtree(repo_copy, ignore_errors=True)
             source_hash_after = compute_source_tree_hash(source_path)
             manifest = FixManifest(
                 fix_id=fix_id,
@@ -485,13 +655,13 @@ class SourceFixEngine:
                 bug_id=bug_card.bug_id,
                 cluster_id=bug_card.cluster_id,
                 branch_name=branch_name,
-                repo_copy_dir=str(repo_copy),
+                repo_copy_dir=None,
                 outcome=FixOutcome.PATCH_REJECTED,
                 rejected_files=rejected,
                 source_hash_before=source_hash_before,
                 source_hash_after=source_hash_after,
                 source_unchanged=(source_hash_before == source_hash_after),
-                diagnosis_summary=parsed.diagnosis_summary,
+                diagnosis_summary=redacted_diagnosis,
                 duration_seconds=round(time.monotonic() - started, 3),
                 message=f"All proposed patches rejected by safety guardrails: {'; '.join(rejected)}",
             )
@@ -503,6 +673,7 @@ class SourceFixEngine:
             unified_diff += "\n"
         redacted_diff, _ = SecretRedactor.redact_text(unified_diff)
         if not modified or not redacted_diff.strip():
+            shutil.rmtree(repo_copy, ignore_errors=True)
             source_hash_after = compute_source_tree_hash(source_path)
             manifest = FixManifest(
                 fix_id=fix_id,
@@ -511,13 +682,13 @@ class SourceFixEngine:
                 bug_id=bug_card.bug_id,
                 cluster_id=bug_card.cluster_id,
                 branch_name=branch_name,
-                repo_copy_dir=str(repo_copy),
+                repo_copy_dir=None,
                 outcome=FixOutcome.NO_CHANGES,
                 rejected_files=rejected,
                 source_hash_before=source_hash_before,
                 source_hash_after=source_hash_after,
                 source_unchanged=(source_hash_before == source_hash_after),
-                diagnosis_summary=parsed.diagnosis_summary,
+                diagnosis_summary=redacted_diagnosis,
                 duration_seconds=round(time.monotonic() - started, 3),
                 message="No effective source file changes were proposed.",
             )
@@ -530,8 +701,8 @@ class SourceFixEngine:
         # Determine impacted selectors (explicit override or bug card / default tests dir).
         selectors = [s.strip() for s in config.selectors if s.strip()]
         if not selectors:
-            if bug_card.file_path and (
-                "test" in bug_card.file_path.lower() or bug_card.file_path.endswith("_test.py")
+            if bug_card.file_path and _is_test_file_path(
+                bug_card.file_path.replace("\\", "/")
             ):
                 selectors = [bug_card.file_path.replace("\\", "/")]
             elif (repo_copy / "tests").is_dir():
@@ -540,19 +711,27 @@ class SourceFixEngine:
                 selectors = ["."]
 
         # ASTA-308: run impacted checks inside DockerSandbox against isolated branch copy.
-        if self._regression_runner is not None:
-            reg_res = self._regression_runner(
-                project=project,
-                isolated_source_dir=repo_copy,
-                selectors=selectors,
-                timeout_seconds=config.max_wall_clock_seconds,
-            )
-        else:
-            reg_res = WorkerRunner(self.workspace_path).execute_source_fix_regression(
-                project=project,
-                isolated_source_dir=repo_copy,
-                selectors=selectors,
-                timeout_seconds=config.max_wall_clock_seconds,
+        try:
+            if self._regression_runner is not None:
+                reg_res = self._regression_runner(
+                    project=project,
+                    isolated_source_dir=repo_copy,
+                    selectors=selectors,
+                    timeout_seconds=config.max_wall_clock_seconds,
+                )
+            else:
+                reg_res = WorkerRunner(self.workspace_path).execute_source_fix_regression(
+                    project=project,
+                    isolated_source_dir=repo_copy,
+                    selectors=selectors,
+                    timeout_seconds=config.max_wall_clock_seconds,
+                )
+        except ManifestValidationError as exc:
+            redacted_exc, _ = SecretRedactor.redact_text(str(exc))
+            reg_res = FixRegressionResult(
+                docker_ready=True,
+                passed=False,
+                sandbox_error=f"Invalid regression selector: {redacted_exc}",
             )
 
         source_hash_after = compute_source_tree_hash(source_path)
@@ -577,6 +756,12 @@ class SourceFixEngine:
                 else (reg_res.sandbox_error or "Regression checks failed in Docker; patch export blocked.")
             )
 
+        if outcome != FixOutcome.VERIFIED_READY:
+            shutil.rmtree(repo_copy, ignore_errors=True)
+            retained_repo_copy: str | None = None
+        else:
+            retained_repo_copy = str(repo_copy)
+
         export_allowed = bool(
             outcome == FixOutcome.VERIFIED_READY and orig_ok and reg_ok and source_unchanged
         )
@@ -587,7 +772,7 @@ class SourceFixEngine:
             bug_id=bug_card.bug_id,
             cluster_id=bug_card.cluster_id,
             branch_name=branch_name,
-            repo_copy_dir=str(repo_copy),
+            repo_copy_dir=retained_repo_copy,
             patch_file=str(patch_path),
             outcome=outcome,
             modified_files=modified,
@@ -600,7 +785,7 @@ class SourceFixEngine:
             regression_passed=reg_ok,
             export_allowed=export_allowed,
             unified_diff=redacted_diff,
-            diagnosis_summary=parsed.diagnosis_summary,
+            diagnosis_summary=redacted_diagnosis,
             regression_stdout=reg_res.stdout[:4000],
             regression_stderr=reg_res.stderr[:4000],
             duration_seconds=round(time.monotonic() - started, 3),
@@ -608,7 +793,9 @@ class SourceFixEngine:
         )
 
         if config.export_path is not None and export_allowed:
-            exported = export_fix_patch(manifest, config.export_path)
+            exported = export_fix_patch(
+                manifest, config.export_path, allowed_roots=export_allowed_roots
+            )
             manifest = manifest.model_copy(update={"exported_to": str(exported)})
 
         self._save_manifest(manifest)
@@ -618,8 +805,8 @@ class SourceFixEngine:
             event_type=AuditEventType.SCOPE_MODIFIED,
             severity=AuditSeverity.INFO,
             actor_type=AuditActorType.USER,
-            actor_id="cli-user",
-            actor_source="cli",
+            actor_id=actor_id,
+            actor_source=actor_source,
             entity_type="fix",
             entity_id=fix_id,
             action="branch_isolated_fix",

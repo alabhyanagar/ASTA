@@ -858,13 +858,12 @@ def _ai_enhance_gaps(
             bundle = extractor.extract_bundle(project_id=None)
         context_text = bundle.model_dump_json(indent=2)
 
-        # Prepare prompt for AI
+        # Prepare prompt for AI (keep raw context bundle strictly inside untrusted_context).
         prompt = (
             f"Analyze this codebase for test gaps. Project uses stacks: {', '.join(stacks) or 'unknown'}.\n"
             f"Existing test coverage: {sum(len(v) for v in existing_tests.values())} test files.\n"
             f"Current gaps identified: {len(existing_gaps)}.\n"
-            f"Context bundle:\n{context_text[:12_000]}\n\n"
-            "Identify additional test gaps not covered by static analysis. "
+            "Identify additional test gaps not covered by static analysis using the untrusted context bundle. "
             "Focus on: business logic edge cases, integration boundaries, error handling paths, "
             "security boundaries, performance critical paths, and domain-specific scenarios. "
             "Return JSON with {gaps: [...], suggestions: [...]} where each gap has "

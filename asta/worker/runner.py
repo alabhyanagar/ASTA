@@ -3413,10 +3413,10 @@ class WorkerRunner:
             )
         iso_path = raw_iso.resolve()
         primary_path = Path(project.source_path).resolve()
-        if iso_path == primary_path:
+        if iso_path == primary_path or iso_path.is_relative_to(primary_path):
             return FixRegressionResult(
                 docker_ready=True,
-                sandbox_error="Refusing to run fix regression gate directly on primary source checkout.",
+                sandbox_error="Refusing to run fix regression gate directly on or inside primary source checkout.",
             )
 
         clean_selectors = [
@@ -3445,7 +3445,8 @@ class WorkerRunner:
                 execution_spec={"package_dir": pkg_rel or "."},
             )
             try:
-                prepared = self._prepare_environments(project, [prep_check], iso_path)
+                # Prepare dependency cache strictly against unmodified primary_path (never LLM-patched iso_path).
+                prepared = self._prepare_environments(project, [prep_check], primary_path)
                 if "pytest_adapter" in prepared:
                     env_cache_dir, env_cache_vars = prepared["pytest_adapter"]
             except Exception as exc:
@@ -3535,8 +3536,16 @@ class WorkerRunner:
             and not exec_res.timed_out
             and not exec_res.killed
             and not exec_res.cancelled
-            and pytest_out.cases
-            and all(getattr(c, "status", "") not in ("failed", "error") for c in pytest_out.cases)
+            and pytest_out.raw_outcome == "passed"
+            and pytest_out.junit_valid
+            and pytest_out.tests_executed > 0
+            and pytest_out.failed_count == 0
+            and pytest_out.error_count == 0
+            and all(
+                isinstance(c, dict)
+                and str(c.get("outcome", "")).lower() not in ("failed", "error")
+                for c in pytest_out.cases
+            )
         )
         return FixRegressionResult(
             docker_ready=True,

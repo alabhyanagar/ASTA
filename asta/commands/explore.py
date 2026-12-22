@@ -8,13 +8,19 @@ from urllib.parse import urlsplit
 
 import click
 
-from asta.ai.explorer import ExploratoryBrowserAgent, ExploreConfig, ExploreOutcome
+from asta.ai.explorer import (
+    ExploratoryBrowserAgent,
+    ExploreConfig,
+    ExploreOutcome,
+    _origin_for_url,
+)
 from asta.commands import common as cmd_common
 from asta.commands.common import (
     EXIT_BLOCKED_OR_INVALID,
     EXIT_FAILED,
     EXIT_SUCCESS,
     AstaCliError,
+    ensure_project_mutable,
     finish_command,
     resolve_project_for_cli,
 )
@@ -36,6 +42,7 @@ def build_explore_config(
     start_cmd: str | None = None,
     health_url: str | None = None,
     sidecar_port: int = 8000,
+    allow_loopback: bool = False,
 ) -> ExploreConfig:
     """Resolve target allowlist and safety bounds for exploratory browser execution."""
     cfg_data = load_project_configuration(resolved_path) or {}
@@ -43,6 +50,7 @@ def build_explore_config(
     auth_cfg = cfg_data.get("auth") or {}
 
     sidecar_cfg: dict[str, Any] | None = None
+    sidecar_origin: str | None = None
     if start_cmd and not sidecar:
         sidecar = True
     effective_target = target_url or getattr(project, "target_url", None) or api_cfg.get("target_url")
@@ -57,11 +65,11 @@ def build_explore_config(
             "health_url": health_url or "/health",
             "port": int(sidecar_port),
         }
-        allow_private = True
+        sidecar_origin = (
+            "http://sidecar" if int(sidecar_port) == 80 else f"http://sidecar:{int(sidecar_port)}"
+        )
         if not effective_target:
-            effective_target = (
-                "http://sidecar/" if int(sidecar_port) == 80 else f"http://sidecar:{int(sidecar_port)}/"
-            )
+            effective_target = f"{sidecar_origin}/"
 
     if not effective_target:
         raise ValueError(
@@ -69,23 +77,60 @@ def build_explore_config(
             "[api].target_url in asta.toml, or --sidecar --start-cmd)."
         )
 
-    host = (urlsplit(str(effective_target)).hostname or "").lower()
-    is_loopback = host in {"localhost", "127.0.0.1", "::1"}
+    eff_url_str = str(effective_target)
+    eff_origin = _origin_for_url(eff_url_str)
+    if sidecar_origin is not None and eff_origin == sidecar_origin:
+        allow_private = True
+
+    authorized_origins: set[str] = set()
+    for cand in (
+        getattr(project, "target_url", None),
+        api_cfg.get("target_url"),
+        *(api_cfg.get("allowed_targets") or []),
+    ):
+        if cand and "://" in str(cand):
+            authorized_origins.add(_origin_for_url(str(cand)))
+
+    storage_state_ref = auth_cfg.get("storage_state_ref")
+    if storage_state_ref:
+        eff_parsed = urlsplit(eff_url_str)
+        eff_host = (eff_parsed.hostname or "").lower()
+        downgraded = any(
+            urlsplit(auth_o).scheme == "https"
+            and eff_parsed.scheme == "http"
+            and (urlsplit(auth_o).hostname or "").lower() == eff_host
+            for auth_o in authorized_origins
+        )
+        if downgraded:
+            raise ValueError(
+                "Refusing to bind [auth].storage_state_ref across an HTTPS->HTTP downgrade."
+            )
+        if authorized_origins:
+            if eff_origin not in authorized_origins:
+                raise ValueError(
+                    f"Refusing to bind [auth].storage_state_ref to unauthorized origin '{eff_origin}'. "
+                    "Use a configured target origin in asta.toml or project target_url."
+                )
+        elif sidecar_origin is None or eff_origin != sidecar_origin:
+            raise ValueError(
+                "Refusing to bind [auth].storage_state_ref without an authorized target origin configured."
+            )
+
     allowed_hosts: list[str] = [str(h) for h in (api_cfg.get("allowed_hosts") or []) if h]
     for cand in api_cfg.get("allowed_targets") or []:
         if cand and cand not in allowed_hosts:
             allowed_hosts.append(str(cand))
 
     return ExploreConfig(
-        target_url=str(effective_target),
+        target_url=eff_url_str,
         max_steps=max_steps,
         max_wall_clock_seconds=max_wall_clock,
         max_files=max_files,
         focus=focus,
         allow_private_targets=allow_private,
-        allow_loopback_targets=bool(api_cfg.get("allow_loopback_targets", is_loopback)),
+        allow_loopback_targets=bool(api_cfg.get("allow_loopback_targets", False) or allow_loopback),
         allowed_hosts=allowed_hosts,
-        storage_state_ref=auth_cfg.get("storage_state_ref"),
+        storage_state_ref=storage_state_ref,
         sidecar=sidecar_cfg,
         output_dir=output_dir,
     )
@@ -147,6 +192,12 @@ def build_explore_config(
     help="Container TCP port exposed by sidecar service.",
 )
 @click.option(
+    "--allow-loopback",
+    is_flag=True,
+    default=False,
+    help="Explicitly allow loopback targets (localhost/127.0.0.1/::1) via host gateway.",
+)
+@click.option(
     "--ai/--no-ai",
     "ai_enabled",
     default=None,
@@ -173,6 +224,7 @@ def sta_explore(
     start_cmd: str | None = None,
     health_url: str | None = None,
     sidecar_port: int = 8000,
+    allow_loopback: bool = False,
     ai_enabled: bool | None = None,
     model_override: str | None = None,
     confirm_remote_ai: bool = False,
@@ -183,6 +235,7 @@ def sta_explore(
     project, resolved_path = resolve_project_for_cli(
         path, workspace_path, json_mode=json_mode, command="explore"
     )
+    ensure_project_mutable(project, command="explore", action="run exploratory browser session")
 
     try:
         config = build_explore_config(
@@ -198,6 +251,7 @@ def sta_explore(
             start_cmd=start_cmd,
             health_url=health_url,
             sidecar_port=sidecar_port,
+            allow_loopback=allow_loopback,
         )
     except (ValueError, ProjectConfigurationError) as exc:
         raise AstaCliError(

@@ -318,3 +318,286 @@ def test_live_docker_isolated_fix_regression_gate(tmp_path: Path) -> None:
     assert manifest.source_unchanged is True
     assert compute_source_tree_hash(repo) == primary_before
     assert export_path.is_file()
+
+
+def test_wave1_execute_source_fix_regression_pass_gate_and_primary_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 1.1: pass gate checks dict 'outcome'/raw_outcome/junit_valid/counts & env uses primary_path."""
+    from asta.adapters.pytest_adapter import PytestExecutionOutput
+    from asta.worker.runner import WorkerRunner
+    from asta.worker.sandbox import ExecutionResult
+
+    ws, repo, proj = _seed_buggy_project(tmp_path)
+    iso = tmp_path / "iso_copy"
+    iso.mkdir()
+    runner = WorkerRunner(ws)
+    monkeypatch.setattr(runner, "_check_docker_worker_ready", lambda _rid: (True, "ok", {}))
+
+    env_paths: list[Path] = []
+
+    def _fake_prep(_proj: Any, _checks: Any, src_path: Path) -> dict[str, Any]:
+        env_paths.append(Path(src_path).resolve())
+        return {}
+
+    monkeypatch.setattr(runner, "_prepare_environments", _fake_prep)
+
+    class _FakeSandbox:
+        def prepare(self, _req: Any) -> None:
+            pass
+
+        def execute(self, _req: Any) -> ExecutionResult:
+            return ExecutionResult(
+                exit_code=0,
+                stdout="",
+                stderr="",
+                timed_out=False,
+                killed=False,
+                duration_seconds=0.1,
+                resource_usage={},
+                artifacts=[],
+            )
+
+        def read_output_file(self, _name: str) -> bytes | None:
+            return None
+
+        def cleanup(self) -> None:
+            pass
+
+    monkeypatch.setattr(runner, "_create_sandbox", lambda **_kw: _FakeSandbox())
+
+    # Subdirectory inside primary_path rejected
+    nested = repo / "sub"
+    nested.mkdir()
+    res_nested = runner.execute_source_fix_regression(
+        project=proj, isolated_source_dir=nested, selectors=["tests"]
+    )
+    assert res_nested.passed is False
+    assert "inside primary source checkout" in (res_nested.sandbox_error or "")
+
+    # 1) all_skipped -> passed MUST be False
+    monkeypatch.setattr(
+        runner.pytest_adapter,
+        "parse_output",
+        lambda **_kw: PytestExecutionOutput(
+            adapter_id="pytest_adapter",
+            adapter_version="1.0.0",
+            tool_name="pytest",
+            tool_version="8.0",
+            exit_code=0,
+            duration_seconds=0.1,
+            raw_outcome="all_skipped",
+            tests_total=1,
+            tests_executed=0,
+            passed_count=0,
+            failed_count=0,
+            error_count=0,
+            skipped_count=1,
+            junit_valid=True,
+            cases=[{"name": "test_a", "outcome": "skipped"}],
+        ),
+    )
+    r_skip = runner.execute_source_fix_regression(
+        project=proj, isolated_source_dir=iso, selectors=["tests"]
+    )
+    assert r_skip.passed is False
+    assert env_paths[-1] == repo.resolve()
+
+    # 2) malformed_output -> passed MUST be False
+    monkeypatch.setattr(
+        runner.pytest_adapter,
+        "parse_output",
+        lambda **_kw: PytestExecutionOutput(
+            adapter_id="pytest_adapter",
+            adapter_version="1.0.0",
+            tool_name="pytest",
+            tool_version="8.0",
+            exit_code=0,
+            duration_seconds=0.1,
+            raw_outcome="malformed_output",
+            tests_total=1,
+            tests_executed=1,
+            passed_count=1,
+            failed_count=0,
+            error_count=0,
+            skipped_count=0,
+            junit_valid=False,
+            cases=[{"name": "test_a", "outcome": "passed"}],
+        ),
+    )
+    r_bad_xml = runner.execute_source_fix_regression(
+        project=proj, isolated_source_dir=iso, selectors=["tests"]
+    )
+    assert r_bad_xml.passed is False
+
+    # 3) Failed dict case with exit_code=0 -> passed MUST be False
+    monkeypatch.setattr(
+        runner.pytest_adapter,
+        "parse_output",
+        lambda **_kw: PytestExecutionOutput(
+            adapter_id="pytest_adapter",
+            adapter_version="1.0.0",
+            tool_name="pytest",
+            tool_version="8.0",
+            exit_code=0,
+            duration_seconds=0.1,
+            raw_outcome="passed",
+            tests_total=1,
+            tests_executed=1,
+            passed_count=1,
+            failed_count=0,
+            error_count=0,
+            skipped_count=0,
+            junit_valid=True,
+            cases=[{"name": "test_a", "outcome": "failed"}],
+        ),
+    )
+    r_case_fail = runner.execute_source_fix_regression(
+        project=proj, isolated_source_dir=iso, selectors=["tests"]
+    )
+    assert r_case_fail.passed is False
+
+    # 4) Genuine passing dict case -> passed is True
+    monkeypatch.setattr(
+        runner.pytest_adapter,
+        "parse_output",
+        lambda **_kw: PytestExecutionOutput(
+            adapter_id="pytest_adapter",
+            adapter_version="1.0.0",
+            tool_name="pytest",
+            tool_version="8.0",
+            exit_code=0,
+            duration_seconds=0.1,
+            raw_outcome="passed",
+            tests_total=1,
+            tests_executed=1,
+            passed_count=1,
+            failed_count=0,
+            error_count=0,
+            skipped_count=0,
+            junit_valid=True,
+            cases=[{"name": "test_a", "outcome": "passed"}],
+        ),
+    )
+    r_ok = runner.execute_source_fix_regression(
+        project=proj, isolated_source_dir=iso, selectors=["tests"]
+    )
+    assert r_ok.passed is True
+
+
+def test_wave1_fixer_blocklist_bounds_redaction_export_and_cleanup(tmp_path: Path) -> None:
+    """Wave 1.2: expanded protected blocklist, patch bounds, secret rejection, export bounds, repo_copy cleanup."""
+    from asta.worker.runner import compute_source_tree_hash as runner_hash
+
+    assert compute_source_tree_hash is runner_hash
+
+    ws, repo, proj = _seed_buggy_project(tmp_path)
+    blocked_patches = [
+        SourcePatchFile(path="pyproject.toml", content="[project]\nname='pwn'\n"),
+        SourcePatchFile(path="requirements.txt", content="evil==1.0\n"),
+        SourcePatchFile(path="pytest.ini", content="[pytest]\n"),
+        SourcePatchFile(path="sitecustomize.py", content="import os\n"),
+        SourcePatchFile(path=".github/workflows/ci.yml", content="name: ci\n"),
+        SourcePatchFile(path="src/a.py:stream", content="x = 1\n"),
+    ]
+    m_blocked = SourceFixEngine(ws).propose_and_verify_fix(
+        project=proj,
+        config=SourceFixConfig(allow_source_fix=True, run_id="run_fix_001"),
+        llm_client=_fake_fix_llm(blocked_patches),
+        ai_enabled=True,
+    )
+    assert m_blocked.outcome == FixOutcome.PATCH_REJECTED
+    assert len(m_blocked.rejected_files) == len(blocked_patches)
+    assert m_blocked.repo_copy_dir is None
+    assert not (ws / ".asta" / "fixes" / m_blocked.fix_id / "repo_copy").exists()
+
+    # Too many files (>10) rejected & repo_copy cleaned up
+    too_many = [SourcePatchFile(path=f"src/m{i}.py", content="x = 1\n") for i in range(11)]
+    m_many = SourceFixEngine(ws).propose_and_verify_fix(
+        project=proj,
+        config=SourceFixConfig(allow_source_fix=True, run_id="run_fix_001"),
+        llm_client=_fake_fix_llm(too_many),
+        ai_enabled=True,
+    )
+    assert m_many.outcome == FixOutcome.PATCH_REJECTED
+    assert m_many.repo_copy_dir is None
+
+    # Secret introduced in patch rejected; diagnosis_summary redacted
+    class _SecretLLM:
+        def generate_structured(self, **_kw: Any) -> Any:
+            return SimpleNamespace(
+                model="mock-fix-v1",
+                parsed=SourceFixPayload(
+                    diagnosis_summary="Used key sk-proj-abcdefghijklmnopqrstuvwxyz012345",
+                    confidence=0.8,
+                    patches=[
+                        SourcePatchFile(
+                            path="src/calc.py",
+                            content='API_KEY = "sk-proj-abcdefghijklmnopqrstuvwxyz012345"\n',
+                        )
+                    ],
+                ),
+            )
+
+    m_sec = SourceFixEngine(ws).propose_and_verify_fix(
+        project=proj,
+        config=SourceFixConfig(allow_source_fix=True, run_id="run_fix_001"),
+        llm_client=_SecretLLM(),
+        ai_enabled=True,
+    )
+    assert m_sec.outcome == FixOutcome.PATCH_REJECTED
+    assert "sk-proj-" not in m_sec.diagnosis_summary
+
+    # Failed regression deletes repo_copy; verified export respects allowed_roots & .git/
+    def _pass_reg(**kw: Any) -> FixRegressionResult:
+        return FixRegressionResult(docker_ready=True, passed=True, exit_code=0, selectors_run=("tests",))
+
+    def _fail_reg(**kw: Any) -> FixRegressionResult:
+        return FixRegressionResult(docker_ready=True, passed=False, exit_code=1, selectors_run=("tests",))
+
+    m_fail = SourceFixEngine(ws, regression_runner=_fail_reg).propose_and_verify_fix(
+        project=proj,
+        config=SourceFixConfig(allow_source_fix=True, run_id="run_fix_001"),
+        llm_client=_fake_fix_llm(
+            [SourcePatchFile(path="src/calc.py", content="def add(a: int, b: int) -> int:\n    return a * b\n")]
+        ),
+        ai_enabled=True,
+    )
+    assert m_fail.outcome == FixOutcome.REGRESSION_FAILED
+    assert m_fail.repo_copy_dir is None
+    assert not (ws / ".asta" / "fixes" / m_fail.fix_id / "repo_copy").exists()
+
+    m_ok = SourceFixEngine(ws, regression_runner=_pass_reg).propose_and_verify_fix(
+        project=proj,
+        config=SourceFixConfig(allow_source_fix=True, run_id="run_fix_001"),
+        llm_client=_fake_fix_llm(
+            [SourcePatchFile(path="src/calc.py", content="def add(a: int, b: int) -> int:\n    return a + b\n")]
+        ),
+        ai_enabled=True,
+    )
+    assert m_ok.outcome == FixOutcome.VERIFIED_READY
+    assert m_ok.repo_copy_dir is not None and Path(m_ok.repo_copy_dir).is_dir()
+
+    with pytest.raises(ValueError, match="allowed directory roots"):
+        export_fix_patch(
+            m_ok,
+            tmp_path / "outside.patch",
+            allowed_roots=(ws / ".asta" / "fixes",),
+        )
+    with pytest.raises(ValueError, match=r"\.git"):
+        export_fix_patch(m_ok, repo / ".git" / "hooks.patch")
+    with pytest.raises(ValueError, match="protected file"):
+        export_fix_patch(m_ok, tmp_path / "pyproject.toml")
+
+    # MCP asta_fix rejects export_path outside .asta/fixes
+    mcp = create_mcp_server(ws)
+    tools = getattr(getattr(mcp, "_tool_manager", None), "_tools", {})
+    mcp_res = tools["asta_fix"].fn(
+        path_or_url=str(repo),
+        allow_source_fix=True,
+        run_id="run_fix_001",
+        export_path=str(tmp_path / "evil.patch"),
+        no_ai=True,
+    )
+    assert mcp_res["ok"] is False
+

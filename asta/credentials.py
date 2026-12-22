@@ -22,6 +22,7 @@ import re
 import secrets
 import sqlite3
 import threading
+from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -507,6 +508,7 @@ class CredentialInjectionManager:
         worker_id: str,
         reference_value: str,
         target: str | None = None,
+        configured_allowed_targets: Sequence[str] | None = None,
     ) -> AuthSessionMaterial | None:
         """Resolve a storageState credential reference into session material.
 
@@ -514,6 +516,36 @@ class CredentialInjectionManager:
         the manager's active injection record (wiped by cleanup_injections);
         injection history/audit rows never carry secret values.
         """
+        if configured_allowed_targets:
+            from urllib.parse import urlsplit
+
+            if not target:
+                raise ValueError(
+                    "Refusing to bootstrap storage_state without a target when allowed_targets is configured."
+                )
+            t_parts = urlsplit(target)
+            t_origin = (
+                t_parts.scheme.lower(),
+                (t_parts.hostname or "").lower(),
+                t_parts.port or (443 if t_parts.scheme.lower() == "https" else 80),
+            )
+            matched = False
+            for allowed in configured_allowed_targets:
+                if "://" not in str(allowed):
+                    continue
+                a_parts = urlsplit(str(allowed))
+                a_origin = (
+                    a_parts.scheme.lower(),
+                    (a_parts.hostname or "").lower(),
+                    a_parts.port or (443 if a_parts.scheme.lower() == "https" else 80),
+                )
+                if t_origin == a_origin:
+                    matched = True
+                    break
+            if not matched:
+                raise ValueError(
+                    f"Target '{target}' does not match configured allowed_targets for storage_state."
+                )
         if reference_value.startswith("os-keyring:"):
             reference_type = CredentialReferenceType.OS_KEYRING
         elif reference_value.startswith("env:"):
