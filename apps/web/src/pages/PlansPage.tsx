@@ -1,0 +1,365 @@
+import { FormEvent, useEffect, useState } from 'react';
+import { useNavigate, useParams } from 'react-router-dom';
+
+import { apiRequest } from '../api/client';
+import type { PlanDetail, PlanSummaryRow } from '../api/types';
+import { ErrorBanner } from '../components/ErrorBanner';
+import { Modal } from '../components/Modal';
+import { SourceBadge } from '../components/SourceBadge';
+import { StatusBadge } from '../components/StatusBadge';
+
+export function PlansPage() {
+  const { projectId = '' } = useParams();
+  const navigate = useNavigate();
+  const [plans, setPlans] = useState<PlanSummaryRow[]>([]);
+  const [selectedPlan, setSelectedPlan] = useState<PlanDetail | null>(null);
+  const [error, setError] = useState<unknown>(null);
+
+  const [scopeInput, setScopeInput] = useState('unit');
+  const [planName, setPlanName] = useState('');
+  const [creating, setCreating] = useState(false);
+
+  const [approveOpen, setApproveOpen] = useState(false);
+  const [confirmHash, setConfirmHash] = useState(false);
+  const [approving, setApproving] = useState(false);
+
+  const [launchOpen, setLaunchOpen] = useState(false);
+  const [maxWorkers, setMaxWorkers] = useState(1);
+  const [failFast, setFailFast] = useState(false);
+  const [runName, setRunName] = useState('');
+
+  const loadPlans = async () => {
+    setError(null);
+    try {
+      const resp = await apiRequest<{ plans: PlanSummaryRow[] }>(
+        `/api/v1/projects/${encodeURIComponent(projectId)}/plans`,
+      );
+      setPlans(resp.plans);
+      if (resp.plans.length > 0 && !selectedPlan) {
+        const latest = resp.plans[resp.plans.length - 1];
+        const detail = await apiRequest<PlanDetail>(
+          `/api/v1/projects/${encodeURIComponent(projectId)}/plans/${latest.plan_revision}`,
+        );
+        setSelectedPlan(detail);
+      }
+    } catch (err) {
+      setError(err);
+    }
+  };
+
+  useEffect(() => {
+    void loadPlans();
+  }, [projectId]);
+
+  const inspectRevision = async (rev: number) => {
+    setError(null);
+    try {
+      const detail = await apiRequest<PlanDetail>(
+        `/api/v1/projects/${encodeURIComponent(projectId)}/plans/${rev}`,
+      );
+      setSelectedPlan(detail);
+    } catch (err) {
+      setError(err);
+    }
+  };
+
+  const onCreatePlan = async (e: FormEvent) => {
+    e.preventDefault();
+    setCreating(true);
+    setError(null);
+    try {
+      const scopeTypes = scopeInput
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const created = await apiRequest<{ plan_revision?: number }>(
+        `/api/v1/projects/${encodeURIComponent(projectId)}/plans`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            scope_types: scopeTypes,
+            plan_name: planName.trim() || undefined,
+            no_ai: true,
+          }),
+        },
+      );
+      setPlanName('');
+      await loadPlans();
+      if (created.plan_revision) {
+        await inspectRevision(created.plan_revision);
+      }
+    } catch (err) {
+      setError(err);
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const onApprove = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!selectedPlan || !confirmHash) return;
+    setApproving(true);
+    setError(null);
+    try {
+      await apiRequest(
+        `/api/v1/projects/${encodeURIComponent(projectId)}/plans/${selectedPlan.plan_revision}/approvals`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            content_hash: selectedPlan.content_hash,
+            confirm_all: true,
+          }),
+        },
+      );
+      setApproveOpen(false);
+      setConfirmHash(false);
+      await loadPlans();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setApproving(false);
+    }
+  };
+
+  const onLaunchRun = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!selectedPlan) return;
+    setError(null);
+    try {
+      const resp = await apiRequest<{ run_id: string }>(
+        `/api/v1/projects/${encodeURIComponent(projectId)}/runs`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            plan_selector: String(selectedPlan.plan_revision),
+            max_workers: maxWorkers,
+            fail_fast: failFast,
+            run_name: runName.trim() || undefined,
+          }),
+        },
+      );
+      setLaunchOpen(false);
+      navigate(`/runs/${encodeURIComponent(resp.run_id)}`);
+    } catch (err) {
+      setError(err);
+    }
+  };
+
+  return (
+    <div>
+      <div className="page-header">
+        <div>
+          <h1>Plans &amp; Approvals</h1>
+          <p className="page-subtitle mono">Project: {projectId}</p>
+        </div>
+      </div>
+
+      <ErrorBanner error={error} />
+
+      <div className="card">
+        <h2>Generate plan</h2>
+        <form onSubmit={(e) => void onCreatePlan(e)} className="row-actions" style={{ alignItems: 'flex-end' }}>
+          <div className="field" style={{ marginBottom: 0 }}>
+            <label htmlFor="plan-scope">Scope types (comma-separated)</label>
+            <input
+              id="plan-scope"
+              type="text"
+              value={scopeInput}
+              onChange={(e) => setScopeInput(e.target.value)}
+            />
+          </div>
+          <div className="field" style={{ marginBottom: 0 }}>
+            <label htmlFor="plan-name">Plan name (optional)</label>
+            <input
+              id="plan-name"
+              type="text"
+              value={planName}
+              onChange={(e) => setPlanName(e.target.value)}
+            />
+          </div>
+          <button type="submit" className="btn btn-primary" disabled={creating}>
+            {creating ? 'Generating…' : 'Create plan'}
+          </button>
+        </form>
+      </div>
+
+      <div className="card">
+        <h2>Revisions</h2>
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Rev</th>
+                <th>Name</th>
+                <th>Scope</th>
+                <th>Hash</th>
+                <th>Status</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {plans.map((p) => (
+                <tr key={p.plan_revision}>
+                  <td>{p.plan_revision}</td>
+                  <td>{p.plan_name || '—'}</td>
+                  <td>{p.scope_types.join(', ')}</td>
+                  <td className="mono">{p.content_hash.slice(0, 12)}…</td>
+                  <td>
+                    <StatusBadge status={p.approved ? 'approved' : 'pending'} />
+                  </td>
+                  <td>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => void inspectRevision(p.plan_revision)}
+                    >
+                      Review
+                    </button>
+                  </td>
+                </tr>
+              ))}
+              {plans.length === 0 && (
+                <tr>
+                  <td colSpan={6}>No plans generated yet.</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {selectedPlan && (
+        <div className="card">
+          <div className="page-header" style={{ marginBottom: 12 }}>
+            <div>
+              <h2 style={{ margin: 0 }}>
+                Plan Revision {selectedPlan.plan_revision}{' '}
+                {selectedPlan.plan_name ? `(${selectedPlan.plan_name})` : ''}
+              </h2>
+              <div className="mono" style={{ fontSize: '0.8rem', color: 'var(--ink-muted)' }}>
+                Hash: {selectedPlan.content_hash}
+              </div>
+            </div>
+            <div className="row-actions">
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => {
+                  setConfirmHash(false);
+                  setApproveOpen(true);
+                }}
+              >
+                Approve plan
+              </button>
+              <button type="button" className="btn" onClick={() => setLaunchOpen(true)}>
+                Launch run
+              </button>
+            </div>
+          </div>
+
+          <h3>Included checks ({selectedPlan.included_checks.length})</h3>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Check</th>
+                  <th>Capability</th>
+                  <th>Risk</th>
+                  <th>Oracle source</th>
+                  <th>Command</th>
+                </tr>
+              </thead>
+              <tbody>
+                {selectedPlan.included_checks.map((c) => (
+                  <tr key={c.key}>
+                    <td className="mono">{c.key}</td>
+                    <td className="mono">{c.capability_id}</td>
+                    <td>{c.risk_level || '—'}</td>
+                    <td>
+                      <SourceBadge source={c.expectation_source} />
+                    </td>
+                    <td className="mono">
+                      {Array.isArray(c.command) ? c.command.join(' ') : c.command || '—'}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      <Modal title="Approve plan binding" open={approveOpen} onClose={() => setApproveOpen(false)}>
+        <form onSubmit={(e) => void onApprove(e)}>
+          <p>
+            Approve revision <strong>{selectedPlan?.plan_revision}</strong> with exact hash:
+          </p>
+          <p className="mono" style={{ wordBreak: 'break-all' }}>
+            {selectedPlan?.content_hash}
+          </p>
+          <div className="checkbox-row">
+            <input
+              id="confirm-approval-hash"
+              type="checkbox"
+              checked={confirmHash}
+              onChange={(e) => setConfirmHash(e.target.checked)}
+            />
+            <label htmlFor="confirm-approval-hash">
+              I reviewed the included checks, network policy, and content hash above.
+            </label>
+          </div>
+          <div className="row-actions" style={{ justifyContent: 'flex-end' }}>
+            <button type="button" className="btn" onClick={() => setApproveOpen(false)}>
+              Cancel
+            </button>
+            <button type="submit" className="btn btn-primary" disabled={!confirmHash || approving}>
+              {approving ? 'Approving…' : 'Confirm approval'}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      <Modal title="Launch run" open={launchOpen} onClose={() => setLaunchOpen(false)}>
+        <form onSubmit={(e) => void onLaunchRun(e)}>
+          <div className="field">
+            <label htmlFor="launch-run-name">Run name (optional)</label>
+            <input
+              id="launch-run-name"
+              type="text"
+              value={runName}
+              onChange={(e) => setRunName(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="launch-max-workers">Max concurrent workers (1..16)</label>
+            <input
+              id="launch-max-workers"
+              type="number"
+              min={1}
+              max={16}
+              value={maxWorkers}
+              onChange={(e) => setMaxWorkers(Number(e.target.value))}
+            />
+          </div>
+          <div className="checkbox-row">
+            <input
+              id="launch-fail-fast"
+              type="checkbox"
+              checked={failFast}
+              onChange={(e) => setFailFast(e.target.checked)}
+            />
+            <label htmlFor="launch-fail-fast">Fail fast (abort sibling checks on first failure)</label>
+          </div>
+          <div className="row-actions" style={{ justifyContent: 'flex-end' }}>
+            <button type="button" className="btn" onClick={() => setLaunchOpen(false)}>
+              Cancel
+            </button>
+            <button type="submit" className="btn btn-primary">
+              Start run
+            </button>
+          </div>
+        </form>
+      </Modal>
+    </div>
+  );
+}

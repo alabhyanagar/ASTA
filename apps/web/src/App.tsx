@@ -1,0 +1,49 @@
+import React from 'react';
+import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+
+import { Layout } from './components/Layout';
+import { AuthProvider, useAuth } from './context/AuthContext';
+import { DiffPage } from './pages/DiffPage';
+import { LoginPage } from './pages/LoginPage';
+import { PlansPage } from './pages/PlansPage';
+import { ProjectDetailPage } from './pages/ProjectDetailPage';
+import { ProjectsPage } from './pages/ProjectsPage';
+import { ReportPage } from './pages/ReportPage';
+import { RunDetailPage } from './pages/RunDetailPage';
+import { RunsPage } from './pages/RunsPage';
+
+function RequireAuth({ children }: { children: React.ReactElement }) {
+  const { user, loading } = useAuth();
+  if (loading) return <p style={{ padding: 24 }}>Checking session…</p>;
+  if (!user) return <Navigate to="/login" replace />;
+  return children;
+}
+
+export function App() {
+  return (
+    <AuthProvider>
+      <BrowserRouter>
+        <Routes>
+          <Route path="/login" element={<LoginPage />} />
+          <Route
+            element={
+              <RequireAuth>
+                <Layout />
+              </RequireAuth>
+            }
+          >
+            <Route path="/" element={<Navigate to="/projects" replace />} />
+            <Route path="/projects" element={<ProjectsPage />} />
+            <Route path="/projects/:projectId" element={<ProjectDetailPage />} />
+            <Route path="/projects/:projectId/plans" element={<PlansPage />} />
+            <Route path="/runs" element={<RunsPage />} />
+            <Route path="/runs/:runId" element={<RunDetailPage />} />
+            <Route path="/runs/:runId/report" element={<ReportPage />} />
+            <Route path="/diff" element={<DiffPage />} />
+          </Route>
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Routes>
+      </BrowserRouter>
+    </AuthProvider>
+  );
+}

@@ -1647,10 +1647,13 @@ class ReportComposer:
                 )
             )
         if include_all or "html" in selected_formats:
+            media_manifest = self._export_html_media(
+                report, persistence.artifact_manager, run_dir
+            )
             outputs.append((
                 "report.html",
                 "report_html",
-                self.render_html(report).encode("utf-8"),
+                self.render_html(report, media_manifest=media_manifest).encode("utf-8"),
             ))
         if include_all or "junit" in selected_formats:
             outputs.append((
@@ -2009,23 +2012,91 @@ class ReportComposer:
         return "\n".join(lines) + "\n"
 
     @staticmethod
-    def render_html(report: dict[str, Any]) -> str:
-        """Render a self-contained interactive HTML report with search/filter capabilities."""
+    def _export_html_media(
+        report: dict[str, Any],
+        artifact_manager: Any,
+        run_dir: Path,
+    ) -> dict[str, dict[str, Any]]:
+        """Export verified, redacted Playwright media beside report.html for offline playback."""
+        from asta.trace_viewer import TraceParseError, parse_trace_zip_bytes
+
+        ext_map = {"screenshot": "png", "video": "webm", "trace": "zip"}
+        art_id_re = re.compile(r"^art_[a-f0-9]+$")
+        manifest: dict[str, dict[str, Any]] = {}
+        media_dir = run_dir / "media"
+
+        for check in report.get("checks") or []:
+            for attempt in check.get("attempts") or []:
+                for ev in attempt.get("evidence") or []:
+                    if not isinstance(ev, dict):
+                        continue
+                    art_id = str(ev.get("artifact_id") or "")
+                    art_type = str(ev.get("artifact_type") or "")
+                    if art_type not in ext_map or not art_id_re.fullmatch(art_id):
+                        continue
+                    if ev.get("integrity") != "verified":
+                        continue
+                    if art_id in manifest:
+                        continue
+                    meta = artifact_manager.get_artifact_metadata(art_id, include_file_path=False)
+                    if meta is not None and meta.get("redaction_state") != "checked_clean":
+                        continue
+                    try:
+                        content = artifact_manager.get_artifact(art_id)
+                    except (OSError, ValueError):
+                        continue
+                    if content is None:
+                        continue
+                    media_dir.mkdir(parents=True, exist_ok=True)
+                    filename = f"{art_id}.{ext_map[art_type]}"
+                    target = media_dir / filename
+                    tmp = target.with_name(f".{filename}.{uuid.uuid4().hex}.tmp")
+                    try:
+                        tmp.write_bytes(content)
+                        os.replace(tmp, target)
+                    finally:
+                        if tmp.exists():
+                            tmp.unlink()
+                    entry: dict[str, Any] = {
+                        "artifact_id": art_id,
+                        "artifact_type": art_type,
+                        "rel_path": f"media/{filename}",
+                        "size_bytes": len(content),
+                    }
+                    if art_type == "trace":
+                        try:
+                            summary = parse_trace_zip_bytes(content, artifact_id=art_id)
+                            entry["trace_summary"] = summary.model_dump()
+                        except TraceParseError as exc:
+                            entry["trace_warning"] = str(exc)
+                    manifest[art_id] = entry
+        return manifest
+
+    @staticmethod
+    def render_html(
+        report: dict[str, Any],
+        *,
+        media_manifest: dict[str, dict[str, Any]] | None = None,
+    ) -> str:
+        """Render a self-contained interactive HTML report with search/filter and media/trace viewer."""
         checks = report["checks"]
         counts = {
             status: sum(check["status"] == status for check in checks)
             for status in ATTEMPT_STATUSES
         }
 
-        # Build checks data for JavaScript
-        checks_json = json.dumps(checks)
-        safe_checks_json = (
-            checks_json.replace("&", "\\u0026")
-            .replace("<", "\\u003c")
-            .replace(">", "\\u003e")
-            .replace("\u2028", "\\u2028")
-            .replace("\u2029", "\\u2029")
-        )
+        def _safe_inline_json(obj: Any) -> str:
+            return (
+                json.dumps(obj)
+                .replace("&", "\\u0026")
+                .replace("<", "\\u003c")
+                .replace(">", "\\u003e")
+                .replace("\u2028", "\\u2028")
+                .replace("\u2029", "\\u2029")
+            )
+
+        safe_checks_json = _safe_inline_json(checks)
+        safe_media_json = _safe_inline_json(media_manifest or {})
         _cov = report.get("coverage") if isinstance(report, dict) else None
         if isinstance(_cov, dict):
             coverage_card = (
@@ -2172,7 +2243,16 @@ class ReportComposer:
         .modal-header {{ padding: 20px; border-bottom: 1px solid #eee; display: flex; justify-content: space-between; align-items: center; }}
         .modal-body {{ padding: 20px; }}
         .evidence-item {{ background: #f8f9fa; padding: 10px; margin: 10px 0; border-radius: 4px; font-family: monospace; font-size: 0.85rem; }}
+        .media-card {{ margin: 12px 0; padding: 10px; border: 1px solid #ddd; border-radius: 6px; background: #fff; }}
+        .media-card img, .media-card video {{ max-width: 100%; max-height: 420px; border-radius: 4px; display: block; }}
+        .media-card figcaption {{ margin-top: 6px; font-size: 0.8rem; color: #555; }}
+        .trace-panel {{ margin: 12px 0; padding: 12px; border: 1px solid #cbd5e1; border-radius: 6px; background: #f8fafc; }}
+        .trace-filter {{ width: 100%; padding: 6px 10px; margin: 8px 0; border: 1px solid #cbd5e1; border-radius: 4px; }}
+        .trace-table {{ width: 100%; border-collapse: collapse; font-size: 0.82rem; }}
+        .trace-table th, .trace-table td {{ padding: 6px 8px; border-bottom: 1px solid #e2e8f0; text-align: left; vertical-align: top; word-break: break-word; }}
+        .trace-error {{ color: #991b1b; font-weight: 600; }}
         .close-btn {{ background: none; border: none; font-size: 1.5rem; cursor: pointer; color: #666; }}
+        button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible {{ outline: 2px solid #4f46e5; outline-offset: 2px; }}
     </style>
 </head>
 <body>
@@ -2229,17 +2309,19 @@ class ReportComposer:
             </table>
         </main>
     </div>
-    <div class="modal" id="detail-modal">
+    <div class="modal" id="detail-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
         <div class="modal-content">
             <div class="modal-header">
                 <h2 id="modal-title">Check Details</h2>
-                <button class="close-btn" onclick="closeModal()">&times;</button>
+                <button class="close-btn" id="modal-close-btn" aria-label="Close details dialog" onclick="closeModal()">&times;</button>
             </div>
             <div class="modal-body" id="modal-body"></div>
         </div>
     </div>
     <script>
         const checksData = {safe_checks_json};
+        const mediaManifest = {safe_media_json};
+        let lastFocusedEl = null;
         const tbody = document.getElementById('checks-body');
         const searchInput = document.getElementById('search');
         const statusFilter = document.getElementById('status-filter');
@@ -2285,9 +2367,48 @@ class ReportComposer:
                 .replace(/'/g, '&#39;');
         }}
 
+        function renderMediaItem(ev) {{
+            const m = mediaManifest[ev.artifact_id];
+            if (!m) return '';
+            const safeSrc = escapeHtml(m.rel_path);
+            const safeId = escapeHtml(ev.artifact_id);
+            if (m.artifact_type === 'screenshot') {{
+                return `<figure class="media-card"><img loading="lazy" src="${{safeSrc}}" alt="Screenshot ${{safeId}}"><figcaption>Screenshot: ${{safeId}}</figcaption></figure>`;
+            }}
+            if (m.artifact_type === 'video') {{
+                return `<figure class="media-card"><video controls preload="metadata" src="${{safeSrc}}"></video><figcaption>Video: ${{safeId}}</figcaption></figure>`;
+            }}
+            if (m.artifact_type === 'trace') {{
+                let out = `<div class="trace-panel"><strong>Playwright Trace:</strong> <code>${{safeId}}</code> &mdash; <a download href="${{safeSrc}}">Download trace.zip</a>`;
+                if (m.trace_warning) {{
+                    out += `<p class="trace-error">Trace parse warning: ${{escapeHtml(m.trace_warning)}}</p>`;
+                }} else if (m.trace_summary) {{
+                    const ts = m.trace_summary;
+                    out += `<p>Events: ${{escapeHtml(ts.event_count)}} (Duration: ${{escapeHtml(ts.total_duration_ms)}} ms${{ts.truncated ? ', truncated' : ''}})</p>`;
+                    out += `<input type="text" class="trace-filter" placeholder="Filter trace actions..." aria-label="Filter trace actions">`;
+                    out += `<table class="trace-table"><thead><tr><th>Action</th><th>Target / URL</th><th>Duration (ms)</th><th>Error</th></tr></thead><tbody>`;
+                    (ts.events || []).forEach(e => {{
+                        const target = e.url || e.selector || '';
+                        out += `<tr class="trace-row"><td>${{escapeHtml(e.action)}}</td><td>${{escapeHtml(target)}}</td><td>${{escapeHtml(e.duration_ms == null ? '' : e.duration_ms)}}</td><td class="trace-error">${{escapeHtml(e.error || '')}}</td></tr>`;
+                    }});
+                    out += `</tbody></table>`;
+                    if ((ts.console_errors || []).length) {{
+                        out += `<details><summary>Console Errors (${{ts.console_errors.length}})</summary><ul>${{ts.console_errors.map(msg => `<li>${{escapeHtml(msg)}}</li>`).join('')}}</ul></details>`;
+                    }}
+                    if ((ts.network_errors || []).length) {{
+                        out += `<details><summary>Network Errors (${{ts.network_errors.length}})</summary><ul>${{ts.network_errors.map(ne => `<li>${{escapeHtml(ne.method)}} ${{escapeHtml(ne.status)}} ${{escapeHtml(ne.url)}}</li>`).join('')}}</ul></details>`;
+                    }}
+                }}
+                out += `</div>`;
+                return out;
+            }}
+            return '';
+        }}
+
         function showDetails(checkId) {{
             const check = checksData.find(c => c.check_id === checkId);
             if (!check) return;
+            lastFocusedEl = document.activeElement;
             document.getElementById('modal-title').textContent = check.check_key;
             let html = `<p><strong>Type:</strong> ${{escapeHtml(check.test_type)}}</p>`;
             html += `<p><strong>Domain:</strong> ${{escapeHtml(check.domain || 'N/A')}}</p>`;
@@ -2298,14 +2419,32 @@ class ReportComposer:
                 html += `<div class="evidence-item"><strong>Attempt ${{i+1}}:</strong> ${{escapeHtml(attempt.status)}} (exit: ${{escapeHtml(attempt.exit_code)}}, duration: ${{escapeHtml(attempt.duration_seconds)}}s)</div>`;
                 attempt.evidence.forEach(ev => {{
                     html += `<div class="evidence-item">Artifact: ${{escapeHtml(ev.artifact_id)}}, SHA256: ${{escapeHtml(ev.sha256 || 'N/A')}}, Integrity: ${{escapeHtml(ev.integrity)}}</div>`;
+                    html += renderMediaItem(ev);
                 }});
             }});
-            document.getElementById('modal-body').innerHTML = html;
+            const modalBody = document.getElementById('modal-body');
+            modalBody.innerHTML = html;
+            modalBody.querySelectorAll('.trace-filter').forEach(input => {{
+                input.addEventListener('input', () => {{
+                    const q = input.value.toLowerCase();
+                    const panel = input.closest('.trace-panel');
+                    if (!panel) return;
+                    panel.querySelectorAll('.trace-row').forEach(row => {{
+                        row.style.display = row.textContent.toLowerCase().includes(q) ? '' : 'none';
+                    }});
+                }});
+            }});
             document.getElementById('detail-modal').classList.add('open');
+            const closeBtn = document.getElementById('modal-close-btn');
+            if (closeBtn) closeBtn.focus();
         }}
 
         function closeModal() {{
             document.getElementById('detail-modal').classList.remove('open');
+            if (lastFocusedEl && typeof lastFocusedEl.focus === 'function') {{
+                lastFocusedEl.focus();
+                lastFocusedEl = null;
+            }}
         }}
 
         searchInput.addEventListener('input', renderTable);

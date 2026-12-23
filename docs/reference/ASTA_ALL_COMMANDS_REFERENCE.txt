@@ -1,8 +1,8 @@
 ================================================================================
 ASTA COMPLETE CLI COMMANDS, OPTIONS & USAGE REFERENCE
 ================================================================================
-Version       : v2.0.0 (M1 + M2a–M2d + M3a–M3d + M4a Parallel Single-Host Worker Pool)
-Entrypoints   : asta, python -m asta.cli, python -m apps.mcp.server
+Version       : v2.1.0 (M1 + M2a–M2d + M3a–M3d + M4a Parallel Pool + M4b REST API & Web UI)
+Entrypoints   : asta, python -m asta.cli, python -m apps.mcp.server, uvicorn apps.api.app:app
 Requirements  : Host Python >= 3.12 (.venv/), Docker Desktop / Linux Docker Engine
                 (worker containers run Python 3.12 inside asta-worker:1.0)
 ================================================================================
@@ -45,6 +45,7 @@ TABLE OF CONTENTS
    - asta report
    - asta diff
    - asta mcp serve
+   - asta serve
 9. Interactive Terminal UI (TUI) Slash Commands & Workflow
 10. End-to-End Workflows, asta.toml Sections & Docker Worker Quick Reference
 
@@ -137,6 +138,7 @@ Reporting & Agent Integration:
   asta report [PATH]                 Render Markdown/JSON/HTML/JUnit/SARIF/CSV/PDF or --replay
   asta diff RUN_A RUN_B              Compare two runs (regressions, fixes, durations, coverage delta)
   asta mcp serve                     Start Phase 2 Model Context Protocol (MCP) stdio server
+  asta serve                         Start local FastAPI /api/v1/* REST API and built Web UI
 
 
 ================================================================================
@@ -878,6 +880,27 @@ Exposed MCP Tools:
   - asta_heal(path_or_url, draft_dir, output_dir, max_attempts, max_wall_clock_seconds, max_tokens, allow_assertion_update, no_ai, model)
 Example :
   asta mcp serve
+
+
+--------------------------------------------------------------------------------
+COMMAND: asta serve
+--------------------------------------------------------------------------------
+Purpose : Start the local FastAPI /api/v1/* REST API and optionally serve the
+          built React/Vite Web UI bundle (apps/web/dist/). Requires optional
+          extra: `uv sync --extra api`.
+Usage   :
+  asta serve [OPTIONS]
+Options :
+  --host TEXT            Bind address (default: 127.0.0.1).
+  --port INTEGER         Port to listen on (default: 8000).
+  --allow-non-loopback   Explicitly allow non-loopback bind (with warning).
+  --open-browser         Open Web UI URL in the default browser.
+  --cors-origin TEXT     Allowed CORS origin (repeatable).
+  --web-dist DIRECTORY   Path to built apps/web/dist directory.
+  -h, --help             Show help.
+Examples :
+  asta serve
+  uvicorn apps.api.app:app --host 127.0.0.1 --port 8000 --reload
 
 
 ================================================================================

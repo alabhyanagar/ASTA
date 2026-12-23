@@ -1,6 +1,6 @@
 # ASTA CLI User Guide & Command Manual
 
-**Latest ASTA Version:** `v2.0.0` *(Package metadata: `asta 2.0.0` · Milestone baseline: `M1 + M2a–M2d + M3a–M3d + M4a Parallel Single-Host Worker Pool`)*  
+**Latest ASTA Version:** `v2.1.0` *(Package metadata: `asta 2.1.0` · Milestone baseline: `M1 + M2a–M2d + M3a–M3d + M4a Parallel Pool + M4b REST API & Web UI`)*  
 **CLI Entrypoints:** `asta` (`python -m asta.cli`)  
 **Required Runtime:** Host Python `>= 3.12` (`.venv/`), Docker Desktop / Linux Docker Engine (worker containers run Python `3.12` inside `asta-worker:1.0`)
 
@@ -43,6 +43,7 @@
     - [`asta report`](#asta-report)
     - [`asta diff`](#asta-diff)
     - [`asta mcp serve`](#asta-mcp-serve)
+    - [`asta serve`](#asta-serve)
 11. [Black-Box Web/API & Manual Web-Page Testing Guide (`v1.8.0`)](#11-black-box-webapi--manual-web-page-testing-guide-v180)
     - [Testing `polycalc` End-to-End (Live API + React UI)](#testing-polycalc-end-to-end-live-api--react-ui)
     - [Testing Any Web Page with Manual Playwright Scripts (`codegen` -> `--import-spec`)](#testing-any-web-page-with-manual-playwright-scripts-codegen----import-spec)
@@ -916,6 +917,23 @@ Command group for managing project registrations and lifecycle state inside ASTA
   asta mcp serve
   # or directly via module entrypoint:
   .\.venv\Scripts\python.exe -m apps.mcp.server
+  ```
+
+---
+
+### `asta serve`
+
+**Purpose:** Launch the local FastAPI `/api/v1/*` REST API (`IF-API-001`, `IF-API-002`, `FR-REP-009`, `ADR-026`) and optionally serve the built React/TypeScript/Vite Web UI (`apps/web/dist/`) on `127.0.0.1:8000` (requires optional `api` extra: `uv sync --extra api`).
+
+- **Security Defaults:** Binds loopback `127.0.0.1` only (non-loopback hosts refused without `--allow-non-loopback`), HS256 JWT auth (24h access / 7d refresh / 60s single-artifact media ticket), bootstrap token stored at `.asta/api_bootstrap_token` (or `ASTA_API_BOOTSTRAP_TOKEN`), SSE live progress over `fetch()` `Authorization` header, and project-scoped artifact ACLs with HTTP `Range` streaming.
+- **Launch Workflows (both supported):**
+  ```powershell
+  # Single-process (API + built Web UI bundle):
+  asta serve --host 127.0.0.1 --port 8000 --open-browser
+
+  # Split development servers:
+  .\.venv\Scripts\python.exe -m uvicorn apps.api.app:app --host 127.0.0.1 --port 8000 --reload
+  cd apps\web; npm run dev
   ```
 
 ---

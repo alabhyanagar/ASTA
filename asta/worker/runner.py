@@ -1543,6 +1543,7 @@ class WorkerRunner:
         prior_run_id: str | None = None,
         flake_check: bool = False,
         max_workers: int | None = None,
+        run_id: str | None = None,
     ) -> RunExecutionSummary:
         """Validate approvals & isolation gate, execute approved checks in Docker, evaluate, and persist.
 
@@ -1612,7 +1613,16 @@ class WorkerRunner:
                     run_name=normalized_run_name,
                 )
 
-        run_id = f"run_{uuid.uuid4().hex[:12]}"
+        if run_id is not None:
+            if not re.fullmatch(r"run_[a-f0-9]{12}", run_id):
+                raise PreflightError(
+                    f"Invalid run_id format '{run_id}'. Expected 'run_' followed by 12 lowercase hex chars.",
+                    exit_code=2,
+                )
+            resolved_run_id = run_id
+        else:
+            resolved_run_id = f"run_{uuid.uuid4().hex[:12]}"
+        run_id = resolved_run_id
         worker_id = f"worker_{uuid.uuid4().hex[:10]}"
         source_path = Path(project.source_path).resolve()
         source_hash_before = compute_source_tree_hash(source_path)

@@ -26,6 +26,7 @@ from asta.commands import (
     sta_report,
     sta_rerun,
     sta_run,
+    sta_serve,
     sta_status,
     sta_suggest,
     sta_test,
@@ -95,6 +96,7 @@ cli.add_command(sta_heal)
 cli.add_command(sta_diff)
 cli.add_command(sta_ai)
 cli.add_command(sta_mcp)
+cli.add_command(sta_serve)
 
 
 def main() -> None:

@@ -822,6 +822,162 @@ class ArtifactManager:
                 return actual_hash == row[1]
         return False
 
+    @staticmethod
+    def _existing_tables(conn: sqlite3.Connection) -> set[str]:
+        rows = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        ).fetchall()
+        return {str(row[0]) for row in rows}
+
+    def resolve_run_project_id(self, run_id: str) -> str | None:
+        """Resolve the owning project_id for a run from run_state_machine."""
+        with _sqlite_connection(self.db_path) as conn:
+            tables = self._existing_tables(conn)
+            if "run_state_machine" not in tables:
+                return None
+            row = conn.execute(
+                "SELECT project_id FROM run_state_machine WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            return str(row[0]) if row and row[0] is not None else None
+
+    def get_artifact_metadata(
+        self, artifact_id: str, *, include_file_path: bool = False
+    ) -> dict[str, Any] | None:
+        """Resolve artifact metadata and owning project_id via runtime state_machine tables.
+
+        Joins ``artifacts -> attempt_state_machine -> check_state_machine -> run_state_machine``
+        and falls back to ``run_artifacts -> run_state_machine``. Host ``file_path`` is omitted
+        unless ``include_file_path=True``.
+        """
+        with _sqlite_connection(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            tables = self._existing_tables(conn)
+            if {
+                "artifacts",
+                "attempt_state_machine",
+                "check_state_machine",
+                "run_state_machine",
+            }.issubset(tables):
+                row = conn.execute(
+                    """
+                    SELECT
+                        a.id AS artifact_id,
+                        a.attempt_id AS attempt_id,
+                        a.artifact_type AS artifact_type,
+                        a.file_path AS file_path,
+                        a.content_hash AS content_hash,
+                        a.redaction_state AS redaction_state,
+                        a.size_bytes AS size_bytes,
+                        a.created_at AS created_at,
+                        c.run_id AS run_id,
+                        r.project_id AS project_id
+                    FROM artifacts a
+                    JOIN attempt_state_machine att ON att.attempt_id = a.attempt_id
+                    JOIN check_state_machine c ON c.check_id = att.check_id
+                    JOIN run_state_machine r ON r.run_id = c.run_id
+                    WHERE a.id = ?
+                    """,
+                    (artifact_id,),
+                ).fetchone()
+                if row is not None:
+                    result = dict(row)
+                    if not include_file_path:
+                        result.pop("file_path", None)
+                    return result
+
+            if {"run_artifacts", "run_state_machine"}.issubset(tables):
+                row = conn.execute(
+                    """
+                    SELECT
+                        ra.id AS artifact_id,
+                        NULL AS attempt_id,
+                        ra.artifact_type AS artifact_type,
+                        ra.file_path AS file_path,
+                        ra.content_hash AS content_hash,
+                        ra.redaction_state AS redaction_state,
+                        ra.size_bytes AS size_bytes,
+                        ra.created_at AS created_at,
+                        ra.run_id AS run_id,
+                        r.project_id AS project_id
+                    FROM run_artifacts ra
+                    JOIN run_state_machine r ON r.run_id = ra.run_id
+                    WHERE ra.id = ?
+                    """,
+                    (artifact_id,),
+                ).fetchone()
+                if row is not None:
+                    result = dict(row)
+                    if not include_file_path:
+                        result.pop("file_path", None)
+                    return result
+        return None
+
+    def list_artifacts_for_run(
+        self, run_id: str, *, include_file_path: bool = False
+    ) -> list[dict[str, Any]]:
+        """List all attempt-level and run-level artifacts belonging to ``run_id``."""
+        items: list[dict[str, Any]] = []
+        with _sqlite_connection(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            tables = self._existing_tables(conn)
+            if {
+                "artifacts",
+                "attempt_state_machine",
+                "check_state_machine",
+                "run_state_machine",
+            }.issubset(tables):
+                rows = conn.execute(
+                    """
+                    SELECT
+                        a.id AS artifact_id,
+                        a.attempt_id AS attempt_id,
+                        a.artifact_type AS artifact_type,
+                        a.file_path AS file_path,
+                        a.content_hash AS content_hash,
+                        a.redaction_state AS redaction_state,
+                        a.size_bytes AS size_bytes,
+                        a.created_at AS created_at,
+                        c.run_id AS run_id,
+                        r.project_id AS project_id
+                    FROM artifacts a
+                    JOIN attempt_state_machine att ON att.attempt_id = a.attempt_id
+                    JOIN check_state_machine c ON c.check_id = att.check_id
+                    JOIN run_state_machine r ON r.run_id = c.run_id
+                    WHERE c.run_id = ?
+                    """,
+                    (run_id,),
+                ).fetchall()
+                items.extend(dict(r) for r in rows)
+
+            if {"run_artifacts", "run_state_machine"}.issubset(tables):
+                rows = conn.execute(
+                    """
+                    SELECT
+                        ra.id AS artifact_id,
+                        NULL AS attempt_id,
+                        ra.artifact_type AS artifact_type,
+                        ra.file_path AS file_path,
+                        ra.content_hash AS content_hash,
+                        ra.redaction_state AS redaction_state,
+                        ra.size_bytes AS size_bytes,
+                        ra.created_at AS created_at,
+                        ra.run_id AS run_id,
+                        r.project_id AS project_id
+                    FROM run_artifacts ra
+                    JOIN run_state_machine r ON r.run_id = ra.run_id
+                    WHERE ra.run_id = ?
+                    """,
+                    (run_id,),
+                ).fetchall()
+                items.extend(dict(r) for r in rows)
+
+        items.sort(key=lambda item: (str(item.get("created_at") or ""), str(item.get("artifact_id") or "")))
+        if not include_file_path:
+            for item in items:
+                item.pop("file_path", None)
+        return items
+
 
 # ==============================================================================
 # Locking and Concurrency

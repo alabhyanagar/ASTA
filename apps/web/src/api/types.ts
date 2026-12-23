@@ -1,0 +1,207 @@
+export interface ApiErrorDetail {
+  field: string;
+  message: string;
+  type?: string;
+}
+
+export interface ApiErrorEnvelope {
+  error: {
+    code: string;
+    message: string;
+    details?: ApiErrorDetail[] | null;
+  };
+}
+
+export interface AuthTokens {
+  access_token: string;
+  refresh_token: string;
+  token_type: string;
+  expires_in: number;
+  projects: string[];
+  scopes: string[];
+}
+
+export interface AuthMe {
+  subject: string;
+  projects: string[];
+  scopes: string[];
+}
+
+export interface HealthInfo {
+  status: string;
+  version: string;
+  active_run: boolean;
+}
+
+export interface ProjectSummary {
+  id: string;
+  name: string;
+  source_path: string;
+  intake_mode: string;
+  target_url: string | null;
+  status: string;
+  scope_types: string[];
+  risk_approval: string;
+  ownership_confirmed: boolean;
+  authorization_confirmed: boolean;
+  max_workers: number;
+  created_at?: string;
+  updated_at?: string;
+  archived_at?: string | null;
+  profile?: Record<string, unknown>;
+}
+
+export interface PlanSummaryRow {
+  plan_revision: number;
+  plan_name?: string | null;
+  content_hash: string;
+  scope_types: string[];
+  approved?: boolean;
+  selected?: boolean;
+  generated_at?: string;
+}
+
+export interface PlanCheck {
+  key: string;
+  capability_id: string;
+  test_type?: string;
+  risk_level?: string;
+  target?: string | null;
+  command?: string | string[] | null;
+  expectation_source?: string;
+  reason?: string;
+  network_disabled?: boolean;
+  execution_spec?: Record<string, unknown>;
+}
+
+export interface PlanDetail {
+  plan_revision: number;
+  plan_name?: string | null;
+  content_hash: string;
+  scope_types: string[];
+  included_checks: PlanCheck[];
+  excluded_checks: PlanCheck[];
+  blocked_checks?: PlanCheck[];
+  unsupported_checks?: PlanCheck[];
+}
+
+export interface RunSummary {
+  run_id: string;
+  project_id?: string;
+  run_name?: string | null;
+  plan_revision?: number;
+  state?: string;
+  status?: string;
+  verdict?: string;
+  started_at?: string;
+  completed_at?: string | null;
+  checks_total?: number;
+  checks_completed?: number;
+  checks_failed?: number;
+}
+
+export interface LeaseRow {
+  lease_id: string;
+  run_id: string;
+  check_id: string;
+  worker_id: string;
+  resource_group?: string | null;
+  acquired_at?: string;
+  expires_at?: string;
+}
+
+export interface RunCheckRow {
+  check_id: string;
+  check_key: string;
+  capability_id: string;
+  state: string;
+  attempt_count: number;
+  worker_id?: string | null;
+  error_message?: string | null;
+  completed_at?: string | null;
+}
+
+export interface RunDetail {
+  run_id: string;
+  project_id: string;
+  state?: string;
+  checks_total?: number;
+  checks_completed?: number;
+  checks_failed?: number;
+  checks_blocked?: number;
+  checks_unsupported?: number;
+  partial_reason?: string | null;
+  startup_error?: string;
+  leases: LeaseRow[];
+  checks: RunCheckRow[];
+  summary?: Record<string, unknown>;
+}
+
+export interface BugCard {
+  bug_id: string;
+  title: string;
+  severity: string;
+  category: string;
+  affected_checks?: string[];
+  evidence_refs?: Array<{ artifact_id?: string; artifact_type?: string }>;
+  ai_explanation?: {
+    summary: string;
+    confidence?: number;
+    cited_evidence_ids?: string[];
+  } | null;
+}
+
+export interface ArtifactMeta {
+  artifact_id: string;
+  attempt_id?: string | null;
+  artifact_type: string;
+  content_hash: string;
+  redaction_state?: string | null;
+  size_bytes?: number;
+  created_at: string;
+  run_id: string;
+  project_id: string;
+}
+
+export interface TraceEvent {
+  call_id: string;
+  action: string;
+  url?: string | null;
+  selector?: string | null;
+  duration_ms?: number | null;
+  error?: string | null;
+}
+
+export interface TraceSummary {
+  schema_version: string;
+  artifact_id: string;
+  event_count: number;
+  truncated: boolean;
+  total_duration_ms: number;
+  events: TraceEvent[];
+  console_errors: string[];
+  network_errors: Array<{
+    method: string;
+    url: string;
+    status?: number | null;
+    status_text: string;
+    duration_ms?: number | null;
+  }>;
+  warnings: string[];
+}
+
+export interface DiffResult {
+  regressions: Array<Record<string, unknown>>;
+  fixes: Array<Record<string, unknown>>;
+  new_flaky: Array<Record<string, unknown>>;
+  resolved_flaky: Array<Record<string, unknown>>;
+  new_tests: Array<Record<string, unknown>>;
+  removed_tests: Array<Record<string, unknown>>;
+  duration_changes: Array<Record<string, unknown>>;
+  total_duration_delta: number;
+  coverage_delta?: {
+    run_a_line_rate?: number | null;
+    run_b_line_rate?: number | null;
+    delta?: number | null;
+  };
+}
