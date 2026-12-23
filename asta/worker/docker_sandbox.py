@@ -744,6 +744,10 @@ class DockerSandbox(BaseSandbox):
             and not errors,
             "errors": errors,
         }
+        try:
+            atexit.unregister(self.cleanup)
+        except Exception:
+            pass
 
     @classmethod
     def cleanup_by_run_id(
@@ -933,7 +937,7 @@ class DockerSandbox(BaseSandbox):
             }
 
         scratch_dir = (self._artifact_dir / f"scratch-{self.sandbox_id}").resolve()
-        for _attempt in range(3):
+        for _attempt in range(5):
             try:
                 scratch_dir.mkdir(parents=True, exist_ok=False)
                 break
@@ -941,7 +945,7 @@ class DockerSandbox(BaseSandbox):
                 self._sandbox_id = uuid.uuid4().hex[:12]
                 scratch_dir = (self._artifact_dir / f"scratch-{self.sandbox_id}").resolve()
         else:
-            scratch_dir.mkdir(parents=True, exist_ok=True)
+            raise RuntimeError("Failed to allocate unique Docker sandbox scratch directory after retries.")
         (scratch_dir / "tmp").mkdir(exist_ok=True)
         try:
             os.chmod(scratch_dir, 0o777)

@@ -11,24 +11,32 @@ from pathlib import Path
 DEFAULT_BUSY_TIMEOUT_MS = 30_000
 DEFAULT_CONNECT_TIMEOUT_S = 30.0
 _WAL_LOCK = threading.Lock()
-_WAL_INITIALIZED_PATHS: set[str] = set()
+_WAL_INITIALIZED_KEYS: set[tuple[str, int, int]] = set()
 
 
 def configure_sqlite_connection(conn: sqlite3.Connection, db_path: Path) -> sqlite3.Connection:
-    """Apply busy_timeout, WAL journal mode (once per DB path), and NORMAL sync."""
+    """Apply busy_timeout, NORMAL sync (per connection), and WAL mode (per DB file identity)."""
     conn.execute(f"PRAGMA busy_timeout = {DEFAULT_BUSY_TIMEOUT_MS}")
-    key = str(Path(db_path).resolve())
-    if key not in _WAL_INITIALIZED_PATHS:
+    resolved = Path(db_path).resolve()
+    try:
+        st = resolved.stat()
+        key = (str(resolved), int(st.st_ino), int(st.st_mtime_ns))
+    except OSError:
+        key = (str(resolved), 0, 0)
+    if key not in _WAL_INITIALIZED_KEYS:
         with _WAL_LOCK:
-            if key not in _WAL_INITIALIZED_PATHS:
+            if key not in _WAL_INITIALIZED_KEYS:
                 try:
                     mode = conn.execute("PRAGMA journal_mode = WAL").fetchone()
                     if mode and str(mode[0]).lower() == "wal":
-                        conn.execute("PRAGMA synchronous = NORMAL")
-                        _WAL_INITIALIZED_PATHS.add(key)
+                        _WAL_INITIALIZED_KEYS.add(key)
                 except sqlite3.OperationalError:
                     # Transient contention or read-only DB; busy_timeout still protects retries.
                     pass
+    try:
+        conn.execute("PRAGMA synchronous = NORMAL")
+    except sqlite3.OperationalError:
+        pass
     return conn
 
 

@@ -39,6 +39,15 @@ from asta.worker.runner import BlockedExecutionError, PreflightError, WorkerRunn
 )
 @click.option("--keep-artifacts-on-fail", is_flag=True, help="Preserve artifacts on failure.")
 @click.option("--ci-mode", is_flag=True, help="CI/CD mode: threshold-based exit codes, PR summaries.")
+@click.option("--publish", is_flag=True, help="With --ci-mode, explicitly opt in to posting PR feedback externally.")
+@click.option("--publish-provider", type=click.Choice(["github", "gitlab"]), default=None)
+@click.option("--publish-target", default=None, help="Allowlisted repo slug for --ci-mode --publish.")
+@click.option("--pr-number", type=click.IntRange(1), default=None, help="PR/MR number for --ci-mode --publish.")
+@click.option("--commit-sha", default=None, help="Commit SHA for inline annotations/status gates.")
+@click.option("--credential-ref", default=None, help="Credential ref (env:VAR, os-keyring:svc:acct, file:PATH).")
+@click.option("--allow-target", is_flag=True, help="One-off override for [integrations].allowed_repos.")
+@click.option("--publish-annotations", is_flag=True, help="Include inline file/line annotations when publishing.")
+@click.option("--publish-status-gate", is_flag=True, help="Post commit status gate when publishing.")
 @click.option(
     "--plan",
     "plan_selector",
@@ -61,10 +70,36 @@ def sta_run(
     max_workers: int | None,
     keep_artifacts_on_fail: bool,
     ci_mode: bool,
+    publish: bool,
+    publish_provider: str | None,
+    publish_target: str | None,
+    pr_number: int | None,
+    commit_sha: str | None,
+    credential_ref: str | None,
+    allow_target: bool,
+    publish_annotations: bool,
+    publish_status_gate: bool,
     plan_selector: str | None,
     run_name: str | None,
 ) -> None:
     """Validate plan, approval, scope, and worker isolation, then execute approved checks."""
+    if publish:
+        if not ci_mode:
+            raise AstaCliError(
+                "--publish requires --ci-mode.",
+                exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="invalid_usage",
+                error_code="publish_requires_ci_mode",
+                command="run",
+            )
+        if not publish_provider or not publish_target or pr_number is None:
+            raise AstaCliError(
+                "--publish with --ci-mode requires --publish-provider, --publish-target, and --pr-number.",
+                exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="invalid_usage",
+                error_code="publish_args_missing",
+                command="run",
+            )
     workspace_path = resolve_workspace_path()
     project, resolved_path = resolve_project_for_cli(
         path, workspace_path, json_mode=json_mode, command="run"
@@ -198,17 +233,101 @@ def sta_run(
     # CI/CD mode: threshold-based exit codes (preserve ci_mode exit_code, don't let run_summary_outcome overwrite)
     ci_exit_code = 0
     if ci_mode:
-        if summary.failed_count > 0:
+        if summary.status == "cancelled":
+            ci_exit_code = 3
+        elif summary.status == "partial":
+            ci_exit_code = 2
+        elif summary.failed_count > 0:
             ci_exit_code = 1
-        elif summary.flaky_count > 0 or summary.error_count > 0:
+        elif summary.flaky_count > 0 or summary.error_count > 0 or summary.inconclusive_count > 0:
             ci_exit_code = 2
         elif summary.blocked_count > 0 or summary.unsupported_count > 0:
             ci_exit_code = 3
         # Quality gate breach also forces exit 1 (handled by runner summary.exit_code)
         if getattr(summary, "exit_code", 0) == 1:
             ci_exit_code = 1
-        # Generate PR summary
+        # Generate PR summary (redacted)
         _generate_pr_summary(summary, workspace_path)
+        if publish:
+            from asta.audit import AuditActorType, AuditEventType, AuditFacade, AuditSeverity
+            from asta.configuration import load_project_configuration
+            from asta.integrations.git_pr import publish_pr_feedback
+            from asta.integrations.ledger import PublishLedger
+            from asta.integrations.policy import (
+                PublishPolicyError,
+                build_http_client,
+                resolve_integration_token,
+                validate_publish_target,
+            )
+
+            integ_cfg = (load_project_configuration(Path(project.source_path)) or {}).get("integrations") or {}
+            bug_cards: list[dict[str, Any]] = []
+            report_json_file = workspace_path / "reports" / summary.run_id / "report.json"
+            if report_json_file.is_file():
+                try:
+                    rep_obj = json.loads(report_json_file.read_text(encoding="utf-8"))
+                    if isinstance(rep_obj.get("bug_cards"), list):
+                        bug_cards = rep_obj["bug_cards"]
+                except Exception:
+                    pass
+            try:
+                validate_publish_target(
+                    target=publish_target or "",
+                    allowlist=integ_cfg.get("allowed_repos") or [],
+                    allow_override=allow_target,
+                )
+                token = resolve_integration_token(credential_ref or integ_cfg.get("credential_ref"))
+                pr_md = (workspace_path / "reports" / summary.run_id / "pr_summary.md").read_text(encoding="utf-8")
+                with build_http_client() as client:
+                    pub_res = publish_pr_feedback(
+                        provider=publish_provider,  # type: ignore[arg-type]
+                        project_id=project.id,
+                        repo=publish_target or "",
+                        pr_number=pr_number or 1,
+                        run_id=summary.run_id,
+                        verdict=summary.verdict,
+                        summary_markdown=pr_md,
+                        ledger=PublishLedger(workspace_path / ".asta" / "asta.db"),
+                        client=client,
+                        api_base=integ_cfg.get("github_api_base" if publish_provider == "github" else "gitlab_api_base"),
+                        token=token,
+                        commit_sha=commit_sha,
+                        bug_cards=bug_cards,
+                        post_annotations=publish_annotations,
+                        post_status_gate=publish_status_gate,
+                        dry_run=False,
+                    )
+                AuditFacade(workspace_path / ".asta" / "asta.db").logger.log_event(
+                    event_type=AuditEventType.INTEGRATION_PUBLISHED,
+                    severity=AuditSeverity.WARNING if pub_res.errors else AuditSeverity.INFO,
+                    actor_type=AuditActorType.USER,
+                    actor_id="cli-user",
+                    actor_source="cli",
+                    entity_type="run",
+                    entity_id=summary.run_id,
+                    action="ci_publish_pr",
+                    reason="CI PR feedback publish completed",
+                    metadata={
+                        "provider": publish_provider,
+                        "target": publish_target,
+                        "pr_number": pr_number,
+                        "error_count": len(pub_res.errors),
+                    },
+                )
+                if pub_res.errors:
+                    if not json_mode:
+                        for err in pub_res.errors:
+                            click.echo(f"Warning (publish): {err}")
+                    if ci_exit_code == 0:
+                        ci_exit_code = EXIT_BLOCKED_OR_INVALID
+            except PublishPolicyError as exc:
+                raise AstaCliError(
+                    str(exc),
+                    exit_code=EXIT_BLOCKED_OR_INVALID,
+                    status="blocked",
+                    error_code="publish_policy_denied",
+                    command="run",
+                ) from exc
 
     status, outcome_exit_code, error_message, error_code = run_summary_outcome(summary)
     if ci_mode:
@@ -280,44 +399,49 @@ def _generate_failure_bundle(
 
 
 def _generate_pr_summary(summary, workspace_path: Path) -> None:
-    """Generate PR summary for CI/CD integration."""
+    """Generate redacted PR summary for CI/CD integration."""
+    from asta.integrations.redaction import redact_outbound_text, redact_pr_summary
+
     reports_dir = workspace_path / "reports" / summary.run_id
     reports_dir.mkdir(parents=True, exist_ok=True)
 
-    pr_summary = {
-        "run_id": summary.run_id,
-        "project": summary.project_name,
-        "verdict": summary.verdict,
-        "quality_disposition": summary.quality_disposition,
-        "summary": {
-            "total": summary.checks_total,
-            "passed": summary.passed_count,
-            "failed": summary.failed_count,
-            "flaky": summary.flaky_count,
-            "skipped": summary.skipped_count,
-            "blocked": summary.blocked_count,
-            "unsupported": summary.unsupported_count,
-            "inconclusive": summary.inconclusive_count,
-            "error": summary.error_count,
-        },
-        "failed_checks": [
-            {
-                "check_key": c["check_key"],
-                "capability_id": c["capability_id"],
-                "reason": c["reason"],
-            }
-            for c in summary.checks if c["status"] in ("Failed", "Error")
-        ],
-    }
+    pr_summary = redact_pr_summary(
+        {
+            "run_id": summary.run_id,
+            "project": summary.project_name,
+            "verdict": summary.verdict,
+            "quality_disposition": summary.quality_disposition,
+            "summary": {
+                "total": summary.checks_total,
+                "passed": summary.passed_count,
+                "failed": summary.failed_count,
+                "flaky": summary.flaky_count,
+                "skipped": summary.skipped_count,
+                "blocked": summary.blocked_count,
+                "unsupported": summary.unsupported_count,
+                "inconclusive": summary.inconclusive_count,
+                "error": summary.error_count,
+            },
+            "failed_checks": [
+                {
+                    "check_key": c["check_key"],
+                    "capability_id": c["capability_id"],
+                    "reason": c["reason"],
+                }
+                for c in summary.checks
+                if c["status"] in ("Failed", "Error")
+            ],
+        }
+    )
 
-    (reports_dir / "pr_summary.json").write_text(json.dumps(pr_summary, indent=2))
+    (reports_dir / "pr_summary.json").write_text(json.dumps(pr_summary, indent=2), encoding="utf-8")
 
-    # Markdown format for PR comments
+    # Markdown format for PR comments (redacted)
     md_lines = [
         f"## ASTA Test Results: {summary.run_id}",
-        f"**Project:** {summary.project_name}",
-        f"**Verdict:** {summary.verdict}",
-        f"**Quality:** {summary.quality_disposition}",
+        f"**Project:** {pr_summary['project']}",
+        f"**Verdict:** {pr_summary['verdict']}",
+        f"**Quality:** {pr_summary['quality_disposition']}",
         "",
         "| Status | Count |",
         "|--------|-------|",
@@ -326,10 +450,9 @@ def _generate_pr_summary(summary, workspace_path: Path) -> None:
         count = getattr(summary, f"{status.lower()}_count", 0)
         md_lines.append(f"| {status} | {count} |")
 
-    if summary.failed_count > 0:
+    if pr_summary["failed_checks"]:
         md_lines.extend(["", "### Failed Checks", ""])
-        for c in summary.checks:
-            if c["status"] in ("Failed", "Error"):
-                md_lines.append(f"- **{c['check_key']}** ({c['capability_id']}): {c['reason']}")
+        for c in pr_summary["failed_checks"]:
+            md_lines.append(f"- **{c['check_key']}** ({c['capability_id']}): {c['reason']}")
 
-    (reports_dir / "pr_summary.md").write_text("\n".join(md_lines))
+    (reports_dir / "pr_summary.md").write_text(redact_outbound_text("\n".join(md_lines)), encoding="utf-8")

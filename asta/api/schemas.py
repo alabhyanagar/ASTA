@@ -98,8 +98,6 @@ class PlanApprovalRequest(_StrictModel):
     content_hash: str = Field(min_length=1)
     confirm_all: bool = False
     approved_check_ids: list[str] | None = None
-    approved_by: str = "api-operator"
-    accept_recommendations: bool = False
 
 
 class RunLaunchRequest(_StrictModel):

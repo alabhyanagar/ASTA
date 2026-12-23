@@ -206,7 +206,7 @@ def cancel_run(
             f"Run '{run_id}' has already ended with state '{state.get('state')}'.",
             status_code=409,
         )
-    res = AstaMCPService(workspace).cancel(project_id)
+    res = AstaMCPService(workspace).cancel(project_id, run_id=run_id)
     if not res.get("ok"):
         raise ApiError(
             str(res.get("status") or "cancel_failed"),
@@ -281,11 +281,42 @@ def diff_runs(
         require_project_access(principal, proj.id)
         project_path_arg = Path(proj.source_path)
 
+    # Pre-filter candidate projects authorized for principal so error messages never leak foreign names/IDs.
     try:
-        selected_a = composer.select_run(run_id=run_a, project_path=project_path_arg)
-        selected_b = composer.select_run(run_id=run_b, project_path=project_path_arg)
+        if project_path_arg is not None:
+            selected_a = composer.select_run(run_id=run_a, project_path=project_path_arg)
+            selected_b = composer.select_run(run_id=run_b, project_path=project_path_arg)
+        else:
+            allowed_projects = [
+                p for p in Project.list_all(workspace) if has_project_access(principal, p.id)
+            ]
+            selected_a = None
+            selected_b = None
+            for proj in allowed_projects:
+                cand_a = composer.select_run(run_id=run_a, project_path=Path(proj.source_path))
+                if cand_a is not None:
+                    if selected_a is not None:
+                        raise ApiError(
+                            "ambiguous_run_reference",
+                            "Ambiguous run reference within authorized projects; specify full run_id or project_id.",
+                            status_code=409,
+                        )
+                    selected_a = cand_a
+                cand_b = composer.select_run(run_id=run_b, project_path=Path(proj.source_path))
+                if cand_b is not None:
+                    if selected_b is not None:
+                        raise ApiError(
+                            "ambiguous_run_reference",
+                            "Ambiguous run reference within authorized projects; specify full run_id or project_id.",
+                            status_code=409,
+                        )
+                    selected_b = cand_b
     except ReportError as exc:
-        raise ApiError("ambiguous_run_reference", str(exc), status_code=409) from exc
+        raise ApiError(
+            "ambiguous_run_reference",
+            "Ambiguous run reference within authorized projects; specify full run_id or project_id.",
+            status_code=409,
+        ) from exc
 
     if selected_a is None or selected_b is None:
         raise ApiError("run_not_found", "One or both run IDs were not found.", status_code=404)

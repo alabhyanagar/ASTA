@@ -22,25 +22,28 @@ export function PlansPage() {
   const [approveOpen, setApproveOpen] = useState(false);
   const [confirmHash, setConfirmHash] = useState(false);
   const [approving, setApproving] = useState(false);
+  const [modalError, setModalError] = useState<unknown>(null);
 
   const [launchOpen, setLaunchOpen] = useState(false);
   const [maxWorkers, setMaxWorkers] = useState(1);
   const [failFast, setFailFast] = useState(false);
   const [runName, setRunName] = useState('');
 
-  const loadPlans = async () => {
+  const loadPlans = async (resetSelection = false) => {
     setError(null);
     try {
       const resp = await apiRequest<{ plans: PlanSummaryRow[] }>(
         `/api/v1/projects/${encodeURIComponent(projectId)}/plans`,
       );
       setPlans(resp.plans);
-      if (resp.plans.length > 0 && !selectedPlan) {
+      if (resp.plans.length > 0 && (resetSelection || !selectedPlan)) {
         const latest = resp.plans[resp.plans.length - 1];
         const detail = await apiRequest<PlanDetail>(
           `/api/v1/projects/${encodeURIComponent(projectId)}/plans/${latest.plan_revision}`,
         );
         setSelectedPlan(detail);
+      } else if (resp.plans.length === 0) {
+        setSelectedPlan(null);
       }
     } catch (err) {
       setError(err);
@@ -48,7 +51,12 @@ export function PlansPage() {
   };
 
   useEffect(() => {
-    void loadPlans();
+    setPlans([]);
+    setSelectedPlan(null);
+    setApproveOpen(false);
+    setLaunchOpen(false);
+    setModalError(null);
+    void loadPlans(true);
   }, [projectId]);
 
   const inspectRevision = async (rev: number) => {
@@ -99,7 +107,7 @@ export function PlansPage() {
     e.preventDefault();
     if (!selectedPlan || !confirmHash) return;
     setApproving(true);
-    setError(null);
+    setModalError(null);
     try {
       await apiRequest(
         `/api/v1/projects/${encodeURIComponent(projectId)}/plans/${selectedPlan.plan_revision}/approvals`,
@@ -115,7 +123,7 @@ export function PlansPage() {
       setConfirmHash(false);
       await loadPlans();
     } catch (err) {
-      setError(err);
+      setModalError(err);
     } finally {
       setApproving(false);
     }
@@ -124,7 +132,7 @@ export function PlansPage() {
   const onLaunchRun = async (e: FormEvent) => {
     e.preventDefault();
     if (!selectedPlan) return;
-    setError(null);
+    setModalError(null);
     try {
       const resp = await apiRequest<{ run_id: string }>(
         `/api/v1/projects/${encodeURIComponent(projectId)}/runs`,
@@ -141,7 +149,7 @@ export function PlansPage() {
       setLaunchOpen(false);
       navigate(`/runs/${encodeURIComponent(resp.run_id)}`);
     } catch (err) {
-      setError(err);
+      setModalError(err);
     }
   };
 
@@ -205,7 +213,9 @@ export function PlansPage() {
                   <td>{p.scope_types.join(', ')}</td>
                   <td className="mono">{p.content_hash.slice(0, 12)}…</td>
                   <td>
-                    <StatusBadge status={p.approved ? 'approved' : 'pending'} />
+                    <StatusBadge
+                      status={p.approval_status || (p.approved ? 'approved' : 'pending')}
+                    />
                   </td>
                   <td>
                     <button
@@ -246,12 +256,20 @@ export function PlansPage() {
                 className="btn btn-primary"
                 onClick={() => {
                   setConfirmHash(false);
+                  setModalError(null);
                   setApproveOpen(true);
                 }}
               >
                 Approve plan
               </button>
-              <button type="button" className="btn" onClick={() => setLaunchOpen(true)}>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  setModalError(null);
+                  setLaunchOpen(true);
+                }}
+              >
                 Launch run
               </button>
             </div>
@@ -276,10 +294,15 @@ export function PlansPage() {
                     <td className="mono">{c.capability_id}</td>
                     <td>{c.risk_level || '—'}</td>
                     <td>
-                      <SourceBadge source={c.expectation_source} />
+                      <SourceBadge source={c.expectation_source || c.execution_spec?.expectation_source} />
                     </td>
                     <td className="mono">
-                      {Array.isArray(c.command) ? c.command.join(' ') : c.command || '—'}
+                      {Array.isArray(c.command)
+                        ? c.command.join(' ')
+                        : c.command ||
+                          (Array.isArray(c.execution_spec?.command_argv)
+                            ? c.execution_spec.command_argv.join(' ')
+                            : '—')}
                     </td>
                   </tr>
                 ))}
@@ -290,6 +313,7 @@ export function PlansPage() {
       )}
 
       <Modal title="Approve plan binding" open={approveOpen} onClose={() => setApproveOpen(false)}>
+        <ErrorBanner error={modalError} />
         <form onSubmit={(e) => void onApprove(e)}>
           <p>
             Approve revision <strong>{selectedPlan?.plan_revision}</strong> with exact hash:
@@ -320,6 +344,7 @@ export function PlansPage() {
       </Modal>
 
       <Modal title="Launch run" open={launchOpen} onClose={() => setLaunchOpen(false)}>
+        <ErrorBanner error={modalError} />
         <form onSubmit={(e) => void onLaunchRun(e)}>
           <div className="field">
             <label htmlFor="launch-run-name">Run name (optional)</label>

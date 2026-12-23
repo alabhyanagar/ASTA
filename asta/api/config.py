@@ -35,9 +35,15 @@ def _write_secret_file(path: Path, secret: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
     try:
-        tmp.write_text(secret, encoding="utf-8")
         if os.name != "nt":
-            os.chmod(tmp, 0o600)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(secret)
+            except BaseException:
+                raise
+        else:
+            tmp.write_text(secret, encoding="utf-8")
         os.replace(tmp, path)
         if os.name != "nt":
             os.chmod(path, 0o600)

@@ -129,10 +129,12 @@ def test_bootstrap_login_refresh_rotation_and_revocation(tmp_path: Path) -> None
     assert replay.status_code == 401
     assert replay.json()["error"]["code"] == "token_revoked"
 
-    # Logout revokes new refresh token.
+    # Logout revokes both refresh token AND active access token via session ID.
     new_refresh = rotated.json()["refresh_token"]
+    new_access = rotated.json()["access_token"]
     assert client.post("/api/v1/auth/logout", json={"refresh_token": new_refresh}).status_code == 200
     assert client.post("/api/v1/auth/refresh", json={"refresh_token": new_refresh}).status_code == 401
+    assert client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {new_access}"}).status_code == 401
 
 
 def test_cross_project_acl_and_media_ticket_binding(tmp_path: Path) -> None:

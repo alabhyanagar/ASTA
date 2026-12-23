@@ -69,10 +69,11 @@ def create_app(
 
     register_exception_handlers(app)
     app.add_middleware(_SecurityHeadersMiddleware)
+    safe_origins = [o for o in cfg.allowed_origins if o.strip() != "*"]
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=list(cfg.allowed_origins),
-        allow_credentials=True,
+        allow_origins=safe_origins,
+        allow_credentials=False,
         allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type", "Range"],
         expose_headers=["Content-Range", "Accept-Ranges", "Content-Disposition"],

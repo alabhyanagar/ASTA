@@ -5,14 +5,18 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sqlite3
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import AsyncIterator
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 from fastapi import Request
+from starlette.concurrency import run_in_threadpool
 
 from asta.api.errors import ApiError
 from asta.capability import CapabilityRegistry
@@ -20,7 +24,8 @@ from asta.models import Project, validate_run_name_available
 from asta.recommendation import RecommendationReviewWorkflow
 from asta.schema import MAX_WORKERS_LIMIT
 from asta.scope import normalize_scope_types
-from asta.state_machine import RunState, RunStateMachine
+from asta.sqlite_utils import connect_sqlite
+from asta.state_machine import RunState, _worker_process_is_alive
 from asta.worker.preflight import (
     BlockedExecutionError,
     PreflightError,
@@ -50,8 +55,50 @@ class ApiRunManager:
         self.poll_interval_seconds = poll_interval_seconds
         self._slot_lock = threading.Lock()
         self._active_run_id: str | None = None
-        self._startup_errors: dict[str, str] = {}
+        self._startup_errors: OrderedDict[str, str] = OrderedDict()
         self._run_projects: dict[str, str] = {}
+
+    def _record_startup_error(self, run_id: str, message: str) -> None:
+        with self._slot_lock:
+            self._startup_errors[run_id] = message
+            self._startup_errors.move_to_end(run_id)
+            while len(self._startup_errors) > 200:
+                self._startup_errors.popitem(last=False)
+
+    def _read_run_snapshot(self, run_id: str) -> tuple[dict[str, Any] | None, list[dict[str, Any]], list[dict[str, Any]]]:
+        """Lightweight read-only WAL query without running schema init or worker recovery."""
+        if not self.db_path.is_file():
+            return None, [], []
+        with closing(connect_sqlite(self.db_path, row_factory=sqlite3.Row)) as conn:
+            has_rsm = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='run_state_machine'"
+            ).fetchone()
+            if not has_rsm:
+                return None, [], []
+            row = conn.execute(
+                "SELECT * FROM run_state_machine WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            run_row = dict(row) if row is not None else None
+            checks = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM check_state_machine WHERE run_id = ? ORDER BY rowid ASC",
+                    (run_id,),
+                ).fetchall()
+            ]
+            leases: list[dict[str, Any]] = []
+            has_wl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='worker_leases'"
+            ).fetchone()
+            if has_wl:
+                leases = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM worker_leases WHERE run_id = ? ORDER BY acquired_at ASC",
+                        (run_id,),
+                    ).fetchall()
+                ]
+            return run_row, checks, leases
 
     @property
     def db_path(self) -> Path:
@@ -63,10 +110,9 @@ class ApiRunManager:
             cached = self._run_projects.get(run_id)
             if cached is not None:
                 return cached
-        if self.db_path.is_file():
-            row = RunStateMachine(self.db_path).engine.get_run_state(run_id)
-            if row is not None and row.get("project_id"):
-                return str(row["project_id"])
+        run_row, _, _ = self._read_run_snapshot(run_id)
+        if run_row is not None and run_row.get("project_id"):
+            return str(run_row["project_id"])
         for entry in Project.get_runs(self.workspace_path):
             if entry.get("run_id") == run_id and entry.get("project_id"):
                 return str(entry["project_id"])
@@ -75,7 +121,27 @@ class ApiRunManager:
     def _has_active_db_run(self) -> bool:
         if not self.db_path.is_file():
             return False
-        return RunStateMachine(self.db_path).engine.has_any_active_run()
+        with closing(connect_sqlite(self.db_path, row_factory=sqlite3.Row)) as conn:
+            tables = {
+                str(r[0])
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if "active_worker" in tables:
+                for row in conn.execute("SELECT pid FROM active_worker").fetchall():
+                    if row["pid"] and _worker_process_is_alive(int(row["pid"])):
+                        return True
+            if "run_state_machine" in tables and "active_worker" in tables:
+                row = conn.execute(
+                    """
+                    SELECT 1 FROM run_state_machine r
+                    JOIN active_worker w ON w.run_id = r.run_id
+                    WHERE r.state IN (?, ?)
+                    LIMIT 1
+                    """,
+                    (RunState.INITIALIZING.value, RunState.RUNNING.value),
+                ).fetchone()
+                return row is not None
+        return False
 
     def is_busy(self) -> bool:
         with self._slot_lock:
@@ -205,23 +271,34 @@ class ApiRunManager:
                 )
             except (PreflightError, BlockedExecutionError) as exc:
                 logger.warning("Background run %s stopped: %s", run_id, exc)
-                with self._slot_lock:
-                    self._startup_errors[run_id] = str(exc)
+                self._record_startup_error(run_id, str(exc))
             except Exception as exc:
                 logger.exception("Unexpected error in background run %s: %s", run_id, exc)
-                with self._slot_lock:
-                    self._startup_errors[run_id] = "Run failed unexpectedly."
+                self._record_startup_error(run_id, "Run failed unexpectedly.")
             finally:
                 with self._slot_lock:
                     if self._active_run_id == run_id:
                         self._active_run_id = None
+                    if self.db_path.is_file():
+                        self._run_projects.pop(run_id, None)
 
         thread = threading.Thread(
             target=_execute,
             name=f"asta-api-run-{run_id}",
             daemon=True,
         )
-        thread.start()
+        try:
+            thread.start()
+        except Exception as exc:
+            with self._slot_lock:
+                if self._active_run_id == run_id:
+                    self._active_run_id = None
+                self._run_projects.pop(run_id, None)
+            raise ApiError(
+                "run_launch_failed",
+                f"Failed to launch background run thread: {type(exc).__name__}",
+                status_code=500,
+            ) from exc
 
         return {
             "run_id": run_id,
@@ -246,69 +323,74 @@ class ApiRunManager:
             if await request.is_disconnected():
                 return
 
-            if self.db_path.is_file():
-                sm = RunStateMachine(self.db_path).engine
-                run_row = sm.get_run_state(run_id)
-                if run_row is not None:
-                    run_state = str(run_row.get("state") or "")
-                    run_event = {
+            run_row, check_rows, leases = await run_in_threadpool(self._read_run_snapshot, run_id)
+            if run_row is not None:
+                run_state = str(run_row.get("state") or "")
+                run_event = {
+                    "run_id": run_id,
+                    "project_id": run_row.get("project_id"),
+                    "state": run_state,
+                    "checks_total": run_row.get("checks_total", 0),
+                    "checks_completed": run_row.get("checks_completed", 0),
+                    "checks_failed": run_row.get("checks_failed", 0),
+                    "checks_blocked": run_row.get("checks_blocked", 0),
+                    "checks_unsupported": run_row.get("checks_unsupported", 0),
+                    "partial_reason": run_row.get("partial_reason"),
+                    "updated_at": run_row.get("updated_at"),
+                }
+                run_json = json.dumps(run_event, sort_keys=True)
+                if run_json != last_run_payload:
+                    last_run_payload = run_json
+                    yield {"event": "run_state", "data": run_json}
+
+                for check in check_rows:
+                    cid = str(check.get("check_id") or "")
+                    check_event = {
                         "run_id": run_id,
-                        "project_id": run_row.get("project_id"),
-                        "state": run_state,
-                        "checks_total": run_row.get("checks_total", 0),
-                        "checks_completed": run_row.get("checks_completed", 0),
-                        "checks_failed": run_row.get("checks_failed", 0),
-                        "checks_blocked": run_row.get("checks_blocked", 0),
-                        "checks_unsupported": run_row.get("checks_unsupported", 0),
-                        "partial_reason": run_row.get("partial_reason"),
-                        "updated_at": run_row.get("updated_at"),
+                        "check_id": cid,
+                        "check_key": check.get("check_key"),
+                        "capability_id": check.get("capability_id"),
+                        "state": check.get("state"),
+                        "attempt_count": check.get("attempt_count", 0),
+                        "worker_id": check.get("worker_id"),
+                        "error_message": check.get("error_message"),
+                        "completed_at": check.get("completed_at"),
                     }
-                    run_json = json.dumps(run_event, sort_keys=True)
-                    if run_json != last_run_payload:
-                        last_run_payload = run_json
-                        yield {"event": "run_state", "data": run_json}
+                    check_json = json.dumps(check_event, sort_keys=True)
+                    if last_checks_payload.get(cid) != check_json:
+                        last_checks_payload[cid] = check_json
+                        yield {"event": "check_updated", "data": check_json}
 
-                    for check in sm.get_checks_for_run(run_id):
-                        cid = str(check.get("check_id") or "")
-                        check_event = {
-                            "run_id": run_id,
-                            "check_id": cid,
-                            "check_key": check.get("check_key"),
-                            "capability_id": check.get("capability_id"),
-                            "state": check.get("state"),
-                            "attempt_count": check.get("attempt_count", 0),
-                            "worker_id": check.get("worker_id"),
-                            "error_message": check.get("error_message"),
-                            "completed_at": check.get("completed_at"),
-                        }
-                        check_json = json.dumps(check_event, sort_keys=True)
-                        if last_checks_payload.get(cid) != check_json:
-                            last_checks_payload[cid] = check_json
-                            yield {"event": "check_updated", "data": check_json}
+                leases_json = json.dumps({"run_id": run_id, "leases": leases}, sort_keys=True)
+                if leases_json != last_leases_payload:
+                    last_leases_payload = leases_json
+                    yield {"event": "lease_updated", "data": leases_json}
 
-                    leases = sm.list_active_leases(run_id)
-                    leases_json = json.dumps({"run_id": run_id, "leases": leases}, sort_keys=True)
-                    if leases_json != last_leases_payload:
-                        last_leases_payload = leases_json
-                        yield {"event": "lease_updated", "data": leases_json}
-
-                    if run_state in TERMINAL_RUN_STATES:
-                        yield {"event": "run_finished", "data": run_json}
-                        return
-                else:
-                    err = self.get_startup_error(run_id)
-                    if err is not None:
-                        payload = json.dumps(
-                            {"run_id": run_id, "state": "failed", "error": err},
-                            sort_keys=True,
-                        )
-                        yield {"event": "run_finished", "data": payload}
-                        return
+                err = self.get_startup_error(run_id)
+                if run_state in TERMINAL_RUN_STATES:
+                    yield {"event": "run_finished", "data": run_json}
+                    return
+                if err is not None:
+                    payload = json.dumps(
+                        {"run_id": run_id, "state": "failed", "error": err},
+                        sort_keys=True,
+                    )
+                    yield {"event": "run_finished", "data": payload}
+                    return
             else:
                 err = self.get_startup_error(run_id)
                 if err is not None:
                     payload = json.dumps(
                         {"run_id": run_id, "state": "failed", "error": err},
+                        sort_keys=True,
+                    )
+                    yield {"event": "run_finished", "data": payload}
+                    return
+                with self._slot_lock:
+                    is_starting = self._active_run_id == run_id
+                if not is_starting:
+                    payload = json.dumps(
+                        {"run_id": run_id, "state": "no_result"},
                         sort_keys=True,
                     )
                     yield {"event": "run_finished", "data": payload}

@@ -290,12 +290,19 @@ def update_target(
     if project.status == "archived":
         raise ApiError("project_archived", "Archived project is read-only.", status_code=409)
     parsed = urlsplit(payload.target_url)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
         raise ApiError(
             "validation_error",
-            "target_url must be a valid http:// or https:// URL.",
+            "target_url must be a clean http:// or https:// URL without credentials, query, or fragment.",
             status_code=422,
-            details=[{"field": "target_url", "message": "Invalid HTTP(S) URL."}],
+            details=[{"field": "target_url", "message": "Invalid HTTP(S) target URL."}],
         )
     if not payload.confirm_ownership:
         raise ApiError(
@@ -325,7 +332,38 @@ def update_target(
                     binding.binding_id, "Authorized target updated via REST API"
                 )
         wf._save_to_workspace()
+    AuditFacade(workspace / ".asta" / "asta.db").target_authorized(
+        actor_id=principal.subject,
+        actor_source="api",
+        target=payload.target_url,
+        reason="Authorized target URL updated via REST API.",
+    )
     return _serialize_project(project)
+
+
+def _contain_paths_within(root: Path, raw_paths: list[str], *, field_name: str) -> list[str]:
+    root_resolved = root.resolve()
+    safe_paths: list[str] = []
+    for raw in raw_paths:
+        cand = Path(raw)
+        if not cand.is_absolute():
+            cand = root_resolved / cand
+        if cand.is_symlink():
+            raise ApiError(
+                "validation_error",
+                f"Symlink paths are not allowed in {field_name}.",
+                status_code=422,
+                details=[{"field": field_name, "message": "Symlink rejected."}],
+            )
+        resolved = cand.resolve()
+        if not resolved.is_relative_to(root_resolved):
+            raise ApiError(
+                "forbidden",
+                f"Path in {field_name} must remain inside the project root.",
+                status_code=403,
+            )
+        safe_paths.append(str(resolved))
+    return safe_paths
 
 
 @router.post("/{project_id}/inspections")
@@ -338,11 +376,18 @@ async def run_inspection(
     workspace: Path = request.app.state.settings.workspace_path
     project = _load_project_or_404(workspace, project_id)
     require_project_access(principal, project.id, write=True)
+    if project.status == "archived":
+        raise ApiError("project_archived", "Archived project is read-only.", status_code=409)
+    safe_spec_files = (
+        _contain_paths_within(Path(project.source_path), payload.spec_files, field_name="spec_files")
+        if payload.spec_files
+        else None
+    )
     service = AstaMCPService(workspace)
     res = await run_in_threadpool(
         service.inspect,
         project.id,
-        spec_files=payload.spec_files,
+        spec_files=safe_spec_files,
         include_context=payload.include_context,
         crawl=payload.crawl,
         max_pages=payload.max_pages,

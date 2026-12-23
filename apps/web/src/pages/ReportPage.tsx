@@ -59,6 +59,11 @@ export function ReportPage() {
   };
 
   useEffect(() => {
+    setBugData(null);
+    setArtifacts([]);
+    setFormats([]);
+    setSelectedArtifact(null);
+    setError(null);
     void loadAll();
   }, [runId]);
 

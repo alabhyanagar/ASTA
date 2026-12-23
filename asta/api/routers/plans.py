@@ -10,6 +10,7 @@ from starlette.concurrency import run_in_threadpool
 
 from asta.api.auth import Principal, get_current_principal, require_project_access
 from asta.api.errors import ApiError
+from asta.api.routers.projects import _contain_paths_within
 from asta.api.schemas import PlanApprovalRequest, PlanCreateRequest, PlanPatchRequest
 from asta.mcp_server import AstaMCPService
 from asta.models import Project
@@ -53,6 +54,29 @@ async def create_plan(
     project = _load_project_and_authorize(workspace, project_id, principal, write=True)
     if project.status == "archived":
         raise ApiError("project_archived", "Archived project is read-only.", status_code=409)
+    safe_import_specs = (
+        _contain_paths_within(
+            Path(project.source_path), payload.import_specs, field_name="import_specs"
+        )
+        if payload.import_specs
+        else None
+    )
+    safe_include_drafts: str | None = None
+    if payload.include_drafts:
+        project_ws = workspace / ".asta" / "projects" / project.id
+        cand = Path(payload.include_drafts)
+        if not cand.is_absolute():
+            cand = Path(project.source_path) / cand
+        if cand.is_symlink():
+            raise ApiError("validation_error", "Symlink paths are not allowed in include_drafts.", status_code=422)
+        resolved_drafts = cand.resolve()
+        if not (
+            resolved_drafts.is_relative_to(Path(project.source_path).resolve())
+            or resolved_drafts.is_relative_to(project_ws.resolve())
+        ):
+            raise ApiError("forbidden", "include_drafts must stay within the project or workspace project directory.", status_code=403)
+        safe_include_drafts = str(resolved_drafts)
+
     service = AstaMCPService(workspace)
     res = await run_in_threadpool(
         service.plan,
@@ -72,8 +96,8 @@ async def create_plan(
         sidecar_port=payload.sidecar_port,
         service_sidecars=payload.service_sidecars,
         shard=payload.shard,
-        import_specs=payload.import_specs,
-        include_drafts=payload.include_drafts,
+        import_specs=safe_import_specs,
+        include_drafts=safe_include_drafts,
         propose_next=payload.propose_next,
         from_run_id=payload.from_run_id,
         no_ai=payload.no_ai,
@@ -108,7 +132,12 @@ def get_plan(
     plan = project.get_plan(workspace, selector)
     if plan is None:
         raise ApiError("plan_not_found", f"Plan '{selector}' not found.", status_code=404)
-    return plan.model_dump()
+    data = plan.to_dict()
+    data["included_checks"] = [c.to_dict() for c in plan.get_included_checks()]
+    data["excluded_checks"] = [c.to_dict() for c in plan.get_excluded_checks()]
+    data["blocked_checks"] = [c.to_dict() for c in plan.get_blocked_checks()]
+    data["unsupported_checks"] = [c.to_dict() for c in plan.get_unsupported_checks()]
+    return data
 
 
 @router.patch("/{selector}")
@@ -160,9 +189,11 @@ def approve_plan(
 
     exclude_checks: list[str] = []
     if not payload.confirm_all and payload.approved_check_ids is not None:
+        included = plan.get_included_checks()
         allowed = set(payload.approved_check_ids)
-        included_keys = [c.key for c in plan.included_checks]
-        unknown = [cid for cid in allowed if cid not in included_keys and cid not in {c.capability_id for c in plan.included_checks}]
+        included_keys = [c.key for c in included]
+        included_caps = {c.capability_id for c in included}
+        unknown = [cid for cid in allowed if cid not in included_keys and cid not in included_caps]
         if unknown:
             raise ApiError(
                 "validation_error",
@@ -170,7 +201,7 @@ def approve_plan(
                 status_code=422,
                 details=[{"field": "approved_check_ids", "message": "Contains unknown check IDs."}],
             )
-        for check in plan.included_checks:
+        for check in included:
             if check.key not in allowed and check.capability_id not in allowed:
                 exclude_checks.append(check.key)
 
@@ -185,7 +216,7 @@ def approve_plan(
         non_interactive=True,
         quiet=True,
         plan_selector=str(plan.plan_revision),
-        actor_id=payload.approved_by or principal.subject,
+        actor_id=principal.subject,
         actor_source="api",
     )
     if not isinstance(res, dict) or res.get("status") not in {"approved", "ok"}:

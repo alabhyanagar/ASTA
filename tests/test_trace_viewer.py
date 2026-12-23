@@ -170,3 +170,22 @@ def test_parse_trace_truncates_at_max_events_and_preserves_xss_text_as_plain_dat
     assert len(summary.events) == 3
     assert summary.truncated is True
     assert summary.events[0].selector == "</script><img src=x onerror=alert(1)>"
+
+
+def test_parse_trace_redacts_userinfo_and_encoded_bearer() -> None:
+    lines = [
+        {
+            "type": "before",
+            "callId": "u1",
+            "apiName": "page.goto",
+            "params": {"url": "https://alice:hunter2@example.test/?session=abc123&x=Bearer%20tokSecret99"},
+            "startTime": 1.0,
+        },
+        {"type": "after", "callId": "u1", "endTime": 2.0},
+    ]
+    raw = _build_zip({"trace.trace": "\n".join(json.dumps(x) for x in lines).encode("utf-8")})
+    summary = parse_trace_zip_bytes(raw, artifact_id="art_0000000000000006")
+    serialized = summary.model_dump_json()
+    assert "hunter2" not in serialized
+    assert "abc123" not in serialized
+    assert "tokSecret99" not in serialized

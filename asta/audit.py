@@ -64,6 +64,7 @@ class AuditEventType(StrEnum):
     EGRESS_RULE_REMOVED = "egress_rule_removed"
     DNS_RESOLUTION = "dns_resolution"
     REDIRECT_FOLLOWED = "redirect_followed"
+    INTEGRATION_PUBLISHED = "integration_published"
 
     # Credentials
     CREDENTIAL_REFERENCED = "credential_referenced"
@@ -227,11 +228,11 @@ class SecretRedactor:
     ]
 
     INLINE_KEY_VALUE_RE = __import__("re").compile(
-        r"(?i)(\b(?:password|passwd|pwd|secret|token|apikey|api_key|private_key|privkey|ssh_key|sshkey|database_url|db_url|connection_string|conn_str|authorization|auth|secret_key|access_key)\b[\"']?\s*[=:]\s*[\"']?)([^\s\"'<>]+)"
+        r"(?i)((?:^|[\s'\",;({\[])(?:[A-Za-z0-9_-]*[_-])?(?:password|passwd|pwd|secret|token|apikey|api_key|private_key|privkey|ssh_key|sshkey|database_url|db_url|connection_string|conn_str|authorization|auth|secret_key|access_key)\b[\"']?\s*[=:]\s*[\"']?)([^\s\"'<>]+)"
     )
     INLINE_BEARER_RE = __import__("re").compile(r"(?i)(\b(?:bearer|basic)\s+)([^\s\"'<>]+)")
     INLINE_PREFIX_RE = __import__("re").compile(
-        r"\b(?:sk-|pk-|ghp_|gho_|ghu_|ghs_|ghr_|AKIA|AIza)[A-Za-z0-9_-]{4,}\b"
+        r"\b(?:sk-|pk-|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|glpat-|lin_api_|ATATT|xox[bp]-|AKIA|AIza)[A-Za-z0-9_-]{4,}\b|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"
     )
     INLINE_PEM_RE = __import__("re").compile(
         r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"

@@ -440,15 +440,23 @@ class SidecarManager:
                     pass
                 self._network = None
                 self._network_name = None
+            if self._docker_client is not None:
+                try:
+                    self._docker_client.close()
+                except Exception:
+                    pass
+                self._docker_client = None
 
     def list_sidecars(self) -> list[dict[str, Any]]:
         """List all running sidecars with their connection info."""
+        with self._lock:
+            names = list(self._containers.keys())
         return [
             {
                 "name": name,
                 **self.get_connection_info(name),
             }
-            for name in self._containers
+            for name in names
         ]
 
     @classmethod

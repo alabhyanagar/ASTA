@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 
 from asta.api.config import MIN_JWT_SECRET_BYTES
 from asta.api.errors import ApiError
-from asta.sqlite_utils import connect_sqlite
+from asta.sqlite_utils import connect_sqlite, sqlite_transaction
 
 JWT_ALGORITHM = "HS256"
 REQUIRED_CLAIMS = ["exp", "iat", "sub", "typ", "jti"]
@@ -92,21 +92,22 @@ class TokenManager:
         projects: list[str],
         scopes: list[str],
         ttl_seconds: int | None = None,
+        sid: str | None = None,
     ) -> tuple[str, int]:
         now = int(time.time())
         ttl = ttl_seconds if ttl_seconds is not None else self.access_ttl_seconds
-        token = self._encode(
-            {
-                "sub": subject,
-                "typ": "access",
-                "jti": uuid.uuid4().hex,
-                "iat": now,
-                "exp": now + ttl,
-                "projects": list(projects),
-                "scopes": list(scopes),
-            }
-        )
-        return token, ttl
+        payload: dict[str, Any] = {
+            "sub": subject,
+            "typ": "access",
+            "jti": uuid.uuid4().hex,
+            "iat": now,
+            "exp": now + ttl,
+            "projects": list(projects),
+            "scopes": list(scopes),
+        }
+        if sid:
+            payload["sid"] = sid
+        return self._encode(payload), ttl
 
     def mint_token_pair(
         self,
@@ -114,18 +115,21 @@ class TokenManager:
         subject: str = "local-operator",
         projects: list[str] | None = None,
         scopes: list[str] | None = None,
+        sid: str | None = None,
     ) -> dict[str, Any]:
         eff_projects = list(projects) if projects is not None else ["*"]
         eff_scopes = list(scopes) if scopes is not None else ["read", "write"]
+        session_id = sid or uuid.uuid4().hex
         now = int(time.time())
         access_token, access_ttl = self.mint_access_token(
-            subject=subject, projects=eff_projects, scopes=eff_scopes
+            subject=subject, projects=eff_projects, scopes=eff_scopes, sid=session_id
         )
         refresh_token = self._encode(
             {
                 "sub": subject,
                 "typ": "refresh",
                 "jti": uuid.uuid4().hex,
+                "sid": session_id,
                 "iat": now,
                 "exp": now + self.refresh_ttl_seconds,
                 "projects": eff_projects,
@@ -185,22 +189,41 @@ class TokenManager:
             raise ApiError("invalid_token_type", "Unexpected token type.", status_code=401)
         if expected_typ == "refresh" and self._is_revoked(str(claims["jti"])):
             raise ApiError("token_revoked", "Refresh token has been revoked.", status_code=401)
+        sid = claims.get("sid")
+        if sid and self._is_revoked(f"sid:{sid}"):
+            raise ApiError("token_revoked", "Session has been revoked.", status_code=401)
         return dict(claims)
 
     def rotate_refresh_token(self, raw_refresh_token: str) -> dict[str, Any]:
         claims = self.decode_token(raw_refresh_token, expected_typ="refresh")
-        self.revoke_jti(str(claims["jti"]), int(claims["exp"]))
+        now = int(time.time())
+        jti = str(claims["jti"])
+        exp = int(claims["exp"])
+        # Atomically claim the refresh token JTI so concurrent replays cannot double-rotate.
+        with sqlite_transaction(self.db_path, immediate=True) as conn:
+            conn.execute("DELETE FROM api_revoked_tokens WHERE expires_at <= ?", (now,))
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO api_revoked_tokens (jti, expires_at) VALUES (?, ?)",
+                (jti, exp),
+            )
+            if cur.rowcount == 0:
+                raise ApiError("token_revoked", "Refresh token has been revoked.", status_code=401)
         projects = [str(p) for p in (claims.get("projects") or [])]
         scopes = [str(s) for s in (claims.get("scopes") or [])]
+        sid = str(claims["sid"]) if claims.get("sid") else None
         return self.mint_token_pair(
             subject=str(claims["sub"]),
             projects=projects,
             scopes=scopes,
+            sid=sid,
         )
 
     def revoke_refresh_token(self, raw_refresh_token: str) -> None:
         claims = self.decode_token(raw_refresh_token, expected_typ="refresh")
-        self.revoke_jti(str(claims["jti"]), int(claims["exp"]))
+        exp = int(claims["exp"])
+        self.revoke_jti(str(claims["jti"]), exp)
+        if claims.get("sid"):
+            self.revoke_jti(f"sid:{claims['sid']}", exp)
 
 
 def verify_bootstrap_token(provided: str, expected: str) -> bool:

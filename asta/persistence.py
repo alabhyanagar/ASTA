@@ -689,7 +689,10 @@ class ArtifactManager:
                             time.sleep(0.02 * (replace_attempt + 1))
                 finally:
                     if temporary_path.exists():
-                        temporary_path.unlink()
+                        try:
+                            temporary_path.unlink()
+                        except OSError:
+                            pass
 
         artifact_id = f"art_{hashlib.sha256(f'{attempt_id}:{artifact_type}:{content_hash}'.encode()).hexdigest()[:16]}"
         with _sqlite_connection(self.db_path) as conn:
@@ -755,7 +758,10 @@ class ArtifactManager:
                             time.sleep(0.02 * (replace_attempt + 1))
                 finally:
                     if temporary_path.exists():
-                        temporary_path.unlink()
+                        try:
+                            temporary_path.unlink()
+                        except OSError:
+                            pass
 
         artifact_id = f"art_{hashlib.sha256(f'run:{run_id}:{artifact_type}:{content_hash}'.encode()).hexdigest()[:16]}"
         with _sqlite_connection(self.db_path) as conn:
@@ -1536,6 +1542,8 @@ class PersistenceManager:
         self, project_id: str, extra_run_ids: list[str] | None = None
     ) -> bool:
         """Check whether any live active worker or executing run exists for a project."""
+        from asta.state_machine import _worker_process_is_alive
+
         with _sqlite_connection(self.db_path) as conn:
             tables = {
                 row[0]
@@ -1544,6 +1552,13 @@ class PersistenceManager:
                 ).fetchall()
             }
             run_ids = set(extra_run_ids or [])
+            live_worker_runs: set[str] = set()
+            if "active_worker" in tables:
+                for _wid, wrid, wpid in conn.execute(
+                    "SELECT worker_id, run_id, pid FROM active_worker"
+                ).fetchall():
+                    if wpid and _worker_process_is_alive(int(wpid)):
+                        live_worker_runs.add(str(wrid))
             if "run_state_machine" in tables:
                 rows = conn.execute(
                     "SELECT run_id, state FROM run_state_machine WHERE project_id = ?",
@@ -1551,24 +1566,20 @@ class PersistenceManager:
                 ).fetchall()
                 for rid, state in rows:
                     run_ids.add(rid)
-                    if state in ("initializing", "running"):
+                    if state in ("initializing", "running") and (
+                        str(rid) in live_worker_runs or "active_worker" not in tables
+                    ):
                         return True
-            if "active_worker" in tables and run_ids:
-                placeholders = ",".join("?" for _ in run_ids)
-                row = conn.execute(
-                    f"SELECT 1 FROM active_worker WHERE run_id IN ({placeholders}) LIMIT 1",
-                    tuple(run_ids),
-                ).fetchone()
-                if row:
-                    return True
+            if live_worker_runs & run_ids:
+                return True
             if "worker_leases" in tables and run_ids:
                 placeholders = ",".join("?" for _ in run_ids)
-                row = conn.execute(
-                    f"SELECT 1 FROM worker_leases WHERE run_id IN ({placeholders}) LIMIT 1",
+                for (l_pid,) in conn.execute(
+                    f"SELECT pid FROM worker_leases WHERE run_id IN ({placeholders})",
                     tuple(run_ids),
-                ).fetchone()
-                if row:
-                    return True
+                ).fetchall():
+                    if l_pid and _worker_process_is_alive(int(l_pid)):
+                        return True
         return False
 
     def delete_project_data(

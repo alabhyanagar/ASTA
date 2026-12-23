@@ -1,4 +1,4 @@
-import { getStoredAccessToken } from './client';
+import { getStoredAccessToken, tryRefreshAccessToken } from './client';
 
 export interface SseMessage {
   event: string;
@@ -22,8 +22,8 @@ export async function streamSse(
   },
 ): Promise<void> {
   try {
-    const token = getStoredAccessToken();
-    const resp = await fetch(url, {
+    let token = getStoredAccessToken();
+    let resp = await fetch(url, {
       method: 'GET',
       headers: {
         Accept: 'text/event-stream',
@@ -31,12 +31,26 @@ export async function streamSse(
       },
       signal,
     });
+    if (resp.status === 401) {
+      token = await tryRefreshAccessToken();
+      if (token) {
+        resp = await fetch(url, {
+          method: 'GET',
+          headers: {
+            Accept: 'text/event-stream',
+            Authorization: `Bearer ${token}`,
+          },
+          signal,
+        });
+      }
+    }
     if (!resp.ok || !resp.body) {
       throw new Error(`SSE stream failed with HTTP ${resp.status}`);
     }
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
+    let sawTerminal = false;
     while (!signal.aborted) {
       const { value, done } = await reader.read();
       if (done) break;
@@ -56,10 +70,14 @@ export async function streamSse(
           }
         }
         if (dataLines.length > 0) {
+          if (eventName === 'run_finished') sawTerminal = true;
           onMessage({ event: eventName, data: dataLines.join('\n') });
         }
         boundary = buffer.indexOf('\n\n');
       }
+    }
+    if (!signal.aborted && !sawTerminal && onError) {
+      onError(new Error('SSE stream ended before run reached a terminal state.'));
     }
   } catch (err) {
     if (!signal.aborted && onError) {

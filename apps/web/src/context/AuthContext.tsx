@@ -23,10 +23,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
+    const onExpired = () => {
+      setUser(null);
+    };
+    window.addEventListener('asta:auth-expired', onExpired);
     const token = getStoredAccessToken();
     if (!token) {
       setLoading(false);
-      return;
+      return () => window.removeEventListener('asta:auth-expired', onExpired);
     }
     apiRequest<AuthMe>('/api/v1/auth/me')
       .then(setUser)
@@ -35,6 +39,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setUser(null);
       })
       .finally(() => setLoading(false));
+    return () => window.removeEventListener('asta:auth-expired', onExpired);
   }, []);
 
   const login = useCallback(async (bootstrapToken: string) => {

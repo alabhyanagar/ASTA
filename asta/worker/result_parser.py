@@ -164,9 +164,25 @@ def write_run_json_summary(workspace_path: Path, project: Project, summary: dict
                 next_idx = max(next_idx, int(stem[4:]) + 1)
         target = runs_dir / f"run_{next_idx}.json"
 
+    import time
+
     tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
-    tmp.write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")
-    os.replace(tmp, target)
+    try:
+        tmp.write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")
+        for replace_attempt in range(5):
+            try:
+                os.replace(tmp, target)
+                break
+            except PermissionError:
+                if replace_attempt == 4:
+                    raise
+                time.sleep(0.03 * (replace_attempt + 1))
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
     return target
 
 

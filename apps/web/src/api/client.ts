@@ -16,6 +16,7 @@ export class ApiClientError extends Error {
 
 const ACCESS_KEY = 'asta_access_token';
 const REFRESH_KEY = 'asta_refresh_token';
+let sessionEpoch = 0;
 
 export function getStoredAccessToken(): string | null {
   return window.sessionStorage.getItem(ACCESS_KEY);
@@ -31,16 +32,18 @@ export function setStoredTokens(tokens: Pick<AuthTokens, 'access_token' | 'refre
 }
 
 export function clearStoredTokens(): void {
+  sessionEpoch += 1;
   window.sessionStorage.removeItem(ACCESS_KEY);
   window.sessionStorage.removeItem(REFRESH_KEY);
 }
 
 let refreshPromise: Promise<string | null> | null = null;
 
-async function tryRefreshAccessToken(): Promise<string | null> {
+export async function tryRefreshAccessToken(): Promise<string | null> {
   const refreshToken = getStoredRefreshToken();
   if (!refreshToken) return null;
   if (refreshPromise) return refreshPromise;
+  const epochAtStart = sessionEpoch;
   refreshPromise = (async () => {
     try {
       const resp = await fetch('/api/v1/auth/refresh', {
@@ -50,9 +53,13 @@ async function tryRefreshAccessToken(): Promise<string | null> {
       });
       if (!resp.ok) {
         clearStoredTokens();
+        window.dispatchEvent(new CustomEvent('asta:auth-expired'));
         return null;
       }
       const data = (await resp.json()) as AuthTokens;
+      if (sessionEpoch !== epochAtStart) {
+        return null;
+      }
       setStoredTokens(data);
       return data.access_token;
     } catch {

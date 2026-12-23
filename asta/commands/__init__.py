@@ -18,6 +18,7 @@ from asta.commands.project_lifecycle import (
     project_list,
     project_update,
 )
+from asta.commands.publish import sta_publish
 from asta.commands.report import sta_report
 from asta.commands.rerun import sta_rerun
 from asta.commands.run import sta_run
@@ -38,6 +39,7 @@ __all__ = [
     "sta_run",
     "sta_status",
     "sta_cancel",
+    "sta_publish",
     "sta_rerun",
     "sta_report",
     "sta_serve",

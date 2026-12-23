@@ -46,16 +46,31 @@ _SENSITIVE_QUERY_KEYS = frozenset(
         "apikey",
         "key",
         "secret",
+        "client_secret",
+        "oauth_token",
         "password",
         "passwd",
         "sig",
         "signature",
         "ticket",
         "code",
+        "session",
+        "session_id",
+        "sessionid",
+        "sid",
+        "phpsessid",
+        "jwt",
+        "auth",
+        "authorization",
+        "csrf",
+        "csrftoken",
+        "xsrf",
+        "x-amz-signature",
+        "x-amz-security-token",
     }
 )
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
-_BEARER_VALUE_RE = re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+")
+_BEARER_VALUE_RE = re.compile(r"(?i)(bearer(?:\s+|%20|\+))[A-Za-z0-9._~+/=-]+")
 
 
 def _redact_all(text: str) -> str:
@@ -113,14 +128,21 @@ def _sanitize_url(raw: Any) -> str | None:
     cleaned = _CONTROL_RE.sub("", raw)
     try:
         parts = urlsplit(cleaned)
-        if parts.query:
+        netloc = parts.netloc
+        if parts.username is not None or parts.password is not None:
+            host = parts.hostname or ""
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            port_part = f":{parts.port}" if parts.port is not None else ""
+            netloc = f"[REDACTED]@{host}{port_part}"
+        query = parts.query
+        if query:
             redacted_pairs = [
                 (k, "[REDACTED]" if k.lower() in _SENSITIVE_QUERY_KEYS else v)
-                for k, v in parse_qsl(parts.query, keep_blank_values=True)
+                for k, v in parse_qsl(query, keep_blank_values=True)
             ]
-            cleaned = urlunsplit(
-                (parts.scheme, parts.netloc, parts.path, urlencode(redacted_pairs), parts.fragment)
-            )
+            query = urlencode(redacted_pairs)
+        cleaned = urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
     except ValueError:
         pass
     redacted = _redact_all(cleaned)
@@ -149,15 +171,13 @@ def _validate_member_safety(info: zipfile.ZipInfo) -> None:
         raise TraceParseError(f"Unsafe trace archive symlink member: {info.filename}")
 
 
-def _read_member_bounded(zf: zipfile.ZipFile, info: zipfile.ZipInfo) -> bytes:
-    if info.file_size > MAX_TRACE_MEMBER_BYTES:
-        raise TraceParseError(
-            f"Trace member '{info.filename}' exceeds {MAX_TRACE_MEMBER_BYTES} byte limit."
-        )
-    if info.compress_size > 0 and (info.file_size / info.compress_size) > MAX_TRACE_COMPRESSION_RATIO:
-        raise TraceParseError(
-            f"Trace member '{info.filename}' exceeds safe compression ratio limit."
-        )
+def _read_member_bounded(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    *,
+    archive_size: int,
+    cumulative_bytes: int,
+) -> tuple[bytes, int]:
     data = bytearray()
     with zf.open(info, "r") as handle:
         while True:
@@ -167,15 +187,18 @@ def _read_member_bounded(zf: zipfile.ZipFile, info: zipfile.ZipInfo) -> bytes:
             data.extend(chunk)
             if len(data) > MAX_TRACE_MEMBER_BYTES:
                 raise TraceParseError(
-                    f"Trace member '{info.filename}' exceeds {MAX_TRACE_MEMBER_BYTES} byte limit."
+                    f"Trace member '{_sanitize_text(info.filename)}' exceeds {MAX_TRACE_MEMBER_BYTES} byte limit."
                 )
-    if info.compress_size == 0 and len(data) > 0:
-        raise TraceParseError(f"Trace member '{info.filename}' has invalid compressed size.")
-    if info.compress_size > 0 and (len(data) / info.compress_size) > MAX_TRACE_COMPRESSION_RATIO:
-        raise TraceParseError(
-            f"Trace member '{info.filename}' exceeds safe compression ratio limit."
-        )
-    return bytes(data)
+            total_now = cumulative_bytes + len(data)
+            if total_now > MAX_TRACE_TOTAL_UNCOMPRESSED_BYTES:
+                raise TraceParseError(
+                    f"Trace archive uncompressed size exceeds {MAX_TRACE_TOTAL_UNCOMPRESSED_BYTES} bytes."
+                )
+            if archive_size > 0 and (total_now / archive_size) > MAX_TRACE_COMPRESSION_RATIO:
+                raise TraceParseError(
+                    "Trace archive exceeds safe compression ratio limit."
+                )
+    return bytes(data), cumulative_bytes + len(data)
 
 
 def _strip_headers(headers: Any) -> list[dict[str, str]]:
@@ -231,24 +254,24 @@ def parse_trace_zip_bytes(
                 f"Trace archive member count ({len(infos)}) exceeds member limit {MAX_TRACE_MEMBERS}."
             )
 
-        total_uncompressed = 0
         for info in infos:
             _validate_member_safety(info)
-            total_uncompressed += info.file_size
-            if total_uncompressed > MAX_TRACE_TOTAL_UNCOMPRESSED_BYTES:
-                raise TraceParseError(
-                    f"Trace archive uncompressed size exceeds {MAX_TRACE_TOTAL_UNCOMPRESSED_BYTES} bytes."
-                )
 
-        # Deterministic member traversal order.
+        # Deterministic member traversal order; enforce real decompressed byte caps (never trust zip headers).
         sorted_infos = sorted(infos, key=lambda item: item.filename.replace("\\", "/"))
+        cumulative_bytes = 0
         for info in sorted_infos:
             if info.is_dir():
                 continue
             name_lower = info.filename.replace("\\", "/").lower()
             if not (name_lower.endswith(".trace") or name_lower.endswith(".network")):
                 continue
-            raw_bytes = _read_member_bounded(zf, info)
+            raw_bytes, cumulative_bytes = _read_member_bounded(
+                zf,
+                info,
+                archive_size=max(len(data), 1),
+                cumulative_bytes=cumulative_bytes,
+            )
             text = raw_bytes.decode("utf-8", errors="replace")
             for line in text.splitlines():
                 line = line.strip()
@@ -257,7 +280,10 @@ def parse_trace_zip_bytes(
                 try:
                     record = json.loads(line)
                 except json.JSONDecodeError:
-                    warnings.append(f"Skipped malformed NDJSON line in {info.filename}.")
+                    if len(warnings) < 20:
+                        warnings.append(
+                            f"Skipped malformed NDJSON line in {_sanitize_text(info.filename)}."
+                        )
                     continue
                 if not isinstance(record, dict):
                     continue

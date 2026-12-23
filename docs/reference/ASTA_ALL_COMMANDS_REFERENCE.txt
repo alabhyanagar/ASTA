@@ -1,7 +1,7 @@
 ================================================================================
 ASTA COMPLETE CLI COMMANDS, OPTIONS & USAGE REFERENCE
 ================================================================================
-Version       : v2.1.0 (M1 + M2a–M2d + M3a–M3d + M4a Parallel Pool + M4b REST API & Web UI)
+Version       : v2.2.0 (M1 + M2a–M2d + M3a–M3d + M4a–M4c)
 Entrypoints   : asta, python -m asta.cli, python -m apps.mcp.server, uvicorn apps.api.app:app
 Requirements  : Host Python >= 3.12 (.venv/), Docker Desktop / Linux Docker Engine
                 (worker containers run Python 3.12 inside asta-worker:1.0)
@@ -46,6 +46,7 @@ TABLE OF CONTENTS
    - asta diff
    - asta mcp serve
    - asta serve
+   - asta publish (pr | issues)
 9. Interactive Terminal UI (TUI) Slash Commands & Workflow
 10. End-to-End Workflows, asta.toml Sections & Docker Worker Quick Reference
 
@@ -139,6 +140,7 @@ Reporting & Agent Integration:
   asta diff RUN_A RUN_B              Compare two runs (regressions, fixes, durations, coverage delta)
   asta mcp serve                     Start Phase 2 Model Context Protocol (MCP) stdio server
   asta serve                         Start local FastAPI /api/v1/* REST API and built Web UI
+  asta publish pr|issues             Explicit opt-in PR feedback and bug-ticket sync
 
 
 ================================================================================
@@ -901,6 +903,26 @@ Options :
 Examples :
   asta serve
   uvicorn apps.api.app:app --host 127.0.0.1 --port 8000 --reload
+
+
+--------------------------------------------------------------------------------
+COMMAND: asta publish
+--------------------------------------------------------------------------------
+Purpose : Explicit opt-in CI/CD publishing for deduplicated GitHub/GitLab PR
+          comments, inline annotations, commit status gates, and deduplicated
+          Jira / GitHub Issues / Linear bug-ticket sync from BugCards.
+Usage   :
+  asta publish pr --provider github|gitlab --target SLUG --pr NUM --run-id ID [OPTIONS]
+  asta publish issues --provider github|jira|linear --target KEY --run-id ID [OPTIONS]
+Key Options :
+  --publish              Explicit opt-in required for outbound HTTP requests.
+  --dry-run              Preview redacted actions with zero HTTP requests.
+  --allow-target         One-off override for [integrations] allowlist.
+  --credential-ref TEXT  env:VAR, os-keyring:svc:acct, or file:PATH.
+  --annotations          Post repo-relative inline file/line annotations (pr).
+  --status-gate          Post commit status gate (pr).
+  --reopen               Reopen externally closed matching tickets (issues).
+  --min-severity TEXT    low | medium | high | critical (issues).
 
 
 ================================================================================

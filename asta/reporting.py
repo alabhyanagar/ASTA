@@ -335,6 +335,7 @@ REPORT_JSON_SCHEMA: dict[str, Any] = {
             "properties": {
                 "bug_id": {"type": "string"},
                 "cluster_id": {"type": "string"},
+                "signature": {"type": ["string", "null"]},
                 "title": {"type": "string"},
                 "category": {"type": "string"},
                 "severity": {"enum": ["critical", "high", "medium", "low", "info", "unknown"]},
@@ -2039,7 +2040,11 @@ class ReportComposer:
                     if art_id in manifest:
                         continue
                     meta = artifact_manager.get_artifact_metadata(art_id, include_file_path=False)
-                    if meta is not None and meta.get("redaction_state") != "checked_clean":
+                    if (
+                        meta is None
+                        or meta.get("redaction_state") != "checked_clean"
+                        or str(meta.get("run_id") or "") != str(report.get("run_id") or "")
+                    ):
                         continue
                     try:
                         content = artifact_manager.get_artifact(art_id)
@@ -2047,9 +2052,13 @@ class ReportComposer:
                         continue
                     if content is None:
                         continue
+                    if media_dir.is_symlink():
+                        raise ReportError("Refusing to write media artifacts through a symlinked media directory.")
                     media_dir.mkdir(parents=True, exist_ok=True)
                     filename = f"{art_id}.{ext_map[art_type]}"
-                    target = media_dir / filename
+                    target = (media_dir / filename).resolve()
+                    if not target.is_relative_to(media_dir.resolve()):
+                        continue
                     tmp = target.with_name(f".{filename}.{uuid.uuid4().hex}.tmp")
                     try:
                         tmp.write_bytes(content)
@@ -2313,7 +2322,7 @@ class ReportComposer:
         <div class="modal-content">
             <div class="modal-header">
                 <h2 id="modal-title">Check Details</h2>
-                <button class="close-btn" id="modal-close-btn" aria-label="Close details dialog" onclick="closeModal()">&times;</button>
+                <button class="close-btn" id="modal-close-btn" aria-label="Close details dialog">&times;</button>
             </div>
             <div class="modal-body" id="modal-body"></div>
         </div>
@@ -2449,6 +2458,8 @@ class ReportComposer:
 
         searchInput.addEventListener('input', renderTable);
         statusFilter.addEventListener('change', renderTable);
+        const modalCloseBtn = document.getElementById('modal-close-btn');
+        if (modalCloseBtn) modalCloseBtn.addEventListener('click', closeModal);
 
         // Close modal on outside click
         document.getElementById('detail-modal').addEventListener('click', (e) => {{

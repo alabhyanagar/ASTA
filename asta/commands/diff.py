@@ -330,4 +330,7 @@ def _get_check_duration(check: dict) -> float:
     attempts = check.get("attempts", [])
     if not attempts:
         return 0.0
-    return attempts[-1].get("duration_seconds", 0.0)
+    val = attempts[-1].get("duration_seconds")
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val)
+    return 0.0

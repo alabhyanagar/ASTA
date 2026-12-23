@@ -1,6 +1,6 @@
 # ASTA CLI User Guide & Command Manual
 
-**Latest ASTA Version:** `v2.1.0` *(Package metadata: `asta 2.1.0` · Milestone baseline: `M1 + M2a–M2d + M3a–M3d + M4a Parallel Pool + M4b REST API & Web UI`)*  
+**Latest ASTA Version:** `v2.2.0` *(Package metadata: `asta 2.2.0` · Milestone baseline: `M1 + M2a–M2d + M3a–M3d + M4a Parallel Pool + M4b REST API & Web UI + M4c PR/Issue Sync`)*  
 **CLI Entrypoints:** `asta` (`python -m asta.cli`)  
 **Required Runtime:** Host Python `>= 3.12` (`.venv/`), Docker Desktop / Linux Docker Engine (worker containers run Python `3.12` inside `asta-worker:1.0`)
 
@@ -44,6 +44,7 @@
     - [`asta diff`](#asta-diff)
     - [`asta mcp serve`](#asta-mcp-serve)
     - [`asta serve`](#asta-serve)
+    - [`asta publish`](#asta-publish)
 11. [Black-Box Web/API & Manual Web-Page Testing Guide (`v1.8.0`)](#11-black-box-webapi--manual-web-page-testing-guide-v180)
     - [Testing `polycalc` End-to-End (Live API + React UI)](#testing-polycalc-end-to-end-live-api--react-ui)
     - [Testing Any Web Page with Manual Playwright Scripts (`codegen` -> `--import-spec`)](#testing-any-web-page-with-manual-playwright-scripts-codegen----import-spec)
@@ -934,6 +935,20 @@ Command group for managing project registrations and lifecycle state inside ASTA
   # Split development servers:
   .\.venv\Scripts\python.exe -m uvicorn apps.api.app:app --host 127.0.0.1 --port 8000 --reload
   cd apps\web; npm run dev
+  ```
+
+---
+
+### `asta publish`
+
+**Purpose:** Explicitly opt-in CI/CD publishing (`ASTA-405` / `ASTA-406`) for deduplicated GitHub/GitLab PR comments, inline file/line annotations, commit status gates (`asta publish pr`), and deduplicated Jira / GitHub Issues / Linear bug-ticket sync from `ASTA-306` `BugCard`s (`asta publish issues`).
+
+- **Safety Guarantees:** Default-off (requires `--publish` or `--dry-run`), target allowlist via `[integrations]` in `asta.toml` (or `--allow-target`), credentials resolved strictly through `CredentialResolver` (`env:VAR`, `os-keyring:svc:acct`, `file:PATH`), bearer-first + `SecretRedactor` outbound redaction, `follow_redirects=False`, and closed external tickets skipped unless `--reopen`.
+- **Examples:**
+  ```powershell
+  asta publish pr --provider github --target owner/repo --pr 42 --run-id run_123 --dry-run
+  asta publish pr --provider github --target owner/repo --pr 42 --sha abc123 --run-id run_123 --credential-ref env:GITHUB_TOKEN --annotations --status-gate --publish
+  asta publish issues --provider jira --target ASTA --run-id run_123 --credential-ref env:JIRA_TOKEN --min-severity medium --publish
   ```
 
 ---

@@ -242,6 +242,18 @@ def test_worker_leases_concurrency_exclusivity_and_reclamation(tmp_path: Path) -
             (l_exp,),
         )
         conn.commit()
+    # Same live PID lease must NOT be stolen strictly on wall-clock TTL expiry (e.g., laptop sleep).
+    ok_keep, _, _ = sm.engine.acquire_check_lease(
+        "run_lease_1", "chk_6", "wnew2", max_workers=1
+    )
+    assert not ok_keep
+    # Expired lease from a dead PID MUST be reclaimed.
+    with connect_sqlite(db_path) as conn:
+        conn.execute(
+            "UPDATE worker_leases SET pid = -999998 WHERE lease_id = ?",
+            (l_exp,),
+        )
+        conn.commit()
     ok_reclaim2, _, l_new2 = sm.engine.acquire_check_lease(
         "run_lease_1", "chk_6", "wnew2", max_workers=1
     )
@@ -559,3 +571,101 @@ def test_cli_shell_mcp_max_workers_and_cancel_json_no_race(
     assert out.exit_code == 0, out.output
     assert called_direct["hit"] is False
     assert json.loads(out.output)["data"]["cleanup"]["cleanup_pending"] is True
+
+
+def test_wait_for_sidecar_health_uses_explicit_container(tmp_path: Path) -> None:
+    """_wait_for_sidecar_health probes the passed container via exec_run rather than self._sidecar_container."""
+    runner = WorkerRunner(tmp_path)
+    calls: list[list[str]] = []
+
+    class _FakeExecRes:
+        exit_code = 0
+        output = b""
+
+    class _FakeContainer:
+        def exec_run(self, cmd: list[str]) -> _FakeExecRes:
+            calls.append(cmd)
+            return _FakeExecRes()
+
+    runner._wait_for_sidecar_health("http://127.0.0.1:8000/health", timeout=5, interval=0.01, container=_FakeContainer())
+    assert len(calls) == 1
+    assert calls[0][:2] == ["sh", "-c"]
+    assert "http://127.0.0.1:8000/health" in calls[0][2]
+
+
+def test_cleanup_run_sidecars_stops_app_before_infra_network_removal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """App sidecar stops/detaches before SidecarManager.cleanup_all() so the shared network can be removed."""
+    from asta.worker.runner import _RunExecutionContext
+
+    runner = WorkerRunner(tmp_path)
+    order: list[tuple[str, str]] = []
+
+    class _FakeSvcMgr:
+        def cleanup_all(self) -> None:
+            order.append(("infra", ""))
+
+    monkeypatch.setattr(
+        runner,
+        "_cleanup_sidecar",
+        lambda _ct, net_name: order.append(("app", net_name)),
+    )
+    ctx = _RunExecutionContext(run_id="run_ord", worker_id="w1", source_path=tmp_path, max_workers=1)
+    ctx.sidecar_started = True
+    ctx.sidecar_container = object()
+    ctx.sidecar_network = "asta-sidecar-run_ord"
+    ctx.service_sidecar_manager = _FakeSvcMgr()
+
+    runner._cleanup_run_sidecars(ctx)
+    assert order == [("app", ""), ("infra", "")]
+
+
+def test_cancelled_finalize_clears_canaries_and_cleans_sidecars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Early cancelled return in _finalize_execution_summary clears transient canaries and tears down sidecars."""
+    from asta.worker.runner import _RunExecutionContext
+
+    ws, repo, proj, plan = _setup_approved_project(tmp_path, monkeypatch, max_workers=1)
+    runner = WorkerRunner(ws)
+    cleaned = {"sidecars": False, "canaries_cleared": False}
+    monkeypatch.setattr(
+        runner,
+        "_cleanup_run_sidecars",
+        lambda _ctx, progress_cb=None: cleaned.__setitem__("sidecars", True),
+    )
+    monkeypatch.setattr(
+        "asta.worker.result_parser.set_transient_run_canaries",
+        lambda _rid, vals: cleaned.__setitem__("canaries_cleared", vals == ()),
+    )
+    run_id = "run_cancel_fin"
+    assert runner.state_machine.start_run(run_id, proj.id, 1, plan.content_hash, ["unit"], "low", [])
+    assert runner.state_machine.start_worker(run_id, "w_cf")[0]
+    assert runner.state_machine.start_checks(run_id, "w_cf")
+    assert runner.state_machine.cancel_run(run_id, "test cancel")[0]
+    from types import SimpleNamespace
+
+    binding = SimpleNamespace(binding_id="bind_cancel_fin")
+    ctx = _RunExecutionContext(run_id=run_id, worker_id="w_cf", source_path=repo, max_workers=1)
+    summary = runner._finalize_execution_summary(
+        run_id=run_id,
+        worker_id="w_cf",
+        project=proj,
+        plan=plan,
+        binding=binding,
+        selected_types=["unit"],
+        source_path=repo,
+        source_hash_before="a",
+        source_hash_after="a",
+        started_at="2026-12-23T00:00:00Z",
+        check_evaluations=[],
+        check_details=[],
+        cleanup_reports=[],
+        cancelled=True,
+        run_canaries=["canary_secret"],
+        run_ctx=ctx,
+    )
+    assert summary.status == RunState.CANCELLED.value
+    assert cleaned["sidecars"] is True
+    assert cleaned["canaries_cleared"] is True

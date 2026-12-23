@@ -28,6 +28,9 @@ export function RunDetailPage() {
   };
 
   useEffect(() => {
+    setRun(null);
+    setError(null);
+    setAnnouncement('');
     const controller = new AbortController();
     let pollTimer: number | undefined;
 

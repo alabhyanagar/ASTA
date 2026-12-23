@@ -39,6 +39,8 @@ KNOWN_TOP_LEVEL_COMMANDS = frozenset(
         "diff",
         "ai",
         "mcp",
+        "publish",
+        "serve",
         "ui",
     }
 )

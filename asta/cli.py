@@ -23,6 +23,7 @@ from asta.commands import (
     sta_inspect,
     sta_mcp,
     sta_plan,
+    sta_publish,
     sta_report,
     sta_rerun,
     sta_run,
@@ -97,6 +98,7 @@ cli.add_command(sta_diff)
 cli.add_command(sta_ai)
 cli.add_command(sta_mcp)
 cli.add_command(sta_serve)
+cli.add_command(sta_publish)
 
 
 def main() -> None:

@@ -231,6 +231,30 @@ ASTA_TOML_SCHEMA = {
             },
             "additionalProperties": False,
         },
+        "integrations": {
+            "type": "object",
+            "properties": {
+                "allowed_repos": {
+                    "type": "array",
+                    "maxItems": 50,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 200},
+                },
+                "allowed_issue_projects": {
+                    "type": "array",
+                    "maxItems": 50,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 200},
+                },
+                "github_api_base": {"type": "string", "minLength": 8, "maxLength": 512},
+                "gitlab_api_base": {"type": "string", "minLength": 8, "maxLength": 512},
+                "jira_base_url": {"type": "string", "minLength": 8, "maxLength": 512},
+                "linear_api_base": {"type": "string", "minLength": 8, "maxLength": 512},
+                "credential_ref": {
+                    "type": "string",
+                    "pattern": "^(os-keyring:[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+|env:[A-Za-z_][A-Za-z0-9_]*)$",
+                },
+            },
+            "additionalProperties": False,
+        },
     },
     "additionalProperties": False,
 }

@@ -891,8 +891,8 @@ class AstaMCPService:
             "blocked_count": latest.get("blocked_count", 0),
         }
 
-    def cancel(self, path_or_url: str | None = None) -> dict[str, Any]:
-        """Cancel the active non-terminal run and run Docker cleanup."""
+    def cancel(self, path_or_url: str | None = None, *, run_id: str | None = None) -> dict[str, Any]:
+        """Cancel the specified (or latest active) non-terminal run safely."""
         target_project = Project.load(path_or_url, self.workspace_path) if path_or_url else None
         if path_or_url and target_project is None:
             return {"ok": False, "status": "not_found", "error": "Project not found."}
@@ -900,7 +900,6 @@ class AstaMCPService:
         if not db_path.exists():
             return {"ok": False, "status": "not_found", "error": "No workspace run database found."}
         sm = RunStateMachine(db_path)
-        latest = sm.engine.get_latest_run(target_project.id if target_project else None)
         terminal = {
             RunState.COMPLETED.value,
             RunState.FAILED.value,
@@ -909,18 +908,62 @@ class AstaMCPService:
             RunState.CANCELLED.value,
             RunState.NO_RESULT.value,
         }
-        if not latest or latest["state"] in terminal:
-            return {"ok": False, "status": "no_active_run", "error": "No active run to cancel."}
-        run_id = latest["run_id"]
-        ok, msg = sm.cancel_run(run_id, reason="Cancellation requested via MCP")
-        if ok:
-            sm.snapshot(run_id)
-        cleanup = DockerSandbox.cleanup_by_run_id(run_id)
-        self._audit().run_cancelled(run_id, "mcp-client", "mcp", "Cancelled via MCP interface")
+        if run_id is not None:
+            target_row = sm.engine.get_run_state(run_id)
+            if target_row is None:
+                return {"ok": False, "status": "not_found", "error": f"Run '{run_id}' not found."}
+            if target_project is not None and target_row.get("project_id") != target_project.id:
+                return {"ok": False, "status": "not_found", "error": f"Run '{run_id}' not found for project."}
+            if target_row["state"] in terminal:
+                return {
+                    "ok": False,
+                    "status": "already_terminal",
+                    "error": f"Run '{run_id}' is already '{target_row['state']}'.",
+                }
+            target_run_id = run_id
+        else:
+            latest = sm.engine.get_latest_run(target_project.id if target_project else None)
+            if not latest or latest["state"] in terminal:
+                return {"ok": False, "status": "no_active_run", "error": "No active run to cancel."}
+            target_run_id = latest["run_id"]
+
+        import sqlite3
+        from contextlib import closing
+
+        from asta.sqlite_utils import connect_sqlite
+
+        worker_pid = None
+        with closing(connect_sqlite(db_path, row_factory=sqlite3.Row)) as conn:
+            wrow = conn.execute(
+                "SELECT pid FROM active_worker WHERE run_id = ?",
+                (target_run_id,),
+            ).fetchone()
+            if wrow:
+                worker_pid = wrow["pid"]
+
+        ok, msg = sm.cancel_run(target_run_id, reason="Cancellation requested via MCP")
+        if not ok:
+            return {
+                "ok": False,
+                "status": "already_terminal",
+                "run_id": target_run_id,
+                "error": msg,
+            }
+        sm.snapshot(target_run_id)
+        if worker_pid is not None:
+            from asta.state_machine import _worker_process_is_alive
+
+            if _worker_process_is_alive(int(worker_pid)):
+                cleanup: dict[str, Any] = {"cleanup_ok": False, "cleanup_pending": True}
+            else:
+                cleanup = DockerSandbox.cleanup_by_run_id(target_run_id)
+        else:
+            cleanup = DockerSandbox.cleanup_by_run_id(target_run_id)
+        self._audit().run_cancelled(target_run_id, "mcp-client", "mcp", "Cancelled via MCP interface")
         return {
-            "ok": ok,
-            "status": "cancelled" if ok else "cancel_failed",
-            "run_id": run_id,
+            "ok": True,
+            "status": "cancelled",
+            "run_id": target_run_id,
             "message": msg,
             "cleanup": cleanup,
         }

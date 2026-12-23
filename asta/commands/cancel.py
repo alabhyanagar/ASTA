@@ -75,6 +75,10 @@ def _wait_for_worker_cleanup(
 
 
 def _update_run_json_for_cancel(workspace_path: Path, run_id: str, cleanup_info: dict) -> None:
+    import os
+    import time
+    import uuid
+
     projects_dir = workspace_path / ".asta" / "projects"
     if not projects_dir.exists():
         return
@@ -86,7 +90,23 @@ def _update_run_json_for_cancel(workspace_path: Path, run_id: str, cleanup_info:
         if data.get("run_id") == run_id:
             data["status"] = RunState.CANCELLED.value
             data["cleanup"] = cleanup_info
-            run_file.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+            tmp = run_file.with_name(f".{run_file.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+                for attempt in range(5):
+                    try:
+                        os.replace(tmp, run_file)
+                        break
+                    except PermissionError:
+                        if attempt == 4:
+                            raise
+                        time.sleep(0.03 * (attempt + 1))
+            finally:
+                if tmp.exists():
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
 
 
 def _cancel_specific_run(
@@ -168,8 +188,11 @@ def _cancel_specific_run(
 
     cancel_msg = "Cancelled"
     worker_pid = None
+    ok = True
     if sm is not None:
-        with connect_sqlite(db_path) as conn:
+        from contextlib import closing
+
+        with closing(connect_sqlite(db_path)) as conn:
             worker_row = conn.execute(
                 "SELECT pid FROM active_worker WHERE run_id = ?",
                 (target_run_id,),
@@ -179,8 +202,18 @@ def _cancel_specific_run(
         ok, cancel_msg = sm.cancel_run(
             target_run_id, reason="User requested cancellation via asta cancel"
         )
-        if ok:
-            sm.snapshot(target_run_id)
+        if not ok:
+            finish_command(
+                json_mode=json_mode,
+                command="cancel",
+                status="already_terminal",
+                exit_code=EXIT_BLOCKED_OR_INVALID,
+                data={"run_id": target_run_id, "run_name": target_run_name},
+                error_message=cancel_msg if json_mode else None,
+                error_code="already_terminal",
+            )
+            return
+        sm.snapshot(target_run_id)
 
     if worker_pid is not None:
         cleanup_info = _wait_for_worker_cleanup(workspace_path, target_run_id)
@@ -314,7 +347,9 @@ def _cancel_active_run(
     worker_pid = None
     sm = RunStateMachine(db_path) if db_path.exists() else None
     if sm is not None:
-        with connect_sqlite(db_path) as conn:
+        from contextlib import closing
+
+        with closing(connect_sqlite(db_path)) as conn:
             worker_row = conn.execute(
                 "SELECT pid FROM active_worker WHERE run_id = ?",
                 (active_run_id,),
@@ -324,8 +359,18 @@ def _cancel_active_run(
         ok, cancel_msg = sm.cancel_run(
             active_run_id, reason="User requested cancellation via asta cancel"
         )
-        if ok:
-            sm.snapshot(active_run_id)
+        if not ok:
+            finish_command(
+                json_mode=json_mode,
+                command="cancel",
+                status="already_terminal",
+                exit_code=EXIT_BLOCKED_OR_INVALID,
+                data={"run_id": active_run_id},
+                error_message=cancel_msg if json_mode else None,
+                error_code="already_terminal",
+            )
+            return
+        sm.snapshot(active_run_id)
 
     if worker_pid is not None:
         cleanup_info = _wait_for_worker_cleanup(workspace_path, active_run_id)

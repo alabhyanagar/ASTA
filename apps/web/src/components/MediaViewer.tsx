@@ -1,10 +1,12 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 
 import { apiFetchBlob, apiRequest } from '../api/client';
 import type { ArtifactMeta, TraceSummary } from '../api/types';
 import { ErrorBanner } from './ErrorBanner';
 
 export function MediaViewer({ artifact }: { artifact: ArtifactMeta }) {
+  const searchInputId = useId();
+  const ticketReqRef = useRef(0);
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [ticketUrl, setTicketUrl] = useState<string | null>(null);
   const [trace, setTrace] = useState<TraceSummary | null>(null);
@@ -13,6 +15,7 @@ export function MediaViewer({ artifact }: { artifact: ArtifactMeta }) {
   const [loading, setLoading] = useState(false);
 
   const loadTicket = async () => {
+    const reqId = ++ticketReqRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -20,11 +23,13 @@ export function MediaViewer({ artifact }: { artifact: ArtifactMeta }) {
         `/api/v1/artifacts/${artifact.artifact_id}/ticket`,
         { method: 'POST' },
       );
+      if (ticketReqRef.current !== reqId) return;
       setTicketUrl(`/api/v1/artifacts/${artifact.artifact_id}?ticket=${encodeURIComponent(resp.ticket)}`);
     } catch (err) {
+      if (ticketReqRef.current !== reqId) return;
       setError(err);
     } finally {
-      setLoading(false);
+      if (ticketReqRef.current === reqId) setLoading(false);
     }
   };
 
@@ -69,6 +74,7 @@ export function MediaViewer({ artifact }: { artifact: ArtifactMeta }) {
 
     return () => {
       cancelled = true;
+      ticketReqRef.current += 1;
       if (createdUrl) URL.revokeObjectURL(createdUrl);
     };
   }, [artifact.artifact_id, artifact.artifact_type]);
@@ -92,7 +98,7 @@ export function MediaViewer({ artifact }: { artifact: ArtifactMeta }) {
       document.body.appendChild(a);
       a.click();
       a.remove();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (err) {
       setError(err);
     }
@@ -138,7 +144,15 @@ export function MediaViewer({ artifact }: { artifact: ArtifactMeta }) {
       )}
 
       {artifact.artifact_type === 'video' && ticketUrl && (
-        <video controls preload="metadata" src={ticketUrl} aria-label={`Playwright video ${artifact.artifact_id}`} />
+        <video
+          controls
+          preload="metadata"
+          src={ticketUrl}
+          aria-label={`Playwright video ${artifact.artifact_id}`}
+          onError={() => {
+            void loadTicket();
+          }}
+        />
       )}
 
       {artifact.artifact_type === 'trace' && trace && (
@@ -149,9 +163,9 @@ export function MediaViewer({ artifact }: { artifact: ArtifactMeta }) {
             {trace.truncated ? ' (truncated)' : ''}
           </p>
           <div className="field">
-            <label htmlFor="trace-search">Filter trace actions</label>
+            <label htmlFor={searchInputId}>Filter trace actions</label>
             <input
-              id="trace-search"
+              id={searchInputId}
               type="text"
               value={traceQuery}
               onChange={(e) => setTraceQuery(e.target.value)}

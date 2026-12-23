@@ -104,6 +104,12 @@ def create_media_ticket(
     meta = _get_artifact_meta_or_404(workspace, artifact_id)
     project_id = str(meta["project_id"])
     require_project_access(principal, project_id)
+    if meta.get("artifact_type") != "video":
+        raise ApiError(
+            "validation_error",
+            "Media tickets are restricted to streamable video artifacts.",
+            status_code=422,
+        )
     manager: TokenManager = request.app.state.token_manager
     return manager.mint_media_ticket(
         subject=principal.subject,

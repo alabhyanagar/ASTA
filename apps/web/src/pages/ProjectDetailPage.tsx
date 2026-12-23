@@ -47,6 +47,9 @@ export function ProjectDetailPage() {
   };
 
   useEffect(() => {
+    setProject(null);
+    setProfile(null);
+    setError(null);
     void load();
   }, [projectId]);
 

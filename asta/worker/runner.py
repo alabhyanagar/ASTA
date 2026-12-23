@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import threading
 import time
 import uuid
@@ -339,7 +340,7 @@ class WorkerRunner:
                                 stale.unlink(missing_ok=True)
                             except OSError:
                                 pass
-        except OSError:
+        except (OSError, sqlite3.OperationalError):
             pass
         self.adapter_registry = adapter_registry or AdapterRegistry()
         self.pytest_adapter = PytestAdapter()
@@ -566,6 +567,8 @@ class WorkerRunner:
         health_url: str,
         timeout: int = 60,
         interval: float = 2.0,
+        *,
+        container: Any = None,
     ) -> None:
         """Poll app sidecar readiness from inside the container network (internal=True safe).
 
@@ -575,7 +578,9 @@ class WorkerRunner:
         import shlex
         import time
 
-        container = getattr(self, "_sidecar_container", None)
+        active_container = (
+            container if container is not None else getattr(self, "_sidecar_container", None)
+        )
         quoted_url = shlex.quote(health_url)
         probe_script = (
             f"if command -v curl >/dev/null 2>&1; then curl -fsS --max-time 3 {quoted_url} >/dev/null; "
@@ -589,9 +594,9 @@ class WorkerRunner:
         last_error = None
 
         while time.time() - start_time < timeout:
-            if container is not None and hasattr(container, "exec_run"):
+            if active_container is not None and hasattr(active_container, "exec_run"):
                 try:
-                    res = container.exec_run(["sh", "-c", probe_script])
+                    res = active_container.exec_run(["sh", "-c", probe_script])
                     if res.exit_code == 0:
                         return
                     output = res.output.decode("utf-8", errors="replace") if isinstance(res.output, bytes) else str(res.output)
@@ -694,11 +699,11 @@ class WorkerRunner:
         started_at = utc_now_iso()
         sm_checks = [
             {
-                "check_id": f"chk_{hashlib.sha256(f'{run_id}:{c.capability_id}'.encode()).hexdigest()[:12]}",
+                "check_id": f"chk_{hashlib.sha256(f'{run_id}:{idx}:{c.key}:{c.capability_id}'.encode()).hexdigest()[:12]}",
                 "check_key": c.key,
                 "capability_id": c.capability_id,
             }
-            for c in checks
+            for idx, c in enumerate(checks)
         ]
         self.state_machine.start_run(
             run_id=run_id,
@@ -916,7 +921,11 @@ class WorkerRunner:
                     progress_cb(
                         f"Waiting for sidecar health check at {run_ctx.sidecar_health_url}..."
                     )
-                self._wait_for_sidecar_health(run_ctx.sidecar_health_url, timeout=60)
+                self._wait_for_sidecar_health(
+                    run_ctx.sidecar_health_url,
+                    timeout=60,
+                    container=run_ctx.sidecar_container,
+                )
         except Exception:
             self._cleanup_run_sidecars(run_ctx, progress_cb=progress_cb)
             raise
@@ -937,15 +946,15 @@ class WorkerRunner:
             run_ctx.sidecar_container = None
             run_ctx.sidecar_network = None
 
+        # Detach/stop app sidecar FIRST so SidecarManager can remove the shared network.
+        if sc_started:
+            if progress_cb:
+                progress_cb("Cleaning up sidecar...")
+            self._cleanup_sidecar(sc_container, "" if svc_mgr is not None else (sc_network or ""))
         if svc_mgr is not None:
             if progress_cb:
                 progress_cb("Cleaning up service sidecars...")
             svc_mgr.cleanup_all()
-        if sc_started:
-            if progress_cb:
-                progress_cb("Cleaning up sidecar...")
-            # Only delete the network here if no SidecarManager already removed it.
-            self._cleanup_sidecar(sc_container, "" if svc_mgr is not None else (sc_network or ""))
 
     def _build_check_detail_record(
         self,
@@ -1051,9 +1060,11 @@ class WorkerRunner:
         def _hb_loop() -> None:
             while not hb_stop.wait(timeout=30.0):
                 try:
-                    self.state_machine.engine.heartbeat_check_lease(lease_id)
-                except Exception:
-                    pass
+                    ok_hb = self.state_machine.engine.heartbeat_check_lease(lease_id)
+                    if not ok_hb:
+                        logger.warning("Lease heartbeat returned False for lease %s (check %s)", lease_id, check_id)
+                except Exception as exc:
+                    logger.warning("Lease heartbeat error for lease %s: %s", lease_id, exc)
 
         hb_thread = threading.Thread(target=_hb_loop, daemon=True)
         hb_thread.start()
@@ -1077,7 +1088,7 @@ class WorkerRunner:
                 self.state_machine.engine.transition_check(
                     check_id, CheckState.QUEUED, actor=check_worker_id
                 )
-            self.state_machine.engine.transition_check(
+            ok_run_tr, run_tr_msg = self.state_machine.engine.transition_check(
                 check_id,
                 CheckState.RUNNING,
                 actor=check_worker_id,
@@ -1087,6 +1098,18 @@ class WorkerRunner:
                     else f"Starting isolated {plan_check.adapter_id} check"
                 ),
             )
+            if not ok_run_tr:
+                if is_cancel_requested() or "cancelled" in run_tr_msg.lower():
+                    chk_eval, detail, _ = self._make_skipped_check_result(
+                        check_id=check_id,
+                        plan_check=plan_check,
+                        actor=check_worker_id,
+                        reason="Run cancelled before check started",
+                        prior_evals=prior_evals,
+                        prior_records=prior_records,
+                    )
+                    return chk_eval, detail, local_cleanups, True
+                raise RuntimeError(f"Failed to transition check {check_id} to RUNNING: {run_tr_msg}")
             if not is_resume:
                 self.audit.check_started(
                     run_ctx.run_id, check_id, check_worker_id, plan_check.capability_id
@@ -1221,7 +1244,7 @@ class WorkerRunner:
                 if attempt_eval.status != AttemptStatus.FAILED:
                     break
 
-            if fail_fast_aborted and not cancelled_here:
+            if fail_fast_aborted and not cancelled_here and not attempt_evals:
                 chk_eval, detail, _ = self._make_skipped_check_result(
                     check_id=check_id,
                     plan_check=plan_check,
@@ -1435,6 +1458,17 @@ class WorkerRunner:
                     resource_group=item["resource_group"],
                 )
                 if not ok or lease_id is None:
+                    if _is_cancel_requested() or "cancelled" in lease_msg.lower() or "terminal" in lease_msg.lower():
+                        cancelled = True
+                        results[item["idx"]] = self._make_skipped_check_result(
+                            check_id=item["check_id"],
+                            plan_check=item["plan_check"],
+                            actor=run_ctx.worker_id,
+                            reason="Run cancelled before check started",
+                            prior_evals=item.get("prior_evals"),
+                            prior_records=item.get("prior_records"),
+                        )
+                        continue
                     raise RuntimeError(
                         f"Failed to acquire check lease for {item['check_id']}: {lease_msg}"
                     )
@@ -1446,10 +1480,10 @@ class WorkerRunner:
                     cancelled = True
         else:
             in_flight: dict[Future[tuple[CheckEvaluation, dict[str, Any], list[dict[str, Any]], bool]], dict[str, Any]] = {}
-            try:
-                with ThreadPoolExecutor(
-                    max_workers=pool_size, thread_name_prefix=f"asta-{run_ctx.run_id}"
-                ) as executor:
+            with ThreadPoolExecutor(
+                max_workers=pool_size, thread_name_prefix=f"asta-{run_ctx.run_id}"
+            ) as executor:
+                try:
                     while runnable or in_flight:
                         if _is_cancel_requested():
                             cancelled = True
@@ -1470,9 +1504,18 @@ class WorkerRunner:
                                     prior_records=skipped.get("prior_records"),
                                 )
                         else:
+                            active_groups = {
+                                it.get("resource_group")
+                                for it in in_flight.values()
+                                if it.get("resource_group") is not None
+                            }
                             deferred: deque[dict[str, Any]] = deque()
                             while runnable and len(in_flight) < pool_size:
                                 item = runnable.popleft()
+                                r_group = item.get("resource_group")
+                                if r_group is not None and r_group in active_groups:
+                                    deferred.append(item)
+                                    continue
                                 check_worker_id = f"{run_ctx.worker_id}-t{item['idx']}"
                                 ok, lease_msg, lease_id = (
                                     self.state_machine.engine.acquire_check_lease(
@@ -1480,7 +1523,7 @@ class WorkerRunner:
                                         item["check_id"],
                                         check_worker_id,
                                         max_workers=pool_size,
-                                        resource_group=item["resource_group"],
+                                        resource_group=r_group,
                                     )
                                 )
                                 if ok and lease_id is not None:
@@ -1488,10 +1531,23 @@ class WorkerRunner:
                                         _run_item, item, lease_id, check_worker_id
                                     )
                                     in_flight[fut] = item
+                                    if r_group is not None:
+                                        active_groups.add(r_group)
                                 elif "busy" in lease_msg.lower():
                                     deferred.append(item)
                                 elif "capacity" in lease_msg.lower():
                                     deferred.appendleft(item)
+                                    break
+                                elif _is_cancel_requested() or "cancelled" in lease_msg.lower() or "terminal" in lease_msg.lower():
+                                    cancelled = True
+                                    results[item["idx"]] = self._make_skipped_check_result(
+                                        check_id=item["check_id"],
+                                        plan_check=item["plan_check"],
+                                        actor=run_ctx.worker_id,
+                                        reason="Run cancelled before check started",
+                                        prior_evals=item.get("prior_evals"),
+                                        prior_records=item.get("prior_records"),
+                                    )
                                     break
                                 else:
                                     raise RuntimeError(
@@ -1513,9 +1569,9 @@ class WorkerRunner:
                             results[finished_item["idx"]] = (chk_eval, detail, cleanups)
                             if was_cancelled:
                                 cancelled = True
-            except BaseException:
-                run_ctx.cancel_event.set()
-                raise
+                except BaseException:
+                    run_ctx.cancel_event.set()
+                    raise
 
         ordered_evals: list[CheckEvaluation] = []
         ordered_details: list[dict[str, Any]] = []
@@ -1767,6 +1823,19 @@ class WorkerRunner:
                 flake_check=flake_check,
                 run_ctx=run_ctx,
             )
+        except BaseException as exc:
+            if not finalized:
+                try:
+                    self.state_machine.mark_partial(
+                        run_id, worker_id, f"Execution aborted: {type(exc).__name__}: {exc}"
+                    )
+                except Exception:
+                    pass
+                try:
+                    self.state_machine.engine.release_worker_slot(worker_id)
+                except Exception:
+                    pass
+            raise
         finally:
             if not finalized:
                 self._cleanup_run_sidecars(run_ctx, progress_cb=progress_cb)
@@ -1894,52 +1963,59 @@ class WorkerRunner:
         source_unchanged = source_hash_before == source_hash_after
 
         if cancelled:
-            self.state_machine.cancel_run(run_id, reason="Run cancelled during execution")
-            summary = RunExecutionSummary(
-                run_id=run_id,
-                project_id=project.id,
-                project_name=project.name,
-                plan_revision=plan.plan_revision,
-                content_hash=plan.content_hash,
-                binding_id=binding.binding_id,
-                status=RunState.CANCELLED.value,
-                verdict=run_eval.overall_verdict.value,
-                quality_disposition=run_eval.quality_disposition.value,
-                started_at=started_at,
-                completed_at=utc_now_iso(),
-                scope_types=selected_types,
-                checks_total=len(check_evaluations),
-                passed_count=run_eval.status_counts[AttemptStatus.PASSED.value],
-                failed_count=run_eval.status_counts[AttemptStatus.FAILED.value],
-                flaky_count=run_eval.status_counts[AttemptStatus.FLAKY.value],
-                skipped_count=run_eval.status_counts[AttemptStatus.SKIPPED.value],
-                blocked_count=run_eval.status_counts[AttemptStatus.BLOCKED.value],
-                unsupported_count=run_eval.status_counts[AttemptStatus.UNSUPPORTED.value],
-                inconclusive_count=run_eval.status_counts[AttemptStatus.INCONCLUSIVE.value],
-                error_count=run_eval.status_counts[AttemptStatus.ERROR.value],
-                source_hash_before=source_hash_before,
-                source_hash_after=source_hash_after,
-                source_unchanged=source_unchanged,
-                worker_started=True,
-                cleanup=cleanup_summary,
-                unmeasured=run_eval.unmeasured,
-                checks=check_details,
-                excluded_checks=excluded_checks,
-                quality_reason=run_eval.quality_reason,
-                partial_reason=None,
-                exit_code=3,
-                coverage=run_eval.coverage.to_dict() if run_eval.coverage else None,
-                quality_gates=run_eval.quality_gates,
-                security_findings=security_findings,
-                run_name=run_name,
-                prior_run_id=prior_run_id,
-                flake_check=flake_check,
-            )
-            self.state_machine.snapshot(run_id)
-            write_run_json_summary(self.workspace_path, project, summary.to_dict())
-            if run_canaries is not None:
-                run_canaries.clear()
-            return summary
+            try:
+                self.state_machine.cancel_run(run_id, reason="Run cancelled during execution")
+                summary = RunExecutionSummary(
+                    run_id=run_id,
+                    project_id=project.id,
+                    project_name=project.name,
+                    plan_revision=plan.plan_revision,
+                    content_hash=plan.content_hash,
+                    binding_id=binding.binding_id,
+                    status=RunState.CANCELLED.value,
+                    verdict=run_eval.overall_verdict.value,
+                    quality_disposition=run_eval.quality_disposition.value,
+                    started_at=started_at,
+                    completed_at=utc_now_iso(),
+                    scope_types=selected_types,
+                    checks_total=len(check_evaluations),
+                    passed_count=run_eval.status_counts[AttemptStatus.PASSED.value],
+                    failed_count=run_eval.status_counts[AttemptStatus.FAILED.value],
+                    flaky_count=run_eval.status_counts[AttemptStatus.FLAKY.value],
+                    skipped_count=run_eval.status_counts[AttemptStatus.SKIPPED.value],
+                    blocked_count=run_eval.status_counts[AttemptStatus.BLOCKED.value],
+                    unsupported_count=run_eval.status_counts[AttemptStatus.UNSUPPORTED.value],
+                    inconclusive_count=run_eval.status_counts[AttemptStatus.INCONCLUSIVE.value],
+                    error_count=run_eval.status_counts[AttemptStatus.ERROR.value],
+                    source_hash_before=source_hash_before,
+                    source_hash_after=source_hash_after,
+                    source_unchanged=source_unchanged,
+                    worker_started=True,
+                    cleanup=cleanup_summary,
+                    unmeasured=run_eval.unmeasured,
+                    checks=check_details,
+                    excluded_checks=excluded_checks,
+                    quality_reason=run_eval.quality_reason,
+                    partial_reason=None,
+                    exit_code=3,
+                    coverage=run_eval.coverage.to_dict() if run_eval.coverage else None,
+                    quality_gates=run_eval.quality_gates,
+                    security_findings=security_findings,
+                    run_name=run_name,
+                    prior_run_id=prior_run_id,
+                    flake_check=flake_check,
+                )
+                self.state_machine.snapshot(run_id)
+                write_run_json_summary(self.workspace_path, project, summary.to_dict())
+                if run_canaries is not None:
+                    run_canaries.clear()
+                return summary
+            finally:
+                from asta.worker.result_parser import set_transient_run_canaries
+
+                set_transient_run_canaries(run_id, ())
+                if run_ctx is not None:
+                    self._cleanup_run_sidecars(run_ctx, progress_cb=progress_cb)
 
         run_success = run_eval.overall_verdict.value in ("Passed in tested scope", "No result")
         blocked_count = run_eval.status_counts[AttemptStatus.BLOCKED.value]
@@ -2041,41 +2117,50 @@ class WorkerRunner:
                 worker_id,
             )
         except Exception as exc:
-            partial_reason = f"Post-run reporting/persistence failed: {type(exc).__name__}: {exc}"
-            ok_partial, partial_msg = self.state_machine.mark_partial(
-                run_id, worker_id, partial_reason
-            )
-            if not ok_partial:
-                partial_reason = f"{partial_reason} (mark_partial fallback: {partial_msg})"
-            summary.status = RunState.PARTIAL.value
-            summary.quality_disposition = QualityDisposition.NEEDS_REVIEW.value
-            summary.partial_reason = partial_reason
-            summary.exit_code = 2
-            self.audit.logger.log_event(
-                event_type=AuditEventType.RUN_PARTIAL,
-                severity=AuditSeverity.WARNING,
-                actor_type=AuditActorType.SYSTEM,
-                actor_id=worker_id,
-                actor_source="worker_runner",
-                entity_type="run",
-                entity_id=run_id,
-                action="mark_partial",
-                reason=partial_reason,
-                outcome="failure",
-                metadata={
-                    "project_id": project.id,
-                    "verdict": summary.verdict,
-                    "quality_disposition": summary.quality_disposition,
-                },
-            )
-            try:
-                self.state_machine.snapshot(run_id)
-            except Exception:
-                pass
-            try:
-                write_run_json_summary(self.workspace_path, project, summary.to_dict())
-            except Exception:
-                pass
+            cur_row = self.state_machine.get_run_status(run_id)
+            if cur_row and cur_row.get("state") == RunState.CANCELLED.value:
+                summary.status = RunState.CANCELLED.value
+                summary.exit_code = 3
+                try:
+                    write_run_json_summary(self.workspace_path, project, summary.to_dict())
+                except Exception:
+                    pass
+            else:
+                partial_reason = f"Post-run reporting/persistence failed: {type(exc).__name__}: {exc}"
+                ok_partial, partial_msg = self.state_machine.mark_partial(
+                    run_id, worker_id, partial_reason
+                )
+                if not ok_partial:
+                    partial_reason = f"{partial_reason} (mark_partial fallback: {partial_msg})"
+                summary.status = RunState.PARTIAL.value
+                summary.quality_disposition = QualityDisposition.NEEDS_REVIEW.value
+                summary.partial_reason = partial_reason
+                summary.exit_code = 2
+                self.audit.logger.log_event(
+                    event_type=AuditEventType.RUN_PARTIAL,
+                    severity=AuditSeverity.WARNING,
+                    actor_type=AuditActorType.SYSTEM,
+                    actor_id=worker_id,
+                    actor_source="worker_runner",
+                    entity_type="run",
+                    entity_id=run_id,
+                    action="mark_partial",
+                    reason=partial_reason,
+                    outcome="failure",
+                    metadata={
+                        "project_id": project.id,
+                        "verdict": summary.verdict,
+                        "quality_disposition": summary.quality_disposition,
+                    },
+                )
+                try:
+                    self.state_machine.snapshot(run_id)
+                except Exception:
+                    pass
+                try:
+                    write_run_json_summary(self.workspace_path, project, summary.to_dict())
+                except Exception:
+                    pass
         finally:
             set_transient_run_canaries(run_id, ())
             if run_ctx is not None:
@@ -2311,6 +2396,7 @@ class WorkerRunner:
                 reason="Resuming paused run from preserved checkpoint",
             )
 
+            check_by_key = {c.key: c for c in included_checks}
             check_by_cap = {c.capability_id: c for c in included_checks}
             db_checks = self.state_machine.engine.get_checks_for_run(run_id)
             run_row = self.state_machine.get_run_status(run_id)
@@ -2320,7 +2406,7 @@ class WorkerRunner:
             for idx, db_chk in enumerate(db_checks):
                 cid = db_chk["check_id"]
                 cap_id = db_chk["capability_id"]
-                plan_check = check_by_cap.get(cap_id)
+                plan_check = check_by_key.get(db_chk.get("check_key")) or check_by_cap.get(cap_id)
                 if plan_check is None:
                     continue
 
@@ -2445,6 +2531,19 @@ class WorkerRunner:
                 run_name=prior_run_name,
                 run_ctx=run_ctx,
             )
+        except BaseException as exc:
+            if not finalized:
+                try:
+                    self.state_machine.mark_partial(
+                        run_id, worker_id, f"Resumed execution aborted: {type(exc).__name__}: {exc}"
+                    )
+                except Exception:
+                    pass
+                try:
+                    self.state_machine.engine.release_worker_slot(worker_id)
+                except Exception:
+                    pass
+            raise
         finally:
             if not finalized:
                 self._cleanup_run_sidecars(run_ctx, progress_cb=progress_cb)
@@ -2624,9 +2723,10 @@ class WorkerRunner:
                 stdin_open=False,
                 labels={"asta.managed": "true", "asta.run_id": run_id, "asta.type": "egress-proxy"},
             )
+            proxy_alias = f"egress-proxy-{attempt_id[:12]}"
             proxy_container = client.containers.get(created["Id"])
             assert attach_net is not None
-            attach_net.connect(proxy_container, aliases=["egress-proxy"])
+            attach_net.connect(proxy_container, aliases=[proxy_alias])
             proxy_container.start()
             # Wait briefly until the proxy listener binds :8888 so fast browser
             # workers do not race container startup with ERR_PROXY_CONNECTION_FAILED.
@@ -2645,7 +2745,7 @@ class WorkerRunner:
                 _time.sleep(0.2)
             else:
                 raise RuntimeError("Playwright egress proxy failed to bind port 8888 within timeout")
-            return proxy_container, internal_net_name, internal_net, egress_net, "http://egress-proxy:8888", proxy_sandbox
+            return proxy_container, internal_net_name, internal_net, egress_net, f"http://{proxy_alias}:8888", proxy_sandbox
         except Exception:
             for obj in (proxy_container, internal_net, egress_net):
                 if obj is not None:

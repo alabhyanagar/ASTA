@@ -104,12 +104,12 @@ def test_sta_alias_removed_from_docs_and_cli() -> None:
     root = Path(__file__).resolve().parent.parent
     pyproject_data = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject_data["project"]["scripts"] == {"asta": "asta.cli:cli"}
-    assert pyproject_data["project"]["version"] == "2.1.0"
+    assert pyproject_data["project"]["version"] == "2.2.0"
 
     user_guide = (root / "docs" / "reference" / "CLI_USER_GUIDE.md").read_text(encoding="utf-8")
     cmd_ref = (root / "docs" / "reference" / "ASTA_ALL_COMMANDS_REFERENCE.txt").read_text(encoding="utf-8")
-    assert "v2.1.0" in user_guide
-    assert "v2.1.0" in cmd_ref
+    assert "v2.2.0" in user_guide
+    assert "v2.2.0" in cmd_ref
     assert "asta fix" in user_guide
     assert "asta fix" in cmd_ref
     assert "alias: `sta`" not in user_guide

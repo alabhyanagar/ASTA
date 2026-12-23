@@ -105,7 +105,7 @@ def register_exception_handlers(app: FastAPI) -> None:
         }
         code = code_map.get(exc.status_code, f"http_{exc.status_code}")
         detail = exc.detail if isinstance(exc.detail, str) else "Request failed."
-        return error_response(code, detail, status_code=exc.status_code)
+        return error_response(code, detail, status_code=exc.status_code, headers=exc.headers)
 
     @app.exception_handler(Exception)
     async def _handle_unexpected(_request: Request, exc: Exception) -> JSONResponse:

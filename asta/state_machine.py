@@ -881,11 +881,12 @@ class StateMachineEngine:
             return False, "max_workers must be >= 1", None
         with self._worker_lock, self._db_transaction() as conn:
             now_dt = datetime.now(UTC)
-            now = now_dt.isoformat().replace("+00:00", "Z")
-            expires_at = (now_dt + timedelta(seconds=max(10, int(lease_ttl_seconds)))).isoformat().replace(
-                "+00:00", "Z"
-            )
+            now = now_dt.isoformat(timespec="microseconds").replace("+00:00", "Z")
+            expires_at = (
+                now_dt + timedelta(seconds=max(10, int(lease_ttl_seconds)))
+            ).isoformat(timespec="microseconds").replace("+00:00", "Z")
             # Reclaim expired or dead-PID leases for this run.
+            # Do not reclaim a live same-PID lease solely on wall-clock TTL expiry (e.g. host sleep).
             existing_leases = conn.execute(
                 "SELECT lease_id, pid, lease_expires_at FROM worker_leases WHERE run_id = ?",
                 (run_id,),
@@ -893,7 +894,8 @@ class StateMachineEngine:
             for lease_row in existing_leases:
                 l_pid = lease_row["pid"]
                 l_exp = lease_row["lease_expires_at"]
-                if l_exp < now or (not l_pid or not _worker_process_is_alive(int(l_pid))):
+                alive = bool(l_pid and _worker_process_is_alive(int(l_pid)))
+                if not alive or (l_pid != os.getpid() and l_exp < now):
                     conn.execute(
                         "DELETE FROM worker_leases WHERE lease_id = ?",
                         (lease_row["lease_id"],),
@@ -963,10 +965,10 @@ class StateMachineEngine:
     def heartbeat_check_lease(self, lease_id: str, *, lease_ttl_seconds: int = 120) -> bool:
         """Extend an active per-check worker lease TTL."""
         now_dt = datetime.now(UTC)
-        now = now_dt.isoformat().replace("+00:00", "Z")
-        expires_at = (now_dt + timedelta(seconds=max(10, int(lease_ttl_seconds)))).isoformat().replace(
-            "+00:00", "Z"
-        )
+        now = now_dt.isoformat(timespec="microseconds").replace("+00:00", "Z")
+        expires_at = (
+            now_dt + timedelta(seconds=max(10, int(lease_ttl_seconds)))
+        ).isoformat(timespec="microseconds").replace("+00:00", "Z")
         with self._db_transaction() as conn:
             cur = conn.execute(
                 "UPDATE worker_leases SET heartbeat_at = ?, lease_expires_at = ? WHERE lease_id = ?",

@@ -796,7 +796,7 @@ def test_wave3_sidecar_probe_shared_proxy_and_deps_cleanup(tmp_path: Path) -> No
     assert egress_net is egress_net_obj
     assert any("asta-pw-egress-" in n for n in created_nets)
     assert shared_net_obj.connect.called
-    assert p_url == "http://egress-proxy:8888"
+    assert p_url == "http://egress-proxy-att_pw1:8888"
 
     # 3. DockerSandbox.prepare_env cleans up its -deps container & bridge network on success
     src = tmp_path / "src"

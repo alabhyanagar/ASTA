@@ -276,3 +276,89 @@ def test_worker_and_reporting_do_not_import_api_stack() -> None:
             elif isinstance(node, ast.ImportFrom) and node.module:
                 assert node.module.split(".")[0] not in forbidden, f"{path} imports {node.module}"
                 assert not node.module.startswith("asta.api"), f"{path} imports {node.module}"
+
+
+def test_plan_detail_partial_approval_spec_traversal_cancel_and_diff_none(tmp_path: Path) -> None:
+    from asta.commands.diff import _get_check_duration
+
+    client, ws, headers = _setup_app(tmp_path)
+    proj_dir = _make_python_project(tmp_path)
+    (proj_dir / "tests" / "test_integration.py").write_text(
+        "import pytest\n\n@pytest.mark.integration\ndef test_int():\n    assert True\n",
+        encoding="utf-8",
+    )
+    created = client.post(
+        "/api/v1/projects",
+        headers=headers,
+        json={
+            "path_or_url": str(proj_dir),
+            "scope_types": ["unit", "integration"],
+            "risk_approval": "high",
+            "confirm_ownership": True,
+        },
+    )
+    assert created.status_code == 201
+    proj_id = created.json()["id"]
+
+    # Path traversal in spec_files must return 403.
+    trav = client.post(
+        f"/api/v1/projects/{proj_id}/inspections",
+        headers=headers,
+        json={"spec_files": ["../outside.md"], "no_ai": True},
+    )
+    assert trav.status_code == 403
+
+    # GET /plans/{rev} returns explicit check buckets.
+    plan_resp = client.post(
+        f"/api/v1/projects/{proj_id}/plans",
+        headers=headers,
+        json={"scope_types": ["unit", "integration"], "no_ai": True},
+    )
+    assert plan_resp.status_code == 201
+    rev = plan_resp.json()["plan_revision"]
+    chash = plan_resp.json()["content_hash"]
+    detail = client.get(f"/api/v1/projects/{proj_id}/plans/{rev}", headers=headers)
+    assert detail.status_code == 200
+    dbody = detail.json()
+    for bucket in ("included_checks", "excluded_checks", "blocked_checks", "unsupported_checks"):
+        assert bucket in dbody and isinstance(dbody[bucket], list)
+    assert len(dbody["included_checks"]) >= 1
+
+    # Partial approval with approved_check_ids approves only selected check(s).
+    first_key = dbody["included_checks"][0]["key"]
+    partial = client.post(
+        f"/api/v1/projects/{proj_id}/plans/{rev}/approvals",
+        headers=headers,
+        json={"content_hash": chash, "confirm_all": False, "approved_check_ids": [first_key]},
+    )
+    assert partial.status_code == 200
+
+    # POST /runs/{run_id}/cancel forwards exact run_id to AstaMCPService.cancel.
+    sm = RunStateMachine(ws / ".asta" / "asta.db").engine
+    sm.create_run(
+        run_id="run_cancel_exact_1",
+        project_id=proj_id,
+        plan_revision=rev,
+        content_hash=chash,
+        scope_types=["unit"],
+        risk_approval="high",
+        checks_total=1,
+    )
+    assert sm.transition_run("run_cancel_exact_1", RunState.INITIALIZING, worker_id="w1")[0]
+    assert sm.transition_run("run_cancel_exact_1", RunState.RUNNING, worker_id="w1")[0]
+    captured: dict[str, object] = {}
+
+    def _fake_cancel(self, project_id_arg, *, run_id=None):  # type: ignore[no-untyped-def]
+        captured["project_id"] = project_id_arg
+        captured["run_id"] = run_id
+        return {"ok": True, "status": "cancelled", "run_id": run_id}
+
+    with patch("asta.mcp_server.AstaMCPService.cancel", new=_fake_cancel):
+        cres = client.post("/api/v1/runs/run_cancel_exact_1/cancel", headers=headers)
+    assert cres.status_code == 200
+    assert captured == {"project_id": proj_id, "run_id": "run_cancel_exact_1"}
+
+    # Diff duration helper must handle None and bool safely.
+    assert _get_check_duration({"attempts": [{"duration_seconds": None}]}) == 0.0
+    assert _get_check_duration({"attempts": [{"duration_seconds": True}]}) == 0.0
+    assert _get_check_duration({"attempts": [{"duration_seconds": 2.5}]}) == 2.5

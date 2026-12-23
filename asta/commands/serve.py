@@ -71,11 +71,20 @@ def sta_serve(
         if candidate.is_dir():
             resolved_dist = candidate
 
+    safe_origins = tuple(o for o in cors_origin if o.strip() and o.strip() != "*")
+    if cors_origin and len(safe_origins) != len(cors_origin):
+        raise AstaCliError(
+            "Wildcard '*' CORS origin is disallowed.",
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="blocked",
+            error_code="invalid_cors_origin",
+            command="serve",
+        )
     settings = ApiSettings(
         workspace_path=workspace,
         host=host,
         port=port,
-        allowed_origins=cors_origin or DEFAULT_ALLOWED_ORIGINS,
+        allowed_origins=safe_origins or DEFAULT_ALLOWED_ORIGINS,
         serve_static_dir=resolved_dist,
     )
     app = create_app(workspace, settings=settings)
@@ -100,4 +109,21 @@ def sta_serve(
     if open_browser:
         threading.Timer(0.8, lambda: webbrowser.open(f"{url}/")).start()
 
+    import logging
+    import re
+
+    class _RedactTicketFilter(logging.Filter):
+        _TICKET_RE = re.compile(r"([?&]ticket=)[^&\s\"']+")
+
+        def filter(self, record: logging.LogRecord) -> bool:
+            if isinstance(record.args, tuple):
+                record.args = tuple(
+                    self._TICKET_RE.sub(r"\1[REDACTED]", a) if isinstance(a, str) else a
+                    for a in record.args
+                )
+            elif isinstance(record.msg, str):
+                record.msg = self._TICKET_RE.sub(r"\1[REDACTED]", record.msg)
+            return True
+
+    logging.getLogger("uvicorn.access").addFilter(_RedactTicketFilter())
     uvicorn.run(app, host=host, port=port, log_level="info")

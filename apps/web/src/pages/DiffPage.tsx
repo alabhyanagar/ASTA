@@ -101,6 +101,14 @@ export function DiffPage() {
               <div className="stat-label">Duration delta</div>
               <div className="stat-value">{diff.total_duration_delta.toFixed(2)}s</div>
             </div>
+            <div className="stat-tile">
+              <div className="stat-label">Coverage delta</div>
+              <div className="stat-value">
+                {diff.coverage_delta?.delta != null
+                  ? `${(diff.coverage_delta.delta * 100).toFixed(1)} pts`
+                  : 'not measured'}
+              </div>
+            </div>
           </div>
 
           <div className="card">
@@ -135,6 +143,34 @@ export function DiffPage() {
               </table>
             </div>
           </div>
+
+          {diff.fixes.length > 0 && (
+            <div className="card">
+              <h2>Fixes ({diff.fixes.length})</h2>
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Check</th>
+                      <th>Type</th>
+                      <th>Run A</th>
+                      <th>Run B</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {diff.fixes.map((item, idx) => (
+                      <tr key={idx}>
+                        <td className="mono">{String(item.check_key || '')}</td>
+                        <td>{String(item.test_type || '')}</td>
+                        <td>{String(item.run_a_status || '')}</td>
+                        <td>{String(item.run_b_status || '')}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
         </>
       )}
     </div>

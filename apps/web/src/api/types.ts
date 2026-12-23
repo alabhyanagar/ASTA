@@ -56,6 +56,8 @@ export interface PlanSummaryRow {
   plan_name?: string | null;
   content_hash: string;
   scope_types: string[];
+  approval_status?: string;
+  active?: boolean;
   approved?: boolean;
   selected?: boolean;
   generated_at?: string;
@@ -71,7 +73,12 @@ export interface PlanCheck {
   expectation_source?: string;
   reason?: string;
   network_disabled?: boolean;
-  execution_spec?: Record<string, unknown>;
+  execution_spec?: {
+    command_argv?: string[];
+    command?: string | string[];
+    expectation_source?: string;
+    [key: string]: unknown;
+  };
 }
 
 export interface PlanDetail {
@@ -107,7 +114,7 @@ export interface LeaseRow {
   worker_id: string;
   resource_group?: string | null;
   acquired_at?: string;
-  expires_at?: string;
+  lease_expires_at?: string;
 }
 
 export interface RunCheckRow {

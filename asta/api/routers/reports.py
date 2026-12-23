@@ -156,8 +156,11 @@ def download_report(
     filename, media_type, as_attachment = entry
     workspace: Path = request.app.state.settings.workspace_path
     reports_root = (workspace / "reports").resolve()
-    target = (reports_root / run_id / filename).resolve()
-    if not target.is_relative_to(reports_root) or not target.is_file():
+    run_dir = (reports_root / run_id).resolve()
+    if not run_dir.is_relative_to(reports_root) or run_dir == reports_root:
+        raise ApiError("report_not_found", f"Invalid report path for run '{run_id}'.", status_code=404)
+    target = (run_dir / filename).resolve()
+    if not target.is_relative_to(run_dir) or not target.is_file():
         raise ApiError(
             "report_not_found",
             f"Report format '{fmt}' has not been generated for run '{run_id}'.",
@@ -168,7 +171,40 @@ def download_report(
         headers["Content-Disposition"] = f'attachment; filename="{filename}"'
     if fmt == "html":
         headers["Content-Security-Policy"] = (
-            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-            "img-src 'self' data:; media-src 'self'; base-uri 'none'; form-action 'none'"
+            "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; "
+            "style-src 'unsafe-inline'; img-src 'self' data:; media-src 'self'; "
+            "base-uri 'none'; form-action 'none'"
         )
     return Response(content=target.read_bytes(), media_type=media_type, headers=headers)
+
+
+@router.get("/reports/media/{filename}")
+def get_report_media(
+    run_id: str,
+    filename: str,
+    request: Request,
+    principal: Principal = Depends(get_current_principal),
+) -> Response:
+    """Serve verified exported media files beside report.html with strict ACL & confinement."""
+    import re
+
+    _authorize_run(request, run_id, principal)
+    if not re.fullmatch(r"art_[a-f0-9]+\.(png|webm|zip)", filename):
+        raise ApiError("not_found", "Media file not found.", status_code=404)
+    reports_root = (request.app.state.settings.workspace_path / "reports").resolve()
+    run_dir = (reports_root / run_id).resolve()
+    media_dir = (run_dir / "media").resolve()
+    target = (media_dir / filename).resolve()
+    if (
+        not run_dir.is_relative_to(reports_root)
+        or not media_dir.is_relative_to(run_dir)
+        or not target.is_relative_to(media_dir)
+        or not target.is_file()
+    ):
+        raise ApiError("not_found", "Media file not found.", status_code=404)
+    ext = filename.rsplit(".", 1)[1]
+    media_types = {"png": "image/png", "webm": "video/webm", "zip": "application/zip"}
+    headers = {"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"}
+    if ext == "zip":
+        headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+    return Response(content=target.read_bytes(), media_type=media_types[ext], headers=headers)

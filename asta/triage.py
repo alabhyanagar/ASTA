@@ -104,6 +104,7 @@ class BugCard(BaseModel):
 
     bug_id: str
     cluster_id: str
+    signature: str | None = None
     title: str
     category: TriageCategory
     severity: SeverityLevel = "unknown"
@@ -679,6 +680,7 @@ def build_triage_report(
             BugCard(
                 bug_id=bug_id,
                 cluster_id=cluster_id,
+                signature=entry["signature"],
                 title=entry["title"],
                 category=entry["category"],
                 severity=entry["severity"],

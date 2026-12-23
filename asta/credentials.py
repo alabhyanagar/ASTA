@@ -58,6 +58,7 @@ class CredentialPurpose(StrEnum):
     REGISTRY = "registry"
     SSH_KEY = "ssh_key"
     TLS_CERT = "tls_cert"
+    INTEGRATION_TOKEN = "integration_token"
     GENERIC = "generic"
 
 
@@ -355,19 +356,19 @@ class CredentialResolver:
         return os.environ.get(name)
 
     def _resolve_file_ref(self, file_path: str) -> str | None:
-        """Resolve from encrypted file reference."""
-        # Format: "file-ref:/path/to/encrypted/file"
-        path = file_path.removeprefix("file-ref:")
+        """Resolve from a local file reference (supports explicit ``base64:`` prefix or UTF-8 plaintext)."""
+        # Format: "file-ref:/path/to/file" (or raw path when already stripped).
+        path = file_path.removeprefix("file-ref:").removeprefix("file:")
         try:
-            # File should contain base64-encoded encrypted secret
-            # In M1, we support plaintext files for development (with warning)
-            content = Path(path).read_text().strip()
-            # If base64, decode
-            try:
-                return base64.b64decode(content).decode()
-            except Exception:
-                # Assume plaintext for development
-                return content
+            target = Path(path)
+            if target.is_symlink() or not target.is_file():
+                return None
+            if target.stat().st_size > 128 * 1024:
+                return None
+            content = target.read_text(encoding="utf-8").strip()
+            if content.startswith("base64:"):
+                return base64.b64decode(content[7:].encode("ascii"), validate=True).decode("utf-8")
+            return content
         except Exception:
             return None
 
