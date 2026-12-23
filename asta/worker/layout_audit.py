@@ -301,13 +301,18 @@ LAYOUT_AUDIT_JS_FUNCTION: str = r"""(enabledChecks) => {
     let cur = el;
     while (cur && cur.nodeType === 1) {
       const st = getStyle(cur);
+      const opVal = parseFloat(st.opacity || '1');
+      if (Number.isFinite(opVal) && opVal < 1) return null;
       if (st.backgroundImage && st.backgroundImage !== 'none') return null;
-      const bg = parseRgba(st.backgroundColor);
-      if (bg && bg.a > 0) {
-        layers.push(bg);
-        if (bg.a >= 0.999) {
-          opaque = true;
-          break;
+      if (st.backgroundColor) {
+        const bg = parseRgba(st.backgroundColor);
+        if (!bg) return null;
+        if (bg.a > 0) {
+          layers.push(bg);
+          if (bg.a >= 0.999) {
+            opaque = true;
+            break;
+          }
         }
       }
       cur = cur.parentElement;

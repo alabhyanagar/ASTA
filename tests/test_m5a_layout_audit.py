@@ -432,3 +432,182 @@ def test_explorer_script_uses_engine_specific_launch_options() -> None:
     # Ensure Chromium flags appear only once, inside the chromium branch
     assert _NODE_EXPLORE_SCRIPT.count("--disable-dev-shm-usage") == 1
     assert _NODE_EXPLORE_SCRIPT.count("--proxy-bypass-list=<-loopback>") == 1
+
+
+def test_explorer_runs_a11y_before_layout_loop_with_per_viewport_cap() -> None:
+    a11y_pos = _NODE_EXPLORE_SCRIPT.index("const a11y = await runA11yCheck(page);")
+    vp_loop_pos = _NODE_EXPLORE_SCRIPT.index("for (const vp of viewports)")
+    layout_call_pos = _NODE_EXPLORE_SCRIPT.index("await runAstaLayoutAudit(page)")
+    assert a11y_pos < vp_loop_pos < layout_call_pos
+    assert "maxTotalLayoutFindings" in _NODE_EXPLORE_SCRIPT
+    assert "perViewportCap" in _NODE_EXPLORE_SCRIPT
+    assert "defects.slice(0, perViewportCap)" in _NODE_EXPLORE_SCRIPT
+
+
+def test_contrast_skips_unparseable_bg_and_translucent_ancestor(tmp_path: Path) -> None:
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        pytest.skip("node binary is not installed")
+
+    harness = tmp_path / "contrast_harness.mjs"
+    harness.write_text(
+        f"const auditFn = {LAYOUT_AUDIT_JS_FUNCTION};\n"
+        r"""
+function makeEl(opts) {
+  const el = {
+    nodeType: 1,
+    tagName: (opts.tag || 'P').toUpperCase(),
+    id: opts.id || '',
+    classList: [],
+    childNodes: opts.text ? [{ nodeType: 3, nodeValue: opts.text }] : [],
+    parentElement: opts.parent || null,
+    clientWidth: opts.clientWidth ?? 100,
+    clientHeight: opts.clientHeight ?? 20,
+    scrollWidth: opts.scrollWidth ?? 100,
+    scrollHeight: opts.scrollHeight ?? 20,
+    disabled: false,
+    children: [],
+    getAttribute: () => null,
+    closest: () => null,
+    getBoundingClientRect: () => ({
+      left: 0, top: 0, right: opts.width ?? 100, bottom: opts.height ?? 20,
+      width: opts.width ?? 100, height: opts.height ?? 20,
+    }),
+    _style: {
+      display: 'block',
+      visibility: 'visible',
+      opacity: '1',
+      pointerEvents: 'auto',
+      overflowX: 'visible',
+      overflowY: 'visible',
+      textOverflow: 'clip',
+      backgroundImage: 'none',
+      backgroundColor: 'rgba(0, 0, 0, 0)',
+      color: 'rgb(255, 255, 255)',
+      fontSize: '16px',
+      fontWeight: '400',
+      colorScheme: 'light',
+      ...(opts.style || {}),
+    },
+  };
+  return el;
+}
+
+function runScenario(elements) {
+  const docEl = makeEl({ tag: 'HTML', style: { backgroundColor: 'rgb(255, 255, 255)' } });
+  const body = makeEl({ tag: 'BODY', parent: docEl });
+  const nodes = elements.map((spec) => spec(body));
+  globalThis.window = {
+    innerWidth: 1280,
+    innerHeight: 720,
+    getComputedStyle: (el) => el._style,
+  };
+  globalThis.document = {
+    documentElement: docEl,
+    body: {
+      querySelectorAll: () => nodes,
+    },
+    querySelectorAll: () => [],
+  };
+  return auditFn(['contrast_low']);
+}
+
+const scenarios = {
+  oklch_bg: runScenario([
+    (body) => {
+      const wrap = makeEl({
+        tag: 'DIV',
+        parent: body,
+        style: { backgroundColor: 'oklch(0.2 0.05 260)' },
+      });
+      return makeEl({
+        id: 'oklch-text',
+        parent: wrap,
+        text: 'Hello',
+        style: { color: 'rgb(255, 255, 255)' },
+      });
+    },
+  ]),
+  lab_bg: runScenario([
+    (body) => {
+      const wrap = makeEl({
+        tag: 'DIV',
+        parent: body,
+        style: { backgroundColor: 'lab(20% 10 -20)' },
+      });
+      return makeEl({
+        id: 'lab-text',
+        parent: wrap,
+        text: 'Hello',
+        style: { color: 'rgb(255, 255, 255)' },
+      });
+    },
+  ]),
+  color_srgb_bg: runScenario([
+    (body) => {
+      const wrap = makeEl({
+        tag: 'DIV',
+        parent: body,
+        style: { backgroundColor: 'color(srgb 0.1 0.1 0.1)' },
+      });
+      return makeEl({
+        id: 'srgb-text',
+        parent: wrap,
+        text: 'Hello',
+        style: { color: 'rgb(255, 255, 255)' },
+      });
+    },
+  ]),
+  translucent_ancestor: runScenario([
+    (body) => {
+      const wrap = makeEl({
+        tag: 'DIV',
+        parent: body,
+        style: { backgroundColor: 'rgb(0, 0, 0)', opacity: '0.5' },
+      });
+      return makeEl({
+        id: 'op-text',
+        parent: wrap,
+        text: 'Hello',
+        style: { color: 'rgb(255, 255, 255)' },
+      });
+    },
+  ]),
+  inline_low_contrast: runScenario([
+    (body) => makeEl({
+      tag: 'SPAN',
+      id: 'muted-inline',
+      parent: body,
+      text: 'Muted',
+      clientWidth: 0,
+      clientHeight: 0,
+      width: 60,
+      height: 16,
+      style: { display: 'inline', color: 'rgb(200, 200, 200)' },
+    }),
+  ]),
+  opaque_high_contrast: runScenario([
+    (body) => makeEl({
+      id: 'ok-text',
+      parent: body,
+      text: 'Readable',
+      style: { color: 'rgb(0, 0, 0)', backgroundColor: 'rgb(255, 255, 255)' },
+    }),
+  ]),
+};
+
+console.log(JSON.stringify(scenarios));
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.run([node_bin, str(harness)], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    results = json.loads(proc.stdout)
+    assert results["oklch_bg"]["defects"] == []
+    assert results["lab_bg"]["defects"] == []
+    assert results["color_srgb_bg"]["defects"] == []
+    assert results["translucent_ancestor"]["defects"] == []
+    assert results["opaque_high_contrast"]["defects"] == []
+    assert len(results["inline_low_contrast"]["defects"]) == 1
+    assert results["inline_low_contrast"]["defects"][0]["kind"] == "contrast_low"
+    assert results["inline_low_contrast"]["defects"][0]["selector"] == "#muted-inline"

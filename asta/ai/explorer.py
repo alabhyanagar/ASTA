@@ -426,12 +426,30 @@ async function main() {
             detail: `Broken image asset failed to load: ${String(src).slice(0, 160)}`,
           });
         }
+        const a11y = await runA11yCheck(page);
+        for (const v of a11y) {
+          pushStepFinding({
+            category: 'a11y_violation',
+            severity: v.impact === 'critical' || v.impact === 'serious' ? 'high' : 'low',
+            url: target,
+            step_index: currentStep,
+            detail: `${v.id}: ${v.description}`,
+          });
+        }
+        const maxTotalLayoutFindings = 60;
+        const perViewportCap = Math.max(
+          1,
+          Math.min(20, Math.floor(maxTotalLayoutFindings / Math.max(1, viewports.length))),
+        );
+        let layoutFindingsAdded = 0;
         for (const vp of viewports) {
+          if (layoutFindingsAdded >= maxTotalLayoutFindings) break;
           await page.setViewportSize({ width: vp.width, height: vp.height });
           await page.waitForTimeout(50);
           const layoutAudit = await runAstaLayoutAudit(page);
           const defects = layoutAudit && Array.isArray(layoutAudit.defects) ? layoutAudit.defects : [];
-          for (const d of defects) {
+          for (const d of defects.slice(0, perViewportCap)) {
+            if (layoutFindingsAdded >= maxTotalLayoutFindings) break;
             const cat = d.kind === 'horizontal_overflow' ? 'layout_overflow' : d.kind;
             pushStepFinding({
               category: cat,
@@ -444,19 +462,10 @@ async function main() {
               browser: browserName,
               detail: `[${vp.name}] ${d.detail || d.kind}`.slice(0, 300),
             });
+            layoutFindingsAdded += 1;
           }
         }
         await page.setViewportSize({ width: primaryViewport.width, height: primaryViewport.height });
-        const a11y = await runA11yCheck(page);
-        for (const v of a11y) {
-          pushStepFinding({
-            category: 'a11y_violation',
-            severity: v.impact === 'critical' || v.impact === 'serious' ? 'high' : 'low',
-            url: target,
-            step_index: currentStep,
-            detail: `${v.id}: ${v.description}`,
-          });
-        }
 
         // Bounded click interaction on one visible safe control matching focus if steps remain
         if (currentStep < maxSteps && domCheck.clickableCount > 0) {
