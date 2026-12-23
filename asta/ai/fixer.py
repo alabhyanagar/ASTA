@@ -28,9 +28,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from asta.adapters.manifest import ManifestValidationError
 from asta.ai.prompts import SourceFixPayload, build_source_fix_prompts
 from asta.ai.provider import AITask
-from asta.ai.triage import BugCard, build_triage_report
 from asta.audit import AuditActorType, AuditEventType, AuditFacade, AuditSeverity, SecretRedactor
 from asta.models import Project
+from asta.triage import BugCard, build_triage_report
 from asta.worker.runner import FixRegressionResult, WorkerRunner, compute_source_tree_hash
 
 logger = logging.getLogger(__name__)
@@ -337,12 +337,15 @@ def _collect_candidate_source_files(repo_copy: Path, bug_card: BugCard) -> dict[
         except (OSError, ValueError):
             pass
 
-    for path in sorted(repo_copy.rglob("*.py")):
+    for dirpath, dirnames, filenames in os.walk(repo_copy):
         if len(collected) >= 6:
             break
-        if any(part in _SKIP_COPY_DIRS for part in path.relative_to(repo_copy).parts):
-            continue
-        _try_add(path)
+        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_COPY_DIRS)
+        for fname in sorted(filenames):
+            if len(collected) >= 6:
+                break
+            if fname.endswith(".py"):
+                _try_add(Path(dirpath) / fname)
     return collected
 
 
@@ -417,7 +420,15 @@ class SourceFixEngine:
         else:
             selected = runs[-1]
 
-        triage = build_triage_report(selected)
+        from asta.persistence import PersistenceManager
+        from asta.reporting import ReportComposer
+
+        canonical_report = ReportComposer(self.workspace_path).build_report(
+            selected,
+            project.to_dict(),
+            artifact_manager=PersistenceManager(self.workspace_path).artifact_manager,
+        )
+        triage = build_triage_report(canonical_report)
         if not triage.bug_cards:
             return selected, None, f"Run '{selected.get('run_id')}' has no triaged bug cards."
         if bug_id:

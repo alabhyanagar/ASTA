@@ -16,6 +16,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from asta.fs_utils import DEFAULT_IGNORE_DIRS, iter_pruned_files
+
 # ==============================================================================
 # Inspection Result Models
 # ==============================================================================
@@ -171,14 +173,18 @@ class StaticInspector:
 
             # Check for indicator files
             for pattern in config["files"]:
-                matches = list(self.project_path.rglob(pattern))
+                matches = list(iter_pruned_files(self.project_path, (pattern,), sort_entries=False))
                 if matches:
                     evidence.extend([str(p.relative_to(self.project_path)) for p in matches[:5]])
                     score += 10
 
             # Check for language patterns in source files (limited sampling)
             if score > 0:
-                source_files = list(self.project_path.rglob("*.py"))[:10]  # Sample
+                source_files = []
+                for sf in iter_pruned_files(self.project_path, ("*.py",), sort_entries=False):
+                    source_files.append(sf)
+                    if len(source_files) >= 10:
+                        break
                 for sf in source_files:
                     try:
                         content = sf.read_text(encoding="utf-8", errors="ignore")
@@ -399,15 +405,14 @@ class StaticInspector:
         ignore_dirs = {".git", ".venv", "venv", "node_modules", ".pytest_cache", "__pycache__", ".asta", "dist", "build"}
         for _category, patterns in manifest_patterns.items():
             for pattern, description in patterns.items():
-                if "*" in pattern or "/" in pattern:
-                    raw_matches = list(self.project_path.rglob(pattern))
-                else:
-                    raw_matches = list(self.project_path.rglob(pattern))
-
-                matches = [
-                    m for m in raw_matches
-                    if not any(part in ignore_dirs for part in m.relative_to(self.project_path).parts)
-                ]
+                matches = list(
+                    iter_pruned_files(
+                        self.project_path,
+                        (pattern,),
+                        ignore_dirs=ignore_dirs,
+                        sort_entries=False,
+                    )
+                )
 
                 for match in matches:
                     try:
@@ -804,13 +809,10 @@ class StaticInspector:
             "playwright.config.mjs",
         ]
         for cfg in config_files:
-            matches = [
-                m
-                for m in self.project_path.rglob(cfg)
-                if m.is_file()
-                and not any(part in ignore_dirs for part in m.relative_to(self.project_path).parts)
-            ]
-            for match in sorted(matches):
+            matches = list(
+                iter_pruned_files(self.project_path, (cfg,), ignore_dirs=ignore_dirs)
+            )
+            for match in matches:
                 rel_path = match.relative_to(self.project_path).as_posix()
                 self.result.facts.append(
                     InspectionFact(
@@ -867,14 +869,14 @@ class StaticInspector:
                 if pattern_file in ["Makefile", "makefile"]:
                     matches = list(self.project_path.glob(pattern_file))
                 else:
-                    matches = [
-                        m
-                        for m in self.project_path.rglob(pattern_file)
-                        if m.is_file()
-                        and not any(
-                            part in ignore_dirs for part in m.relative_to(self.project_path).parts
+                    matches = list(
+                        iter_pruned_files(
+                            self.project_path,
+                            (pattern_file,),
+                            ignore_dirs=ignore_dirs,
+                            sort_entries=False,
                         )
-                    ]
+                    )
 
                 if matches:
                     for cmd in config["commands"]:
@@ -896,11 +898,23 @@ class StaticInspector:
 
     def _detect_routes(self):
         """Detect API routes from source code (static analysis only)."""
-        # Look for route definitions in Python files
-        python_files = list(self.project_path.rglob("*.py"))[:50]  # Limit sampling
-        js_files = (
-            list(self.project_path.rglob("*.js"))[:50] + list(self.project_path.rglob("*.ts"))[:50]
-        )
+        # Look for route definitions in Python/JS/TS files (pruned)
+        python_files: list[Path] = []
+        for pf in iter_pruned_files(self.project_path, ("*.py",), sort_entries=False):
+            python_files.append(pf)
+            if len(python_files) >= 50:
+                break
+        js_files: list[Path] = []
+        for jf in iter_pruned_files(self.project_path, ("*.js",), sort_entries=False):
+            js_files.append(jf)
+            if len(js_files) >= 50:
+                break
+        ts_count = 0
+        for tf in iter_pruned_files(self.project_path, ("*.ts",), sort_entries=False):
+            js_files.append(tf)
+            ts_count += 1
+            if ts_count >= 50:
+                break
 
         route_patterns = [
             (
@@ -1046,7 +1060,14 @@ class StaticInspector:
         for category, patterns in deploy_patterns.items():
             for pattern in patterns:
                 if "*" in pattern:
-                    matches = list(self.project_path.rglob(pattern))
+                    matches = list(
+                        iter_pruned_files(
+                            self.project_path,
+                            (pattern,),
+                            ignore_dirs=DEFAULT_IGNORE_DIRS,
+                            sort_entries=False,
+                        )
+                    )
                 else:
                     matches = (
                         [self.project_path / pattern]
@@ -1152,7 +1173,14 @@ class StaticInspector:
 
         for pattern, name in ci_files.items():
             if "*" in pattern:
-                matches = list(self.project_path.rglob(pattern))
+                matches = list(
+                    iter_pruned_files(
+                        self.project_path,
+                        (pattern,),
+                        ignore_dirs=DEFAULT_IGNORE_DIRS,
+                        sort_entries=False,
+                    )
+                )
             else:
                 matches = (
                     [self.project_path / pattern] if (self.project_path / pattern).exists() else []
@@ -1211,15 +1239,14 @@ class StaticInspector:
 
         total_test_files = 0
         for lang, patterns in test_patterns.items():
-            matches = {
-                path
-                for pattern in patterns
-                for path in self.project_path.rglob(pattern)
-                if path.is_file()
-                and not any(
-                    part in ignore_dirs for part in path.relative_to(self.project_path).parts
+            matches = set(
+                iter_pruned_files(
+                    self.project_path,
+                    tuple(patterns),
+                    ignore_dirs=ignore_dirs,
+                    sort_entries=False,
                 )
-            }
+            )
             if not matches:
                 continue
 
@@ -1555,16 +1582,12 @@ def _inventory_source_files(source_root: Path) -> list[str]:
     found: list[str] = []
     if not root.is_dir():
         return found
-    for path in root.rglob("*"):
-        # Symlinked FILES are included (their content is statically readable);
-        # excluding them hid real importers from the graph. Broken links and
-        # directories simply fail is_file().
+    for path in iter_pruned_files(root, ("*",), ignore_dirs=_GIT_IGNORE_DIRS, sort_entries=False):
+        # Symlinked FILES are included (os.walk followlinks=False still yields file entries);
+        # broken links fail is_file().
         if not path.is_file():
             continue
-        rel = path.relative_to(root)
-        if any(part in _GIT_IGNORE_DIRS for part in rel.parts):
-            continue
-        found.append(rel.as_posix())
+        found.append(path.relative_to(root).as_posix())
     return sorted(found)
 
 

@@ -41,6 +41,16 @@
   - 4.2 Fix `gap_analysis.py` dead checks/pruned walks/`@pytest.mark.asyncio`, unpruned `rglob`s (`planner_specs.py`, `evaluator.py`), `advisor.py` `"critical"`, `commands/test.py` `scoping_mode == "full"` reuse & non-persisting `--dry-run`, `reporting.py` CSV/JUnit/PDF, `egress.py` `Content-Length` `400`/`413` caps, `models.py` `schemathesis>=4.0.0` (`asta.models.Plan` retained because `preflight.py` and `runner.py` import it), dead `tomli` dropped from `pyproject.toml`/`requirements.txt`/`uv.lock`, `AITask.FIX_SOURCE` added and wired in `fixer.py`.
   - 4.3 Align `BUG_GARDEN_BENCHMARK_REPORT.md` §6 (manual live run vs. mocked `test_m2d_proof_benchmark_gate.py`), `AGENTS.md`, `docs/reference/*`, and `m3a-v1.5.0-plan.md`.
 
+- **Post-Wave-4 Audit Fix Pass** *(host-verified: `560 passed, 28 skipped, 2 warnings`; `ruff` clean; `uv lock --check --offline` passed)*
+  - `egress.py`: `wss://` default port `443` + TLS upstream wrapping, strict scheme-matched WS validation with full path/query, `Transfer-Encoding` `501` rejection, duplicate/comma `Content-Length` `400` rejection, unified `allow_websocket_schemes=True` URL parse so `Host`-mismatch checks apply to WS/WSS upgrades and malformed URLs return `400`.
+  - `fixer.py`: import `BugCard`/`build_triage_report` from `asta.triage`; derive bug cards from canonical redacted `ReportComposer.build_report(...)`; pruned `os.walk` in `_collect_source_context`.
+  - `gap_analysis.py`: switched `_suggest_python_integration_tests` to synchronous `httpx.Client` (matching `asta-worker:1.0`, no `pytest-asyncio` dependency).
+  - `commands/test.py`: skip draft file generation when `--dry-run --generate-drafts` is set (`drafts_skipped_dry_run: true`).
+  - `mcp_server.py`: import `build_triage_report` from `asta.triage`, lazy-import `explain_triage_with_ai` only when AI runs.
+  - `commands/report.py`: reuse `report_for_generation` via `prebuilt_report` to avoid redundant `build_report` pass.
+  - `fs_utils.py` + `inspection.py` + `context_extractor.py` + `planner_selectors.py` + `adapters/{dotnet_test,go_test,playwright,security}_adapter.py`: replaced remaining target-repo unpruned `.rglob()` scans with pruned `iter_pruned_files`/`has_pruned_file`.
+  - `CLAUDE.md` & `docs/reference/README.md`: updated host test count to `560 passed, 28 skipped`.
+
 ## Deferred Follow-Ups
 
 - Refactor-only PR: split oversized modules (`runner.py`, `reporting.py`, `mcp_server.py`, `evaluator.py`, `explorer.py`) and switch `asta/commands/__init__.py` to lazy command loading so bare `asta report --replay` avoids importing `draft`/`explore`/`fix`/`heal` at CLI startup.

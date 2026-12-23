@@ -16,6 +16,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from asta.audit import SecretRedactor
+from asta.fs_utils import iter_pruned_files
 
 IGNORED_CONTEXT_DIRS = frozenset(
     {
@@ -307,12 +308,12 @@ class SymbolContextExtractor:
             return resolved
 
         non_tests: list[str] = []
-        for path in sorted(self.source_root.rglob("*")):
+        for path in iter_pruned_files(
+            self.source_root, ("*",), ignore_dirs=IGNORED_CONTEXT_DIRS
+        ):
             if not path.is_file() or path.suffix.lower() not in SUPPORTED_EXTENSIONS:
                 continue
             rel = path.relative_to(self.source_root)
-            if any(part in IGNORED_CONTEXT_DIRS for part in rel.parts):
-                continue
             name_lower = path.name.lower()
             if (
                 name_lower.startswith("test_")
@@ -384,32 +385,36 @@ class SymbolContextExtractor:
         candidates: list[Path] = []
         if abs_path.suffix == ".py":
             for pattern in (f"test_{stem}.py", f"{stem}_test.py"):
-                for match in sorted(self.source_root.rglob(pattern)):
-                    rel = match.relative_to(self.source_root)
-                    if not any(p in IGNORED_CONTEXT_DIRS for p in rel.parts):
-                        candidates.append(match)
+                candidates.extend(
+                    iter_pruned_files(
+                        self.source_root, (pattern,), ignore_dirs=IGNORED_CONTEXT_DIRS
+                    )
+                )
         elif abs_path.suffix in {".js", ".jsx", ".ts", ".tsx"}:
             for ext in (".test.ts", ".test.tsx", ".test.js", ".test.jsx", ".spec.ts", ".spec.js"):
-                for match in sorted(self.source_root.rglob(f"{stem}{ext}")):
-                    rel = match.relative_to(self.source_root)
-                    if not any(p in IGNORED_CONTEXT_DIRS for p in rel.parts):
-                        candidates.append(match)
+                candidates.extend(
+                    iter_pruned_files(
+                        self.source_root, (f"{stem}{ext}",), ignore_dirs=IGNORED_CONTEXT_DIRS
+                    )
+                )
         elif abs_path.suffix == ".go":
             sibling = abs_path.with_name(f"{stem}_test.go")
             if sibling.is_file():
                 candidates.append(sibling)
         elif abs_path.suffix == ".java":
             for pattern in (f"{stem}Test.java", f"{stem}Tests.java", f"{stem}IT.java"):
-                for match in sorted(self.source_root.rglob(pattern)):
-                    rel = match.relative_to(self.source_root)
-                    if not any(p in IGNORED_CONTEXT_DIRS for p in rel.parts):
-                        candidates.append(match)
+                candidates.extend(
+                    iter_pruned_files(
+                        self.source_root, (pattern,), ignore_dirs=IGNORED_CONTEXT_DIRS
+                    )
+                )
         elif abs_path.suffix == ".cs":
             for pattern in (f"{stem}Test.cs", f"{stem}Tests.cs"):
-                for match in sorted(self.source_root.rglob(pattern)):
-                    rel = match.relative_to(self.source_root)
-                    if not any(p in IGNORED_CONTEXT_DIRS for p in rel.parts):
-                        candidates.append(match)
+                candidates.extend(
+                    iter_pruned_files(
+                        self.source_root, (pattern,), ignore_dirs=IGNORED_CONTEXT_DIRS
+                    )
+                )
 
         if not candidates:
             return None, None

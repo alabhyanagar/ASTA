@@ -320,7 +320,12 @@ def sta_test(
     effective_include_drafts: Path | None = (
         Path(include_drafts).resolve() if include_drafts is not None else None
     )
-    if generate_drafts:
+    drafts_skipped_dry_run = False
+    if generate_drafts and dry_run:
+        drafts_skipped_dry_run = True
+        if not json_mode:
+            click.echo("Dry-run mode: skipping draft file generation to avoid disk writes.")
+    elif generate_drafts:
         from asta.adapters.playwright_crawler import load_page_contexts
         from asta.ai.generator import DraftGenerator
         from asta.inspection import load_project_context
@@ -462,6 +467,7 @@ def sta_test(
                 "plan_revision": plan.plan_revision,
                 "dry_run": True,
                 "persisted": False,
+                **({"drafts_skipped_dry_run": True} if drafts_skipped_dry_run else {}),
                 **({"drafts_generated": drafts_generated_info} if drafts_generated_info else {}),
             },
         )

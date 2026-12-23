@@ -14,7 +14,7 @@
   .\.venv\Scripts\python.exe -m pytest tests/test_planner.py -q -o addopts= -p no:cacheprovider --basetemp $env:TEMP\asta-t-1
   .\.venv\Scripts\python.exe -m pytest tests/test_planner.py -k <test_name> -q -o addopts= -p no:cacheprovider --basetemp $env:TEMP\asta-t-2
   ```
-- **Full test verification suite** (use a fresh `$env:TEMP\asta-tests-<id>` per run; latest `v1.8.0` sandboxed host run: **540 passed, 28 skipped** (`22` Docker-daemon skips + `6` Windows-host/symlink skips); prior `v1.4.0` baseline with live Docker Desktop + built worker images: **529 passed, 6 skipped**):
+- **Full test verification suite** (use a fresh `$env:TEMP\asta-tests-<id>` per run; latest `v1.8.0` sandboxed host run: **560 passed, 28 skipped** (`22` Docker-daemon skips + `6` Windows-host/symlink skips); Wave 3 `79164f3` live Docker E2E across 10 suites: **57 passed, 1 skipped**, `0` leaked `asta-` networks):
   ```powershell
   $testBase = Join-Path $env:TEMP ("asta-tests-" + [guid]::NewGuid().ToString("N"))
   .\.venv\Scripts\python.exe -m pytest -q -o addopts= -p no:cacheprovider --basetemp $testBase

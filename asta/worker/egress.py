@@ -174,13 +174,13 @@ def parse_and_normalize_url(
         raise ValueError(f"Non-canonical IP encoding disallowed in host '{host}'")
 
     try:
-        port = parsed.port or (443 if scheme == "https" else 80)
+        port = parsed.port or (443 if scheme in {"https", "wss"} else 80)
     except ValueError as exc:
         raise ValueError(f"Invalid target port in URL: {exc}") from exc
 
     path = parsed.path or "/"
     host_display = f"[{host}]" if ":" in host else host
-    default_port = 443 if scheme == "https" else 80
+    default_port = 443 if scheme in {"https", "wss"} else 80
     netloc = host_display if port == default_port else f"{host_display}:{port}"
     normalized = f"{scheme}://{netloc}{path}"
     if parsed.query:
@@ -731,7 +731,17 @@ def run_allowlisted_proxy_server(policy: TargetPolicy, host: str = "0.0.0.0", po
                 upstream.close()
 
         def _forward_http(self) -> None:
-            raw_len = self.headers.get("Content-Length", "0") or "0"
+            if self.headers.get_all("Transfer-Encoding"):
+                self._deny(501, "Transfer-Encoding is not supported by egress proxy")
+                return
+            cl_values = self.headers.get_all("Content-Length") or []
+            if len(cl_values) > 1:
+                self._deny(400, "Duplicate Content-Length headers are disallowed")
+                return
+            raw_len = (cl_values[0] if cl_values else "0").strip() or "0"
+            if "," in raw_len:
+                self._deny(400, "Invalid Content-Length header")
+                return
             try:
                 length = int(raw_len)
             except ValueError:
@@ -743,26 +753,31 @@ def run_allowlisted_proxy_server(policy: TargetPolicy, host: str = "0.0.0.0", po
             if length > 10 * 1024 * 1024:
                 self._deny(413, "Request body exceeds proxy limit (10 MiB)")
                 return
-            body = self.rfile.read(length) if length > 0 else None
+
+            # Parse target URL once (allowing ws/wss so upgrade requests cannot bypass Host checks).
+            try:
+                parsed_target = parse_and_normalize_url(self.path, allow_websocket_schemes=True)
+            except ValueError as exc:
+                self._deny(400, f"Invalid proxy target URL: {exc}")
+                return
+
             # Reject mismatched Host headers (HTTP request smuggling guard), then strip
             # hop-by-hop + Host headers so request_http_checked controls Host cleanly.
             incoming_host = (self.headers.get("Host") or "").strip().lower()
             if incoming_host:
-                try:
-                    parsed_target = parse_and_normalize_url(self.path)
-                    expected_host = (
-                        f"[{parsed_target.host}]" if ":" in parsed_target.host else parsed_target.host
-                    )
-                    expected_with_port = (
-                        expected_host
-                        if parsed_target.port in (80, 443)
-                        else f"{expected_host}:{parsed_target.port}"
-                    )
-                    if incoming_host not in {expected_host.lower(), expected_with_port.lower()}:
-                        self._deny(403, "Proxy Host header mismatch")
-                        return
-                except ValueError:
-                    pass
+                expected_host = (
+                    f"[{parsed_target.host}]" if ":" in parsed_target.host else parsed_target.host
+                )
+                expected_with_port = (
+                    expected_host
+                    if parsed_target.port in (80, 443)
+                    else f"{expected_host}:{parsed_target.port}"
+                )
+                if incoming_host not in {expected_host.lower(), expected_with_port.lower()}:
+                    self._deny(403, "Proxy Host header mismatch")
+                    return
+
+            body = self.rfile.read(length) if length > 0 else None
 
             # Check for WebSocket upgrade request
             upgrade_header = self.headers.get("Upgrade", "").strip().lower()
@@ -770,36 +785,45 @@ def run_allowlisted_proxy_server(policy: TargetPolicy, host: str = "0.0.0.0", po
             is_websocket_upgrade = upgrade_header == "websocket" and "upgrade" in connection_header
 
             if is_websocket_upgrade:
-                # Validate the target URL for WebSocket upgrade
-                try:
-                    parsed_target = parse_and_normalize_url(
-                        self.path, allow_websocket_schemes=True
-                    )
-                except ValueError as exc:
-                    self._deny(403, f"Invalid WebSocket target: {exc}")
-                    return
-                # Validate against allowlist (matching both http and https schemes)
-                decision = None
-                for scheme in ("https", "http"):
-                    try:
-                        candidate = controller.validate_url(f"{scheme}://{parsed_target.host}:{parsed_target.port}")
-                        if candidate.allowed:
-                            decision = candidate
-                            break
-                    except ValueError:
-                        continue
-                if not decision or not decision.allowed:
-                    self._deny(403, "WebSocket target denied by egress policy")
+                http_scheme = "https" if parsed_target.scheme in {"wss", "https"} else "http"
+                parsed_q = urlparse(self.path).query
+                target_host_display = (
+                    f"[{parsed_target.host}]" if ":" in parsed_target.host else parsed_target.host
+                )
+                default_port = 443 if http_scheme == "https" else 80
+                target_netloc = (
+                    target_host_display
+                    if parsed_target.port == default_port
+                    else f"{target_host_display}:{parsed_target.port}"
+                )
+                validation_url = f"{http_scheme}://{target_netloc}{parsed_target.path}"
+                if parsed_q:
+                    validation_url += f"?{parsed_q}"
+                decision = controller.validate_url(validation_url)
+                if not decision.allowed or not decision.resolved_ips:
+                    self._deny(403, decision.reason or "WebSocket target denied by egress policy")
                     return
 
-                # Connect to upstream FIRST, then forward client's upgrade request
+                # Connect to upstream FIRST (wrapping TLS when wss/https), then forward upgrade.
                 upstream = None
                 connect_errors: list[tuple[str, OSError]] = []
                 for ip_addr in decision.resolved_ips:
+                    raw_sock = None
                     try:
-                        upstream = socket.create_connection((ip_addr, decision.port), timeout=15)
+                        raw_sock = socket.create_connection((ip_addr, decision.port), timeout=15)
+                        if http_scheme == "https":
+                            upstream = ssl.create_default_context().wrap_socket(
+                                raw_sock, server_hostname=decision.host
+                            )
+                        else:
+                            upstream = raw_sock
                         break
                     except OSError as exc:
+                        if raw_sock is not None:
+                            try:
+                                raw_sock.close()
+                            except OSError:
+                                pass
                         connect_errors.append((ip_addr, exc))
                 if upstream is None:
                     chosen = _select_connect_error(
@@ -815,10 +839,9 @@ def run_allowlisted_proxy_server(policy: TargetPolicy, host: str = "0.0.0.0", po
 
                 # Forward client's raw HTTP upgrade request to upstream
                 # Build the upgrade request line and headers (use path+query, not full proxy URI)
-                parsed = urlparse(self.path)
-                path_query = parsed.path or "/"
-                if parsed.query:
-                    path_query += f"?{parsed.query}"
+                path_query = parsed_target.path or "/"
+                if parsed_q:
+                    path_query += f"?{parsed_q}"
                 upgrade_request = f"{self.command} {path_query} HTTP/1.1\r\n"
                 for key, value in self.headers.items():
                     if key.lower() not in (

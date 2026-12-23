@@ -8,7 +8,7 @@ ASTA is a local-first, user-directed software testing platform. It inspects a pr
 - **Intake and Check Slices:** Local project folders (`--confirm-ownership`) and live URLs (`--black-box` + `--crawl`). Supported domains include Python (`pytest`), OpenAPI/HTTP (`schemathesis`, `httpx`), JS/TS (`vitest`/`jest`), Go (`go test`), Java (`junit`), .NET (`dotnet test`), browser UI/accessibility (`playwright` + `axe-core`), and offline security scanners (`semgrep`, `bandit`, `gitleaks`, `pip-audit`, `osv-scanner`).
 - **Controlled Execution:** Workers use a read-only `/workspace/source:ro` mount, separate writable `/workspace/outputs:rw`, resource limits, and deny-by-default network policy (with scoped HTTP egress for authorized API/Playwright checks). Plans and approvals bind strictly to revision, scope, execution spec, and content hash.
 - **Deterministic Verdicts:** Evaluation derives strictly from tool outputs and authoritative expectations (`asta/evaluator.py`); AI/LLM never decides pass/fail. Reports include consolidated/per-domain Markdown, versioned JSON (`1.0.0`), HTML, JUnit XML, SARIF, CSV, PDF, and `--replay` evidence verification.
-- **Latest Recorded Test Suite (`v1.8.0`):** `555 passed, 28 skipped` on host `.venv\` without Docker reachable (`22` Docker-gated E2E skips + `6` Windows-host/symlink skips); Wave 3 (`79164f3`) live Docker E2E across 10 suites recorded `57 passed, 1 skipped` (`0` leaked `asta-` networks). Test counts are point-in-time evidence and do not certify software as bug-free or release-ready.
+- **Latest Recorded Test Suite (`v1.8.0`):** `560 passed, 28 skipped` on host `.venv\` without Docker reachable (`22` Docker-gated E2E skips + `6` Windows-host/symlink skips); Wave 3 (`79164f3`) live Docker E2E across 10 suites recorded `57 passed, 1 skipped` (`0` leaked `asta-` networks). Test counts are point-in-time evidence and do not certify software as bug-free or release-ready.
 
 ## Developer setup (Windows)
 
@@ -110,7 +110,7 @@ uv run --no-sync ruff check asta/ tests/
 uv lock --check
 ```
 
-The latest recorded host verification result (`v1.8.0` Wave 4 without Docker reachable in sandbox) is **555 passed, 28 skipped**, covering unit, CLI, security, black-box, MCP, interactive shell, and M3a–M3d regression suites alongside `22` Docker-daemon E2E skips and `6` Windows-host/symlink-privilege skips (Wave 3 `79164f3` previously passed live Docker E2E at **57 passed, 1 skipped**, `0` leaked `asta-` networks):
+The latest recorded host verification result (`v1.8.0` post-Wave-4 fix pass without Docker reachable in sandbox) is **560 passed, 28 skipped**, covering unit, CLI, security, black-box, MCP, interactive shell, and M3a–M3d regression suites alongside `22` Docker-daemon E2E skips and `6` Windows-host/symlink-privilege skips (Wave 3 `79164f3` previously passed live Docker E2E at **57 passed, 1 skipped**, `0` leaked `asta-` networks):
 
 1. `tests/test_models.py::TestProjectIntakeValidation::test_permission_error` - POSIX permission behavior is not applicable on Windows.
 2. `tests/test_sandbox_adversarial.py::TestSandboxAdversarial::test_host_file_access_denied` - full host-file isolation requires DockerSandbox on WSL2.

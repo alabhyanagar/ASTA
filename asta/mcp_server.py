@@ -933,7 +933,7 @@ class AstaMCPService:
             return {"ok": False, "status": "ambiguous", "error": str(exc)}
         if selected is None:
             return {"ok": False, "status": "not_found", "error": "No saved run found."}
-        from asta.ai.triage import build_triage_report, explain_triage_with_ai
+        from asta.triage import build_triage_report
 
         summary, project = selected
         ai_diag_dict: dict[str, Any] | None = None
@@ -979,6 +979,8 @@ class AstaMCPService:
                 if diag is not None:
                     ai_diag_dict = diag.model_dump()
                 if det_triage.clusters:
+                    from asta.ai.triage import explain_triage_with_ai
+
                     final_triage = explain_triage_with_ai(
                         det_triage,
                         provisional,

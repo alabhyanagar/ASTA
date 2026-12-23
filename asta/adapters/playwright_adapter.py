@@ -24,6 +24,7 @@ from asta.adapters.manifest import (
     validate_relative_selector,
 )
 from asta.audit import SecretRedactor
+from asta.fs_utils import has_pruned_file
 
 DOCTypes_OR_ENTITY_RE = re.compile(rb"<!\s*(DOCTYPE|ENTITY)\b", re.IGNORECASE)
 MAX_CASE_TEXT_CHARS = 2000
@@ -433,9 +434,7 @@ class PlaywrightAdapter(BaseAdapter):
             (project_path / "playwright.config.ts").exists()
             or (project_path / "playwright.config.js").exists()
             or (project_path / "playwright.config.mjs").exists()
-        ) and (
-            any(project_path.rglob("*.spec.ts")) or any(project_path.rglob("*.spec.js"))
-        )
+        ) and has_pruned_file(project_path, ("*.spec.ts", "*.spec.js"))
 
     def build_input(
         self,

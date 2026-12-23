@@ -22,6 +22,7 @@ from asta.adapters.manifest import (
     validate_relative_selector,
 )
 from asta.audit import SecretRedactor
+from asta.fs_utils import has_pruned_file
 
 DOCTypes_OR_ENTITY_RE = re.compile(rb"<!\s*(DOCTYPE|ENTITY)\b", re.IGNORECASE)
 MAX_CASE_TEXT_CHARS = 2000
@@ -393,11 +394,8 @@ class DotNetTestAdapter(BaseAdapter):
 
     def detect(self, project_path: Path) -> bool:
         """Detect if this adapter is applicable to the project."""
-        has_manifest = (
-            any(project_path.rglob("*.csproj"))
-            or any(project_path.rglob("*.sln"))
-        )
-        has_tests = any(project_path.rglob("*Tests.cs")) or any(project_path.rglob("*Tests.fs"))
+        has_manifest = has_pruned_file(project_path, ("*.csproj", "*.sln"))
+        has_tests = has_pruned_file(project_path, ("*Tests.cs", "*Tests.fs"))
         return has_manifest and has_tests
 
     def build_input(

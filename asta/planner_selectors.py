@@ -7,6 +7,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from asta.fs_utils import iter_pruned_files
+
 IGNORED_DIRS = frozenset(
     {".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".ruff_cache", ".asta", "node_modules", "dist", "build"}
 )
@@ -17,12 +19,11 @@ def resolve_subproject_dir(source_path: Path, filenames: tuple[str, ...]) -> str
     if not source_path.exists() or not source_path.is_dir():
         return "."
     for pattern in filenames:
-        matches = sorted(
+        matches = [
             m
-            for m in source_path.rglob(pattern)
+            for m in iter_pruned_files(source_path, (pattern,), ignore_dirs=IGNORED_DIRS)
             if m.is_file()
-            and not any(part in IGNORED_DIRS for part in m.relative_to(source_path).parts)
-        )
+        ]
         if matches:
             rel_dir = matches[0].parent.relative_to(source_path).as_posix()
             return "." if rel_dir in {"", "."} else rel_dir
@@ -40,9 +41,9 @@ def selectors_use_marker(source_path: Path, selectors: list[str], marker: str) -
         if target.is_file():
             candidates = [target]
         elif target.is_dir():
-            candidates = [
-                p for p in target.rglob("*.py") if not any(part in IGNORED_DIRS for part in p.parts)
-            ]
+            candidates = list(
+                iter_pruned_files(target, ("*.py",), ignore_dirs=IGNORED_DIRS, sort_entries=False)
+            )
         else:
             candidates = []
         for file_path in candidates:
@@ -60,7 +61,7 @@ def expand_pytest_selectors(source_path: Path, sels: list[str], ignores: list[st
     for sel in sels:
         target = source_path / sel
         if target.is_dir():
-            for candidate in sorted(target.rglob("*.py")):
+            for candidate in iter_pruned_files(target, ("*.py",), ignore_dirs=IGNORED_DIRS):
                 if candidate.is_file():
                     expanded.add(candidate.relative_to(source_path).as_posix())
         elif target.is_file():
@@ -68,7 +69,7 @@ def expand_pytest_selectors(source_path: Path, sels: list[str], ignores: list[st
     for ignore in ignores:
         target = source_path / ignore
         if target.is_dir():
-            for candidate in sorted(target.rglob("*.py")):
+            for candidate in iter_pruned_files(target, ("*.py",), ignore_dirs=IGNORED_DIRS):
                 if candidate.is_file():
                     expanded.discard(candidate.relative_to(source_path).as_posix())
         else:
@@ -90,12 +91,9 @@ def resolve_js_selectors(
         "jest.config.js",
         "jest.config.ts",
     ):
-        for m in sorted(source_path.rglob(pattern)):
-            if m.is_file() and not any(
-                part in IGNORED_DIRS for part in m.relative_to(source_path).parts
-            ):
-                if m.parent not in pkg_dirs:
-                    pkg_dirs.append(m.parent)
+        for m in iter_pruned_files(source_path, (pattern,), ignore_dirs=IGNORED_DIRS):
+            if m.is_file() and m.parent not in pkg_dirs:
+                pkg_dirs.append(m.parent)
     pkg_root = pkg_dirs[0] if pkg_dirs else source_path
     rel_pkg = pkg_root.relative_to(source_path).as_posix()
     rel_pkg = "." if rel_pkg in {"", "."} else rel_pkg
@@ -110,9 +108,10 @@ def resolve_js_selectors(
     test_files = sorted(
         {
             p
-            for pat in patterns
-            for p in pkg_root.rglob(pat)
-            if p.is_file() and not any(part in IGNORED_DIRS for part in p.relative_to(pkg_root).parts)
+            for p in iter_pruned_files(
+                pkg_root, patterns, ignore_dirs=IGNORED_DIRS, sort_entries=False
+            )
+            if p.is_file()
         }
     )
     int_files = [
@@ -169,10 +168,8 @@ def resolve_pytest_selectors(
         return result
 
     all_tests: list[Path] = []
-    for path in sorted(source_path.rglob("*.py")):
+    for path in iter_pruned_files(source_path, ("*.py",), ignore_dirs=IGNORED_DIRS):
         rel = path.relative_to(source_path)
-        if any(part in IGNORED_DIRS for part in rel.parts):
-            continue
         name = rel.name
         if name.startswith("test_") or name.endswith("_test.py"):
             all_tests.append(rel)

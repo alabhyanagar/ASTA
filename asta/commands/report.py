@@ -212,6 +212,18 @@ def sta_report(
                 ai_triage_dict = final_triage.model_dump()
 
     try:
+        artifact_manager = PersistenceManager(workspace_path).artifact_manager
+        report_for_generation = (
+            provisional_report
+            if provisional_report is not None and ai_diagnosis_dict is None and ai_triage_dict is None
+            else composer.build_report(
+                summary,
+                project,
+                artifact_manager=artifact_manager,
+                ai_diagnosis=None if replay else ai_diagnosis_dict,
+                ai_triage=None if replay else ai_triage_dict,
+            )
+        )
         generated = composer.generate(
             summary,
             project,
@@ -220,17 +232,10 @@ def sta_report(
             ai_diagnosis=ai_diagnosis_dict,
             ai_triage=ai_triage_dict,
             replay=replay,
+            prebuilt_report=report_for_generation,
         )
         if final_triage is None:
-            final_triage = build_triage_report(
-                composer.build_report(
-                    summary,
-                    project,
-                    artifact_manager=PersistenceManager(workspace_path).artifact_manager,
-                    ai_diagnosis=None if replay else ai_diagnosis_dict,
-                    ai_triage=None if replay else ai_triage_dict,
-                )
-            )
+            final_triage = build_triage_report(report_for_generation)
     except (ReportError, OSError, ValueError, RuntimeError) as exc:
         raise AstaCliError(
             str(exc),

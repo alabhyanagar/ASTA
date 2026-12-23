@@ -20,6 +20,7 @@ from asta.adapters.manifest import (
     validate_relative_selector,
 )
 from asta.audit import SecretRedactor
+from asta.fs_utils import has_pruned_file
 
 
 class GoTestValidationError(ValueError):
@@ -311,7 +312,7 @@ class GoTestAdapter(BaseAdapter):
         """Detect if this adapter is applicable to the project."""
         return (
             (project_path / "go.mod").exists()
-            and any(project_path.rglob("*_test.go"))
+            and has_pruned_file(project_path, ("*_test.go",))
         )
 
     def build_input(

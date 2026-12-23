@@ -27,6 +27,7 @@ from asta.adapters.manifest import (
     validate_manifest,
 )
 from asta.audit import SecretRedactor
+from asta.fs_utils import has_pruned_file
 
 SECURITY_TOOLS = frozenset({"semgrep", "bandit", "gitleaks", "pip-audit", "osv-scanner"})
 
@@ -418,7 +419,7 @@ class SecurityAdapter(BaseAdapter):
         return bool(signals.get("source_files") or signals.get("dependency_manifest"))
 
     def detect(self, project_path: Path) -> bool:
-        return project_path.is_dir() and any(project_path.rglob("*.*"))
+        return project_path.is_dir() and has_pruned_file(project_path, ("*.*",))
 
     def build_input(
         self,

@@ -711,15 +711,15 @@ def _suggest_python_integration_tests(project_root: Path) -> dict[str, Any]:
         "file": "tests/integration/test_api_integration.py",
         "content": '''"""Integration tests for API boundaries."""
 import pytest
-from httpx import AsyncClient
+from httpx import Client
 
-@pytest.mark.asyncio
+
 @pytest.mark.integration
-async def test_api_health():
-    """Test API health endpoint."""
-    # Replace with actual integration test
-    async with AsyncClient(base_url="http://localhost:8000") as client:
-        response = await client.get("/health")
+def test_api_health():
+    """Test API health endpoint (no pytest-asyncio plugin required)."""
+    # Replace with actual authorized target/sidecar URL and assertions
+    with Client(base_url="http://localhost:8000") as client:
+        response = client.get("/health")
         assert response.status_code == 200
 ''',
         "description": "Integration test template for API boundaries",
