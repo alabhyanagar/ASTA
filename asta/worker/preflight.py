@@ -12,7 +12,7 @@ from typing import Any
 from asta.adapters.manifest import AdapterRegistry, validate_command_args
 from asta.draft_manifest import load_and_verify_draft_dir
 from asta.language_boundary import LanguageBoundaryEngine
-from asta.models import Plan, Project
+from asta.models import Plan, Project, resolve_workspace_path
 from asta.planner import PlanCheck
 from asta.recommendation import ApprovalBinding
 from asta.worker.auth_session import STORAGE_STATE_CONTAINER_PATH
@@ -535,7 +535,11 @@ def check_extra_adapter_images_ready(
     return True, "Extra adapter worker images ready"
 
 
-def check_target_prerequisites(project: Project, checks: list[PlanCheck]) -> str | None:
+def check_target_prerequisites(
+    project: Project,
+    checks: list[PlanCheck],
+    workspace_path: Path | None = None,
+) -> str | None:
     """Verify source directory accessibility and test selectors before container startup."""
     source_root = Path(project.source_path).resolve()
     if not source_root.exists() or not source_root.is_dir():
@@ -558,6 +562,28 @@ def check_target_prerequisites(project: Project, checks: list[PlanCheck]) -> str
                     cand = (draft_root / ds).resolve()
                     if not cand.is_relative_to(draft_root) or not cand.exists():
                         return f"Approved drafted spec '{ds}' is missing or escapes draft directory"
+            workspace_specs = list(spec.get("workspace_specs") or [])
+            if workspace_specs:
+                ws_root = (
+                    Path(workspace_path)
+                    if workspace_path is not None
+                    else resolve_workspace_path()
+                )
+                specs_root = (ws_root / ".asta" / "projects" / project.id / "specs").resolve()
+                for ws_name in workspace_specs:
+                    if (
+                        not isinstance(ws_name, str)
+                        or not ws_name
+                        or "/" in ws_name
+                        or "\\" in ws_name
+                        or ".." in ws_name
+                    ):
+                        return f"Approved workspace spec '{ws_name}' has an unsafe filename"
+                    cand = (specs_root / ws_name).resolve()
+                    if not cand.is_relative_to(specs_root) or not cand.is_file():
+                        return (
+                            f"Approved workspace spec '{ws_name}' is missing in {specs_root}"
+                        )
             continue
         pkg_dir = str(spec.get("package_dir") or ".").strip("/") or "."
         check_root = source_root if pkg_dir == "." else (source_root / pkg_dir)

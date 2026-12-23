@@ -104,12 +104,15 @@ def bind_execution_specs(
         check_obj.reason = f"No impacted tests for changes since {changed_result.base_ref}."
         check_obj.execution_spec = {"changed_since": spec} if spec else {}
 
-    timeout_ceiling = min(
-        int(getattr(project.config, "timeout_seconds", 300) or 300),
-        PYTEST_ADAPTER_MANIFEST.limits.timeout_seconds,
-    )
+    configured_timeout = int(getattr(project.config, "timeout_seconds", 300) or 300)
 
     for check in checks:
+        timeout_ceiling = min(
+            configured_timeout,
+            PLAYWRIGHT_ADAPTER_MANIFEST.limits.timeout_seconds
+            if check.adapter_id == "playwright_adapter"
+            else PYTEST_ADAPTER_MANIFEST.limits.timeout_seconds,
+        )
         if check.adapter_id in {"httpx_adapter", "schemathesis_adapter"}:
             if check.state != "included":
                 continue

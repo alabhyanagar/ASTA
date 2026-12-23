@@ -12,6 +12,21 @@ import subprocess
 import sys
 from pathlib import Path
 
+_MS_PLAYWRIGHT_DIR = Path("/ms-playwright")
+_PW_BROWSER_PREFIXES = ("chromium-", "firefox-", "webkit-")
+
+
+def _discover_playwright_browsers(browsers_dir: Path | None = None) -> list[str]:
+    """Return sorted installed Playwright browser directories matching (chromium|firefox|webkit)-*."""
+    target = browsers_dir if browsers_dir is not None else _MS_PLAYWRIGHT_DIR
+    if not target.is_dir():
+        return []
+    return sorted(
+        entry.name
+        for entry in target.iterdir()
+        if entry.is_dir() and entry.name.startswith(_PW_BROWSER_PREFIXES)
+    )
+
 
 def _write_worker_metadata(outputs_dir: Path) -> None:
     """Record runtime metadata inside the separate writable output directory."""
@@ -56,6 +71,9 @@ def _write_worker_metadata(outputs_dir: Path) -> None:
             "pip_audit_version": _get_version(["pip-audit", "--version"]),
             "osv_scanner_version": _get_version(["osv-scanner", "--version"]),
         }
+        pw_dir = _MS_PLAYWRIGHT_DIR
+        if pw_dir.is_dir():
+            metadata["playwright_browsers"] = _discover_playwright_browsers(pw_dir)
         (outputs_dir / "worker_meta.json").write_text(
             json.dumps(metadata, indent=2, sort_keys=True),
             encoding="utf-8",

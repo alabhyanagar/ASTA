@@ -316,7 +316,7 @@ PLAYWRIGHT_ADAPTER_MANIFEST = validate_manifest(
         "support_state": "supported",
         "risk_class": "Safe",
         "prerequisites": ("docker-worker", "node>=18.0.0", "npm>=9.0.0", "playwright>=1.40.0"),
-        "tool_name": "npx",
+        "tool_name": "playwright",
         "tool_version": ">=1.40.0",
         "license": "MIT",
         "supported_os": ("linux",),
@@ -329,7 +329,7 @@ PLAYWRIGHT_ADAPTER_MANIFEST = validate_manifest(
                 "--project=", "--grep=", "--grep-invert=", "--retries=",
                 "--workers=", "--timeout=", "--global-timeout=", "--max-failures=",
                 "--update-snapshots", "--trace=", "--trace-dir=", "--screenshot=",
-                "--video=", "--output=", "--json", "--output-file=", "--shard=",
+                "--video=", "--json", "--output-file=", "--shard=",
                 "--ignore=",
             ],
             "allow_shell": False,
@@ -446,7 +446,11 @@ class PlaywrightAdapter(BaseAdapter):
         viewport: list[int] | None = None,
         draft_selectors: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Validate and normalize structured adapter inputs."""
+        """Validate and normalize structured adapter inputs.
+
+        Note: ``accessibility`` defaults to ``True`` for backward compatibility;
+        callers running non-accessibility checks must pass ``accessibility=False`` explicitly.
+        """
         if not selectors and not draft_selectors:
             raise ManifestValidationError("At least one test selector or draft selector is required")
         checked_selectors = [validate_relative_selector(sel) for sel in selectors]
@@ -482,7 +486,11 @@ class PlaywrightAdapter(BaseAdapter):
         shard: str | None = None,
         draft_selectors: list[str] | None = None,
     ) -> list[str]:
-        """Build an allowlisted argv command (never shell strings)."""
+        """Build an allowlisted argv command (never shell strings).
+
+        Note: ``accessibility`` defaults to ``True`` for backward compatibility;
+        callers running non-accessibility checks must pass ``accessibility=False`` explicitly.
+        """
         validated = self.build_input(
             selectors=selectors,
             ignore_paths=ignore_paths,

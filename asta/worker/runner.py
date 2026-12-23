@@ -438,7 +438,9 @@ class WorkerRunner:
         )
 
     def _check_target_prerequisites(self, project: Project, checks: list[PlanCheck]) -> str | None:
-        return _check_target_prerequisites_fn(project, checks)
+        return _check_target_prerequisites_fn(
+            project, checks, workspace_path=self.workspace_path
+        )
 
     def _prepare_environments(
         self,
@@ -2723,7 +2725,7 @@ class WorkerRunner:
                 stdin_open=False,
                 labels={"asta.managed": "true", "asta.run_id": run_id, "asta.type": "egress-proxy"},
             )
-            proxy_alias = f"egress-proxy-{attempt_id[:12]}"
+            proxy_alias = f"egress-proxy-{attempt_id}"
             proxy_container = client.containers.get(created["Id"])
             assert attach_net is not None
             attach_net.connect(proxy_container, aliases=[proxy_alias])
