@@ -1,0 +1,434 @@
+"""M5a Task 2 tests: shared deterministic layout audit probe and explorer multi-viewport support."""
+
+from __future__ import annotations
+
+import ast
+import json
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+from pydantic import ValidationError
+
+from asta.ai.explorer import (
+    _NODE_EXPLORE_SCRIPT,
+    ExplorationReport,
+    ExploratoryBrowserAgent,
+    ExploreConfig,
+    ExploreFinding,
+    ExploreOutcome,
+    _build_deterministic_playwright_drafts,
+    parse_explore_result_bytes,
+)
+from asta.models import Project
+from asta.worker.docker_sandbox import DockerSandbox
+from asta.worker.layout_audit import (
+    DEFAULT_THEMES,
+    DEFAULT_VIEWPORTS,
+    LAYOUT_AUDIT_JS_FUNCTION,
+    RESPONSIVE_DEFECT_KINDS,
+    SUPPORTED_BROWSERS,
+    build_layout_audit_snippet,
+    parse_browsers_list,
+    parse_themes_list,
+    parse_viewport_spec,
+    parse_viewports_list,
+)
+from asta.worker.sandbox import ExecutionResult
+
+
+def test_constants_match_contract() -> None:
+    assert DEFAULT_VIEWPORTS == {
+        "mobile": (390, 844),
+        "tablet": (768, 1024),
+        "desktop": (1280, 720),
+    }
+    assert DEFAULT_THEMES == ("light", "dark")
+    assert SUPPORTED_BROWSERS == ("chromium", "firefox", "webkit")
+    assert RESPONSIVE_DEFECT_KINDS == (
+        "horizontal_overflow",
+        "element_overlap",
+        "clipped_text",
+        "contrast_low",
+    )
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("mobile", ("mobile", 390, 844)),
+        ("tablet", ("tablet", 768, 1024)),
+        ("desktop", ("desktop", 1280, 720)),
+        (" MOBILE ", ("mobile", 390, 844)),
+        ("390x844", ("390x844", 390, 844)),
+        (" 1440x900 ", ("1440x900", 1440, 900)),
+        ("1920X1080", ("1920x1080", 1920, 1080)),
+        ("240x240", ("240x240", 240, 240)),
+        ("3840x2160", ("3840x2160", 3840, 2160)),
+    ],
+)
+def test_parse_viewport_spec_valid(raw: str, expected: tuple[str, int, int]) -> None:
+    assert parse_viewport_spec(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "0x100",
+        "239x500",
+        "5000x100",
+        "3841x720",
+        "100x3000",
+        "1280x239",
+        "1280x2161",
+        "abc",
+        "",
+        "   ",
+        "1280x",
+        "x720",
+        "1280*720",
+        "-390x844",
+    ],
+)
+def test_parse_viewport_spec_invalid(raw: str) -> None:
+    with pytest.raises(ValueError):
+        parse_viewport_spec(raw)
+
+
+def test_parse_viewports_list_dedup_and_comma_string() -> None:
+    from_list = parse_viewports_list(["mobile", "tablet", "mobile", " 1440x900 ", "390x844"])
+    assert from_list == [
+        {"name": "mobile", "width": 390, "height": 844},
+        {"name": "tablet", "width": 768, "height": 1024},
+        {"name": "1440x900", "width": 1440, "height": 900},
+    ]
+
+    from_str = parse_viewports_list("mobile, desktop, mobile, 1024x768")
+    assert from_str == [
+        {"name": "mobile", "width": 390, "height": 844},
+        {"name": "desktop", "width": 1280, "height": 720},
+        {"name": "1024x768", "width": 1024, "height": 768},
+    ]
+
+    for empty_val in ("", " , ", []):
+        with pytest.raises(ValueError):
+            parse_viewports_list(empty_val)
+
+    with pytest.raises(ValueError):
+        parse_viewports_list([""])
+
+
+def test_parse_browsers_and_themes_allowlists() -> None:
+    assert parse_browsers_list(["Chromium", "firefox", "CHROMIUM", "WebKit"]) == [
+        "chromium",
+        "firefox",
+        "webkit",
+    ]
+    assert parse_browsers_list("firefox, chromium, firefox") == ["firefox", "chromium"]
+    assert parse_themes_list(["Light", "DARK", "light"]) == ["light", "dark"]
+    assert parse_themes_list("dark, light") == ["dark", "light"]
+
+    for empty_val in ("", " , ", []):
+        with pytest.raises(ValueError):
+            parse_browsers_list(empty_val)
+        with pytest.raises(ValueError):
+            parse_themes_list(empty_val)
+
+    for bad_browser in ("safari", "edge", ";rm -rf", "chromium;id", ""):
+        with pytest.raises(ValueError):
+            parse_browsers_list([bad_browser])
+
+    for bad_theme in ("solarized", "high-contrast", ";rm -rf", ""):
+        with pytest.raises(ValueError):
+            parse_themes_list([bad_theme])
+
+
+def test_layout_audit_js_contract_and_node_syntax(tmp_path: Path) -> None:
+    snippet = build_layout_audit_snippet()
+    assert LAYOUT_AUDIT_JS_FUNCTION in snippet
+    assert "runAstaLayoutAudit" in snippet
+
+    for required in (
+        "horizontal_overflow",
+        "element_overlap",
+        "clipped_text",
+        "contrast_low",
+        "domFingerprint",
+        "ellipsis",
+        "pointerEvents",
+        "opacity",
+        "visibility",
+        "backgroundImage",
+        "aria-disabled",
+        "dialog",
+    ):
+        assert required in LAYOUT_AUDIT_JS_FUNCTION
+
+    for forbidden in ("import ", "require(", "fetch(", "XMLHttpRequest", "http://", "https://"):
+        assert forbidden not in LAYOUT_AUDIT_JS_FUNCTION
+        assert forbidden not in snippet
+
+    # Ensure single source of truth: explorer script injects the shared snippet directly
+    assert snippet in _NODE_EXPLORE_SCRIPT
+    assert "Horizontal layout overflow detected at 1280px viewport" not in _NODE_EXPLORE_SCRIPT
+
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        pytest.skip("node binary is not installed")
+
+    probe_file = tmp_path / "layout_audit_check.mjs"
+    probe_file.write_text(f"{snippet}\nexport {{ runAstaLayoutAudit, runAstaLayoutAuditFn }};\n", encoding="utf-8")
+    check_probe = subprocess.run([node_bin, "--check", str(probe_file)], capture_output=True, text=True)
+    assert check_probe.returncode == 0, check_probe.stderr
+
+    explorer_file = tmp_path / "explore_check.mjs"
+    explorer_file.write_text(_NODE_EXPLORE_SCRIPT, encoding="utf-8")
+    check_explorer = subprocess.run([node_bin, "--check", str(explorer_file)], capture_output=True, text=True)
+    assert check_explorer.returncode == 0, check_explorer.stderr
+
+
+def test_layout_audit_module_has_zero_ai_imports() -> None:
+    mod_path = Path(__file__).resolve().parent.parent / "asta" / "worker" / "layout_audit.py"
+    tree = ast.parse(mod_path.read_text(encoding="utf-8"), filename=str(mod_path))
+    allowed_stdlib = {"__future__", "re", "typing"}
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module)
+    assert imported <= allowed_stdlib, f"Unexpected imports in layout_audit.py: {imported - allowed_stdlib}"
+
+
+def test_explore_models_and_parse_support_responsive_findings() -> None:
+    cfg_default = ExploreConfig(target_url="https://app.example.com")
+    assert cfg_default.viewports == ["mobile", "desktop"]
+    assert cfg_default.browser == "chromium"
+
+    cfg_custom = ExploreConfig(
+        target_url="https://app.example.com",
+        viewports=["tablet", "1440x900"],
+        browser="firefox",
+    )
+    assert cfg_custom.viewports == ["tablet", "1440x900"]
+    assert cfg_custom.browser == "firefox"
+
+    with pytest.raises(ValidationError):
+        ExploreConfig(target_url="https://app.example.com", browser="safari")  # type: ignore[arg-type]
+
+    with pytest.raises(ValidationError):
+        ExploreConfig(target_url="https://app.example.com", viewports=["not-a-viewport"])
+
+    finding = ExploreFinding(
+        finding_id="expf_001",
+        category="element_overlap",
+        severity="medium",
+        url="https://app.example.com/",
+        detail="Overlap",
+        viewport="mobile",
+        theme="dark",
+        browser="webkit",
+    )
+    assert finding.expectation_source == "defined_universal_check"
+    assert (finding.viewport, finding.theme, finding.browser) == ("mobile", "dark", "webkit")
+
+    report = ExplorationReport(
+        explore_id="explore_1",
+        project_id="proj_1",
+        target_url="https://app.example.com",
+        origin="https://app.example.com",
+        outcome=ExploreOutcome.COMPLETED,
+        max_steps=3,
+    )
+    assert report.verdict == "Inconclusive"
+
+    raw = json.dumps(
+        {
+            "steps_executed": 1,
+            "visited_urls": ["http://127.0.0.1:4200/"],
+            "discovered_routes": ["http://127.0.0.1:4200/"],
+            "skipped_off_origin": [],
+            "steps": [
+                {"step": 1, "action": "navigate", "url": "http://127.0.0.1:4200/", "status_code": 200}
+            ],
+            "findings": [
+                {
+                    "category": "layout_overflow",
+                    "severity": "medium",
+                    "url": "http://127.0.0.1:4200/",
+                    "step_index": 1,
+                    "selector": ".hero",
+                    "viewport": "mobile",
+                    "theme": "light",
+                    "browser": "chromium",
+                    "detail": "[mobile] Horizontal overflow",
+                },
+                {
+                    "category": "element_overlap",
+                    "severity": "medium",
+                    "url": "http://127.0.0.1:4200/",
+                    "step_index": 1,
+                    "selector": "#cta",
+                    "viewport": "mobile",
+                    "theme": "dark",
+                    "browser": "firefox",
+                    "detail": "[mobile] Elements overlap",
+                },
+                {
+                    "category": "clipped_text",
+                    "severity": "low",
+                    "url": "http://127.0.0.1:4200/",
+                    "step_index": 1,
+                    "selector": ".badge",
+                    "viewport": "tablet",
+                    "theme": "light",
+                    "browser": "webkit",
+                    "detail": "[tablet] Clipped text",
+                },
+                {
+                    "category": "contrast_low",
+                    "severity": "medium",
+                    "url": "http://127.0.0.1:4200/",
+                    "step_index": 1,
+                    "selector": "p.muted",
+                    "viewport": "desktop",
+                    "theme": "dark",
+                    "browser": "chromium",
+                    "detail": "[desktop] Contrast ratio 2.3 < 4.5",
+                },
+            ],
+            "screenshots": [],
+            "trace_file": None,
+        }
+    ).encode("utf-8")
+
+    parsed = parse_explore_result_bytes(raw, expected_origin="http://127.0.0.1:4200")
+    cats = [f.category for f in parsed["findings"]]
+    assert cats == ["layout_overflow", "element_overlap", "clipped_text", "contrast_low"]
+    assert [(f.viewport, f.theme, f.browser) for f in parsed["findings"]] == [
+        ("mobile", "light", "chromium"),
+        ("mobile", "dark", "firefox"),
+        ("tablet", "light", "webkit"),
+        ("desktop", "dark", "chromium"),
+    ]
+    assert all(f.expectation_source == "defined_universal_check" for f in parsed["findings"])
+
+
+def test_explorer_passes_viewports_and_browser_and_drafts_are_multi_viewport(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    proj = Project.create("http://127.0.0.1:4205", ws, black_box=True, scope_types=["ui"])
+    recorded_cfgs: list[dict[str, Any]] = []
+
+    class _CaptureSandbox(DockerSandbox):
+        def __init__(self, *, run_id: str, **_kw: Any) -> None:
+            super().__init__(
+                docker_client=MagicMock(), artifact_dir=tmp_path / "art", labels={"run": run_id}
+            )
+            self._scratch_dir = tmp_path / "scratch" / run_id
+
+        @property
+        def is_available(self) -> bool:
+            return True
+
+        def prepare(self, req: Any) -> None:
+            assert self._scratch_dir is not None
+            self._scratch_dir.mkdir(parents=True, exist_ok=True)
+
+        def execute(self, req: Any) -> ExecutionResult:
+            assert self._scratch_dir is not None
+            recorded_cfgs.append(
+                json.loads((self._scratch_dir / "explore_config.json").read_text(encoding="utf-8"))
+            )
+            (self._scratch_dir / "explore_result.json").write_text(
+                json.dumps(
+                    {
+                        "steps_executed": 1,
+                        "visited_urls": ["http://127.0.0.1:4205/"],
+                        "discovered_routes": ["http://127.0.0.1:4205/"],
+                        "skipped_off_origin": [],
+                        "steps": [
+                            {
+                                "step": 1,
+                                "action": "navigate",
+                                "url": "http://127.0.0.1:4205/",
+                                "status_code": 200,
+                            }
+                        ],
+                        "findings": [],
+                        "screenshots": [],
+                        "trace_file": None,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return ExecutionResult(
+                exit_code=0,
+                stdout="",
+                stderr="",
+                timed_out=False,
+                killed=False,
+                duration_seconds=0.1,
+                resource_usage={},
+                artifacts=["explore_result.json"],
+            )
+
+        def read_output_file(self, rel: str, max_bytes: int = 5 * 1024 * 1024) -> bytes | None:
+            assert self._scratch_dir is not None
+            path = self._scratch_dir / rel
+            return path.read_bytes() if path.is_file() else None
+
+        def cleanup(self) -> None:
+            pass
+
+    agent = ExploratoryBrowserAgent(ws, sandbox_factory=_CaptureSandbox)
+    report = agent.explore(
+        project=proj,
+        config=ExploreConfig(
+            target_url="http://127.0.0.1:4205",
+            viewports=["mobile", "1440x900"],
+            browser="firefox",
+            allow_loopback_targets=True,
+        ),
+    )
+    assert report.outcome == ExploreOutcome.COMPLETED
+    assert report.verdict == "Inconclusive"
+    assert recorded_cfgs[0]["browser"] == "firefox"
+    assert recorded_cfgs[0]["viewports"] == [
+        {"name": "mobile", "width": 390, "height": 844},
+        {"name": "1440x900", "width": 1440, "height": 900},
+    ]
+
+    assert report.draft_dir is not None
+    draft_content = (Path(report.draft_dir) / report.draft_files[0]).read_text(encoding="utf-8")
+    assert "setViewportSize" in draft_content
+    assert '"mobile"' in draft_content and '"1440x900"' in draft_content
+
+    direct_drafts = _build_deterministic_playwright_drafts(
+        target_url="http://127.0.0.1:4205",
+        focus=None,
+        visited_urls=["http://127.0.0.1:4205/"],
+        findings=[],
+        max_files=1,
+    )
+    assert "setViewportSize" in direct_drafts[0].content
+    assert '"mobile"' in direct_drafts[0].content and '"desktop"' in direct_drafts[0].content
+
+
+def test_explorer_script_uses_engine_specific_launch_options() -> None:
+    assert "browserName === 'chromium'" in _NODE_EXPLORE_SCRIPT
+    assert "browserName === 'firefox'" in _NODE_EXPLORE_SCRIPT
+    assert "browserName === 'webkit'" in _NODE_EXPLORE_SCRIPT
+    assert "firefoxUserPrefs" in _NODE_EXPLORE_SCRIPT
+    assert "network.proxy.allow_hijacking_localhost" in _NODE_EXPLORE_SCRIPT
+    assert "--disable-dev-shm-usage" in _NODE_EXPLORE_SCRIPT
+    assert "--proxy-bypass-list=<-loopback>" in _NODE_EXPLORE_SCRIPT
+    # Ensure Chromium flags appear only once, inside the chromium branch
+    assert _NODE_EXPLORE_SCRIPT.count("--disable-dev-shm-usage") == 1
+    assert _NODE_EXPLORE_SCRIPT.count("--proxy-bypass-list=<-loopback>") == 1

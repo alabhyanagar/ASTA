@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from asta.ai.generator import validate_generated_draft
 from asta.ai.prompts import (
@@ -49,6 +49,11 @@ from asta.draft_manifest import (
 from asta.models import Project, normalize_black_box_url
 from asta.worker.auth_session import STORAGE_STATE_FILENAME, contains_any_canary, write_private_file
 from asta.worker.docker_sandbox import DockerSandbox
+from asta.worker.layout_audit import (
+    build_layout_audit_snippet,
+    parse_browsers_list,
+    parse_viewports_list,
+)
 from asta.worker.runner import WorkerRunner
 from asta.worker.sandbox import ExecutionRequest, NetworkPolicy, ResourceLimits
 
@@ -96,6 +101,9 @@ class ExploreFinding(BaseModel):
         "request_failed",
         "broken_asset",
         "layout_overflow",
+        "element_overlap",
+        "clipped_text",
+        "contrast_low",
         "a11y_violation",
         "nav_error",
     ]
@@ -105,6 +113,9 @@ class ExploreFinding(BaseModel):
     detail: str
     status_code: int | None = None
     selector: str | None = None
+    viewport: str | None = None
+    theme: str | None = None
+    browser: str | None = None
     screenshot_path: str | None = None
     trace_path: str | None = None
     expectation_source: Literal["defined_universal_check", "ai_inferred"] = (
@@ -141,6 +152,14 @@ class ExploreConfig(BaseModel):
     storage_state_ref: str | None = None
     sidecar: dict[str, Any] | None = None
     output_dir: Path | None = None
+    viewports: list[str] = Field(default_factory=lambda: ["mobile", "desktop"])
+    browser: Literal["chromium", "firefox", "webkit"] = "chromium"
+
+    @field_validator("viewports")
+    @classmethod
+    def _validate_viewports(cls, value: list[str]) -> list[str]:
+        parse_viewports_list(value)
+        return value
 
 
 class ExplorationReport(BaseModel):
@@ -230,23 +249,60 @@ async function runA11yCheck(page) {
   });
 }
 
+__ASTA_LAYOUT_AUDIT_SNIPPET__
+
 async function main() {
   const cfg = JSON.parse(fs.readFileSync('/workspace/outputs/explore_config.json', 'utf8'));
   const startUrl = cfg.target_url;
   const maxSteps = Math.max(1, Math.min(30, Number(cfg.max_steps || 10)));
   const focus = String(cfg.focus || '').trim().toLowerCase();
   const priorityPaths = Array.isArray(cfg.priority_paths) ? cfg.priority_paths : [];
+  const defaultViewports = [
+    { name: 'mobile', width: 390, height: 844 },
+    { name: 'desktop', width: 1280, height: 720 },
+  ];
+  const viewports = Array.isArray(cfg.viewports) && cfg.viewports.length > 0
+    ? cfg.viewports
+    : defaultViewports;
+  const primaryViewport = viewports.find((v) => v.name === 'desktop') || viewports[0];
+  const theme = typeof cfg.theme === 'string' && cfg.theme ? cfg.theme : 'light';
   const startOrigin = new URL(startUrl).origin;
 
-  const { chromium } = loadPlaywright();
-  const launchArgs = ['--disable-dev-shm-usage'];
-  const launchOpts = { headless: true, args: launchArgs };
-  if (process.env.HTTP_PROXY || process.env.HTTPS_PROXY) {
-    launchOpts.proxy = { server: process.env.HTTPS_PROXY || process.env.HTTP_PROXY };
-    launchArgs.push('--proxy-bypass-list=<-loopback>');
+  const pw = loadPlaywright();
+  const browserName = ['chromium', 'firefox', 'webkit'].includes(cfg.browser)
+    ? cfg.browser
+    : 'chromium';
+  const browserType = pw[browserName];
+  if (!browserType) {
+    throw new Error(`Playwright browser engine '${browserName}' is not installed in container`);
   }
-  const browser = await chromium.launch(launchOpts);
-  const ctxOpts = { ignoreHTTPSErrors: true, viewport: { width: 1280, height: 800 } };
+  const proxyServer = process.env.HTTPS_PROXY || process.env.HTTP_PROXY || null;
+  const launchOpts = { headless: true };
+  if (browserName === 'chromium') {
+    const launchArgs = ['--disable-dev-shm-usage'];
+    if (proxyServer) {
+      launchOpts.proxy = { server: proxyServer };
+      launchArgs.push('--proxy-bypass-list=<-loopback>');
+    }
+    launchOpts.args = launchArgs;
+  } else if (browserName === 'firefox') {
+    if (proxyServer) {
+      launchOpts.proxy = { server: proxyServer };
+      launchOpts.firefoxUserPrefs = {
+        'network.proxy.allow_hijacking_localhost': true,
+        'network.proxy.no_proxies_on': '',
+      };
+    }
+  } else if (browserName === 'webkit') {
+    if (proxyServer) {
+      launchOpts.proxy = { server: proxyServer };
+    }
+  }
+  const browser = await browserType.launch(launchOpts);
+  const ctxOpts = {
+    ignoreHTTPSErrors: true,
+    viewport: { width: primaryViewport.width, height: primaryViewport.height },
+  };
   if (cfg.storage_state_path && fs.existsSync(cfg.storage_state_path)) {
     ctxOpts.storageState = cfg.storage_state_path;
   }
@@ -356,9 +412,8 @@ async function main() {
             .filter((img) => img.complete && img.naturalWidth === 0)
             .map((img) => img.getAttribute('src') || '<img>')
             .slice(0, 10);
-          const overflow = document.documentElement.scrollWidth > window.innerWidth + 2;
           const clickableCount = document.querySelectorAll('button:not([disabled]),[role="button"]').length;
-          return { hrefs, brokenImgs, overflow, clickableCount };
+          return { hrefs, brokenImgs, clickableCount };
         });
 
         for (const h of domCheck.hrefs) enqueueUrl(h, false);
@@ -371,15 +426,27 @@ async function main() {
             detail: `Broken image asset failed to load: ${String(src).slice(0, 160)}`,
           });
         }
-        if (domCheck.overflow) {
-          pushStepFinding({
-            category: 'layout_overflow',
-            severity: 'low',
-            url: target,
-            step_index: currentStep,
-            detail: 'Horizontal layout overflow detected at 1280px viewport',
-          });
+        for (const vp of viewports) {
+          await page.setViewportSize({ width: vp.width, height: vp.height });
+          await page.waitForTimeout(50);
+          const layoutAudit = await runAstaLayoutAudit(page);
+          const defects = layoutAudit && Array.isArray(layoutAudit.defects) ? layoutAudit.defects : [];
+          for (const d of defects) {
+            const cat = d.kind === 'horizontal_overflow' ? 'layout_overflow' : d.kind;
+            pushStepFinding({
+              category: cat,
+              severity: d.severity || (cat === 'clipped_text' ? 'low' : 'medium'),
+              url: target,
+              step_index: currentStep,
+              selector: d.selector || null,
+              viewport: vp.name,
+              theme,
+              browser: browserName,
+              detail: `[${vp.name}] ${d.detail || d.kind}`.slice(0, 300),
+            });
+          }
         }
+        await page.setViewportSize({ width: primaryViewport.width, height: primaryViewport.height });
         const a11y = await runA11yCheck(page);
         for (const v of a11y) {
           pushStepFinding({
@@ -486,7 +553,7 @@ main().catch((err) => {
   console.error(err);
   process.exit(1);
 });
-""".strip()
+""".strip().replace("__ASTA_LAYOUT_AUDIT_SNIPPET__", build_layout_audit_snippet(), 1)
 
 
 def get_explorations_dir(workspace_path: Path, project_id: str) -> Path:
@@ -582,6 +649,9 @@ def parse_explore_result_bytes(
         "request_failed",
         "broken_asset",
         "layout_overflow",
+        "element_overlap",
+        "clipped_text",
+        "contrast_low",
         "a11y_violation",
         "nav_error",
     }
@@ -606,6 +676,9 @@ def parse_explore_result_bytes(
                 detail=str(item.get("detail") or cat)[:300],
                 status_code=int(item["status_code"]) if item.get("status_code") is not None else None,
                 selector=str(item["selector"])[:160] if item.get("selector") else None,
+                viewport=str(item["viewport"])[:40] if item.get("viewport") else None,
+                theme=str(item["theme"])[:20] if item.get("theme") else None,
+                browser=str(item["browser"])[:20] if item.get("browser") else None,
                 screenshot_path=str(item["screenshot_path"]) if item.get("screenshot_path") else None,
                 expectation_source="defined_universal_check",
             )
@@ -634,9 +707,14 @@ def _build_deterministic_playwright_drafts(
     visited_urls: Sequence[str],
     findings: list[ExploreFinding],
     max_files: int,
+    viewports: Sequence[dict[str, Any]] | None = None,
 ) -> list[SynthesizedTestFile]:
     routes = list(dict.fromkeys(visited_urls or [target_url]))[:10]
     routes_json = json.dumps(routes)
+    resolved_viewports = (
+        list(viewports) if viewports else parse_viewports_list(["mobile", "desktop"])
+    )
+    viewports_json = json.dumps(resolved_viewports)
     findings_json = json.dumps(
         [{"category": f.category, "url": f.url, "detail": f.detail} for f in findings[:10]]
     )
@@ -645,6 +723,7 @@ def _build_deterministic_playwright_drafts(
         "import { test, expect } from '@playwright/test';\n\n"
         f"// Candidate regression tests generated by ASTA explore ({focus_label}, expectation_source=ai_inferred)\n"
         f"const exploredRoutes: string[] = {routes_json};\n"
+        f"const targetViewports: Array<{{ name: string; width: number; height: number }}> = {viewports_json};\n"
         f"const observedFindings = {findings_json};\n\n"
         "test('explored routes respond cleanly without uncaught errors', async ({ page }) => {\n"
         "  const errors: string[] = [];\n"
@@ -655,8 +734,11 @@ def _build_deterministic_playwright_drafts(
         "    if (resp) {\n"
         "      expect(resp.status()).toBeLessThan(500);\n"
         "    }\n"
-        "    const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 2);\n"
-        "    expect(overflow).toBe(false);\n"
+        "    for (const vp of targetViewports) {\n"
+        "      await page.setViewportSize({ width: vp.width, height: vp.height });\n"
+        "      const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 2);\n"
+        "      expect(overflow, `Horizontal overflow at ${vp.name} (${vp.width}x${vp.height})`).toBe(false);\n"
+        "    }\n"
         "  }\n"
         "  expect(errors).toEqual([]);\n"
         "});\n\n"
@@ -854,6 +936,8 @@ class ExploratoryBrowserAgent:
         captured_artifacts: list[str] = []
         captured_trace: str | None = None
         explore_art_dir = get_explorations_dir(self.workspace_path, project.id) / explore_id / "artifacts"
+        parsed_viewports = parse_viewports_list(config.viewports)
+        parsed_browser = parse_browsers_list([config.browser])[0]
 
         try:
             if not sandbox.is_available:
@@ -903,6 +987,8 @@ class ExploratoryBrowserAgent:
                 "max_steps": config.max_steps,
                 "focus": config.focus,
                 "priority_paths": priority_paths[:10],
+                "viewports": parsed_viewports,
+                "browser": parsed_browser,
             }
             if storage_state_json is not None:
                 write_private_file(sandbox.scratch_dir / STORAGE_STATE_FILENAME, storage_state_json)
@@ -1017,6 +1103,7 @@ class ExploratoryBrowserAgent:
             visited_urls=parsed["visited_urls"],
             findings=findings,
             max_files=config.max_files,
+            viewports=parsed_viewports,
             llm_client=llm_client,
             ai_enabled=ai_enabled,
             confirm_remote_cb=confirm_remote_cb,
@@ -1151,6 +1238,7 @@ class ExploratoryBrowserAgent:
         visited_urls: Sequence[str],
         findings: list[ExploreFinding],
         max_files: int,
+        viewports: Sequence[dict[str, Any]] | None = None,
         llm_client: Any,
         ai_enabled: bool,
         confirm_remote_cb: Callable[[Any], bool] | None,
@@ -1209,6 +1297,7 @@ class ExploratoryBrowserAgent:
                 visited_urls=visited_urls,
                 findings=findings,
                 max_files=max_files,
+                viewports=viewports,
             ),
             False,
         )
