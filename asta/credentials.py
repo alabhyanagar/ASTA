@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from asta.audit import AuditActorType, AuditEventType, AuditFacade, AuditSeverity
+from asta.sqlite_utils import connect_sqlite
 
 # ==============================================================================
 # Credential Types and References
@@ -185,7 +186,7 @@ class CredentialReferenceStore:
         self._init_schema()
 
     def _init_schema(self):
-        with sqlite3.connect(self.db_path) as conn:
+        with connect_sqlite(self.db_path) as conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS credential_references (
                     reference_id TEXT PRIMARY KEY,
@@ -229,8 +230,7 @@ class CredentialReferenceStore:
 
     def get_reference(self, reference_id: str) -> CredentialReference | None:
         """Get a credential reference by ID."""
-        with sqlite3.connect(self.db_path) as conn:
-            conn.row_factory = sqlite3.Row
+        with connect_sqlite(self.db_path, row_factory=sqlite3.Row) as conn:
             row = conn.execute(
                 "SELECT * FROM credential_references WHERE reference_id = ?", (reference_id,)
             ).fetchone()
@@ -248,8 +248,7 @@ class CredentialReferenceStore:
 
     def list_references(self, project_id: str = None) -> list[CredentialReference]:
         """List all credential references."""
-        with sqlite3.connect(self.db_path) as conn:
-            conn.row_factory = sqlite3.Row
+        with connect_sqlite(self.db_path, row_factory=sqlite3.Row) as conn:
             if project_id:
                 rows = conn.execute(
                     "SELECT * FROM credential_references WHERE project_id = ?", (project_id,)
@@ -280,9 +279,9 @@ class CredentialReferenceStore:
 
     @contextmanager
     def _db_transaction(self):
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
+        conn = connect_sqlite(self.db_path, row_factory=sqlite3.Row)
         try:
+            conn.execute("BEGIN IMMEDIATE")
             yield conn
             conn.commit()
         except Exception:
@@ -412,7 +411,7 @@ class CredentialInjectionManager:
         self._init_schema()
 
     def _init_schema(self):
-        with sqlite3.connect(self.db_path) as conn:
+        with connect_sqlite(self.db_path) as conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS credential_injections (
                     injection_id TEXT PRIMARY KEY,
@@ -610,7 +609,7 @@ class CredentialInjectionManager:
 
     def _store_injection(self, injection: InjectedCredential):
         """Store injection record (without secret)."""
-        with sqlite3.connect(self.db_path) as conn:
+        with self._lock, connect_sqlite(self.db_path) as conn:
             conn.execute(
                 """
                 INSERT INTO credential_injections
@@ -694,8 +693,7 @@ class CredentialInjectionManager:
         self, run_id: str = None, check_id: str = None
     ) -> list[InjectedCredential]:
         """Get injection history (without secrets)."""
-        with sqlite3.connect(self.db_path) as conn:
-            conn.row_factory = sqlite3.Row
+        with connect_sqlite(self.db_path, row_factory=sqlite3.Row) as conn:
             query = "SELECT * FROM credential_injections WHERE 1=1"
             params = []
             if run_id:

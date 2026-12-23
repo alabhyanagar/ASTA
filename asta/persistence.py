@@ -24,11 +24,15 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from asta.sqlite_utils import connect_sqlite
+
+_ARTIFACT_STORE_LOCK = threading.Lock()
+
 
 @contextlib.contextmanager
 def _sqlite_connection(database_path: Path, *args: Any, **kwargs: Any):
     """Commit or roll back a SQLite transaction and always close its handle."""
-    connection = sqlite3.connect(database_path, *args, **kwargs)
+    connection = connect_sqlite(database_path, *args, **kwargs)
     try:
         yield connection
         if connection.in_transaction:
@@ -659,18 +663,33 @@ class ArtifactManager:
         hash_path = (
             self.artifacts_dir / "by_hash" / content_hash[:2] / content_hash[2:4] / content_hash
         )
-        hash_path.parent.mkdir(parents=True, exist_ok=True)
-        if hash_path.exists():
-            if hashlib.sha256(hash_path.read_bytes()).hexdigest() != content_hash:
-                raise OSError(f"Artifact integrity mismatch at {hash_path}")
-        else:
-            temporary_path = hash_path.with_name(f".{hash_path.name}.{uuid.uuid4().hex}.tmp")
-            try:
-                temporary_path.write_bytes(content)
-                os.replace(temporary_path, hash_path)
-            finally:
-                if temporary_path.exists():
-                    temporary_path.unlink()
+        with _ARTIFACT_STORE_LOCK:
+            hash_path.parent.mkdir(parents=True, exist_ok=True)
+            if hash_path.exists():
+                if hashlib.sha256(hash_path.read_bytes()).hexdigest() != content_hash:
+                    raise OSError(f"Artifact integrity mismatch at {hash_path}")
+            else:
+                temporary_path = hash_path.with_name(f".{hash_path.name}.{uuid.uuid4().hex}.tmp")
+                try:
+                    temporary_path.write_bytes(content)
+                    for replace_attempt in range(3):
+                        try:
+                            os.replace(temporary_path, hash_path)
+                            break
+                        except PermissionError:
+                            if replace_attempt == 2:
+                                # Another process may have already finalized the identical hash.
+                                if (
+                                    hash_path.exists()
+                                    and hashlib.sha256(hash_path.read_bytes()).hexdigest()
+                                    == content_hash
+                                ):
+                                    break
+                                raise
+                            time.sleep(0.02 * (replace_attempt + 1))
+                finally:
+                    if temporary_path.exists():
+                        temporary_path.unlink()
 
         artifact_id = f"art_{hashlib.sha256(f'{attempt_id}:{artifact_type}:{content_hash}'.encode()).hexdigest()[:16]}"
         with _sqlite_connection(self.db_path) as conn:
@@ -710,18 +729,33 @@ class ArtifactManager:
         hash_path = (
             self.artifacts_dir / "by_hash" / content_hash[:2] / content_hash[2:4] / content_hash
         )
-        hash_path.parent.mkdir(parents=True, exist_ok=True)
-        if hash_path.exists():
-            if hashlib.sha256(hash_path.read_bytes()).hexdigest() != content_hash:
-                raise OSError(f"Artifact integrity mismatch at {hash_path}")
-        else:
-            temporary_path = hash_path.with_name(f".{hash_path.name}.{uuid.uuid4().hex}.tmp")
-            try:
-                temporary_path.write_bytes(content)
-                os.replace(temporary_path, hash_path)
-            finally:
-                if temporary_path.exists():
-                    temporary_path.unlink()
+        with _ARTIFACT_STORE_LOCK:
+            hash_path.parent.mkdir(parents=True, exist_ok=True)
+            if hash_path.exists():
+                if hashlib.sha256(hash_path.read_bytes()).hexdigest() != content_hash:
+                    raise OSError(f"Artifact integrity mismatch at {hash_path}")
+            else:
+                temporary_path = hash_path.with_name(f".{hash_path.name}.{uuid.uuid4().hex}.tmp")
+                try:
+                    temporary_path.write_bytes(content)
+                    for replace_attempt in range(3):
+                        try:
+                            os.replace(temporary_path, hash_path)
+                            break
+                        except PermissionError:
+                            if replace_attempt == 2:
+                                # Another process may have already finalized the identical hash.
+                                if (
+                                    hash_path.exists()
+                                    and hashlib.sha256(hash_path.read_bytes()).hexdigest()
+                                    == content_hash
+                                ):
+                                    break
+                                raise
+                            time.sleep(0.02 * (replace_attempt + 1))
+                finally:
+                    if temporary_path.exists():
+                        temporary_path.unlink()
 
         artifact_id = f"art_{hashlib.sha256(f'run:{run_id}:{artifact_type}:{content_hash}'.encode()).hexdigest()[:16]}"
         with _sqlite_connection(self.db_path) as conn:
@@ -1371,6 +1405,14 @@ class PersistenceManager:
                 ).fetchone()
                 if row:
                     return True
+            if "worker_leases" in tables and run_ids:
+                placeholders = ",".join("?" for _ in run_ids)
+                row = conn.execute(
+                    f"SELECT 1 FROM worker_leases WHERE run_id IN ({placeholders}) LIMIT 1",
+                    tuple(run_ids),
+                ).fetchone()
+                if row:
+                    return True
         return False
 
     def delete_project_data(
@@ -1389,7 +1431,7 @@ class PersistenceManager:
         removed_files: list[str] = []
 
         with self.get_connection():
-            conn = sqlite3.connect(self.db_path, timeout=30)
+            conn = connect_sqlite(self.db_path, timeout=30)
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 tables = {

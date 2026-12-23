@@ -715,6 +715,7 @@ class AstaMCPService:
         run_name: str | None = None,
         keep_artifacts_on_fail: bool = False,
         ci_mode: bool = False,
+        max_workers: int | None = None,
     ) -> dict[str, Any]:
         """Execute approved checks exclusively through WorkerRunner + DockerSandbox."""
         project = Project.load(path_or_url, self.workspace_path)
@@ -756,6 +757,22 @@ class AstaMCPService:
                 run_kwargs["plan_selector"] = plan_selector
             if run_name is not None:
                 run_kwargs["run_name"] = run_name
+            if max_workers is not None:
+                from asta.schema import MAX_WORKERS_LIMIT
+
+                if (
+                    isinstance(max_workers, bool)
+                    or not isinstance(max_workers, int)
+                    or max_workers < 1
+                    or max_workers > MAX_WORKERS_LIMIT
+                ):
+                    return {
+                        "ok": False,
+                        "status": "invalid_usage",
+                        "error_code": "invalid_max_workers",
+                        "error": f"max_workers must be an integer between 1 and {MAX_WORKERS_LIMIT}.",
+                    }
+                run_kwargs["max_workers"] = max_workers
             summary = runner.execute_run(**run_kwargs)
         except PreflightError as exc:
             return {
@@ -1187,6 +1204,7 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
         run_name: str | None = None,
         keep_artifacts_on_fail: bool = False,
         ci_mode: bool = False,
+        max_workers: int | None = None,
     ) -> dict[str, Any]:
         """Execute approved checks exclusively inside isolated DockerSandbox containers."""
         return service.run(
@@ -1198,6 +1216,7 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
             run_name=run_name,
             keep_artifacts_on_fail=keep_artifacts_on_fail,
             ci_mode=ci_mode,
+            max_workers=max_workers,
         )
 
     @mcp.tool()
@@ -1568,11 +1587,27 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
         flake_check: bool = False,
         plan_selector: str | None = None,
         run_name: str | None = None,
+        max_workers: int | None = None,
     ) -> dict[str, Any]:
         """Rerun checks while preserving prior attempts."""
         project = Project.load(path_or_url, service.workspace_path)
         if project is None:
             return {"ok": False, "status": "not_found", "error": "Project not found."}
+        if max_workers is not None:
+            from asta.schema import MAX_WORKERS_LIMIT
+
+            if (
+                isinstance(max_workers, bool)
+                or not isinstance(max_workers, int)
+                or max_workers < 1
+                or max_workers > MAX_WORKERS_LIMIT
+            ):
+                return {
+                    "ok": False,
+                    "status": "invalid_usage",
+                    "error_code": "invalid_max_workers",
+                    "error": f"max_workers must be an integer between 1 and {MAX_WORKERS_LIMIT}.",
+                }
         runner = WorkerRunner(service.workspace_path)
         try:
             summary = runner.rerun_project(
@@ -1581,6 +1616,7 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
                 flake_check=flake_check,
                 plan_selector=plan_selector,
                 run_name=run_name,
+                max_workers=max_workers,
             )
             return {"ok": summary.exit_code == 0, **summary.to_dict()}
         except Exception as exc:
@@ -2098,6 +2134,7 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
         fail_fast: bool = False,
         timeout_override: int | None = None,
         run_name: str | None = None,
+        max_workers: int | None = None,
     ) -> dict[str, Any]:
         """Unified workflow: optional draft synthesis, plan, human-confirmed approve, and Docker run."""
         if include_drafts is not None and not allow_ai_drafts:
@@ -2202,6 +2239,7 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
             fail_fast=fail_fast,
             timeout_override=timeout_override,
             run_name=run_name,
+            max_workers=max_workers,
         )
         if drafts_generated is not None:
             run_res["drafts_generated"] = drafts_generated

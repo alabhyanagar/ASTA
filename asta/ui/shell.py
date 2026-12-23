@@ -94,8 +94,8 @@ _VALUE_OPTIONS: dict[str, frozenset[str]] = {
             "--decline-recommendation",
         }
     ),
-    "run": frozenset({"--types", "--timeout", "--plan", "--name", "--run-name"}),
-    "rerun": frozenset({"--types", "--plan", "--name", "--run-name", "--timeout"}),
+    "run": frozenset({"--types", "--timeout", "--max-workers", "--plan", "--name", "--run-name"}),
+    "rerun": frozenset({"--types", "--plan", "--name", "--run-name", "--timeout", "--max-workers"}),
     "test": frozenset(
         {
             "--types",
@@ -107,6 +107,7 @@ _VALUE_OPTIONS: dict[str, frozenset[str]] = {
             "--sidecar-port",
             "--service-sidecar",
             "--timeout",
+            "--max-workers",
             "--name",
             "--run-name",
             "--model",

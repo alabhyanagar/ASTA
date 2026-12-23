@@ -1,6 +1,6 @@
-# CLAUDE.md — ASTA Repository Guide (`v1.8.0`)
+# CLAUDE.md — ASTA Repository Guide (`v2.0.0`)
 
-> **Stage:** **M1 + M2a–M2d + M3a–M3d (`v1.8.0`)** implemented (last executed plan: [docs/plans/executed-plans/last-implemented-plan.md](docs/plans/executed-plans/last-implemented-plan.md); next milestone status in [docs/plans/current_plan.md](docs/plans/current_plan.md)).  
+> **Stage:** **M1 + M2a–M2d + M3a–M3d + M4a (`v2.0.0`)** implemented (last executed plan: [docs/plans/executed-plans/last-implemented-plan.md](docs/plans/executed-plans/last-implemented-plan.md); next milestone status in [docs/plans/current_plan.md](docs/plans/current_plan.md)).  
 > **Guardrails:** Always follow [.claude/rules/execution-guardrails.md](.claude/rules/execution-guardrails.md) (keep your session understanding, verify exact line numbers/signatures/counts on disk, inspect `git diff --name-only` after every wave).  
 > **Never modify `polycalc/`** (`polycalc/backend/app.py` is intentionally kept with OpenAPI contract flaws for testing demonstrations).
 
@@ -14,7 +14,7 @@
   .\.venv\Scripts\python.exe -m pytest tests/test_planner.py -q -o addopts= -p no:cacheprovider --basetemp $env:TEMP\asta-t-1
   .\.venv\Scripts\python.exe -m pytest tests/test_planner.py -k <test_name> -q -o addopts= -p no:cacheprovider --basetemp $env:TEMP\asta-t-2
   ```
-- **Full test verification suite** (use a fresh `$env:TEMP\asta-tests-<id>` per run; latest `v1.8.0` sandboxed host run: **560 passed, 28 skipped** (`22` Docker-daemon skips + `6` Windows-host/symlink skips); Wave 3 `79164f3` live Docker E2E across 10 suites: **57 passed, 1 skipped**, `0` leaked `asta-` networks):
+- **Full test verification suite** (use a fresh `$env:TEMP\asta-tests-<id>` per run; latest `v2.0.0` full host + live Docker run: `591 passed, 6 skipped, 1 failed` before the `check_id` hash fix, followed by `16 passed` across `test_m1_bug_garden_e2e.py`, `test_m4a_parallel_worker_pool.py`, `test_m4a_docker_e2e.py`, and `test_execution_e2e.py`; `0` leaked `asta-` networks; `6` Windows-host/symlink skips):
   ```powershell
   $testBase = Join-Path $env:TEMP ("asta-tests-" + [guid]::NewGuid().ToString("N"))
   .\.venv\Scripts\python.exe -m pytest -q -o addopts= -p no:cacheprovider --basetemp $testBase

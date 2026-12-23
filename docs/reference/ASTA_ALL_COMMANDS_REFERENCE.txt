@@ -1,7 +1,7 @@
 ================================================================================
 ASTA COMPLETE CLI COMMANDS, OPTIONS & USAGE REFERENCE
 ================================================================================
-Version       : v1.8.0 (M1 + M2a–M2d + M3a–M3d Branch-Isolated Fix Mode)
+Version       : v2.0.0 (M1 + M2a–M2d + M3a–M3d + M4a Parallel Single-Host Worker Pool)
 Entrypoints   : asta, python -m asta.cli, python -m apps.mcp.server
 Requirements  : Host Python >= 3.12 (.venv/), Docker Desktop / Linux Docker Engine
                 (worker containers run Python 3.12 inside asta-worker:1.0)
@@ -293,7 +293,7 @@ Options :
   --types TEXT           [MULTI] Replace project scope test types (repeat or CSV).
   --risk-approval CHOICE [low | medium | high | critical] New risk approval level.
   --timeout-seconds INT  New default execution timeout in seconds (> 0).
-  --max-workers INT      Maximum worker count (> 0; M1-M2c schema enforces 1).
+  --max-workers INT      Maximum worker count (1..16; default 1).
   --status CHOICE        [active | archived] Set project lifecycle status.
   --storage-state-ref TEXT
                          Credential reference (env:NAME or
@@ -674,6 +674,7 @@ Options :
   --dry-run              [FLAG] Inspect and save plan only without approving/running.
   --fail-fast            [FLAG] Stop on first check failure.
   --timeout INT          Override check timeout in seconds.
+  --max-workers INT      Maximum concurrent check workers (1..16; default from asta.toml or 1).
   --keep-artifacts-on-fail [FLAG] Preserve worker scratch artifacts on failure.
   --confirm-ownership    [FLAG] Non-interactive ownership confirmation if project
                          is not yet registered (required in --json mode).
@@ -709,6 +710,7 @@ Options :
   --types TEXT           [MULTI] Run a subset of types from saved project scope.
   --fail-fast            [FLAG] Stop after first failing check.
   --timeout INT          Override check timeout in seconds.
+  --max-workers INT      Maximum concurrent check workers (1..16; default from asta.toml or 1).
   --keep-artifacts-on-fail [FLAG] Retain worker scratch artifacts when checks fail.
   --ci-mode              [FLAG] Generate CI PR summaries (pr_summary.json/.md) and
                          failure reproduction bundles on failure; map exit codes.
@@ -739,6 +741,7 @@ Options :
   --flake-check          [FLAG] Run only checks marked Flaky in the prior run.
   --plan TEXT            Target plan revision number or plan name (defaults to
                          active selected plan).
+  --max-workers INT      Maximum concurrent check workers (1..16; default from asta.toml or 1).
   --name, --run-name TEXT Optional unique label for this rerun (used with
                          'asta diff' / 'asta report').
   --json                 [FLAG] Emit structured JSON (command="rerun").

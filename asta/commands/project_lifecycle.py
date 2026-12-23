@@ -21,6 +21,7 @@ from asta.commands.common import (
 )
 from asta.models import Project, resolve_workspace_path
 from asta.persistence import PersistenceManager
+from asta.schema import MAX_WORKERS_LIMIT
 from asta.scope import normalize_scope_types
 
 
@@ -347,9 +348,9 @@ def project_update(
             project.config.timeout_seconds = timeout_seconds
 
     if max_workers is not None:
-        if max_workers <= 0:
+        if max_workers < 1 or max_workers > MAX_WORKERS_LIMIT:
             raise AstaCliError(
-                "--max-workers must be greater than 0.",
+                f"--max-workers must be between 1 and {MAX_WORKERS_LIMIT}.",
                 exit_code=EXIT_BLOCKED_OR_INVALID,
                 status="invalid_usage",
                 error_code="invalid_config",

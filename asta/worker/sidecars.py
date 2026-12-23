@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -153,6 +154,13 @@ class SidecarManager:
         self._containers: dict[str, docker.models.containers.Container] = {}
         self._sidecar_specs: dict[str, SidecarSpec] = {}
         self._sidecar_envs: dict[str, dict[str, str]] = {}
+        self._lock = threading.RLock()
+
+    def attach_existing_network(self, network_name: str) -> None:
+        """Bind this manager to an existing run-scoped Docker bridge network."""
+        with self._lock:
+            self._network_name = network_name
+            self._network = self._client.networks.get(network_name)
 
     @property
     def _client(self) -> docker.DockerClient:
@@ -298,8 +306,9 @@ class SidecarManager:
             except APIError:
                 pass
 
-        self._containers[name] = container
-        self._sidecar_specs[name] = spec
+        with self._lock:
+            self._containers[name] = container
+            self._sidecar_specs[name] = spec
 
         try:
             container.start()
@@ -400,8 +409,9 @@ class SidecarManager:
 
     def cleanup_sidecar(self, name: str) -> bool:
         """Stop and remove a sidecar container."""
-        container = self._containers.pop(name, None)
-        self._sidecar_specs.pop(name, None)
+        with self._lock:
+            container = self._containers.pop(name, None)
+            self._sidecar_specs.pop(name, None)
 
         if container:
             try:
@@ -417,16 +427,19 @@ class SidecarManager:
 
     def cleanup_all(self) -> None:
         """Clean up all sidecars and network."""
-        for name in list(self._containers.keys()):
+        with self._lock:
+            names = list(self._containers.keys())
+        for name in names:
             self.cleanup_sidecar(name)
 
-        if self._network:
-            try:
-                self._network.remove()
-            except Exception:
-                pass
-            self._network = None
-            self._network_name = None
+        with self._lock:
+            if self._network:
+                try:
+                    self._network.remove()
+                except Exception:
+                    pass
+                self._network = None
+                self._network_name = None
 
     def list_sidecars(self) -> list[dict[str, Any]]:
         """List all running sidecars with their connection info."""

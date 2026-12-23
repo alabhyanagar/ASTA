@@ -1,6 +1,6 @@
 # ASTA CLI User Guide & Command Manual
 
-**Latest ASTA Version:** `v1.8.0` *(Package metadata: `asta 1.8.0` · Milestone baseline: `M1 + M2a–M2d + M3a–M3d Branch-Isolated Fix Mode`)*  
+**Latest ASTA Version:** `v2.0.0` *(Package metadata: `asta 2.0.0` · Milestone baseline: `M1 + M2a–M2d + M3a–M3d + M4a Parallel Single-Host Worker Pool`)*  
 **CLI Entrypoints:** `asta` (`python -m asta.cli`)  
 **Required Runtime:** Host Python `>= 3.12` (`.venv/`), Docker Desktop / Linux Docker Engine (worker containers run Python `3.12` inside `asta-worker:1.0`)
 
@@ -704,6 +704,7 @@ Command group for managing project registrations and lifecycle state inside ASTA
   - `--dry-run` *(flag)* — Inspect and persist the plan, display checks, and exit without approving or running Docker containers.
   - `--fail-fast` *(flag)* — Stop executing remaining checks immediately after the first check failure.
   - `--timeout INTEGER` — Override per-check timeout in seconds.
+  - `--max-workers INTEGER RANGE` — Maximum concurrent check workers (`1..16`; defaults to `asta.toml` `max_workers` or `1`).
   - `--keep-artifacts-on-fail` *(flag)* — Preserve worker artifacts on failed attempts for debugging.
   - `--confirm-ownership` *(flag)* — Confirm ownership/authorization non-interactively if the folder is not registered yet (required when auto-initializing with `--json`).
   - `-v`, `--verbose` *(flag)* — Print detected high-confidence inspection facts during Step 1.
@@ -744,6 +745,7 @@ Command group for managing project registrations and lifecycle state inside ASTA
   - `--types TEXT` *(repeatable)* — Narrow execution to a subset of test types from the saved project scope (repeatable or comma-separated).
   - `--fail-fast` *(flag)* — Stop execution on first failure.
   - `--timeout INTEGER` — Override per-check timeout in seconds (bounded by adapter limit).
+  - `--max-workers INTEGER RANGE` — Maximum concurrent check workers (`1..16`; defaults to `asta.toml` `max_workers` or `1`).
   - `--keep-artifacts-on-fail` *(flag)* — Preserve container scratch/diagnostic artifacts on failure.
   - `--ci-mode` *(flag)* — CI/CD mode: also generates `pr_summary.json` and `pr_summary.md` under `reports/<run_id>/`, plus `failure_bundle.json` / `.b64` whenever any check fails or errors.
   - `--plan TEXT` — Target a specific plan revision number or plan name (defaults to active selected plan).
@@ -781,6 +783,7 @@ Command group for managing project registrations and lifecycle state inside ASTA
   - `--types TEXT` *(repeatable)* — Select types from the saved project scope.
   - `--flake-check` *(flag)* — Quarantine flaky tests: only rerun checks classified as `Flaky` in the prior run.
   - `--plan TEXT` — Target a specific plan revision number or plan name.
+  - `--max-workers INTEGER RANGE` — Maximum concurrent check workers (`1..16`; defaults to `asta.toml` `max_workers` or `1`).
   - `--name`, `--run-name TEXT` — Assign a unique memorable label to this rerun.
   - `--json` *(flag)* — Emit structured JSON (`command: "rerun"`, includes `prior_run_id` and `flake_check`).
   - `-h`, `--help` — Show command help.
@@ -990,7 +993,7 @@ risk_approval = "low"   # low | medium | high | critical
 
 [execution]
 timeout_seconds = 300   # integer 1..300
-max_workers = 1         # must be 1 (schema v1 enforces single worker)
+max_workers = 1         # integer 1..16 (parallel per-check worker pool; default 1)
 
 [api]
 # target_url = "https://staging.example.com/"

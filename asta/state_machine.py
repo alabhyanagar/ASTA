@@ -18,9 +18,11 @@ import threading
 import uuid
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
+
+from asta.sqlite_utils import connect_sqlite, sqlite_transaction
 
 
 def _worker_process_is_alive(pid: int) -> bool:
@@ -164,6 +166,7 @@ VALID_CHECK_TRANSITIONS = {
         CheckState.COMPLETED,
         CheckState.FAILED,
         CheckState.CANCELLED,
+        CheckState.SKIPPED,
         CheckState.BLOCKED,
         CheckState.UNSUPPORTED,
     },
@@ -237,7 +240,7 @@ class StateMachineEngine:
 
     def _init_tables(self):
         """Initialize state machine tables."""
-        with sqlite3.connect(self.db_path) as conn:
+        with sqlite_transaction(self.db_path) as conn:
             # Run state tracking
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS run_state_machine (
@@ -292,9 +295,15 @@ class StateMachineEngine:
                     attempt_count INTEGER DEFAULT 0,
                     last_attempt_id TEXT,
                     error_message TEXT,
-                    metadata_json TEXT
+                    metadata_json TEXT,
+                    worker_id TEXT
                 )
             """)
+            check_cols = {
+                row[1] for row in conn.execute("PRAGMA table_info(check_state_machine)").fetchall()
+            }
+            if "worker_id" not in check_cols:
+                conn.execute("ALTER TABLE check_state_machine ADD COLUMN worker_id TEXT")
 
             # Attempt tracking
             conn.execute("""
@@ -330,7 +339,7 @@ class StateMachineEngine:
                 )
             """)
 
-            # Active worker registry (singleton enforcement)
+            # Active worker registry (singleton run-coordinator enforcement)
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS active_worker (
                     worker_id TEXT PRIMARY KEY,
@@ -341,6 +350,29 @@ class StateMachineEngine:
                     metadata_json TEXT
                 )
             """)
+
+            # Per-check worker leases for M4a parallel execution within a run
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS worker_leases (
+                    lease_id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    check_id TEXT NOT NULL,
+                    worker_id TEXT NOT NULL,
+                    pid INTEGER NOT NULL,
+                    resource_group TEXT,
+                    acquired_at TEXT NOT NULL,
+                    heartbeat_at TEXT NOT NULL,
+                    lease_expires_at TEXT NOT NULL,
+                    UNIQUE(run_id, check_id)
+                )
+            """)
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_worker_leases_run ON worker_leases(run_id)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_worker_leases_group "
+                "ON worker_leases(run_id, resource_group)"
+            )
 
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS run_snapshots (
@@ -581,8 +613,7 @@ class StateMachineEngine:
 
     def get_run_state(self, run_id: str) -> dict | None:
         """Get current run state."""
-        with closing(sqlite3.connect(self.db_path)) as conn:
-            conn.row_factory = sqlite3.Row
+        with closing(connect_sqlite(self.db_path, row_factory=sqlite3.Row)) as conn:
             row = conn.execute(
                 "SELECT * FROM run_state_machine WHERE run_id = ?", (run_id,)
             ).fetchone()
@@ -832,12 +863,166 @@ class StateMachineEngine:
             return True
 
     # ==========================================================================
+    # Per-Check Worker Leases (M4a, ASTA-401)
+    # ==========================================================================
+
+    def acquire_check_lease(
+        self,
+        run_id: str,
+        check_id: str,
+        worker_id: str,
+        *,
+        max_workers: int,
+        resource_group: str | None = None,
+        lease_ttl_seconds: int = 120,
+    ) -> tuple[bool, str, str | None]:
+        """Atomically acquire a bounded per-check worker lease within one run."""
+        if max_workers < 1:
+            return False, "max_workers must be >= 1", None
+        with self._worker_lock, self._db_transaction() as conn:
+            now_dt = datetime.now(UTC)
+            now = now_dt.isoformat().replace("+00:00", "Z")
+            expires_at = (now_dt + timedelta(seconds=max(10, int(lease_ttl_seconds)))).isoformat().replace(
+                "+00:00", "Z"
+            )
+            # Reclaim expired or dead-PID leases for this run.
+            existing_leases = conn.execute(
+                "SELECT lease_id, pid, lease_expires_at FROM worker_leases WHERE run_id = ?",
+                (run_id,),
+            ).fetchall()
+            for lease_row in existing_leases:
+                l_pid = lease_row["pid"]
+                l_exp = lease_row["lease_expires_at"]
+                if l_exp < now or (not l_pid or not _worker_process_is_alive(int(l_pid))):
+                    conn.execute(
+                        "DELETE FROM worker_leases WHERE lease_id = ?",
+                        (lease_row["lease_id"],),
+                    )
+
+            run_row = conn.execute(
+                "SELECT state FROM run_state_machine WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if run_row is not None and RunState(run_row["state"]) in (
+                RunState.CANCELLED,
+                RunState.COMPLETED,
+                RunState.FAILED,
+                RunState.PARTIAL,
+                RunState.BLOCKED,
+                RunState.NO_RESULT,
+            ):
+                return False, f"Run {run_id} is in terminal state {run_row['state']}", None
+
+            dup = conn.execute(
+                "SELECT lease_id FROM worker_leases WHERE run_id = ? AND check_id = ?",
+                (run_id, check_id),
+            ).fetchone()
+            if dup is not None:
+                return False, f"Check {check_id} already leased", None
+
+            if resource_group is not None:
+                busy = conn.execute(
+                    "SELECT lease_id FROM worker_leases WHERE run_id = ? AND resource_group = ? LIMIT 1",
+                    (run_id, resource_group),
+                ).fetchone()
+                if busy is not None:
+                    return False, f"Resource group '{resource_group}' busy", None
+
+            active_count = conn.execute(
+                "SELECT COUNT(*) FROM worker_leases WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()[0]
+            if int(active_count) >= int(max_workers):
+                return False, f"Worker pool at capacity ({active_count}/{max_workers})", None
+
+            lease_id = f"lease_{uuid.uuid4().hex[:12]}"
+            conn.execute(
+                """
+                INSERT INTO worker_leases
+                (lease_id, run_id, check_id, worker_id, pid, resource_group, acquired_at, heartbeat_at, lease_expires_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    lease_id,
+                    run_id,
+                    check_id,
+                    worker_id,
+                    os.getpid(),
+                    resource_group,
+                    now,
+                    now,
+                    expires_at,
+                ),
+            )
+            conn.execute(
+                "UPDATE check_state_machine SET worker_id = ? WHERE check_id = ?",
+                (worker_id, check_id),
+            )
+            return True, "Lease acquired", lease_id
+
+    def heartbeat_check_lease(self, lease_id: str, *, lease_ttl_seconds: int = 120) -> bool:
+        """Extend an active per-check worker lease TTL."""
+        now_dt = datetime.now(UTC)
+        now = now_dt.isoformat().replace("+00:00", "Z")
+        expires_at = (now_dt + timedelta(seconds=max(10, int(lease_ttl_seconds)))).isoformat().replace(
+            "+00:00", "Z"
+        )
+        with self._db_transaction() as conn:
+            cur = conn.execute(
+                "UPDATE worker_leases SET heartbeat_at = ?, lease_expires_at = ? WHERE lease_id = ?",
+                (now, expires_at, lease_id),
+            )
+            return cur.rowcount > 0
+
+    def release_check_lease(self, lease_id: str, *, check_id: str | None = None) -> bool:
+        """Release one per-check worker lease cleanly."""
+        with self._worker_lock, self._db_transaction() as conn:
+            if check_id is not None:
+                cur = conn.execute(
+                    "DELETE FROM worker_leases WHERE lease_id = ? AND check_id = ?",
+                    (lease_id, check_id),
+                )
+            else:
+                cur = conn.execute(
+                    "DELETE FROM worker_leases WHERE lease_id = ?",
+                    (lease_id,),
+                )
+            return cur.rowcount > 0
+
+    def list_active_leases(self, run_id: str | None = None) -> list[dict]:
+        """List currently persisted per-check leases."""
+        with closing(connect_sqlite(self.db_path, row_factory=sqlite3.Row)) as conn:
+            if run_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM worker_leases WHERE run_id = ? ORDER BY acquired_at ASC",
+                    (run_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM worker_leases ORDER BY acquired_at ASC"
+                ).fetchall()
+            return [dict(row) for row in rows]
+
+    def has_any_active_run(self) -> bool:
+        """Return True if any live active coordinator worker or executing run exists."""
+        with closing(connect_sqlite(self.db_path, row_factory=sqlite3.Row)) as conn:
+            workers = conn.execute("SELECT pid FROM active_worker").fetchall()
+            for row in workers:
+                pid = row["pid"]
+                if pid and _worker_process_is_alive(int(pid)):
+                    return True
+            run_row = conn.execute(
+                "SELECT 1 FROM run_state_machine WHERE state IN (?, ?) LIMIT 1",
+                (RunState.INITIALIZING.value, RunState.RUNNING.value),
+            ).fetchone()
+            return run_row is not None
+
+    # ==========================================================================
     # Restart/Resume
     # ==========================================================================
 
     def get_audit_events(self, entity_type: str, entity_id: str) -> list[dict]:
-        with closing(sqlite3.connect(self.db_path)) as conn:
-            conn.row_factory = sqlite3.Row
+        with closing(connect_sqlite(self.db_path, row_factory=sqlite3.Row)) as conn:
             rows = conn.execute(
                 "SELECT * FROM audit_events WHERE entity_type = ? AND entity_id = ? ORDER BY timestamp",
                 (entity_type, entity_id),
@@ -845,8 +1030,7 @@ class StateMachineEngine:
             return [dict(row) for row in rows]
 
     def get_checks_for_run(self, run_id: str) -> list[dict]:
-        with closing(sqlite3.connect(self.db_path)) as conn:
-            conn.row_factory = sqlite3.Row
+        with closing(connect_sqlite(self.db_path, row_factory=sqlite3.Row)) as conn:
             rows = conn.execute(
                 "SELECT * FROM check_state_machine WHERE run_id = ? ORDER BY rowid ASC",
                 (run_id,),
@@ -854,8 +1038,7 @@ class StateMachineEngine:
             return [dict(row) for row in rows]
 
     def get_attempts_for_check(self, check_id: str) -> list[dict]:
-        with closing(sqlite3.connect(self.db_path)) as conn:
-            conn.row_factory = sqlite3.Row
+        with closing(connect_sqlite(self.db_path, row_factory=sqlite3.Row)) as conn:
             rows = conn.execute(
                 "SELECT * FROM attempt_state_machine WHERE check_id = ? ORDER BY attempt_number ASC",
                 (check_id,),
@@ -863,8 +1046,7 @@ class StateMachineEngine:
             return [dict(row) for row in rows]
 
     def get_latest_run(self, project_id: str | None = None) -> dict | None:
-        with closing(sqlite3.connect(self.db_path)) as conn:
-            conn.row_factory = sqlite3.Row
+        with closing(connect_sqlite(self.db_path, row_factory=sqlite3.Row)) as conn:
             if project_id:
                 row = conn.execute(
                     "SELECT * FROM run_state_machine WHERE project_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
@@ -877,16 +1059,14 @@ class StateMachineEngine:
             return dict(row) if row else None
 
     def get_check_state(self, check_id: str) -> dict | None:
-        with closing(sqlite3.connect(self.db_path)) as conn:
-            conn.row_factory = sqlite3.Row
+        with closing(connect_sqlite(self.db_path, row_factory=sqlite3.Row)) as conn:
             row = conn.execute(
                 "SELECT * FROM check_state_machine WHERE check_id = ?", (check_id,)
             ).fetchone()
             return dict(row) if row else None
 
     def get_attempt_state(self, attempt_id: str) -> dict | None:
-        with closing(sqlite3.connect(self.db_path)) as conn:
-            conn.row_factory = sqlite3.Row
+        with closing(connect_sqlite(self.db_path, row_factory=sqlite3.Row)) as conn:
             row = conn.execute(
                 "SELECT * FROM attempt_state_machine WHERE attempt_id = ?", (attempt_id,)
             ).fetchone()
@@ -911,6 +1091,9 @@ class StateMachineEngine:
                 ):
                     conn.execute(
                         "DELETE FROM active_worker WHERE worker_id = ?", (worker["worker_id"],)
+                    )
+                    conn.execute(
+                        "DELETE FROM worker_leases WHERE run_id = ?", (worker["run_id"],)
                     )
                     continue
                 now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
@@ -954,6 +1137,9 @@ class StateMachineEngine:
                 conn.execute(
                     "DELETE FROM active_worker WHERE worker_id = ?", (worker["worker_id"],)
                 )
+                conn.execute(
+                    "DELETE FROM worker_leases WHERE run_id = ?", (worker["run_id"],)
+                )
                 self._log_transition(
                     conn,
                     "run",
@@ -964,12 +1150,18 @@ class StateMachineEngine:
                     "Worker process stopped; run paused at the last durable checkpoint.",
                 )
                 recovered.append(worker["run_id"])
+        # Also reclaim any stale worker leases whose owning PID exited.
+        with self._db_transaction() as conn:
+            stale_leases = conn.execute("SELECT lease_id, pid FROM worker_leases").fetchall()
+            for lease in stale_leases:
+                l_pid = lease["pid"]
+                if not l_pid or not _worker_process_is_alive(int(l_pid)):
+                    conn.execute("DELETE FROM worker_leases WHERE lease_id = ?", (lease["lease_id"],))
         return recovered
 
     def resume_run(self, run_id: str, worker_id: str) -> tuple[bool, str, dict | None]:
         """Resume only from an explicit paused checkpoint."""
-        with closing(sqlite3.connect(self.db_path)) as conn:
-            conn.row_factory = sqlite3.Row
+        with closing(connect_sqlite(self.db_path, row_factory=sqlite3.Row)) as conn:
             run = conn.execute(
                 "SELECT * FROM run_state_machine WHERE run_id = ?", (run_id,)
             ).fetchone()
@@ -1099,6 +1291,7 @@ class StateMachineEngine:
                 (RunState.CANCELLED.value, now, now, run_id),
             )
             conn.execute("DELETE FROM active_worker WHERE run_id = ?", (run_id,))
+            conn.execute("DELETE FROM worker_leases WHERE run_id = ?", (run_id,))
             self._log_transition(
                 conn,
                 "run",
@@ -1230,8 +1423,7 @@ class StateMachineEngine:
             )
 
     def get_run_snapshot_history(self, run_id: str) -> list[dict]:
-        with closing(sqlite3.connect(self.db_path)) as conn:
-            conn.row_factory = sqlite3.Row
+        with closing(connect_sqlite(self.db_path, row_factory=sqlite3.Row)) as conn:
             rows = conn.execute(
                 "SELECT * FROM run_snapshots WHERE run_id = ? ORDER BY snapshot_at",
                 (run_id,),
@@ -1244,17 +1436,8 @@ class StateMachineEngine:
     @contextmanager
     def _db_transaction(self):
         """Database transaction context manager."""
-        conn = sqlite3.connect(self.db_path, timeout=30)
-        conn.row_factory = sqlite3.Row
-        try:
-            conn.execute("BEGIN IMMEDIATE")
+        with sqlite_transaction(self.db_path, immediate=True, timeout=30) as conn:
             yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
 
     def _log_transition(
         self,
@@ -1486,6 +1669,7 @@ class RunStateMachine:
             conn.execute(
                 "DELETE FROM active_worker WHERE worker_id = ? AND run_id = ?", (worker_id, run_id)
             )
+            conn.execute("DELETE FROM worker_leases WHERE run_id = ?", (run_id,))
             self.engine._log_transition(
                 conn,
                 "run",
@@ -1542,6 +1726,7 @@ class RunStateMachine:
                 "DELETE FROM active_worker WHERE run_id = ? OR worker_id = ?",
                 (run_id, worker_id),
             )
+            conn.execute("DELETE FROM worker_leases WHERE run_id = ?", (run_id,))
             self.engine._log_transition(
                 conn,
                 "run",

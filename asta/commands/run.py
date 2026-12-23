@@ -21,6 +21,7 @@ from asta.commands.common import (
 from asta.models import resolve_workspace_path
 from asta.persistence import PersistenceManager
 from asta.reporting import ReportComposer
+from asta.schema import MAX_WORKERS_LIMIT
 from asta.worker.runner import BlockedExecutionError, PreflightError, WorkerRunner
 
 
@@ -30,6 +31,12 @@ from asta.worker.runner import BlockedExecutionError, PreflightError, WorkerRunn
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON.")
 @click.option("--fail-fast", is_flag=True, help="Stop execution on first failure.")
 @click.option("--timeout", type=int, help="Override timeout in seconds.")
+@click.option(
+    "--max-workers",
+    type=click.IntRange(1, MAX_WORKERS_LIMIT),
+    default=None,
+    help=f"Maximum concurrent check workers (1..{MAX_WORKERS_LIMIT}; defaults to asta.toml max_workers or 1).",
+)
 @click.option("--keep-artifacts-on-fail", is_flag=True, help="Preserve artifacts on failure.")
 @click.option("--ci-mode", is_flag=True, help="CI/CD mode: threshold-based exit codes, PR summaries.")
 @click.option(
@@ -51,6 +58,7 @@ def sta_run(
     json_mode: bool,
     fail_fast: bool,
     timeout: int | None,
+    max_workers: int | None,
     keep_artifacts_on_fail: bool,
     ci_mode: bool,
     plan_selector: str | None,
@@ -97,6 +105,8 @@ def sta_run(
             run_kwargs["plan_selector"] = plan_selector
         if run_name is not None:
             run_kwargs["run_name"] = run_name
+        if max_workers is not None:
+            run_kwargs["max_workers"] = max_workers
         summary = runner.execute_run(**run_kwargs)
     except PreflightError as exc:
         raise AstaCliError(

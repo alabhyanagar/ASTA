@@ -101,6 +101,12 @@ from asta.scope import normalize_scope_types
     default=None,
     help="Bind and execute a verified draft bundle directory (requires --allow-ai-drafts).",
 )
+@click.option(
+    "--max-workers",
+    type=click.IntRange(1, 16),
+    default=None,
+    help="Maximum concurrent check workers (1..16; defaults to asta.toml max_workers or 1).",
+)
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON")
 def sta_test(
     path: str | None,
@@ -123,6 +129,7 @@ def sta_test(
     run_name: str | None,
     json_mode: bool,
     ai_enabled: bool | None = None,
+    max_workers: int | None = None,
     model_override: str | None = None,
     focus: str | None = None,
     max_files: int = 5,
@@ -559,6 +566,8 @@ def sta_test(
         }
         if run_name is not None:
             run_kwargs["run_name"] = run_name
+        if max_workers is not None:
+            run_kwargs["max_workers"] = max_workers
         summary = runner.execute_run(**run_kwargs)
     except PreflightError as exc:
         raise AstaCliError(

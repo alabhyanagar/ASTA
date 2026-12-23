@@ -115,7 +115,7 @@ class BaseSandbox(ABC):
     """
 
     def __init__(self) -> None:
-        self._sandbox_id = str(uuid.uuid4())[:8]
+        self._sandbox_id = uuid.uuid4().hex[:12]
         self._prepared = False
 
     @property

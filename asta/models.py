@@ -78,13 +78,24 @@ class ProjectConfig:
     timeout_seconds: int = 300
     max_workers: int = 1
 
+    def __post_init__(self) -> None:
+        from asta.schema import MAX_WORKERS_LIMIT
+
+        if isinstance(self.max_workers, bool) or not isinstance(self.max_workers, int):
+            raise ValueError(f"max_workers must be an integer between 1 and {MAX_WORKERS_LIMIT}")
+        if self.max_workers < 1 or self.max_workers > MAX_WORKERS_LIMIT:
+            raise ValueError(
+                f"max_workers must be between 1 and {MAX_WORKERS_LIMIT}, got {self.max_workers}"
+            )
+
     def to_dict(self) -> dict:
         return {"timeout_seconds": self.timeout_seconds, "max_workers": self.max_workers}
 
     @classmethod
     def from_dict(cls, data: dict) -> "ProjectConfig":
         return cls(
-            timeout_seconds=data.get("timeout_seconds", 300), max_workers=data.get("max_workers", 1)
+            timeout_seconds=data.get("timeout_seconds", 300),
+            max_workers=data.get("max_workers", 1),
         )
 
 

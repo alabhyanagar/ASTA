@@ -17,6 +17,7 @@ from asta.commands.common import (
     run_summary_outcome,
 )
 from asta.models import Project, resolve_workspace_path
+from asta.schema import MAX_WORKERS_LIMIT
 from asta.state_machine import RunStateMachine
 from asta.worker.runner import BlockedExecutionError, PreflightError, WorkerRunner
 
@@ -28,6 +29,12 @@ from asta.worker.runner import BlockedExecutionError, PreflightError, WorkerRunn
 @click.option("--flake-check", is_flag=True, help="Quarantine flaky tests: only rerun flaky checks from prior run.")
 @click.option("--fail-fast", is_flag=True, help="Stop execution on first failure.")
 @click.option("--timeout", type=int, help="Override timeout in seconds.")
+@click.option(
+    "--max-workers",
+    type=click.IntRange(1, MAX_WORKERS_LIMIT),
+    default=None,
+    help=f"Maximum concurrent check workers (1..{MAX_WORKERS_LIMIT}; defaults to asta.toml max_workers or 1).",
+)
 @click.option("--keep-artifacts-on-fail", is_flag=True, help="Preserve artifacts on failure.")
 @click.option(
     "--plan",
@@ -49,6 +56,7 @@ def sta_rerun(
     flake_check: bool,
     fail_fast: bool,
     timeout: int | None,
+    max_workers: int | None,
     keep_artifacts_on_fail: bool,
     plan_selector: str | None,
     run_name: str | None,
@@ -141,6 +149,8 @@ def sta_rerun(
             rerun_kwargs["plan_selector"] = plan_selector
         if run_name is not None:
             rerun_kwargs["run_name"] = run_name
+        if max_workers is not None:
+            rerun_kwargs["max_workers"] = max_workers
         summary = runner.rerun_project(**rerun_kwargs)
     except PreflightError as exc:
         raise AstaCliError(

@@ -8,6 +8,8 @@ from typing import Any
 
 import jsonschema
 
+MAX_WORKERS_LIMIT = 16
+
 ASTA_TOML_SCHEMA = {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "title": "ASTA project configuration v1",
@@ -42,7 +44,7 @@ ASTA_TOML_SCHEMA = {
             "required": ["timeout_seconds", "max_workers"],
             "properties": {
                 "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 300},
-                "max_workers": {"const": 1},
+                "max_workers": {"type": "integer", "minimum": 1, "maximum": MAX_WORKERS_LIMIT},
             },
             "additionalProperties": False,
         },

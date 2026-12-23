@@ -23,6 +23,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from asta.sqlite_utils import connect_sqlite
+
 # ==============================================================================
 # Audit Event Types
 # ==============================================================================
@@ -448,8 +450,8 @@ class AuditLogger:
             "metadata_json",
             "redacted_fields_json",
         )
-        source = sqlite3.connect(legacy_path)
-        target = sqlite3.connect(self.db_path)
+        source = connect_sqlite(legacy_path)
+        target = connect_sqlite(self.db_path)
         try:
             source_tables = {
                 row[0]
@@ -489,7 +491,7 @@ class AuditLogger:
 
     def _init_schema(self):
         """Initialize audit event table."""
-        with sqlite3.connect(self.db_path) as conn:
+        with connect_sqlite(self.db_path) as conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS audit_events (
                     event_id TEXT PRIMARY KEY,
@@ -648,15 +650,13 @@ class AuditLogger:
         query += " ORDER BY timestamp DESC LIMIT ?"
         params.append(limit)
 
-        with sqlite3.connect(self.db_path) as conn:
-            conn.row_factory = sqlite3.Row
+        with connect_sqlite(self.db_path, row_factory=sqlite3.Row) as conn:
             cursor = conn.execute(query, params)
             return [dict(row) for row in cursor.fetchall()]
 
     def get_event(self, event_id: str) -> dict | None:
         """Get a single audit event by ID."""
-        with sqlite3.connect(self.db_path) as conn:
-            conn.row_factory = sqlite3.Row
+        with connect_sqlite(self.db_path, row_factory=sqlite3.Row) as conn:
             row = conn.execute(
                 "SELECT * FROM audit_events WHERE event_id = ?", (event_id,)
             ).fetchone()
@@ -668,9 +668,9 @@ class AuditLogger:
 
     @contextmanager
     def _db_transaction(self):
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
+        conn = connect_sqlite(self.db_path, row_factory=sqlite3.Row)
         try:
+            conn.execute("BEGIN IMMEDIATE")
             yield conn
             conn.commit()
         except Exception:

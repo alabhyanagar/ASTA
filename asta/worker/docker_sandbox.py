@@ -933,7 +933,15 @@ class DockerSandbox(BaseSandbox):
             }
 
         scratch_dir = (self._artifact_dir / f"scratch-{self.sandbox_id}").resolve()
-        scratch_dir.mkdir(parents=True, exist_ok=True)
+        for _attempt in range(3):
+            try:
+                scratch_dir.mkdir(parents=True, exist_ok=False)
+                break
+            except FileExistsError:
+                self._sandbox_id = uuid.uuid4().hex[:12]
+                scratch_dir = (self._artifact_dir / f"scratch-{self.sandbox_id}").resolve()
+        else:
+            scratch_dir.mkdir(parents=True, exist_ok=True)
         (scratch_dir / "tmp").mkdir(exist_ok=True)
         try:
             os.chmod(scratch_dir, 0o777)

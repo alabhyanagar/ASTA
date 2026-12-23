@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 import time
 from pathlib import Path
 
@@ -18,6 +17,7 @@ from asta.commands.common import (
     resolve_project_for_cli,
 )
 from asta.models import Project, resolve_workspace_path
+from asta.sqlite_utils import connect_sqlite
 from asta.state_machine import RunState, RunStateMachine
 from asta.worker.docker_sandbox import DockerSandbox
 
@@ -169,7 +169,7 @@ def _cancel_specific_run(
     cancel_msg = "Cancelled"
     worker_pid = None
     if sm is not None:
-        with sqlite3.connect(db_path) as conn:
+        with connect_sqlite(db_path) as conn:
             worker_row = conn.execute(
                 "SELECT pid FROM active_worker WHERE run_id = ?",
                 (target_run_id,),
@@ -314,7 +314,7 @@ def _cancel_active_run(
     worker_pid = None
     sm = RunStateMachine(db_path) if db_path.exists() else None
     if sm is not None:
-        with sqlite3.connect(db_path) as conn:
+        with connect_sqlite(db_path) as conn:
             worker_row = conn.execute(
                 "SELECT pid FROM active_worker WHERE run_id = ?",
                 (active_run_id,),
@@ -358,10 +358,6 @@ def _cancel_active_run(
     )
     if not json_mode:
         click.echo(f"  State: {cancel_msg}")
-    else:
-        cleanup_info = DockerSandbox.cleanup_by_run_id(active_run_id)
-        if not json_mode:
-            click.echo("  Run cancelled")
 
     if worker_pid is None:
         _update_run_json_for_cancel(workspace_path, active_run_id, cleanup_info)
