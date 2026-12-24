@@ -19,7 +19,7 @@ from collections import deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor
 from concurrent.futures import wait as futures_wait
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -42,12 +42,13 @@ from asta.evaluator import (
     analyze_executed_pytest_assertions,
 )
 from asta.models import Plan, Project, validate_run_name_available
-from asta.persistence import PersistenceManager
+from asta.persistence import PersistenceManager, _is_sha256_hex
 from asta.planner import PlanCheck
 from asta.recommendation import ApprovalBinding, RecommendationReviewWorkflow
 from asta.reporting import ReportComposer
 from asta.schema import MAX_WORKERS_LIMIT
 from asta.state_machine import AttemptState, CheckState, RunState, RunStateMachine
+from asta.visual_diff import VisualDiffResult, compare_png_bytes, make_snapshot_key
 from asta.worker.auth_session import (
     AUTH_HEADERS_CONTAINER_PATH,
     AUTH_HEADERS_FILENAME,
@@ -272,6 +273,519 @@ class FixRegressionResult:
     sandbox_error: str | None = None
     selectors_run: tuple[str, ...] = ()
     pytest_output: PytestExecutionOutput | None = None
+
+
+@dataclass(frozen=True)
+class VisualLayoutEvaluation:
+    """Deterministic host-side visual diff and responsive layout audit outcome."""
+
+    layout_defects: list[dict[str, Any]] = field(default_factory=list)
+    visual_diffs: list[dict[str, Any]] = field(default_factory=list)
+    visual_candidates: list[dict[str, Any]] = field(default_factory=list)
+    visual_status: str | None = None
+    raw_outcome_override: str | None = None
+    reason_override: str | None = None
+
+
+def evaluate_playwright_visual_and_layout(
+    *,
+    persistence: PersistenceManager,
+    run_id: str,
+    project_id: str | None,
+    spec: dict[str, Any],
+    layout_audit_bytes: bytes | None,
+    visual_artifacts_by_filename: dict[str, dict[str, Any]],
+    quarantined_filenames: set[str],
+    artifact_refs: dict[str, Any],
+    audit: AuditFacade | None = None,
+    attempt_id: str | None = None,
+) -> VisualLayoutEvaluation:
+    """Compare expected Playwright visual captures against baselines and inspect layout defects."""
+    visual_enabled = bool(spec.get("visual", False))
+    responsive_enabled = bool(spec.get("responsive", False))
+    fail_on_missing_baseline = bool(spec.get("fail_on_missing_baseline", False))
+    default_browser = str(spec.get("browser") or "chromium").strip().lower()
+    is_black_box = spec.get("execution_mode") == "black_box_web"
+
+    if not visual_enabled and not responsive_enabled and layout_audit_bytes is None:
+        return VisualLayoutEvaluation()
+
+    try:
+        max_diff_ratio = float(spec.get("max_diff_ratio", 0.005))
+        channel_tolerance = int(spec.get("channel_tolerance", 8))
+        if not (0.0 <= max_diff_ratio <= 1.0) or not (0 <= channel_tolerance <= 255):
+            raise ValueError("Visual thresholds out of range")
+    except (TypeError, ValueError) as exc:
+        err_msg = f"Invalid visual comparison thresholds: {exc}"
+        return VisualLayoutEvaluation(
+            visual_diffs=(
+                [
+                    {
+                        **VisualDiffResult(
+                            snapshot_key="",
+                            browser=default_browser,
+                            viewport="",
+                            theme="",
+                            status="error",
+                            reason=err_msg,
+                        ).model_dump(),
+                        "baseline_artifact_id": None,
+                        "actual_artifact_id": None,
+                        "diff_artifact_id": None,
+                    }
+                ]
+                if visual_enabled
+                else []
+            ),
+            visual_status="error" if visual_enabled else None,
+            raw_outcome_override="error",
+            reason_override=err_msg,
+        )
+
+    if layout_audit_bytes is None:
+        if visual_enabled:
+            err_msg = "Required layout_audit.json evidence is missing for visual check"
+            return VisualLayoutEvaluation(
+                visual_diffs=[
+                    {
+                        **VisualDiffResult(
+                            snapshot_key="",
+                            browser=default_browser,
+                            viewport="",
+                            theme="",
+                            status="error",
+                            max_diff_ratio=max_diff_ratio,
+                            channel_tolerance=channel_tolerance,
+                            reason=err_msg,
+                        ).model_dump(),
+                        "baseline_artifact_id": None,
+                        "actual_artifact_id": None,
+                        "diff_artifact_id": None,
+                    }
+                ],
+                visual_status="error",
+                raw_outcome_override="error",
+                reason_override=err_msg,
+            )
+        if responsive_enabled and is_black_box:
+            return VisualLayoutEvaluation(
+                raw_outcome_override="error",
+                reason_override="Required layout_audit.json evidence is missing for responsive check",
+            )
+        return VisualLayoutEvaluation()
+
+    try:
+        parsed_audit = json.loads(layout_audit_bytes.decode("utf-8"))
+        if not isinstance(parsed_audit, dict) or not isinstance(parsed_audit.get("entries"), list):
+            raise ValueError("layout_audit.json must be an object with an 'entries' array")
+        entries: list[Any] = parsed_audit["entries"]
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        err_msg = f"Required layout_audit.json evidence is malformed: {exc}"
+        return VisualLayoutEvaluation(
+            visual_diffs=(
+                [
+                    {
+                        **VisualDiffResult(
+                            snapshot_key="",
+                            browser=default_browser,
+                            viewport="",
+                            theme="",
+                            status="error",
+                            max_diff_ratio=max_diff_ratio,
+                            channel_tolerance=channel_tolerance,
+                            reason=err_msg,
+                        ).model_dump(),
+                        "baseline_artifact_id": None,
+                        "actual_artifact_id": None,
+                        "diff_artifact_id": None,
+                    }
+                ]
+                if visual_enabled
+                else []
+            ),
+            visual_status="error" if visual_enabled else None,
+            raw_outcome_override="error",
+            reason_override=err_msg,
+        )
+
+    layout_defects: list[dict[str, Any]] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        raw_defects = entry.get("defects")
+        if not isinstance(raw_defects, list):
+            continue
+        for defect in raw_defects:
+            if not isinstance(defect, dict):
+                continue
+            layout_defects.append(
+                {
+                    **defect,
+                    "url": entry.get("url"),
+                    "snapshot_key": entry.get("snapshot_key"),
+                    "browser": entry.get("browser") or default_browser,
+                    "viewport": entry.get("viewport"),
+                    "theme": entry.get("theme"),
+                }
+            )
+
+    visual_diffs: list[dict[str, Any]] = []
+    visual_candidates: list[dict[str, Any]] = []
+
+    if visual_enabled:
+        if not entries:
+            err_msg = "Visual check produced no expected capture entries in layout_audit.json"
+            return VisualLayoutEvaluation(
+                layout_defects=layout_defects,
+                visual_diffs=[
+                    {
+                        **VisualDiffResult(
+                            snapshot_key="",
+                            browser=default_browser,
+                            viewport="",
+                            theme="",
+                            status="error",
+                            max_diff_ratio=max_diff_ratio,
+                            channel_tolerance=channel_tolerance,
+                            reason=err_msg,
+                        ).model_dump(),
+                        "baseline_artifact_id": None,
+                        "actual_artifact_id": None,
+                        "diff_artifact_id": None,
+                    }
+                ],
+                visual_status="error",
+                raw_outcome_override="error",
+                reason_override=err_msg,
+            )
+
+        base_counter = 0
+        diff_counter = 0
+        artifacts_root = persistence.artifacts_dir.resolve()
+
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            raw_url = str(entry.get("url") or "").strip()
+            snapshot_key = str(entry.get("snapshot_key") or "").strip()
+            if not snapshot_key and raw_url:
+                snapshot_key = make_snapshot_key(raw_url)
+            browser = str(entry.get("browser") or default_browser).strip().lower()
+            viewport = str(entry.get("viewport") or "1280x720").strip().lower()
+            theme = str(entry.get("theme") or "light").strip().lower()
+            filename = str(entry.get("filename") or "").strip()
+            dom_fp = (
+                entry.get("dom_fingerprint")
+                if isinstance(entry.get("dom_fingerprint"), list)
+                else None
+            )
+            capture_error = entry.get("capture_error")
+
+            if (
+                capture_error
+                or not filename
+                or filename in quarantined_filenames
+                or filename not in visual_artifacts_by_filename
+            ):
+                if filename and filename in quarantined_filenames:
+                    err_reason = "Screenshot missing or quarantined for secret redaction"
+                elif capture_error:
+                    err_reason = f"Screenshot capture failed: {capture_error}"
+                else:
+                    err_reason = "Screenshot missing or quarantined for secret redaction"
+                visual_diffs.append(
+                    {
+                        **VisualDiffResult(
+                            snapshot_key=snapshot_key,
+                            browser=browser,
+                            viewport=viewport,
+                            theme=theme,
+                            status="error",
+                            max_diff_ratio=max_diff_ratio,
+                            channel_tolerance=channel_tolerance,
+                            reason=err_reason,
+                        ).model_dump(),
+                        "baseline_artifact_id": None,
+                        "actual_artifact_id": None,
+                        "diff_artifact_id": None,
+                    }
+                )
+                continue
+
+            actual_info = visual_artifacts_by_filename[filename]
+            ref_key = str(actual_info["ref_key"])
+            actual_art = actual_info["artifact"]
+            enriched_art = {
+                **actual_art,
+                "snapshot_key": snapshot_key,
+                "browser": browser,
+                "viewport": viewport,
+                "theme": theme,
+                "dom_fingerprint": dom_fp,
+                "redaction_state": "checked_clean",
+                **({"url": raw_url} if raw_url else {}),
+            }
+            artifact_refs[ref_key] = enriched_art
+            visual_candidates.append(
+                {
+                    "snapshot_key": snapshot_key,
+                    "browser": browser,
+                    "viewport": viewport,
+                    "theme": theme,
+                    "artifact_id": actual_art["artifact_id"],
+                    "content_hash": actual_art["content_hash"],
+                    "dom_fingerprint": dom_fp,
+                    "redaction_state": "checked_clean",
+                }
+            )
+
+            if not project_id:
+                visual_diffs.append(
+                    {
+                        **VisualDiffResult(
+                            snapshot_key=snapshot_key,
+                            browser=browser,
+                            viewport=viewport,
+                            theme=theme,
+                            status="error",
+                            actual_sha256=actual_art["content_hash"],
+                            max_diff_ratio=max_diff_ratio,
+                            channel_tolerance=channel_tolerance,
+                            reason="Missing project_id for visual baseline lookup",
+                        ).model_dump(),
+                        "baseline_artifact_id": None,
+                        "actual_artifact_id": actual_art["artifact_id"],
+                        "diff_artifact_id": None,
+                    }
+                )
+                continue
+
+            baseline = persistence.get_visual_baseline(
+                project_id, snapshot_key, browser, viewport, theme
+            )
+            if baseline is None:
+                visual_diffs.append(
+                    {
+                        **VisualDiffResult(
+                            snapshot_key=snapshot_key,
+                            browser=browser,
+                            viewport=viewport,
+                            theme=theme,
+                            status="no_baseline",
+                            actual_sha256=actual_art["content_hash"],
+                            max_diff_ratio=max_diff_ratio,
+                            channel_tolerance=channel_tolerance,
+                            reason="No approved visual baseline found",
+                        ).model_dump(),
+                        "baseline_artifact_id": None,
+                        "actual_artifact_id": actual_art["artifact_id"],
+                        "diff_artifact_id": None,
+                    }
+                )
+                continue
+
+            expected_hash = str(baseline.get("content_hash") or "")
+            baseline_bytes: bytes | None = None
+            baseline_err: str | None = None
+            if not _is_sha256_hex(expected_hash):
+                baseline_err = f"Invalid baseline content hash: {expected_hash!r}"
+            else:
+                hash_path = (
+                    persistence.artifacts_dir
+                    / "by_hash"
+                    / expected_hash[:2]
+                    / expected_hash[2:4]
+                    / expected_hash
+                )
+                try:
+                    if (
+                        hash_path.is_symlink()
+                        or not hash_path.is_file()
+                        or not hash_path.resolve().is_relative_to(artifacts_root)
+                    ):
+                        baseline_err = "Baseline blob missing from artifact store"
+                    else:
+                        candidate_bytes = hash_path.read_bytes()
+                        if hashlib.sha256(candidate_bytes).hexdigest() != expected_hash:
+                            baseline_err = "Baseline blob SHA-256 integrity mismatch"
+                        else:
+                            baseline_bytes = candidate_bytes
+                except OSError as exc:
+                    baseline_err = f"Failed to read baseline blob: {exc}"
+
+            if baseline_bytes is None:
+                visual_diffs.append(
+                    {
+                        **VisualDiffResult(
+                            snapshot_key=snapshot_key,
+                            browser=browser,
+                            viewport=viewport,
+                            theme=theme,
+                            status="error",
+                            baseline_sha256=expected_hash or None,
+                            actual_sha256=actual_art["content_hash"],
+                            max_diff_ratio=max_diff_ratio,
+                            channel_tolerance=channel_tolerance,
+                            reason=baseline_err or "Baseline blob missing or corrupt",
+                        ).model_dump(),
+                        "baseline_artifact_id": None,
+                        "actual_artifact_id": actual_art["artifact_id"],
+                        "diff_artifact_id": None,
+                    }
+                )
+                continue
+
+            try:
+                actual_bytes = persistence.artifact_manager.get_artifact(actual_art["artifact_id"])
+            except (OSError, ValueError) as exc:
+                actual_bytes = None
+                actual_read_err = str(exc)
+            else:
+                actual_read_err = "Actual screenshot artifact is missing"
+
+            if actual_bytes is None:
+                visual_diffs.append(
+                    {
+                        **VisualDiffResult(
+                            snapshot_key=snapshot_key,
+                            browser=browser,
+                            viewport=viewport,
+                            theme=theme,
+                            status="error",
+                            baseline_sha256=expected_hash,
+                            actual_sha256=actual_art["content_hash"],
+                            max_diff_ratio=max_diff_ratio,
+                            channel_tolerance=channel_tolerance,
+                            reason=f"Actual screenshot artifact unreadable: {actual_read_err}",
+                        ).model_dump(),
+                        "baseline_artifact_id": None,
+                        "actual_artifact_id": actual_art["artifact_id"],
+                        "diff_artifact_id": None,
+                    }
+                )
+                continue
+
+            base_run_art = persistence.artifact_manager.store_run_artifact(
+                run_id, "visual_baseline", baseline_bytes, redaction_state="checked_clean"
+            )
+            base_counter += 1
+            base_key = "visual_baseline" if base_counter == 1 else f"visual_baseline_{base_counter}"
+            artifact_refs[base_key] = {
+                **base_run_art,
+                "snapshot_key": snapshot_key,
+                "browser": browser,
+                "viewport": viewport,
+                "theme": theme,
+                "redaction_state": "checked_clean",
+            }
+            if audit is not None and attempt_id is not None:
+                audit.artifact_created(
+                    base_run_art["artifact_id"],
+                    attempt_id,
+                    "visual_baseline",
+                    base_run_art["content_hash"],
+                    base_run_art["size_bytes"],
+                )
+
+            diff_result, diff_png = compare_png_bytes(
+                baseline_bytes,
+                actual_bytes,
+                max_diff_ratio=max_diff_ratio,
+                channel_tolerance=channel_tolerance,
+                snapshot_key=snapshot_key,
+                browser=browser,
+                viewport=viewport,
+                theme=theme,
+                baseline_dom_fp=baseline.get("dom_fingerprint"),
+                actual_dom_fp=dom_fp,
+            )
+            diff_artifact_id: str | None = None
+            if diff_png is not None:
+                diff_art = persistence.artifact_manager.store_run_artifact(
+                    run_id, "visual_diff", diff_png, redaction_state="checked_clean"
+                )
+                diff_artifact_id = diff_art["artifact_id"]
+                diff_counter += 1
+                diff_key = "visual_diff" if diff_counter == 1 else f"visual_diff_{diff_counter}"
+                artifact_refs[diff_key] = {
+                    **diff_art,
+                    "snapshot_key": snapshot_key,
+                    "browser": browser,
+                    "viewport": viewport,
+                    "theme": theme,
+                    "redaction_state": "checked_clean",
+                }
+                if audit is not None and attempt_id is not None:
+                    audit.artifact_created(
+                        diff_art["artifact_id"],
+                        attempt_id,
+                        "visual_diff",
+                        diff_art["content_hash"],
+                        diff_art["size_bytes"],
+                    )
+
+            visual_diffs.append(
+                {
+                    **diff_result.model_dump(),
+                    "baseline_artifact_id": base_run_art["artifact_id"],
+                    "actual_artifact_id": actual_art["artifact_id"],
+                    "diff_artifact_id": diff_artifact_id,
+                }
+            )
+
+    error_diffs = [d for d in visual_diffs if d.get("status") == "error"]
+    failed_diffs = [d for d in visual_diffs if d.get("status") == "failed"]
+    missing_diffs = [d for d in visual_diffs if d.get("status") == "no_baseline"]
+
+    if error_diffs:
+        visual_status: str | None = "error"
+    elif failed_diffs:
+        visual_status = "failed"
+    elif missing_diffs:
+        visual_status = "no_baseline"
+    elif visual_diffs:
+        visual_status = "passed"
+    else:
+        visual_status = None
+
+    raw_outcome_override: str | None = None
+    reason_override: str | None = None
+    if error_diffs:
+        first_err = error_diffs[0].get("reason") or "Visual comparison error"
+        raw_outcome_override = "error"
+        reason_override = f"Visual comparison error ({len(error_diffs)} snapshot(s)): {first_err}"
+    elif failed_diffs:
+        first_fail = failed_diffs[0].get("reason") or "Visual diff exceeded threshold"
+        raw_outcome_override = "visual_regression"
+        reason_override = (
+            f"Visual regression ({len(failed_diffs)} snapshot(s)): {first_fail}"
+        )
+    elif missing_diffs and fail_on_missing_baseline:
+        raw_outcome_override = "visual_regression"
+        reason_override = (
+            f"Missing visual baseline(s) ({len(missing_diffs)} snapshot(s)) "
+            "with fail_on_missing_baseline enabled"
+        )
+    elif layout_defects:
+        seen_kinds: list[str] = []
+        for defect in layout_defects:
+            kind = str(defect.get("kind") or "layout_defect")
+            if kind not in seen_kinds:
+                seen_kinds.append(kind)
+        raw_outcome_override = "layout_defect"
+        reason_override = (
+            f"Responsive layout defects ({len(layout_defects)}): "
+            f"{', '.join(seen_kinds[:5])}"
+        )
+
+    return VisualLayoutEvaluation(
+        layout_defects=layout_defects,
+        visual_diffs=visual_diffs,
+        visual_candidates=visual_candidates,
+        visual_status=visual_status,
+        raw_outcome_override=raw_outcome_override,
+        reason_override=reason_override,
+    )
 
 
 def _resource_group_for_check(plan_check: PlanCheck) -> str | None:
@@ -966,7 +1480,7 @@ class WorkerRunner:
         chk_eval: CheckEvaluation,
         attempt_records: list[dict[str, Any]],
     ) -> dict[str, Any]:
-        return {
+        detail = {
             "check_id": check_id,
             "check_key": plan_check.key,
             "capability_id": plan_check.capability_id,
@@ -982,6 +1496,10 @@ class WorkerRunner:
             "reason": chk_eval.reason,
             "attempts": attempt_records,
         }
+        browser_val = (plan_check.execution_spec or {}).get("browser")
+        if browser_val:
+            detail["browser"] = str(browser_val)
+        return detail
 
     def _make_skipped_check_result(
         self,
@@ -1956,9 +2474,13 @@ class WorkerRunner:
             "cleanup_ok": all(r.get("cleanup_ok", False) for r in cleanup_reports),
             "attempts": cleanup_reports,
         }
+        included_cap_ids = {c.capability_id for c in plan.get_included_checks()}
         excluded_checks = sorted(
             {
-                *[c.capability_id for c in plan.get_excluded_checks()],
+                *[
+                    c.key if c.capability_id in included_cap_ids else c.capability_id
+                    for c in plan.get_excluded_checks()
+                ],
                 *(getattr(binding, "excluded_checks", None) or []),
             }
         )
@@ -2850,6 +3372,15 @@ class WorkerRunner:
             req_env.update(service_env)
         if is_playwright:
             req_env["PLAYWRIGHT_JUNIT_OUTPUT_NAME"] = "/workspace/outputs/junit.xml"
+            if spec.get("execution_mode") != "black_box_web":
+                if spec.get("browser"):
+                    req_env["ASTA_BROWSER"] = str(spec["browser"])
+                if spec.get("viewports") is not None:
+                    req_env["ASTA_VIEWPORTS"] = json.dumps(spec["viewports"])
+                if spec.get("themes") is not None:
+                    req_env["ASTA_THEMES"] = json.dumps(spec["themes"])
+                if "responsive" in spec:
+                    req_env["ASTA_RESPONSIVE"] = "true" if spec.get("responsive") else "false"
         if plan_check.adapter_id == "pytest_adapter":
             # coverage.py erases/writes its data file in CWD; /workspace/source
             # is read-only, so keep the data file in the outputs scratch.
@@ -2972,6 +3503,7 @@ class WorkerRunner:
         coverage_bytes: bytes | None = None
         measured_coverage: CoverageReport | None = None
         pw_media: list[tuple[str, str, bytes]] = []
+        visual_eval = VisualLayoutEvaluation()
         axe_bytes: bytes | None = None
         scan_bytes: bytes | None = None
         storage_state_scratch: Path | None = None
@@ -3172,37 +3704,62 @@ class WorkerRunner:
                     measured_coverage = parse_coverage_bytes(
                         plan_check.adapter_id, coverage_bytes
                     )
-            # Playwright media evidence (ASTA-211): collect failure media from
-            # the outputs scratch before cleanup deletes it. Binary media is
-            # stored byte-for-byte (text redaction would corrupt it); axe JSON
-            # is redacted structurally at storage time below.
+            # Playwright media evidence (ASTA-211 / M5a): collect layout audit,
+            # screenshots, traces, videos, and axe JSON within per-kind and
+            # 50 MB total check media caps. JSON evidence is ordered first so
+            # large binaries never evict layout_audit.json or axe reports.
             if plan_check.adapter_id == "playwright_adapter" and exec_result is not None:
                 media_caps = {
                     "screenshot": 10 * 1024 * 1024,
                     "trace": 25 * 1024 * 1024,
                     "video": 25 * 1024 * 1024,
                     "axe_results": 5 * 1024 * 1024,
+                    "layout_audit": 5 * 1024 * 1024,
                 }
+                max_total_media_bytes = 50 * 1024 * 1024
+                collected_media_bytes = 0
+                pw_candidates: list[tuple[int, str, str]] = []
                 for rel in sorted(exec_result.artifacts or []):
                     if not rel.startswith("pw_artifacts/"):
                         continue
                     if rel.endswith("storageState.json"):
                         continue  # ephemeral auth material is never evidence (ASTA-214)
                     lower = rel.lower()
-                    if lower.endswith(".png"):
-                        kind = "screenshot"
-                    elif lower.endswith(".zip"):
-                        kind = "trace"
-                    elif lower.endswith(".webm"):
-                        kind = "video"
+                    basename = rel.rsplit("/", 1)[-1].lower()
+                    if basename == "layout_audit.json":
+                        kind = "layout_audit"
+                        priority = 0
                     elif "axe" in lower and lower.endswith(".json"):
                         kind = "axe_results"
+                        priority = 1
+                    elif lower.endswith(".png"):
+                        kind = "screenshot"
+                        priority = 2
+                    elif lower.endswith(".zip"):
+                        kind = "trace"
+                        priority = 3
+                    elif lower.endswith(".webm"):
+                        kind = "video"
+                        priority = 4
                     else:
                         continue
+                    pw_candidates.append((priority, rel, kind))
+                for _priority, rel, kind in sorted(pw_candidates):
                     try:
                         media_bytes = sandbox.read_output_file(rel, max_bytes=media_caps[kind])
                     except ValueError:
                         continue
+                    if media_bytes is None:
+                        continue
+                    if collected_media_bytes + len(media_bytes) > max_total_media_bytes:
+                        logger.warning(
+                            "Skipping %s (%d bytes): exceeds 50 MB total media cap for attempt %s",
+                            rel,
+                            len(media_bytes),
+                            attempt_id,
+                        )
+                        continue
+                    collected_media_bytes += len(media_bytes)
                     pw_media.append((rel, kind, media_bytes))
             if plan_check.adapter_id == "security_adapter" and not is_api_check:
                 scan_rel = str(spec.get("output_path") or "")
@@ -3418,8 +3975,14 @@ class WorkerRunner:
                 )
             media_counters: dict[str, int] = {}
             axe_contents: list[bytes] = []
-            for _rel, kind, media_bytes in pw_media:
-                if kind != "axe_results" and _contains_any_canary(media_bytes, secret_canaries):
+            layout_audit_bytes: bytes | None = None
+            visual_artifacts_by_filename: dict[str, dict[str, Any]] = {}
+            quarantined_filenames: set[str] = set()
+            for rel, kind, media_bytes in pw_media:
+                filename = rel.rsplit("/", 1)[-1]
+                if kind not in {"axe_results", "layout_audit"} and _contains_any_canary(
+                    media_bytes, secret_canaries
+                ):
                     # Quarantine (C2): authenticated traces/screenshots can embed
                     # session secrets; binary evidence containing a known
                     # canary is never persisted byte-for-byte.
@@ -3428,22 +3991,40 @@ class WorkerRunner:
                         kind,
                         attempt_id,
                     )
+                    quarantined_filenames.add(filename)
                     continue
                 content = media_bytes
+                redaction_state = "checked_clean"
                 if kind == "axe_results":
                     axe_text = media_bytes.decode("utf-8", errors="replace")
-                    redacted_axe, _ = SecretRedactor.redact_json_text(
+                    redacted_axe, axe_hits = SecretRedactor.redact_json_text(
                         axe_text, extra_canaries=secret_canaries
                     )
                     content = redacted_axe.encode("utf-8")
+                    if axe_hits:
+                        redaction_state = "redacted"
                     axe_contents.append(content)
+                elif kind == "layout_audit":
+                    layout_text = media_bytes.decode("utf-8", errors="replace")
+                    redacted_layout, layout_hits = SecretRedactor.redact_json_text(
+                        layout_text, extra_canaries=secret_canaries
+                    )
+                    content = redacted_layout.encode("utf-8")
+                    if layout_hits:
+                        redaction_state = "redacted"
+                    layout_audit_bytes = content
                 media_counters[kind] = media_counters.get(kind, 0) + 1
                 suffix = media_counters[kind]
                 ref_key = kind if suffix == 1 else f"{kind}_{suffix}"
                 media_art = self.persistence.artifact_manager.store_artifact(
-                    attempt_id, kind, content, redaction_state="checked_clean"
+                    attempt_id, kind, content, redaction_state=redaction_state
                 )
                 artifact_refs[ref_key] = media_art
+                if kind == "screenshot" and filename.startswith("visual__"):
+                    visual_artifacts_by_filename[filename] = {
+                        "ref_key": ref_key,
+                        "artifact": media_art,
+                    }
                 self.audit.artifact_created(
                     media_art["artifact_id"],
                     attempt_id,
@@ -3453,6 +4034,22 @@ class WorkerRunner:
                 )
             if axe_contents:
                 axe_bytes = _merge_axe_reports(axe_contents)
+
+            if is_playwright and (
+                spec.get("visual") or spec.get("responsive") or layout_audit_bytes is not None
+            ):
+                visual_eval = evaluate_playwright_visual_and_layout(
+                    persistence=self.persistence,
+                    run_id=run_id,
+                    project_id=project_id,
+                    spec=spec,
+                    layout_audit_bytes=layout_audit_bytes,
+                    visual_artifacts_by_filename=visual_artifacts_by_filename,
+                    quarantined_filenames=quarantined_filenames,
+                    artifact_refs=artifact_refs,
+                    audit=self.audit,
+                    attempt_id=attempt_id,
+                )
 
             if scan_bytes is not None:
                 # Scanner reports can contain secret material (e.g. gitleaks
@@ -3535,6 +4132,44 @@ class WorkerRunner:
                     scan_json_bytes=scan_bytes,
                     jest_json_bytes=redacted_jest_json,
                 )
+                if is_playwright and hasattr(adapter_output, "layout_defects"):
+                    updates: dict[str, Any] = {}
+                    if visual_eval.layout_defects:
+                        updates["layout_defects"] = visual_eval.layout_defects
+                    if visual_eval.visual_diffs:
+                        updates["visual_diffs"] = visual_eval.visual_diffs
+                    if visual_eval.raw_outcome_override == "error" and adapter_output.raw_outcome in {
+                        "passed",
+                        "failed",
+                        "layout_defect",
+                        "visual_regression",
+                    }:
+                        updates["raw_outcome"] = "error"
+                        updates["failure_reason"] = visual_eval.reason_override
+                    elif (
+                        visual_eval.raw_outcome_override == "visual_regression"
+                        and adapter_output.raw_outcome == "passed"
+                    ):
+                        updates["raw_outcome"] = "visual_regression"
+                        updates["failure_reason"] = visual_eval.reason_override
+                    elif visual_eval.raw_outcome_override == "layout_defect":
+                        if adapter_output.raw_outcome == "passed":
+                            updates["raw_outcome"] = "layout_defect"
+                            updates["failure_reason"] = visual_eval.reason_override
+                        elif adapter_output.raw_outcome == "failed" and adapter_output.cases:
+                            failed_cases = [
+                                c
+                                for c in adapter_output.cases
+                                if isinstance(c, dict) and c.get("outcome") == "failed"
+                            ]
+                            if failed_cases and all(
+                                str(c.get("name") or "").startswith("responsive_layout [")
+                                for c in failed_cases
+                            ):
+                                updates["raw_outcome"] = "layout_defect"
+                                updates["failure_reason"] = visual_eval.reason_override
+                    if updates:
+                        adapter_output = replace(adapter_output, **updates)
             attempt_eval = self.evaluator.evaluate_attempt(
                 adapter_output=adapter_output,
                 expectation_source=spec.get("expectation_source"),
@@ -3596,6 +4231,29 @@ class WorkerRunner:
         }
         if measured_coverage is not None:
             record["coverage"] = measured_coverage.to_dict()
+        if is_playwright and (
+            spec.get("browser")
+            or spec.get("viewports")
+            or spec.get("themes")
+            or visual_eval.visual_diffs
+            or visual_eval.layout_defects
+            or visual_eval.visual_candidates
+            or visual_eval.visual_status is not None
+        ):
+            if spec.get("browser"):
+                record["browser"] = str(spec["browser"])
+            if spec.get("viewports"):
+                record["viewports"] = spec["viewports"]
+            if spec.get("themes"):
+                record["themes"] = spec["themes"]
+            if visual_eval.visual_status is not None:
+                record["visual_status"] = visual_eval.visual_status
+            if visual_eval.visual_diffs:
+                record["visual_diffs"] = visual_eval.visual_diffs
+            if visual_eval.layout_defects:
+                record["layout_defects"] = visual_eval.layout_defects
+            if visual_eval.visual_candidates:
+                record["visual_candidates"] = visual_eval.visual_candidates
         serialized = record.get("adapter_output") or {}
         if isinstance(serialized, dict) and serialized.get("findings"):
             record["security_findings"] = serialized["findings"]

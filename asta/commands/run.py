@@ -380,7 +380,17 @@ def _generate_failure_bundle(
                 "pw_artifacts": {
                     key: value
                     for key, value in attempt.get("artifacts", {}).items()
-                    if key.startswith(("screenshot", "trace", "video", "axe"))
+                    if key.startswith(
+                        (
+                            "screenshot",
+                            "trace",
+                            "video",
+                            "axe",
+                            "visual_diff",
+                            "visual_baseline",
+                            "layout_audit",
+                        )
+                    )
                 },
             })
 

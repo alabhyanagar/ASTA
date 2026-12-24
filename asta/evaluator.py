@@ -764,6 +764,28 @@ class DeterministicEvaluator:
                 authoritative_oracle=True,
             )
 
+        if raw_outcome == "layout_defect":
+            # Deterministic responsive layout audit finding, mapped to Failed
+            # per the Playwright adapter evidence_mapping.
+            return AttemptEvaluation(
+                status=AttemptStatus.FAILED,
+                expectation_source=norm_source,
+                reason=failure_reason or "Responsive layout defects found",
+                evidence_verified=True,
+                authoritative_oracle=True,
+            )
+
+        if raw_outcome == "visual_regression":
+            # Deterministic visual diff regression or missing required baseline,
+            # mapped to Failed per the Playwright adapter evidence_mapping.
+            return AttemptEvaluation(
+                status=AttemptStatus.FAILED,
+                expectation_source=norm_source,
+                reason=failure_reason or "Visual regression detected",
+                evidence_verified=True,
+                authoritative_oracle=True,
+            )
+
         if raw_outcome == "passed":
             if not raw.get("junit_valid") or int(raw.get("tests_executed", 0)) <= 0:
                 return AttemptEvaluation(

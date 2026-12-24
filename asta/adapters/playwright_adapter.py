@@ -135,6 +135,8 @@ class PlaywrightExecutionOutput:
     artifact_refs: dict[str, Any] = field(default_factory=dict)
     axe_violations: list[dict[str, Any]] = field(default_factory=list)
     accessibility_violations: int = 0
+    layout_defects: list[dict[str, Any]] = field(default_factory=list)
+    visual_diffs: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -377,6 +379,8 @@ PLAYWRIGHT_ADAPTER_MANIFEST = validate_manifest(
                 "artifact_refs": {"type": "object"},
                 "axe_violations": {"type": "array", "items": {"type": "object"}},
                 "accessibility_violations": {"type": "integer", "minimum": 0},
+                "layout_defects": {"type": "array", "items": {"type": "object"}},
+                "visual_diffs": {"type": "array", "items": {"type": "object"}},
             },
             "additionalProperties": False,
         },
@@ -390,6 +394,8 @@ PLAYWRIGHT_ADAPTER_MANIFEST = validate_manifest(
             "timeout_default": "Error",
             "timeout_assertion": "Failed",
             "accessibility_violations": "Failed",
+            "layout_defect": "Failed",
+            "visual_regression": "Failed",
         },
         "limits": {
             "timeout_seconds": 600,

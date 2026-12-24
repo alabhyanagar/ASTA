@@ -13,9 +13,17 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from asta.visual_diff import make_snapshot_key
+from asta.worker.layout_audit import (
+    DEFAULT_THEMES,
+    DEFAULT_VIEWPORTS,
+    RESPONSIVE_DEFECT_KINDS,
+    build_layout_audit_snippet,
+)
+
 BLACKBOX_WORKER_ARGV = ["node", "/workspace/outputs/asta_blackbox_audit.mjs"]
 
-_NODE_BLACKBOX_AUDIT_SCRIPT = r"""
+_NODE_BLACKBOX_AUDIT_SCRIPT_TEMPLATE = r"""
 import fs from 'fs';
 import path from 'path';
 import { execFileSync } from 'child_process';
@@ -94,17 +102,103 @@ function parseJunitTestCases(xmlText) {
   return parsed;
 }
 
+const SUPPORTED_BROWSERS = ['chromium', 'firefox', 'webkit'];
+const DEFAULT_VIEWPORTS = [
+  { name: 'mobile', width: 390, height: 844 },
+  { name: 'tablet', width: 768, height: 1024 },
+  { name: 'desktop', width: 1280, height: 720 },
+];
+const DEFAULT_THEMES = ['light', 'dark'];
+
+/*__ASTA_LAYOUT_AUDIT_SNIPPET__*/
+
+function resolveBrowserName(rawBrowser) {
+  if (rawBrowser === undefined || rawBrowser === null || String(rawBrowser).trim() === '') {
+    return 'chromium';
+  }
+  const normalized = String(rawBrowser).trim().toLowerCase();
+  if (!SUPPORTED_BROWSERS.includes(normalized)) {
+    throw new Error(`Unsupported browser engine '${normalized}'; expected one of ${SUPPORTED_BROWSERS.join(', ')}`);
+  }
+  return normalized;
+}
+
+function buildEngineLaunchOptions(browserName, proxyServer) {
+  const opts = { headless: true };
+  if (browserName === 'chromium') {
+    opts.args = proxyServer
+      ? ['--disable-dev-shm-usage', '--proxy-bypass-list=<-loopback>']
+      : ['--disable-dev-shm-usage'];
+  } else if (browserName === 'firefox') {
+    if (proxyServer) {
+      opts.firefoxUserPrefs = {
+        'network.proxy.allow_hijacking_localhost': true,
+        'network.proxy.no_proxies_on': '',
+      };
+    }
+  }
+  if (proxyServer) {
+    opts.proxy = { server: proxyServer };
+  }
+  return opts;
+}
+
+function buildSpecLaunchOptions(browserName, proxyServer) {
+  if (browserName === 'chromium') {
+    return {
+      args: proxyServer
+        ? ['--disable-dev-shm-usage', '--proxy-bypass-list=<-loopback>']
+        : ['--disable-dev-shm-usage'],
+    };
+  }
+  if (browserName === 'firefox' && proxyServer) {
+    return {
+      firefoxUserPrefs: {
+        'network.proxy.allow_hijacking_localhost': true,
+        'network.proxy.no_proxies_on': '',
+      },
+    };
+  }
+  return {};
+}
+
+function mergeWorkerMeta(metaPath, updates) {
+  let existing = {};
+  try {
+    if (fs.existsSync(metaPath)) {
+      const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        existing = parsed;
+      }
+    }
+  } catch (_) {
+    existing = {};
+  }
+  const merged = { ...existing, ...updates };
+  fs.writeFileSync(metaPath, JSON.stringify(merged, null, 2), 'utf8');
+  return merged;
+}
+
+function safeFileSegment(raw, fallback) {
+  const cleaned = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^[-_]+|[-_]+$/g, '');
+  return cleaned || fallback;
+}
+
 function makeFallbackSpecUrlConfig(cfg, proxyServer, storageStatePath, extraHeaders) {
   const specsDir = '/workspace/outputs/bb_specs';
   const baseUrl = cfg.target_url;
+  const browserName = resolveBrowserName(cfg.browser);
+  const specLaunchOptions = buildSpecLaunchOptions(browserName, proxyServer);
   const storageLine = storageStatePath ? `storageState: ${JSON.stringify(storageStatePath)},` : '';
   const extraHeadersLine = extraHeaders && Object.keys(extraHeaders).length > 0
     ? `extraHTTPHeaders: ${JSON.stringify(extraHeaders)},`
     : '';
   const proxyLine = proxyServer ? `proxy: { server: ${JSON.stringify(proxyServer)} },` : '';
-  const specLaunchArgs = proxyServer
-    ? ['--disable-dev-shm-usage', '--proxy-bypass-list=<-loopback>']
-    : ['--disable-dev-shm-usage'];
   const configText = `
 module.exports = {
   testDir: ${JSON.stringify(specsDir)},
@@ -112,6 +206,7 @@ module.exports = {
   outputDir: '/workspace/outputs/pw_artifacts',
   reporter: [['junit', { outputFile: '/workspace/outputs/specs_junit.xml' }]],
   use: {
+    browserName: ${JSON.stringify(browserName)},
     baseURL: ${JSON.stringify(baseUrl)},
     ignoreHTTPSErrors: true,
     screenshot: 'only-on-failure',
@@ -119,7 +214,7 @@ module.exports = {
     ${storageLine}
     ${extraHeadersLine}
     ${proxyLine}
-    launchOptions: { args: ${JSON.stringify(specLaunchArgs)} }
+    launchOptions: ${JSON.stringify(specLaunchOptions)}
   },
 };
 `;
@@ -206,7 +301,23 @@ async function main() {
   fs.mkdirSync(artifactsDir, { recursive: true });
 
   const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+  const browserName = resolveBrowserName(cfg.browser);
   const urls = Array.isArray(cfg.urls) && cfg.urls.length > 0 ? cfg.urls : [cfg.target_url];
+  const responsiveEnabled = Boolean(cfg.responsive);
+  const visualEnabled = Boolean(cfg.visual);
+  const multiSweepEnabled = responsiveEnabled || visualEnabled;
+  const viewports = Array.isArray(cfg.viewports) && cfg.viewports.length > 0
+    ? cfg.viewports
+    : DEFAULT_VIEWPORTS;
+  const themes = Array.isArray(cfg.themes) && cfg.themes.length > 0
+    ? cfg.themes.map((t) => String(t).trim().toLowerCase()).filter(Boolean)
+    : DEFAULT_THEMES;
+  const enabledChecks = Array.isArray(cfg.responsive_checks)
+    ? cfg.responsive_checks
+    : undefined;
+  const snapshotKeys = (cfg.snapshot_keys && typeof cfg.snapshot_keys === 'object')
+    ? cfg.snapshot_keys
+    : {};
   const proxyServer = process.env.HTTPS_PROXY || process.env.HTTP_PROXY || null;
   const storageStatePath = cfg.storage_state_path && fs.existsSync(cfg.storage_state_path)
     ? cfg.storage_state_path
@@ -220,9 +331,17 @@ async function main() {
       if (pkg && pkg.version) playwrightVersion = String(pkg.version);
     }
   } catch (_) {}
-  fs.writeFileSync(metaPath, JSON.stringify({ playwright_version: playwrightVersion }, null, 2), 'utf8');
+  mergeWorkerMeta(metaPath, {
+    playwright_version: playwrightVersion,
+    browser_engine: browserName,
+  });
 
-  const { chromium, request: pwRequest } = loadPlaywright();
+  const pw = loadPlaywright();
+  const browserType = pw[browserName];
+  const pwRequest = pw.request;
+  if (!browserType || typeof browserType.launch !== 'function') {
+    throw new Error(`Playwright browser engine '${browserName}' is unavailable in container`);
+  }
   let extraHeaders = {};
   if (cfg.auth_headers_path && fs.existsSync(cfg.auth_headers_path)) {
     const authPayload = JSON.parse(fs.readFileSync(cfg.auth_headers_path, 'utf8'));
@@ -270,19 +389,22 @@ async function main() {
     }
   }
 
-  const launchArgs = ['--disable-dev-shm-usage'];
-  const launchOpts = { headless: true, args: launchArgs };
-  if (proxyServer) {
-    launchOpts.proxy = { server: proxyServer };
-    launchArgs.push('--proxy-bypass-list=<-loopback>');
-  }
+  const launchOpts = buildEngineLaunchOptions(browserName, proxyServer);
 
   const testCases = [];
   const allAxeViolations = [];
   const seenViolations = new Set();
+  const layoutAuditEntries = [];
+  let browserVersion = '';
 
-  const browser = await chromium.launch(launchOpts);
+  const browser = await browserType.launch(launchOpts);
   try {
+    browserVersion = typeof browser.version === 'function' ? String(browser.version()) : '';
+    mergeWorkerMeta(metaPath, {
+      playwright_version: playwrightVersion,
+      browser_engine: browserName,
+      browser_version: browserVersion,
+    });
     const ctxOpts = { ignoreHTTPSErrors: true };
     if (storageStatePath) ctxOpts.storageState = storageStatePath;
     if (Object.keys(extraHeaders).length > 0) ctxOpts.extraHTTPHeaders = extraHeaders;
@@ -365,6 +487,106 @@ async function main() {
         time: elapsed,
         failure: problems.length > 0 ? problems.join(' | ') : null,
       });
+
+      if (multiSweepEnabled) {
+        const snapshotKey = snapshotKeys[targetUrl]
+          ? String(snapshotKeys[targetUrl])
+          : safeFileSegment(targetUrl, `url_${idx + 1}`);
+        for (const vp of viewports) {
+          const vpWidth = Number(vp.width || 1280);
+          const vpHeight = Number(vp.height || 720);
+          const vpLabel = String(vp.name || `${vpWidth}x${vpHeight}`);
+          const safeVpLabel = safeFileSegment(vpLabel, `${vpWidth}x${vpHeight}`);
+          for (const theme of themes) {
+            const safeTheme = safeFileSegment(theme, 'light');
+            const filename = visualEnabled
+              ? `visual__${snapshotKey}__${browserName}__${safeVpLabel}__${safeTheme}.png`
+              : null;
+            if (navError) {
+              layoutAuditEntries.push({
+                url: targetUrl,
+                snapshot_key: snapshotKey,
+                browser: browserName,
+                viewport: vpLabel,
+                width: vpWidth,
+                height: vpHeight,
+                theme,
+                filename,
+                dom_fingerprint: [],
+                defects: [],
+                capture_error: navError,
+              });
+              continue;
+            }
+            const sweepStart = Date.now();
+            let defects = [];
+            let domFingerprint = [];
+            let captureError = null;
+            let auditError = null;
+            try {
+              await page.setViewportSize({ width: vpWidth, height: vpHeight });
+              await page.emulateMedia({ colorScheme: theme });
+              await page.evaluate(
+                () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+              );
+              const auditRes = await runAstaLayoutAudit(
+                page,
+                responsiveEnabled ? enabledChecks : []
+              );
+              defects = Array.isArray(auditRes && auditRes.defects) ? auditRes.defects : [];
+              domFingerprint = Array.isArray(auditRes && auditRes.domFingerprint)
+                ? auditRes.domFingerprint
+                : [];
+            } catch (err) {
+              auditError = String(err).slice(0, 300);
+              captureError = auditError;
+            }
+            if (visualEnabled && filename && !captureError) {
+              try {
+                await page.screenshot({ path: path.join(artifactsDir, filename), fullPage: true });
+              } catch (err) {
+                captureError = String(err).slice(0, 300);
+              }
+            }
+            const entry = {
+              url: targetUrl,
+              snapshot_key: snapshotKey,
+              browser: browserName,
+              viewport: vpLabel,
+              width: vpWidth,
+              height: vpHeight,
+              theme,
+              filename,
+              dom_fingerprint: domFingerprint,
+              defects,
+            };
+            if (captureError) {
+              entry.capture_error = captureError;
+            }
+            layoutAuditEntries.push(entry);
+
+            if (responsiveEnabled) {
+              let failureMsg = null;
+              if (auditError) {
+                failureMsg = `Responsive layout audit error: ${auditError}`;
+              } else if (defects.length > 0) {
+                const details = defects
+                  .slice(0, 5)
+                  .map((d) => `${d.kind || 'layout_defect'} (${d.selector || 'unknown'})`)
+                  .join('; ');
+                failureMsg = `Responsive layout defects: ${details}`;
+              }
+              testCases.push({
+                classname: 'black_box_responsive',
+                name: `responsive_layout [${targetUrl}] (${vpLabel}, ${theme})`,
+                time: ((Date.now() - sweepStart) / 1000).toFixed(3),
+                failure: failureMsg,
+              });
+            }
+          }
+        }
+      }
+
       await page.close();
     }
     await context.close();
@@ -431,6 +653,24 @@ async function main() {
     );
   }
 
+  if (multiSweepEnabled) {
+    fs.writeFileSync(
+      path.join(artifactsDir, 'layout_audit.json'),
+      JSON.stringify(
+        {
+          browser: browserName,
+          browser_version: browserVersion,
+          responsive: responsiveEnabled,
+          visual: visualEnabled,
+          entries: layoutAuditEntries,
+        },
+        null,
+        2
+      ),
+      'utf8'
+    );
+  }
+
   const failures = testCases.filter((tc) => tc.failure !== null).length;
   const skippedCount = testCases.filter((tc) => tc.skipped).length;
   const totalTime = testCases.reduce((acc, tc) => acc + Number(tc.time || 0), 0).toFixed(3);
@@ -475,6 +715,12 @@ main().catch((err) => {
   process.exit(2);
 });
 """
+
+
+_NODE_BLACKBOX_AUDIT_SCRIPT = _NODE_BLACKBOX_AUDIT_SCRIPT_TEMPLATE.replace(
+    "/*__ASTA_LAYOUT_AUDIT_SNIPPET__*/",
+    build_layout_audit_snippet(),
+)
 
 
 def stage_black_box_web_inputs(
@@ -555,9 +801,43 @@ def stage_black_box_web_inputs(
             combined_specs.append(f"__drafts__/{rel_name}")
 
     net_cfg = spec.get("network_policy") or {}
+    urls = list(
+        spec.get("black_box_urls")
+        or ([spec.get("target_url")] if spec.get("target_url") else [])
+    )
+    default_viewports = [
+        {"name": name, "width": width, "height": height}
+        for name, (width, height) in DEFAULT_VIEWPORTS.items()
+    ]
+    raw_viewports = spec.get("viewports")
+    viewports = (
+        [dict(vp) for vp in raw_viewports]
+        if isinstance(raw_viewports, list) and raw_viewports
+        else default_viewports
+    )
+    raw_themes = spec.get("themes")
+    themes = (
+        [str(t) for t in raw_themes]
+        if isinstance(raw_themes, list) and raw_themes
+        else list(DEFAULT_THEMES)
+    )
+    raw_rc = spec.get("responsive_checks")
+    responsive_checks = (
+        [str(c) for c in raw_rc]
+        if isinstance(raw_rc, list)
+        else list(RESPONSIVE_DEFECT_KINDS)
+    )
+    snapshot_keys = {str(u): make_snapshot_key(str(u)) for u in urls if u}
     payload = {
         "target_url": spec.get("target_url"),
-        "urls": list(spec.get("black_box_urls") or ([spec.get("target_url")] if spec.get("target_url") else [])),
+        "urls": urls,
+        "browser": str(spec.get("browser") or "chromium"),
+        "viewports": viewports,
+        "themes": themes,
+        "responsive": bool(spec.get("responsive", False)),
+        "responsive_checks": responsive_checks,
+        "visual": bool(spec.get("visual", False)),
+        "snapshot_keys": snapshot_keys,
         "accessibility": bool(spec.get("accessibility", False)),
         "timeout_seconds": int((spec.get("limits") or {}).get("timeout_seconds", 60) or 60),
         "allow_loopback_targets": bool(net_cfg.get("allow_loopback_targets", False)),

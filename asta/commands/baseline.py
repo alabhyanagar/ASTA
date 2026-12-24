@@ -142,7 +142,10 @@ def _extract_visual_candidates(summary: dict[str, Any]) -> list[dict[str, Any]]:
             artifacts = attempt.get("artifacts")
             if isinstance(artifacts, dict):
                 for ref_key, entry in artifacts.items():
-                    _add(entry, ref_key=str(ref_key), attempt=attempt, check=check)
+                    key_str = str(ref_key)
+                    if key_str == "visual_baseline" or key_str.startswith("visual_baseline_"):
+                        continue
+                    _add(entry, ref_key=key_str, attempt=attempt, check=check)
             evidence = attempt.get("evidence")
             if isinstance(evidence, list):
                 for entry in evidence:
