@@ -38,6 +38,7 @@ KNOWN_TOP_LEVEL_COMMANDS = frozenset(
         "heal",
         "diff",
         "ai",
+        "baseline",
         "mcp",
         "publish",
         "serve",
@@ -45,6 +46,7 @@ KNOWN_TOP_LEVEL_COMMANDS = frozenset(
     }
 )
 KNOWN_PROJECT_SUBCOMMANDS = frozenset({"add", "list", "update", "archive", "delete"})
+KNOWN_BASELINE_SUBCOMMANDS = frozenset({"list", "approve", "delete"})
 
 
 class AstaCliError(click.ClickException):
@@ -336,6 +338,8 @@ def _infer_command_name(raw_args: list[str]) -> str:
     first = tokens[0]
     if first == "project" and len(tokens) >= 2 and tokens[1] in KNOWN_PROJECT_SUBCOMMANDS:
         return f"project.{tokens[1]}"
+    if first == "baseline" and len(tokens) >= 2 and tokens[1] in KNOWN_BASELINE_SUBCOMMANDS:
+        return f"baseline.{tokens[1]}"
     if first == "mcp" and len(tokens) >= 2:
         return f"mcp.{tokens[1]}"
     if first == "ai" and len(tokens) >= 2 and tokens[1] in {"setup", "status", "disable"}:

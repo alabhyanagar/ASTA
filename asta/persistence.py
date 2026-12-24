@@ -79,6 +79,18 @@ class ArtifactKind(StrEnum):
     AXE_RESULTS = "axe_results"
     SCAN_REPORT = "scan_report"
     REPORT_JSON = "report_json"
+    VISUAL_BASELINE = "visual_baseline"
+    VISUAL_DIFF = "visual_diff"
+    LAYOUT_AUDIT = "layout_audit"
+
+
+def _is_sha256_hex(value: Any) -> bool:
+    """Return True iff value is a 64-character lowercase hex SHA-256 digest."""
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(char in "0123456789abcdef" for char in value)
+    )
 
 
 class IDFormat(StrEnum):
@@ -581,6 +593,36 @@ class MigrationManager:
                 CREATE INDEX IF NOT EXISTS idx_coverage_metrics_run ON coverage_metrics(run_id);
                 """,
                 down_sql="DROP TABLE IF EXISTS coverage_metrics;",
+            )
+        )
+
+        # Migration 1.6.0: approved visual regression baselines (M5a)
+        self.migrations.append(
+            Migration(
+                version="1.6.0",
+                name="add_visual_baselines",
+                up_sql="""
+                CREATE TABLE IF NOT EXISTS visual_baselines (
+                    baseline_id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    snapshot_key TEXT NOT NULL,
+                    browser TEXT NOT NULL,
+                    viewport TEXT NOT NULL,
+                    theme TEXT NOT NULL DEFAULT 'light',
+                    content_hash TEXT NOT NULL,
+                    file_path TEXT NOT NULL,
+                    artifact_id TEXT,
+                    dom_fingerprint_json TEXT,
+                    source_run_id TEXT,
+                    approved_by TEXT,
+                    approved_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(project_id, snapshot_key, browser, viewport, theme)
+                );
+                CREATE INDEX IF NOT EXISTS idx_visual_baselines_project
+                ON visual_baselines(project_id);
+                """,
+                down_sql="DROP TABLE IF EXISTS visual_baselines;",
             )
         )
 
@@ -1122,7 +1164,7 @@ class BackupManager:
                     "SELECT name FROM sqlite_master WHERE type = 'table'"
                 ).fetchall()
             }
-            for table_name in ("artifacts", "run_artifacts"):
+            for table_name in ("artifacts", "run_artifacts", "visual_baselines"):
                 if table_name not in tables:
                     continue
                 columns = {
@@ -1137,13 +1179,9 @@ class BackupManager:
                     f"SELECT file_path, content_hash FROM {table_name}"
                 ).fetchall()
                 for file_path, content_hash in rows:
-                    if (
-                        not isinstance(content_hash, str)
-                        or len(content_hash) != 64
-                        or any(char not in "0123456789abcdef" for char in content_hash)
-                    ):
+                    if not _is_sha256_hex(content_hash):
                         raise BackupIntegrityError(f"Invalid SHA-256 content hash in {table_name}")
-                    if Path(file_path).name != content_hash:
+                    if not isinstance(file_path, str) or Path(file_path).name != content_hash:
                         raise BackupIntegrityError(
                             f"Artifact path does not match its content hash in {table_name}"
                         )
@@ -1538,6 +1576,184 @@ class PersistenceManager:
             result["artifact_id"] = row[4]
         return result
 
+    @staticmethod
+    def _visual_baseline_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        raw_fp = item.get("dom_fingerprint_json")
+        if raw_fp is not None:
+            try:
+                parsed = json.loads(raw_fp)
+                item["dom_fingerprint"] = parsed if isinstance(parsed, list) else None
+            except (TypeError, json.JSONDecodeError):
+                item["dom_fingerprint"] = None
+        else:
+            item["dom_fingerprint"] = None
+        return item
+
+    def upsert_visual_baseline(
+        self,
+        *,
+        project_id: str,
+        snapshot_key: str,
+        browser: str,
+        viewport: str,
+        theme: str = "light",
+        content_hash: str,
+        artifact_id: str | None = None,
+        dom_fingerprint: list[dict[str, Any]] | None = None,
+        source_run_id: str | None = None,
+        approved_by: str = "local_user",
+    ) -> dict[str, Any]:
+        """Validate a content-addressed PNG blob and upsert a visual baseline record."""
+        if not project_id or not snapshot_key or not browser or not viewport or not theme:
+            raise ValueError(
+                "project_id, snapshot_key, browser, viewport, and theme must be non-empty"
+            )
+        if not _is_sha256_hex(content_hash):
+            raise ValueError(
+                f"content_hash must be 64 lowercase hex characters, got {content_hash!r}"
+            )
+        hash_path = (
+            self.artifacts_dir / "by_hash" / content_hash[:2] / content_hash[2:4] / content_hash
+        )
+        artifacts_root = self.artifacts_dir.resolve()
+        if (
+            hash_path.is_symlink()
+            or not hash_path.is_file()
+            or not hash_path.resolve().is_relative_to(artifacts_root)
+        ):
+            raise ValueError(f"Baseline blob not found in artifact store: {hash_path}")
+        actual_hash = BackupManager._sha256_file(hash_path)
+        if actual_hash != content_hash:
+            raise ValueError(
+                f"Baseline blob integrity mismatch for {content_hash}: actual sha256={actual_hash}"
+            )
+
+        baseline_id = (
+            "vbl_"
+            + hashlib.sha256(
+                f"{project_id}:{snapshot_key}:{browser}:{viewport}:{theme}".encode()
+            ).hexdigest()[:16]
+        )
+        now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        dom_fp_json = (
+            json.dumps(dom_fingerprint, sort_keys=True) if dom_fingerprint is not None else None
+        )
+        file_path = str(hash_path)
+
+        with self.get_connection(), _sqlite_connection(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute(
+                """
+                INSERT INTO visual_baselines (
+                    baseline_id, project_id, snapshot_key, browser, viewport, theme,
+                    content_hash, file_path, artifact_id, dom_fingerprint_json,
+                    source_run_id, approved_by, approved_at, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(project_id, snapshot_key, browser, viewport, theme) DO UPDATE SET
+                    content_hash = excluded.content_hash,
+                    file_path = excluded.file_path,
+                    artifact_id = excluded.artifact_id,
+                    dom_fingerprint_json = excluded.dom_fingerprint_json,
+                    source_run_id = excluded.source_run_id,
+                    approved_by = excluded.approved_by,
+                    approved_at = excluded.approved_at
+                """,
+                (
+                    baseline_id,
+                    project_id,
+                    snapshot_key,
+                    browser,
+                    viewport,
+                    theme,
+                    content_hash,
+                    file_path,
+                    artifact_id,
+                    dom_fp_json,
+                    source_run_id,
+                    approved_by,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            row = conn.execute(
+                """
+                SELECT * FROM visual_baselines
+                WHERE project_id = ? AND snapshot_key = ? AND browser = ? AND viewport = ? AND theme = ?
+                """,
+                (project_id, snapshot_key, browser, viewport, theme),
+            ).fetchone()
+            conn.commit()
+        if row is None:
+            raise RuntimeError(f"Failed to retrieve upserted visual baseline {baseline_id}")
+        return self._visual_baseline_row_to_dict(row)
+
+    def get_visual_baseline(
+        self,
+        project_id: str,
+        snapshot_key: str,
+        browser: str,
+        viewport: str,
+        theme: str = "light",
+    ) -> dict[str, Any] | None:
+        """Return a stored visual baseline record for the exact matrix key, or None."""
+        with _sqlite_connection(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            tables = ArtifactManager._existing_tables(conn)
+            if "visual_baselines" not in tables:
+                return None
+            row = conn.execute(
+                """
+                SELECT * FROM visual_baselines
+                WHERE project_id = ? AND snapshot_key = ? AND browser = ? AND viewport = ? AND theme = ?
+                """,
+                (project_id, snapshot_key, browser, viewport, theme),
+            ).fetchone()
+        return self._visual_baseline_row_to_dict(row) if row is not None else None
+
+    def list_visual_baselines(
+        self,
+        project_id: str,
+        *,
+        browser: str | None = None,
+        viewport: str | None = None,
+        theme: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List stored visual baselines for a project with optional matrix filters."""
+        query = "SELECT * FROM visual_baselines WHERE project_id = ?"
+        params: list[Any] = [project_id]
+        if browser is not None:
+            query += " AND browser = ?"
+            params.append(browser)
+        if viewport is not None:
+            query += " AND viewport = ?"
+            params.append(viewport)
+        if theme is not None:
+            query += " AND theme = ?"
+            params.append(theme)
+        query += " ORDER BY snapshot_key ASC, browser ASC, viewport ASC, theme ASC"
+        with _sqlite_connection(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            tables = ArtifactManager._existing_tables(conn)
+            if "visual_baselines" not in tables:
+                return []
+            rows = conn.execute(query, tuple(params)).fetchall()
+        return [self._visual_baseline_row_to_dict(row) for row in rows]
+
+    def delete_visual_baseline(self, project_id: str, baseline_id: str) -> bool:
+        """Delete a single visual baseline row for (project_id, baseline_id)."""
+        with self.get_connection(), _sqlite_connection(self.db_path) as conn:
+            tables = ArtifactManager._existing_tables(conn)
+            if "visual_baselines" not in tables:
+                return False
+            cursor = conn.execute(
+                "DELETE FROM visual_baselines WHERE project_id = ? AND baseline_id = ?",
+                (project_id, baseline_id),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+
     def has_active_run_for_project(
         self, project_id: str, extra_run_ids: list[str] | None = None
     ) -> bool:
@@ -1765,6 +1981,16 @@ class PersistenceManager:
                         f"DELETE FROM snapshots WHERE entity_id IN ({sph})",
                         tuple(snap_entity_ids),
                     )
+                if "visual_baselines" in tables:
+                    for content_hash, file_path in conn.execute(
+                        "SELECT content_hash, file_path FROM visual_baselines WHERE project_id = ?",
+                        (project_id,),
+                    ).fetchall():
+                        candidate_files[content_hash] = file_path
+                    conn.execute(
+                        "DELETE FROM visual_baselines WHERE project_id = ?",
+                        (project_id,),
+                    )
                 if "credential_refs" in tables:
                     conn.execute("DELETE FROM credential_refs WHERE project_id = ?", (project_id,))
                 if "projects" in tables:
@@ -1783,6 +2009,13 @@ class PersistenceManager:
                         row[0]
                         for row in conn.execute(
                             "SELECT DISTINCT content_hash FROM run_artifacts"
+                        ).fetchall()
+                    )
+                if "visual_baselines" in tables:
+                    still_referenced.update(
+                        row[0]
+                        for row in conn.execute(
+                            "SELECT DISTINCT content_hash FROM visual_baselines"
                         ).fetchall()
                     )
 

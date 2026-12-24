@@ -13,6 +13,7 @@ from asta.commands import (
     project_update,
     sta_ai,
     sta_approve,
+    sta_baseline,
     sta_cancel,
     sta_diff,
     sta_draft,
@@ -96,6 +97,7 @@ cli.add_command(sta_fix)
 cli.add_command(sta_heal)
 cli.add_command(sta_diff)
 cli.add_command(sta_ai)
+cli.add_command(sta_baseline)
 cli.add_command(sta_mcp)
 cli.add_command(sta_serve)
 cli.add_command(sta_publish)

@@ -105,6 +105,10 @@ class AuditEventType(StrEnum):
     ARTIFACT_INTEGRITY_VERIFIED = "artifact_integrity_verified"
     ARTIFACT_INTEGRITY_FAILED = "artifact_integrity_failed"
 
+    # Visual Baselines
+    VISUAL_BASELINE_APPROVED = "visual_baseline_approved"
+    VISUAL_BASELINE_DELETED = "visual_baseline_deleted"
+
     # Security
     SECURITY_SCAN_STARTED = "security_scan_started"
     SECURITY_SCAN_COMPLETED = "security_scan_completed"

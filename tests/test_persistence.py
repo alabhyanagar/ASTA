@@ -32,6 +32,7 @@ def test_workspace_migrations_and_audit_share_one_database(tmp_path: Path):
         "1.3.0",
         "1.4.0",
         "1.5.0",
+        "1.6.0",
     ]
     assert not (tmp_path / ".asta" / "audit.db").exists()
 

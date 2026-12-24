@@ -2,6 +2,7 @@
 
 from asta.commands.ai import sta_ai
 from asta.commands.approve import sta_approve
+from asta.commands.baseline import sta_baseline
 from asta.commands.cancel import sta_cancel
 from asta.commands.diff import sta_diff
 from asta.commands.draft import sta_draft
@@ -52,5 +53,6 @@ __all__ = [
     "sta_heal",
     "sta_diff",
     "sta_ai",
+    "sta_baseline",
     "sta_mcp",
 ]
