@@ -4141,6 +4141,7 @@ class WorkerRunner:
                     if visual_eval.raw_outcome_override == "error" and adapter_output.raw_outcome in {
                         "passed",
                         "failed",
+                        "accessibility_violations",
                         "layout_defect",
                         "visual_regression",
                     }:

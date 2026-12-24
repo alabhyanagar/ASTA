@@ -1030,3 +1030,168 @@ def test_runner_blackbox_canary_quarantine_and_responsive_outcome(tmp_path: Path
     assert len(rec_r["visual_candidates"]) == 1
     assert len(rec_r["layout_defects"]) == 1
     assert rec_r["artifacts"]["screenshot"]["snapshot_key"] == snap_key
+
+
+def test_runner_quarantined_png_overrides_accessibility_violations_to_error(tmp_path: Path) -> None:
+    ws = tmp_path / "ws_a11y_q"
+    repo = tmp_path / "repo_a11y_q"
+    repo.mkdir(parents=True)
+    pm = PersistenceManager(ws)
+    proj = _make_project(
+        project_id="proj_a11y_q",
+        name="a11y-q",
+        source_path=repo,
+        intake_mode="black_box",
+    )
+    proj.save(ws)
+    pm.sync_project_record(proj)
+
+    url = "http://127.0.0.1:3000/"
+    snap_key = make_snapshot_key(url)
+    vis_name = f"visual__{snap_key}__chromium__mobile__light.png"
+    canary = "CANARY_A11Y_SECRET_112233"
+    quarantined_png = _png_bytes((10, 20, 30, 255)) + canary.encode("utf-8")
+    pass_junit = (
+        b'<?xml version="1.0"?><testsuites><testsuite name="s" tests="1" failures="0" '
+        b'errors="0" skipped="0" time="0.2"><testcase classname="black_box_web" '
+        b'name="route_health_and_dom [http://127.0.0.1:3000/]" time="0.2"/></testsuite></testsuites>'
+    )
+    axe_payload = {
+        "violations": [
+            {
+                "id": "color-contrast",
+                "impact": "serious",
+                "description": "Low contrast text",
+                "nodes": [{"target": ["p.muted"]}],
+            }
+        ]
+    }
+    layout_payload = {
+        "browser": "chromium",
+        "responsive": False,
+        "visual": True,
+        "entries": [
+            {
+                "url": url,
+                "snapshot_key": snap_key,
+                "browser": "chromium",
+                "viewport": "mobile",
+                "width": 390,
+                "height": 844,
+                "theme": "light",
+                "filename": vis_name,
+                "dom_fingerprint": [],
+                "defects": [],
+            }
+        ],
+    }
+
+    class _FakeA11ySandbox:
+        def __init__(self, **_kwargs: object) -> None:
+            self.scratch_dir = tmp_path / "sb_a11y_q"
+            self.scratch_dir.mkdir(exist_ok=True)
+            self.last_cleanup_report = {"cleanup_ok": True}
+
+        def prepare(self, request: object) -> None:
+            return None
+
+        def execute(self, request: object) -> ExecutionResult:
+            return ExecutionResult(
+                exit_code=0,
+                stdout="",
+                stderr="",
+                timed_out=False,
+                killed=False,
+                cancelled=False,
+                duration_seconds=0.2,
+                resource_usage={},
+                artifacts=[
+                    "junit.xml",
+                    "worker_meta.json",
+                    "pw_artifacts/axe_results.json",
+                    f"pw_artifacts/{vis_name}",
+                    "pw_artifacts/layout_audit.json",
+                ],
+            )
+
+        def read_output_file(self, relative_path: str, max_bytes: int = 1024 * 1024) -> bytes | None:
+            if relative_path == "junit.xml":
+                return pass_junit
+            if relative_path == "worker_meta.json":
+                return json.dumps({"playwright_version": "1.50.0"}).encode("utf-8")
+            if relative_path == "pw_artifacts/axe_results.json":
+                return json.dumps(axe_payload).encode("utf-8")
+            if relative_path == "pw_artifacts/layout_audit.json":
+                return json.dumps(layout_payload).encode("utf-8")
+            if relative_path == f"pw_artifacts/{vis_name}":
+                return quarantined_png
+            raise ValueError(relative_path)
+
+        def cleanup(self) -> None:
+            return None
+
+    wr = WorkerRunner(ws, sandbox_factory=_FakeA11ySandbox)  # type: ignore[arg-type]
+    _seed_run_attempt(
+        pm,
+        project_id=proj.id,
+        run_id="run_a11y_q_1",
+        check_id="chk_a11y_q_1",
+        attempt_id="att_a11y_q_1",
+        capability_id="playwright_accessibility",
+    )
+    check_a11y_vis = PlanCheck(
+        key="Check(domain=accessibility, test_level=accessibility, browser=chromium)",
+        title="BB A11y Visual",
+        description="Black-box accessibility and visual check",
+        capability_id="playwright_accessibility",
+        adapter_id="playwright_adapter",
+        test_type="accessibility",
+        state="included",
+        execution_spec={
+            "adapter_id": "playwright_adapter",
+            "execution_mode": "black_box_web",
+            "command_argv": ["node", "/workspace/outputs/asta_blackbox_audit.mjs"],
+            "workdir": "/workspace/outputs",
+            "target_url": url,
+            "black_box_urls": [url],
+            "accessibility": True,
+            "browser": "chromium",
+            "viewports": [{"name": "mobile", "width": 390, "height": 844}],
+            "themes": ["light"],
+            "responsive": False,
+            "visual": True,
+            "expectation_source": "defined_universal_check",
+            "network_policy": {
+                "enabled": True,
+                "allowed_hosts": ["127.0.0.1"],
+                "allow_loopback_targets": True,
+            },
+            "limits": {
+                "timeout_seconds": 60,
+                "cpu_cores": 1.0,
+                "memory_mb": 512,
+                "disk_mb": 256,
+                "max_processes": 50,
+                "output_mb": 5,
+            },
+        },
+    )
+    ev, rec, _ = wr._execute_single_attempt(
+        run_id="run_a11y_q_1",
+        worker_id="worker-a11y-q",
+        check_id="chk_a11y_q_1",
+        attempt_num=1,
+        plan_check=check_a11y_vis,
+        source_path=repo,
+        image_prov={"image": "asta-worker-playwright:1.1"},
+        explicit_timeout_assertion=False,
+        cancel_check=lambda: False,
+        project_id=proj.id,
+        credential=canary,
+    )
+    assert ev.status == AttemptStatus.ERROR
+    assert rec["adapter_output"]["raw_outcome"] == "error"
+    assert rec["adapter_output"]["accessibility_violations"] == 1
+    assert rec["visual_status"] == "error"
+    assert rec["visual_diffs"][0]["status"] == "error"
+    assert "screenshot" not in rec["artifacts"]
