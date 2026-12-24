@@ -142,11 +142,17 @@ def build_http_client(
     timeout_seconds: float = 15.0,
     transport: httpx.BaseTransport | None = None,
 ) -> httpx.Client:
-    """Build a sync httpx.Client that never forwards Authorization across redirects."""
+    """Build a sync httpx.Client that never forwards Authorization across redirects.
+
+    trust_env=False: a security-sensitive publisher must not silently route
+    credentialed requests through host proxy env vars (HTTP_PROXY/NO_PROXY),
+    which also crash httpx when they contain IPv6 entries it cannot parse.
+    """
     return httpx.Client(
         timeout=httpx.Timeout(timeout_seconds),
         follow_redirects=False,
         transport=transport,
+        trust_env=False,
     )
 
 

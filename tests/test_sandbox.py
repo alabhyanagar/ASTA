@@ -103,8 +103,14 @@ class TestSandboxInterface:
         )
         sandbox.prepare(req)
         result = sandbox.execute(req)
-        # Should fail to connect (network denied)
-        assert result.exit_code != 0
+        if sandbox.backend == SandboxBackend.SUBPROCESS:
+            # Reduced-isolation backend cannot enforce network denial; it
+            # must say so honestly instead of claiming deny-by-default.
+            assert result.resource_usage.get("network_isolation") == "not_enforced_subprocess"
+            assert sandbox.get_sandbox_info()["network_isolation"] is False
+        else:
+            # Docker: should fail to connect (network denied)
+            assert result.exit_code != 0
         sandbox.cleanup()
 
     def test_read_only_mount(self, sandbox):
@@ -119,7 +125,7 @@ class TestSandboxInterface:
             if sys.platform == "win32":
                 command = ["cmd", "/c", "echo write attempt > source\\file.txt"]
             else:
-                command = ["sh", "-c", "echo 'write attempt' > /workspace/source/file.txt"]
+                command = ["sh", "-c", "echo 'write attempt' > source/file.txt"]
 
             req = ExecutionRequest(
                 command=command,
@@ -148,7 +154,7 @@ class TestSandboxInterface:
             if sys.platform == "win32":
                 command = ["cmd", "/c", "echo written > rw_mount\\output.txt"]
             else:
-                command = ["sh", "-c", "echo 'written' > /workspace/rw_mount/output.txt"]
+                command = ["sh", "-c", "echo 'written' > rw_mount/output.txt"]
 
             req = ExecutionRequest(
                 command=command,

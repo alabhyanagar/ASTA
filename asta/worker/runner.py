@@ -1123,7 +1123,11 @@ class WorkerRunner:
                 import requests
 
                 try:
-                    response = requests.get(health_url, timeout=5)
+                    # trust_env=False: sidecar health URLs are local; host
+                    # proxy env must not reroute (or crash) the probe.
+                    with requests.Session() as session:
+                        session.trust_env = False
+                        response = session.get(health_url, timeout=5)
                     if response.status_code == 200:
                         return
                     last_error = f"Health check returned {response.status_code}"
