@@ -326,6 +326,8 @@ def compare_png_bytes(
 
     w1, h1 = baseline_img.size
     w2, h2 = actual_img.size
+    diff_bytes: bytes | None = None
+    diff_sha256: str | None = None
 
     if (w1, h1) != (w2, h2):
         cw, ch = max(w1, w2), max(h1, h2)
@@ -353,10 +355,10 @@ def compare_png_bytes(
                 None,
             )
 
-        diff_bytes = _render_dimension_mismatch_diff(
+        mismatch_bytes = _render_dimension_mismatch_diff(
             baseline_img, actual_img, int(channel_tolerance)
         )
-        diff_sha256 = hashlib.sha256(diff_bytes).hexdigest()
+        mismatch_sha256 = hashlib.sha256(mismatch_bytes).hexdigest()
         return (
             VisualDiffResult(
                 snapshot_key=snapshot_key,
@@ -366,7 +368,7 @@ def compare_png_bytes(
                 status="failed",
                 baseline_sha256=baseline_sha256,
                 actual_sha256=actual_sha256,
-                diff_sha256=diff_sha256,
+                diff_sha256=mismatch_sha256,
                 width=cw,
                 height=ch,
                 baseline_width=w1,
@@ -380,7 +382,7 @@ def compare_png_bytes(
                 dom_changes=dom_changes,
                 reason=f"Image dimensions changed from {w1}x{h1} to {w2}x{h2}",
             ),
-            diff_bytes,
+            mismatch_bytes,
         )
 
     mask = _channel_diff_mask(baseline_img, actual_img, int(channel_tolerance))
@@ -389,10 +391,7 @@ def compare_png_bytes(
     diff_ratio = (changed_pixels / total_pixels) if total_pixels > 0 else 0.0
     passed = diff_ratio <= float(max_diff_ratio)
 
-    if changed_pixels == 0:
-        diff_bytes: bytes | None = None
-        diff_sha256: str | None = None
-    else:
+    if changed_pixels > 0:
         diff_bytes = _render_pixel_diff(baseline_img, mask)
         diff_sha256 = hashlib.sha256(diff_bytes).hexdigest()
 
