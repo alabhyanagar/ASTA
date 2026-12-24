@@ -684,6 +684,8 @@ class DeterministicPlanner:
         authorization_manifest: dict[str, Any] | None,
     ) -> list[PlanCheck]:
         """Emit distinct per-browser PlanChecks when non-default or multi-browser matrix is requested."""
+        from asta.planner_specs import extract_browser_from_check_key
+
         visual_cfg = (authorization_manifest or {}).get("visual_config")
         if not visual_cfg:
             return checks
@@ -692,7 +694,11 @@ class DeterministicPlanner:
             return checks
         expanded: list[PlanCheck] = []
         for check in checks:
-            if check.adapter_id != "playwright_adapter" or check.state != "included":
+            if (
+                check.adapter_id != "playwright_adapter"
+                or check.state != "included"
+                or extract_browser_from_check_key(check.key) is not None
+            ):
                 expanded.append(check)
                 continue
             for browser in browsers:

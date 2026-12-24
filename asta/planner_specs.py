@@ -706,7 +706,6 @@ def bind_execution_specs(
                 "limits": limits_dict,
                 "expectation_source": "ai_draft_human_approved" if draft_binding and container_draft_selectors else "existing_test",
                 "evidence_requirements": ["exit_code", "stdout", "stderr", "junit_xml"],
-                **_build_visual_spec_fields(check.key, visual_cfg),
             }
             if service_sidecars and check.capability_id == "jest_integration":
                 spec_payload["service_sidecars"] = service_sidecars

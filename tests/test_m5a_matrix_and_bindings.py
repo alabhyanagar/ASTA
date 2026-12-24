@@ -760,3 +760,167 @@ def test_cli_and_mcp_matrix_planning_end_to_end(
     assert [c.execution_spec["browser"] for c in mcp_pw] == ["chromium", "webkit"]
     assert mcp_pw[0].execution_spec["themes"] == ["dark"]
     assert mcp_pw[0].execution_spec["max_diff_ratio"] == 0.02
+
+
+def test_jest_adapter_spec_has_no_visual_fields_in_mixed_project(tmp_path: Path) -> None:
+    ws = tmp_path / "ws_mix"
+    ws.mkdir(parents=True, exist_ok=True)
+    proj_dir = tmp_path / "mixed_app"
+    (proj_dir / "tests").mkdir(parents=True, exist_ok=True)
+    (proj_dir / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "mixed-app",
+                "scripts": {"test": "jest"},
+                "devDependencies": {"jest": "^29.0.0", "@playwright/test": "^1.49.0"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (proj_dir / "tests" / "sum.test.js").write_text("test('ok', () => expect(1).toBe(1));\n", encoding="utf-8")
+    (proj_dir / "playwright.config.ts").write_text("export default {};\n", encoding="utf-8")
+    (proj_dir / "app.spec.ts").write_text("// stub\n", encoding="utf-8")
+
+    project = project_add_command(
+        str(proj_dir),
+        scope_types=["unit", "ui"],
+        risk_approval="high",
+        confirm_ownership=True,
+        workspace_path=ws,
+    )
+    plan = _build_ui_plan(
+        project,
+        visual_config=_sample_visual_config(),
+        scope_types=["unit", "ui"],
+    )
+    included = plan.get_included_checks()
+    jest_checks = [c for c in included if c.adapter_id == "jest_adapter"]
+    assert jest_checks, "Expected at least one included jest_adapter check"
+    visual_fields = (
+        "browser",
+        "viewports",
+        "themes",
+        "responsive",
+        "responsive_checks",
+        "visual",
+        "max_diff_ratio",
+        "channel_tolerance",
+        "fail_on_missing_baseline",
+    )
+    for jc in jest_checks:
+        for field in visual_fields:
+            assert field not in jc.execution_spec, f"Unexpected visual field {field!r} on {jc.capability_id}"
+
+    pw_checks = [c for c in included if c.capability_id == "playwright_ui"]
+    assert [c.execution_spec["browser"] for c in pw_checks] == ["chromium", "firefox", "webkit"]
+    for pc in pw_checks:
+        for field in visual_fields:
+            assert field in pc.execution_spec
+
+
+def test_approve_rebind_expands_promoted_playwright_rec_and_preserves_excluded_browser(
+    tmp_path: Path,
+) -> None:
+    from asta.planner import PlanCheck
+    from asta.recommendation import Recommendation
+
+    project, proj_dir, ws = _make_playwright_project(tmp_path)
+    plan = _build_ui_plan(project, visual_config=_sample_visual_config())
+
+    # Replace any existing playwright_accessibility check with a single unexpanded pending recommendation
+    plan.checks = [c for c in plan.checks if c.capability_id != "playwright_accessibility"]
+    plan.checks.append(
+        PlanCheck(
+            key="Check(test_level=accessibility, capability=playwright_accessibility)",
+            title="Accessibility Testing (Playwright + axe-core)",
+            description="Execute Playwright accessibility checks against authorized/sidecar targets",
+            capability_id="playwright_accessibility",
+            test_type="accessibility",
+            state="pending_recommendation",
+            reason="Pending recommendation (rec_a11y_001): Prior exploration found a11y issues",
+            risk_level="low",
+            target="https://example.test/",
+            adapter_id="playwright_adapter",
+            execution_spec={},
+        )
+    )
+    plan.recompute_content_hash()
+    plan.save(ws, project.id)
+    project.selected_plan_revision = plan.plan_revision
+    project.save(ws)
+
+    wf = RecommendationReviewWorkflow(CapabilityRegistry(), ws)
+    wf.rec_manager.upsert_pending_recommendations(
+        [
+            Recommendation(
+                recommendation_id="rec_a11y_001",
+                type="additional_check",
+                capability_id="playwright_accessibility",
+                title="Accessibility Testing (Playwright + axe-core)",
+                description="Execute Playwright accessibility checks",
+                rationale="Prior exploration found a11y issues",
+                risk_level="low",
+                test_types=["accessibility"],
+                status="pending",
+                project_id=project.id,
+            )
+        ]
+    )
+    wf._save_to_workspace()
+
+    firefox_ui_key = "Check(test_level=ui, capability=playwright_ui, browser=firefox)"
+    chromium_ui_key = "Check(test_level=ui, capability=playwright_ui, browser=chromium)"
+    webkit_ui_key = "Check(test_level=ui, capability=playwright_ui, browser=webkit)"
+
+    res = approve_command_impl(
+        path=str(proj_dir),
+        confirm_all=True,
+        workspace_path=ws,
+        exclude_checks=[firefox_ui_key],
+        approve_recommendations=["playwright_accessibility"],
+        non_interactive=True,
+        quiet=True,
+    )
+    assert res["ok"] is True, res
+
+    reloaded_plan = project.get_current_plan(ws)
+    assert reloaded_plan is not None
+    included = reloaded_plan.get_included_checks()
+    ui_included = [c for c in included if c.capability_id == "playwright_ui"]
+    a11y_included = [c for c in included if c.capability_id == "playwright_accessibility"]
+    assert [c.key for c in ui_included] == [chromium_ui_key, webkit_ui_key]
+    assert [c.key for c in a11y_included] == [
+        "Check(test_level=accessibility, capability=playwright_accessibility, browser=chromium)",
+        "Check(test_level=accessibility, capability=playwright_accessibility, browser=firefox)",
+        "Check(test_level=accessibility, capability=playwright_accessibility, browser=webkit)",
+    ]
+    assert [c.execution_spec["browser"] for c in a11y_included] == [
+        "chromium",
+        "firefox",
+        "webkit",
+    ]
+    ff_ui = next(c for c in reloaded_plan.checks if c.key == firefox_ui_key)
+    assert ff_ui.state == "excluded"
+    assert ff_ui.execution_spec == {}
+
+    reloaded_wf = RecommendationReviewWorkflow(CapabilityRegistry(), ws)
+    binding = reloaded_wf.binding_manager.get_binding_for_plan(
+        project.name, reloaded_plan.plan_revision, reloaded_plan.content_hash
+    )
+    assert binding is not None
+    assert firefox_ui_key in binding.excluded_check_keys
+    for c in a11y_included:
+        assert c.key in binding.approved_check_keys
+        assert binding.check_key_bindings[c.key] == c.execution_spec
+
+    reloaded_project = Project.load(project.id, ws)
+    assert reloaded_project is not None
+    validated = validate_approval_and_execution_bindings(
+        project=reloaded_project,
+        plan=reloaded_plan,
+        binding=binding,
+        selected_types=["ui", "accessibility"],
+        adapter_registry=AdapterRegistry(),
+    )
+    assert len(validated) == 5
+

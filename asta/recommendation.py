@@ -1075,6 +1075,34 @@ def approve_command_impl(
             "data": {"project_id": project.id, "project_name": project.name},
         }
 
+    from asta.planner_specs import extract_browser_from_check_key, resolve_visual_config
+
+    prev_visual_cfg: dict[str, Any] | None = None
+    prev_browsers: list[str] = []
+    for prev_chk in plan.checks:
+        prev_spec = getattr(prev_chk, "execution_spec", None) or {}
+        browser_val = prev_spec.get("browser") or extract_browser_from_check_key(prev_chk.key)
+        if browser_val and str(browser_val) not in prev_browsers:
+            prev_browsers.append(str(browser_val))
+        if prev_visual_cfg is None and any(
+            k in prev_spec
+            for k in ("viewports", "themes", "responsive", "visual", "max_diff_ratio")
+        ):
+            prev_visual_cfg = {
+                k: prev_spec[k]
+                for k in (
+                    "viewports",
+                    "themes",
+                    "responsive",
+                    "responsive_checks",
+                    "visual",
+                    "max_diff_ratio",
+                    "channel_tolerance",
+                    "fail_on_missing_baseline",
+                )
+                if k in prev_spec
+            }
+
     cap_counts: dict[str, int] = {}
     for chk in plan.checks:
         cap_counts[chk.capability_id] = cap_counts.get(chk.capability_id, 0) + 1
@@ -1197,8 +1225,6 @@ def approve_command_impl(
             existing_service_sidecars: list[str] = []
             existing_sidecar: dict[str, Any] | None = None
             existing_pw_shard: str | None = None
-            prev_visual_cfg: dict[str, Any] | None = None
-            prev_browsers: list[str] = []
             for prev_chk in plan.checks:
                 prev_spec = getattr(prev_chk, "execution_spec", None) or {}
                 if not existing_target and prev_spec.get("target_url"):
@@ -1209,28 +1235,6 @@ def approve_command_impl(
                     existing_sidecar = dict(prev_spec["sidecar"])
                 if existing_pw_shard is None and prev_spec.get("playwright_shard"):
                     existing_pw_shard = str(prev_spec["playwright_shard"])
-                if prev_spec.get("browser") and str(prev_spec["browser"]) not in prev_browsers:
-                    prev_browsers.append(str(prev_spec["browser"]))
-                if prev_visual_cfg is None and any(
-                    k in prev_spec
-                    for k in ("viewports", "themes", "responsive", "visual", "max_diff_ratio")
-                ):
-                    prev_visual_cfg = {
-                        k: prev_spec[k]
-                        for k in (
-                            "viewports",
-                            "themes",
-                            "responsive",
-                            "responsive_checks",
-                            "visual",
-                            "max_diff_ratio",
-                            "channel_tolerance",
-                            "fail_on_missing_baseline",
-                        )
-                        if k in prev_spec
-                    }
-
-            from asta.planner_specs import resolve_visual_config
 
             rebind_visual_cfg: dict[str, Any] | None = None
             if prev_visual_cfg is not None:
@@ -1317,6 +1321,7 @@ def approve_command_impl(
                         "data": {"project_id": project.id, "project_name": project.name},
                     }
             planner_inst = DeterministicPlanner(registry)
+            plan.checks = planner_inst._expand_playwright_browsers(plan.checks, rebind_manifest)
             plan.checks = planner_inst._bind_execution_specs(
                 project, plan.checks, rebind_manifest, full_suite=prev_full_suite
             )
