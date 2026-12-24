@@ -9,23 +9,28 @@ import hashlib
 import logging
 import re
 from collections.abc import Iterable
+from enum import StrEnum
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 logger = logging.getLogger(__name__)
 
-TriageCategory = Literal[
-    "shared_sidecar_crash",
-    "network_egress_block",
-    "app_bug",
-    "api_contract_defect",
-    "security_finding",
-    "a11y_defect",
-    "selector_flake",
-    "environment_or_setup_error",
-    "unknown_failure",
-]
+
+class TriageCategory(StrEnum):
+    """Deterministic root-cause triage categories."""
+
+    SHARED_SIDECAR_CRASH = "shared_sidecar_crash"
+    NETWORK_EGRESS_BLOCK = "network_egress_block"
+    APP_BUG = "app_bug"
+    API_CONTRACT_DEFECT = "api_contract_defect"
+    SECURITY_FINDING = "security_finding"
+    A11Y_DEFECT = "a11y_defect"
+    LAYOUT_DEFECT = "layout_defect"
+    VISUAL_REGRESSION = "visual_regression"
+    SELECTOR_FLAKE = "selector_flake"
+    ENVIRONMENT_OR_SETUP_ERROR = "environment_or_setup_error"
+    UNKNOWN_FAILURE = "unknown_failure"
 
 SeverityLevel = Literal["critical", "high", "medium", "low", "info", "unknown"]
 
@@ -263,13 +268,50 @@ def _classify_item(
             False,
         )
 
-    if domain == "accessibility" or any(
+    if kind == "layout_defect" or any(
+        tok in blob
+        for tok in (
+            "layout_defect",
+            "horizontal_overflow",
+            "element_overlap",
+            "clipped_text",
+            "contrast_low",
+        )
+    ):
+        norm = _normalize_signature_text(rule_id or file_path or title or actual)
+        return (
+            TriageCategory.LAYOUT_DEFECT,
+            f"layout_defect|{norm}",
+            f"Layout defect: {(rule_id or title or actual)[:80]}",
+            "high" if kind == "layout_defect" else "medium",
+            False,
+        )
+
+    if kind == "visual_regression" or any(
+        tok in blob
+        for tok in (
+            "visual_regression",
+            "visual regression",
+            "dimension_mismatch",
+            "visual diff exceeded",
+        )
+    ):
+        norm = _normalize_signature_text(rule_id or file_path or title or actual)
+        return (
+            TriageCategory.VISUAL_REGRESSION,
+            f"visual_regression|{norm}",
+            f"Visual regression: {(rule_id or title or actual)[:80]}",
+            "high" if kind == "visual_regression" else "medium",
+            False,
+        )
+
+    if kind == "a11y_violation" or domain == "accessibility" or any(
         tok in blob
         for tok in ("axe-core", "wcag", "image-alt", "landmark-one-main", "html-has-lang", "a11y")
     ):
         norm = _normalize_signature_text(rule_id or title or actual)
         return (
-            "a11y_defect",
+            TriageCategory.A11Y_DEFECT,
             f"a11y_defect|{norm}",
             f"Accessibility defect: {(rule_id or title or actual)[:80]}",
             "high",

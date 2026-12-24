@@ -100,4 +100,123 @@ describe('ReportPage bug cards and trace viewer', () => {
     await waitFor(() => expect(screen.getByText('page.goto')).toBeInTheDocument());
     expect(screen.getByText('https://example.test/')).toBeInTheDocument();
   });
+
+  it('auto-selects visual_diff for Blob preview and renders browser/viewport/theme provenance pills', async () => {
+    const createObjectURL = vi.fn(() => 'blob:visual-diff-preview');
+    const revokeObjectURL = vi.fn();
+    Object.defineProperty(URL, 'createObjectURL', { value: createObjectURL, configurable: true });
+    Object.defineProperty(URL, 'revokeObjectURL', { value: revokeObjectURL, configurable: true });
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/bug-cards')) {
+        return new Response(
+          JSON.stringify({
+            run_id: 'run_vis',
+            verdict: 'Failures found',
+            bug_cards: [],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/artifacts')) {
+        return new Response(
+          JSON.stringify({
+            artifacts: [
+              {
+                artifact_id: 'art_1111111111111111',
+                artifact_type: 'trace',
+                content_hash: 'aaa',
+                redaction_state: 'checked_clean',
+                size_bytes: 1200,
+                created_at: '2026-12-24T00:00:00Z',
+                run_id: 'run_vis',
+                project_id: 'proj_1',
+              },
+              {
+                artifact_id: 'art_2222222222222222',
+                artifact_type: 'visual_diff',
+                content_hash: 'bbb',
+                redaction_state: 'checked_clean',
+                size_bytes: 2048,
+                created_at: '2026-12-24T00:00:00Z',
+                run_id: 'run_vis',
+                project_id: 'proj_1',
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/reports')) {
+        return new Response(
+          JSON.stringify({
+            formats: [{ format: 'json', filename: 'report.json', exists: true, size_bytes: 512 }],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/reports/json')) {
+        return new Response(
+          JSON.stringify({
+            run_id: 'run_vis',
+            verdict: 'Failures found',
+            checks: [
+              {
+                check_id: 'chk_vis',
+                check_key: 'Check(capability=playwright_ui, browser=firefox)',
+                capability_id: 'playwright_ui',
+                test_type: 'ui',
+                browser: 'firefox',
+                viewport: 'mobile',
+                theme: 'dark',
+                status: 'Failed',
+              },
+            ],
+            visual_diffs: [
+              {
+                snapshot_key: 'checkout_1234abcd',
+                browser: 'firefox',
+                viewport: 'mobile',
+                theme: 'dark',
+                status: 'failed',
+                diff_ratio: 0.025,
+                dimension_mismatch: true,
+                dom_changes: ['shifted button#0'],
+                diff_artifact_id: 'art_2222222222222222',
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/api/v1/artifacts/art_2222222222222222')) {
+        return new Response(new Blob(['png-bytes'], { type: 'image/png' }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <MemoryRouter initialEntries={['/runs/run_vis/report']}>
+        <Routes>
+          <Route path="/runs/:runId/report" element={<ReportPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => expect(screen.getByText('checkout_1234abcd')).toBeInTheDocument());
+    expect(screen.getAllByText('firefox').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('mobile').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('dark').length).toBeGreaterThan(0);
+    expect(screen.getByText('2.50%')).toBeInTheDocument();
+    expect(screen.getByText(/shifted button#0/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('tab', { name: /Artifacts & Trace/i }));
+    await waitFor(() => {
+      const img = screen.getByRole('img', { name: /visual diff art_2222222222222222/i });
+      expect(img).toHaveAttribute('src', 'blob:visual-diff-preview');
+    });
+    expect(createObjectURL).toHaveBeenCalledTimes(1);
+  });
 });

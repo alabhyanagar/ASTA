@@ -206,6 +206,7 @@ REPORT_JSON_SCHEMA: dict[str, Any] = {
         "bug_cards": {"type": "array", "items": {"$ref": "#/$defs/bug_card"}},
         "checks": {"type": "array", "items": {"$ref": "#/$defs/check"}},
         "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}},
+        "visual_diffs": {"type": "array", "items": {"$ref": "#/$defs/visual_diff"}},
         "evidence": {"type": "array", "items": {"$ref": "#/$defs/evidence"}},
         "integrity_issues": {"type": "array", "items": {"type": "string"}},
         "limitations": {"type": "array", "items": {"type": "string"}},
@@ -487,6 +488,9 @@ REPORT_JSON_SCHEMA: dict[str, Any] = {
                 "capability_id": {"type": "string"},
                 "test_type": {"type": "string"},
                 "domain": {"type": ["string", "null"]},
+                "browser": {"type": ["string", "null"]},
+                "viewport": {"type": ["string", "null"]},
+                "theme": {"type": ["string", "null"]},
                 "target": {"type": ["string", "null"]},
                 "tool_versions": {"type": "object", "additionalProperties": {"type": "string"}},
                 "status": {"enum": list(ATTEMPT_STATUSES)},
@@ -514,7 +518,15 @@ REPORT_JSON_SCHEMA: dict[str, Any] = {
                 "check_id": {"type": ["string", "null"]},
                 "title": {"type": "string"},
                 "kind": {
-                    "enum": ["test_failure", "flaky_result", "execution_error", "security_finding"]
+                    "enum": [
+                        "test_failure",
+                        "flaky_result",
+                        "execution_error",
+                        "security_finding",
+                        "a11y_violation",
+                        "layout_defect",
+                        "visual_regression",
+                    ]
                 },
                 "severity": {"enum": ["critical", "high", "medium", "low", "info", "unknown"]},
                 "status": {"enum": list(ATTEMPT_STATUSES)},
@@ -528,6 +540,37 @@ REPORT_JSON_SCHEMA: dict[str, Any] = {
                 "line": {"type": ["integer", "null"], "minimum": 0},
                 "advisory_id": {"type": "string"},
                 "package_name": {"type": "string"},
+            },
+        },
+        "visual_diff": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["snapshot_key", "browser", "viewport", "theme", "status"],
+            "properties": {
+                "snapshot_key": {"type": "string"},
+                "browser": {"type": "string"},
+                "viewport": {"type": "string"},
+                "theme": {"type": "string"},
+                "status": {"enum": ["passed", "failed", "no_baseline", "error"]},
+                "baseline_sha256": {"type": ["string", "null"]},
+                "actual_sha256": {"type": ["string", "null"]},
+                "diff_sha256": {"type": ["string", "null"]},
+                "width": {"type": "integer", "minimum": 0},
+                "height": {"type": "integer", "minimum": 0},
+                "baseline_width": {"type": ["integer", "null"], "minimum": 0},
+                "baseline_height": {"type": ["integer", "null"], "minimum": 0},
+                "total_pixels": {"type": "integer", "minimum": 0},
+                "changed_pixels": {"type": "integer", "minimum": 0},
+                "diff_ratio": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                "max_diff_ratio": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                "channel_tolerance": {"type": "integer", "minimum": 0, "maximum": 255},
+                "dimension_mismatch": {"type": "boolean"},
+                "dom_changes": {"type": "array", "items": {"type": "string"}},
+                "reason": {"type": ["string", "null"]},
+                "baseline_artifact_id": {"type": ["string", "null"]},
+                "actual_artifact_id": {"type": ["string", "null"]},
+                "diff_artifact_id": {"type": ["string", "null"]},
+                "check_id": {"type": ["string", "null"]},
             },
         },
     },
@@ -583,6 +626,93 @@ def _domain_for_check(check: dict[str, Any]) -> str:
         if domain in key:
             return domain
     return "unknown"
+
+
+def _single_provenance_value(value: Any) -> str | None:
+    """Extract a single non-empty provenance string (browser/viewport/theme) if unambiguous."""
+    if isinstance(value, str):
+        text = value.strip()
+        return text or None
+    if isinstance(value, list) and len(value) == 1:
+        item = value[0]
+        if isinstance(item, str):
+            text = item.strip()
+            return text or None
+        if isinstance(item, dict):
+            name = item.get("name")
+            if isinstance(name, str) and name.strip():
+                return name.strip()
+            w, h = item.get("width"), item.get("height")
+            if (
+                isinstance(w, int)
+                and not isinstance(w, bool)
+                and isinstance(h, int)
+                and not isinstance(h, bool)
+                and w > 0
+                and h > 0
+            ):
+                return f"{w}x{h}"
+    return None
+
+
+def _normalize_visual_diff(
+    raw_vd: dict[str, Any], *, check_id: str | None = None
+) -> dict[str, Any]:
+    """Normalize a raw visual diff dictionary to the strict REPORT_JSON_SCHEMA contract."""
+    import math
+
+    status_raw = str(raw_vd.get("status") or "error").strip().lower()
+    status = status_raw if status_raw in ("passed", "failed", "no_baseline", "error") else "error"
+    out: dict[str, Any] = {
+        "snapshot_key": str(raw_vd.get("snapshot_key") or ""),
+        "browser": str(raw_vd.get("browser") or ""),
+        "viewport": str(raw_vd.get("viewport") or ""),
+        "theme": str(raw_vd.get("theme") or ""),
+        "status": status,
+    }
+    for str_opt in (
+        "baseline_sha256",
+        "actual_sha256",
+        "diff_sha256",
+        "reason",
+        "baseline_artifact_id",
+        "actual_artifact_id",
+        "diff_artifact_id",
+    ):
+        if str_opt in raw_vd:
+            val = raw_vd[str_opt]
+            out[str_opt] = str(val) if val is not None else None
+    for int_req in ("width", "height", "total_pixels", "changed_pixels"):
+        if int_req in raw_vd:
+            val = raw_vd[int_req]
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                out[int_req] = val
+    for int_opt in ("baseline_width", "baseline_height"):
+        if int_opt in raw_vd:
+            val = raw_vd[int_opt]
+            if val is None or (isinstance(val, int) and not isinstance(val, bool) and val >= 0):
+                out[int_opt] = val
+    for ratio_key in ("diff_ratio", "max_diff_ratio"):
+        if ratio_key in raw_vd:
+            val = raw_vd[ratio_key]
+            if (
+                isinstance(val, (int, float))
+                and not isinstance(val, bool)
+                and math.isfinite(float(val))
+            ):
+                out[ratio_key] = max(0.0, min(1.0, float(val)))
+    if "channel_tolerance" in raw_vd:
+        val = raw_vd["channel_tolerance"]
+        if isinstance(val, int) and not isinstance(val, bool) and 0 <= val <= 255:
+            out["channel_tolerance"] = val
+    if "dimension_mismatch" in raw_vd and isinstance(raw_vd["dimension_mismatch"], bool):
+        out["dimension_mismatch"] = raw_vd["dimension_mismatch"]
+    if "dom_changes" in raw_vd and isinstance(raw_vd["dom_changes"], list):
+        out["dom_changes"] = [str(item) for item in raw_vd["dom_changes"]]
+    effective_check_id = raw_vd.get("check_id") if raw_vd.get("check_id") is not None else check_id
+    if effective_check_id is not None and str(effective_check_id).strip():
+        out["check_id"] = str(effective_check_id).strip()
+    return out
 
 
 def _summary_count(summary: dict[str, Any], status: str, checks: list[dict[str, Any]]) -> int:
@@ -986,6 +1116,27 @@ class ReportComposer:
         evidence_by_id: dict[str, dict[str, Any]] = {}
         integrity_issues: list[str] = []
         raw_check_findings: list[tuple[str | None, str, list[Any]]] = []
+        visual_diffs: list[dict[str, Any]] = []
+        seen_visual_diff_keys: set[tuple[Any, ...]] = set()
+
+        def _append_visual_diff(raw_vd: Any, *, check_id: str | None) -> None:
+            if not isinstance(raw_vd, dict):
+                return
+            norm = _normalize_visual_diff(raw_vd, check_id=check_id)
+            dedup_key = (
+                norm.get("snapshot_key"),
+                norm.get("browser"),
+                norm.get("viewport"),
+                norm.get("theme"),
+                norm.get("status"),
+                norm.get("baseline_artifact_id"),
+                norm.get("actual_artifact_id"),
+                norm.get("diff_artifact_id"),
+            )
+            if dedup_key in seen_visual_diff_keys:
+                return
+            seen_visual_diff_keys.add(dedup_key)
+            visual_diffs.append(norm)
 
         for raw in raw_checks:
             if not isinstance(raw, dict):
@@ -1060,10 +1211,38 @@ class ReportComposer:
                 or (raw.get("execution_spec") or {}).get("domain")
                 or check_type
             ).lower()
+            chk_browser = _single_provenance_value(raw.get("browser"))
+            chk_viewport = _single_provenance_value(
+                raw.get("viewport") if raw.get("viewport") is not None else raw.get("viewports")
+            )
+            chk_theme = _single_provenance_value(
+                raw.get("theme") if raw.get("theme") is not None else raw.get("themes")
+            )
+            str_check_id = str(check_id) if check_id is not None else None
+            if isinstance(raw.get("visual_diffs"), list):
+                for raw_vd in raw["visual_diffs"]:
+                    _append_visual_diff(raw_vd, check_id=str_check_id)
             for attempt in raw.get("attempts") or []:
-                adapter_output = (
-                    attempt.get("adapter_output") if isinstance(attempt, dict) else None
-                )
+                if not isinstance(attempt, dict):
+                    continue
+                if chk_browser is None:
+                    chk_browser = _single_provenance_value(attempt.get("browser"))
+                if chk_viewport is None:
+                    chk_viewport = _single_provenance_value(
+                        attempt.get("viewport")
+                        if attempt.get("viewport") is not None
+                        else attempt.get("viewports")
+                    )
+                if chk_theme is None:
+                    chk_theme = _single_provenance_value(
+                        attempt.get("theme")
+                        if attempt.get("theme") is not None
+                        else attempt.get("themes")
+                    )
+                if isinstance(attempt.get("visual_diffs"), list):
+                    for raw_vd in attempt["visual_diffs"]:
+                        _append_visual_diff(raw_vd, check_id=str_check_id)
+                adapter_output = attempt.get("adapter_output")
                 if (
                     expectation_source == "not recorded"
                     and isinstance(adapter_output, dict)
@@ -1072,25 +1251,29 @@ class ReportComposer:
                     expectation_source = str(adapter_output["expectation_source"])
                 elif (
                     expectation_source == "not recorded"
-                    and isinstance(attempt, dict)
                     and attempt.get("expectation_source")
                 ):
                     expectation_source = str(attempt["expectation_source"])
-            checks.append(
-                {
-                    "check_id": str(check_id) if check_id is not None else None,
-                    "check_key": check_key,
-                    "capability_id": capability_id,
-                    "test_type": check_type,
-                    "domain": domain,
-                    "target": raw.get("target"),
-                    "tool_versions": {str(key): str(value) for key, value in tool_versions.items()},
-                    "status": status,
-                    "reason": str(raw.get("reason") or ""),
-                    "expectation_source": expectation_source,
-                    "attempts": attempts,
-                }
-            )
+            check_entry: dict[str, Any] = {
+                "check_id": str_check_id,
+                "check_key": check_key,
+                "capability_id": capability_id,
+                "test_type": check_type,
+                "domain": domain,
+                "target": raw.get("target"),
+                "tool_versions": {str(key): str(value) for key, value in tool_versions.items()},
+                "status": status,
+                "reason": str(raw.get("reason") or ""),
+                "expectation_source": expectation_source,
+                "attempts": attempts,
+            }
+            if chk_browser is not None:
+                check_entry["browser"] = chk_browser
+            if chk_viewport is not None:
+                check_entry["viewport"] = chk_viewport
+            if chk_theme is not None:
+                check_entry["theme"] = chk_theme
+            checks.append(check_entry)
             if isinstance(raw.get("findings"), list):
                 raw_check_findings.append(
                     (
@@ -1099,6 +1282,10 @@ class ReportComposer:
                         raw["findings"],
                     )
                 )
+
+        if isinstance(summary.get("visual_diffs"), list):
+            for raw_vd in summary["visual_diffs"]:
+                _append_visual_diff(raw_vd, check_id=None)
 
         profile = project.get("profile") if isinstance(project.get("profile"), dict) else {}
         types = (
@@ -1254,6 +1441,8 @@ class ReportComposer:
                     "execution_error",
                     "security_finding",
                     "a11y_violation",
+                    "layout_defect",
+                    "visual_regression",
                 }:
                     nf_kind = "test_failure"
                 nf_sev = _sev_map.get(
@@ -1473,6 +1662,7 @@ class ReportComposer:
             ),
             "checks": checks,
             "findings": findings,
+            **({"visual_diffs": visual_diffs} if visual_diffs else {}),
             "evidence": sorted(evidence_by_id.values(), key=lambda item: item["artifact_id"]),
             "integrity_issues": integrity_issues,
             "limitations": limitations,
@@ -2021,7 +2211,13 @@ class ReportComposer:
         """Export verified, redacted Playwright media beside report.html for offline playback."""
         from asta.trace_viewer import TraceParseError, parse_trace_zip_bytes
 
-        ext_map = {"screenshot": "png", "video": "webm", "trace": "zip"}
+        ext_map = {
+            "screenshot": "png",
+            "video": "webm",
+            "trace": "zip",
+            "visual_baseline": "png",
+            "visual_diff": "png",
+        }
         art_id_re = re.compile(r"^art_[a-f0-9]+$")
         manifest: dict[str, dict[str, Any]] = {}
         media_dir = run_dir / "media"
@@ -2096,7 +2292,7 @@ class ReportComposer:
 
         def _safe_inline_json(obj: Any) -> str:
             return (
-                json.dumps(obj)
+                json.dumps(obj, sort_keys=True)
                 .replace("&", "\\u0026")
                 .replace("<", "\\u003c")
                 .replace(">", "\\u003e")
@@ -2106,6 +2302,7 @@ class ReportComposer:
 
         safe_checks_json = _safe_inline_json(checks)
         safe_media_json = _safe_inline_json(media_manifest or {})
+        safe_visual_diffs_json = _safe_inline_json(report.get("visual_diffs") or [])
         _cov = report.get("coverage") if isinstance(report, dict) else None
         if isinstance(_cov, dict):
             coverage_card = (
@@ -2260,6 +2457,22 @@ class ReportComposer:
         .trace-table {{ width: 100%; border-collapse: collapse; font-size: 0.82rem; }}
         .trace-table th, .trace-table td {{ padding: 6px 8px; border-bottom: 1px solid #e2e8f0; text-align: left; vertical-align: top; word-break: break-word; }}
         .trace-error {{ color: #991b1b; font-weight: 600; }}
+        .prov-badge {{ display: inline-block; margin-left: 6px; padding: 2px 8px; border-radius: 999px; font-size: 0.72rem; font-weight: 600; background: #e0f2fe; color: #075985; border: 1px solid #bae6fd; }}
+        .visual-diffs-panel {{ margin: 18px 0; }}
+        .visual-diffs-panel h2 {{ margin: 0 0 12px; font-size: 1.2rem; }}
+        .vd-card {{ border: 1px solid #cbd5e1; border-radius: 8px; padding: 14px; margin-bottom: 14px; background: #f8fafc; }}
+        .vd-header {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }}
+        .vd-meta {{ font-size: 0.85rem; color: #334155; margin-bottom: 10px; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }}
+        .vd-status-passed {{ background: #d4edda; color: #155724; }}
+        .vd-status-failed {{ background: #f8d7da; color: #721c24; }}
+        .vd-status-no_baseline {{ background: #fff3cd; color: #856404; }}
+        .vd-status-error {{ background: #f8d7da; color: #721c24; }}
+        .vd-tabs {{ display: flex; gap: 6px; border-bottom: 1px solid #cbd5e1; margin-bottom: 10px; }}
+        .vd-tab-btn {{ background: none; border: none; border-bottom: 2px solid transparent; padding: 6px 12px; cursor: pointer; font-weight: 600; color: #475569; }}
+        .vd-tab-btn[aria-selected="true"] {{ color: #3730a3; border-bottom-color: #3730a3; }}
+        .vd-pane img {{ max-width: 100%; max-height: 460px; border: 1px solid #cbd5e1; border-radius: 4px; display: block; }}
+        .vd-missing {{ padding: 12px; background: #f1f5f9; border: 1px dashed #94a3b8; border-radius: 4px; color: #334155; font-size: 0.85rem; }}
+        .vd-dom-changes {{ margin: 8px 0 0 18px; font-size: 0.82rem; color: #334155; }}
         .close-btn {{ background: none; border: none; font-size: 1.5rem; cursor: pointer; color: #666; }}
         button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible {{ outline: 2px solid #4f46e5; outline-offset: 2px; }}
     </style>
@@ -2288,6 +2501,7 @@ class ReportComposer:
             {coverage_section}
             {triage_panel}
             {ai_diagnosis_panel}
+            <section id="visual-diffs-section" class="visual-diffs-panel" aria-label="Visual Diff Comparisons" hidden></section>
             <div class="toolbar">
                 <input type="text" id="search" placeholder="Search checks...">
                 <select id="status-filter">
@@ -2330,10 +2544,20 @@ class ReportComposer:
     <script>
         const checksData = {safe_checks_json};
         const mediaManifest = {safe_media_json};
+        const visualDiffsData = {safe_visual_diffs_json};
         let lastFocusedEl = null;
         const tbody = document.getElementById('checks-body');
         const searchInput = document.getElementById('search');
         const statusFilter = document.getElementById('status-filter');
+        const visualDiffsSection = document.getElementById('visual-diffs-section');
+
+        function renderProvBadges(item) {{
+            const parts = [];
+            if (item.browser) parts.push(`<span class="prov-badge">${{escapeHtml(item.browser)}}</span>`);
+            if (item.viewport) parts.push(`<span class="prov-badge">${{escapeHtml(item.viewport)}}</span>`);
+            if (item.theme) parts.push(`<span class="prov-badge">${{escapeHtml(item.theme)}}</span>`);
+            return parts.join('');
+        }}
 
         function renderTable() {{
             const search = searchInput.value.toLowerCase();
@@ -2342,14 +2566,17 @@ class ReportComposer:
             checksData.forEach(check => {{
                 if (search && !check.check_key.toLowerCase().includes(search) &&
                     !check.test_type.toLowerCase().includes(search) &&
-                    !(check.domain || '').toLowerCase().includes(search)) {{
+                    !(check.domain || '').toLowerCase().includes(search) &&
+                    !(check.browser || '').toLowerCase().includes(search) &&
+                    !(check.viewport || '').toLowerCase().includes(search) &&
+                    !(check.theme || '').toLowerCase().includes(search)) {{
                     return;
                 }}
                 if (status && check.status !== status) return;
 
                 const tr = document.createElement('tr');
                 tr.innerHTML = `
-                    <td><strong>${{escapeHtml(check.check_key)}}</strong></td>
+                    <td><strong>${{escapeHtml(check.check_key)}}</strong>${{renderProvBadges(check)}}</td>
                     <td>${{escapeHtml(check.test_type)}}</td>
                     <td>${{escapeHtml(check.domain || 'N/A')}}</td>
                     <td><span class="status status-${{escapeHtml(String(check.status || '').toLowerCase())}}">${{escapeHtml(check.status)}}</span></td>
@@ -2357,6 +2584,79 @@ class ReportComposer:
                     <td><button class="details-btn" data-check-id="${{escapeHtml(check.check_id)}}">Details</button></td>
                 `;
                 tbody.appendChild(tr);
+            }});
+        }}
+
+        function renderVisualDiffs() {{
+            if (!visualDiffsSection || !Array.isArray(visualDiffsData) || visualDiffsData.length === 0) {{
+                return;
+            }}
+            visualDiffsSection.hidden = false;
+            const parts = [`<h2>Visual Diff Comparisons (${{visualDiffsData.length}})</h2>`];
+            visualDiffsData.forEach((vd, idx) => {{
+                const baseMeta = vd.baseline_artifact_id && Object.prototype.hasOwnProperty.call(mediaManifest, vd.baseline_artifact_id) ? mediaManifest[vd.baseline_artifact_id] : null;
+                const actualMeta = vd.actual_artifact_id && Object.prototype.hasOwnProperty.call(mediaManifest, vd.actual_artifact_id) ? mediaManifest[vd.actual_artifact_id] : null;
+                const diffMeta = vd.diff_artifact_id && Object.prototype.hasOwnProperty.call(mediaManifest, vd.diff_artifact_id) ? mediaManifest[vd.diff_artifact_id] : null;
+                const defaultTab = diffMeta ? 'diff' : (actualMeta ? 'actual' : 'baseline');
+                const statusKey = ['passed', 'failed', 'no_baseline', 'error'].includes(vd.status) ? vd.status : 'error';
+                const ratioPct = typeof vd.diff_ratio === 'number' ? `${{(vd.diff_ratio * 100).toFixed(2)}}%` : 'N/A';
+                const dimText = vd.dimension_mismatch ? 'Dimension mismatch' : (vd.width && vd.height ? `${{escapeHtml(vd.width)}}x${{escapeHtml(vd.height)}}` : '');
+                const domList = Array.isArray(vd.dom_changes) && vd.dom_changes.length > 0
+                    ? `<ul class="vd-dom-changes">${{vd.dom_changes.map(ch => `<li>${{escapeHtml(ch)}}</li>`).join('')}}</ul>`
+                    : '';
+                const panes = [
+                    {{ key: 'baseline', label: 'Baseline', meta: baseMeta, artId: vd.baseline_artifact_id }},
+                    {{ key: 'actual', label: 'Actual', meta: actualMeta, artId: vd.actual_artifact_id }},
+                    {{ key: 'diff', label: 'Diff', meta: diffMeta, artId: vd.diff_artifact_id }},
+                ];
+                const tabsHtml = panes.map(p => {{
+                    const tabId = `vd-${{idx}}-tab-${{p.key}}`;
+                    const paneId = `vd-${{idx}}-pane-${{p.key}}`;
+                    const selected = p.key === defaultTab ? 'true' : 'false';
+                    return `<button type="button" role="tab" id="${{tabId}}" aria-controls="${{paneId}}" aria-selected="${{selected}}" class="vd-tab-btn" data-vd-index="${{idx}}" data-vd-tab="${{p.key}}">${{p.label}}</button>`;
+                }}).join('');
+                const panesHtml = panes.map(p => {{
+                    const tabId = `vd-${{idx}}-tab-${{p.key}}`;
+                    const paneId = `vd-${{idx}}-pane-${{p.key}}`;
+                    const hiddenAttr = p.key === defaultTab ? '' : ' hidden';
+                    const body = p.meta
+                        ? `<figure class="media-card"><img loading="lazy" src="${{escapeHtml(p.meta.rel_path)}}" alt="${{p.label}} image for ${{escapeHtml(vd.snapshot_key)}}"><figcaption>${{p.label}}: ${{escapeHtml(p.artId)}}</figcaption></figure>`
+                        : `<div class="vd-missing">${{p.label}} image not available (not captured or excluded by integrity/redaction policy).</div>`;
+                    return `<div role="tabpanel" id="${{paneId}}" aria-labelledby="${{tabId}}" class="vd-pane" data-vd-pane="${{p.key}}"${{hiddenAttr}}>${{body}}</div>`;
+                }}).join('');
+                parts.push(`
+                    <article class="vd-card" data-vd-card="${{idx}}">
+                        <div class="vd-header">
+                            <div><strong>${{escapeHtml(vd.snapshot_key)}}</strong>${{renderProvBadges(vd)}}</div>
+                            <span class="status vd-status-${{statusKey}}">${{escapeHtml(vd.status)}}</span>
+                        </div>
+                        <div class="vd-meta">
+                            <span><strong>Diff ratio:</strong> ${{escapeHtml(ratioPct)}}</span>
+                            ${{dimText ? `<span><strong>Dimensions:</strong> ${{dimText}}</span>` : ''}}
+                            ${{vd.reason ? `<span>${{escapeHtml(vd.reason)}}</span>` : ''}}
+                        </div>
+                        <div class="vd-tabs" role="tablist" aria-label="Visual comparison views for ${{escapeHtml(vd.snapshot_key)}}">${{tabsHtml}}</div>
+                        ${{panesHtml}}
+                        ${{domList}}
+                    </article>
+                `);
+            }});
+            visualDiffsSection.innerHTML = parts.join('');
+        }}
+
+        if (visualDiffsSection) {{
+            visualDiffsSection.addEventListener('click', (e) => {{
+                const btn = e.target.closest('.vd-tab-btn');
+                if (!btn) return;
+                const card = btn.closest('.vd-card');
+                if (!card) return;
+                const targetTab = btn.dataset.vdTab;
+                card.querySelectorAll('.vd-tab-btn').forEach(b => {{
+                    b.setAttribute('aria-selected', b.dataset.vdTab === targetTab ? 'true' : 'false');
+                }});
+                card.querySelectorAll('.vd-pane').forEach(p => {{
+                    p.hidden = p.dataset.vdPane !== targetTab;
+                }});
             }});
         }}
 
@@ -2377,12 +2677,20 @@ class ReportComposer:
         }}
 
         function renderMediaItem(ev) {{
-            const m = mediaManifest[ev.artifact_id];
+            const m = ev.artifact_id && Object.prototype.hasOwnProperty.call(mediaManifest, ev.artifact_id)
+                ? mediaManifest[ev.artifact_id]
+                : null;
             if (!m) return '';
             const safeSrc = escapeHtml(m.rel_path);
             const safeId = escapeHtml(ev.artifact_id);
             if (m.artifact_type === 'screenshot') {{
                 return `<figure class="media-card"><img loading="lazy" src="${{safeSrc}}" alt="Screenshot ${{safeId}}"><figcaption>Screenshot: ${{safeId}}</figcaption></figure>`;
+            }}
+            if (m.artifact_type === 'visual_baseline') {{
+                return `<figure class="media-card"><img loading="lazy" src="${{safeSrc}}" alt="Visual baseline ${{safeId}}"><figcaption>Visual baseline: ${{safeId}}</figcaption></figure>`;
+            }}
+            if (m.artifact_type === 'visual_diff') {{
+                return `<figure class="media-card"><img loading="lazy" src="${{safeSrc}}" alt="Visual diff ${{safeId}}"><figcaption>Visual diff: ${{safeId}}</figcaption></figure>`;
             }}
             if (m.artifact_type === 'video') {{
                 return `<figure class="media-card"><video controls preload="metadata" src="${{safeSrc}}"></video><figcaption>Video: ${{safeId}}</figcaption></figure>`;
@@ -2421,6 +2729,9 @@ class ReportComposer:
             document.getElementById('modal-title').textContent = check.check_key;
             let html = `<p><strong>Type:</strong> ${{escapeHtml(check.test_type)}}</p>`;
             html += `<p><strong>Domain:</strong> ${{escapeHtml(check.domain || 'N/A')}}</p>`;
+            if (check.browser || check.viewport || check.theme) {{
+                html += `<p><strong>Environment:</strong>${{renderProvBadges(check)}}</p>`;
+            }}
             html += `<p><strong>Status:</strong> <span class="status status-${{escapeHtml(String(check.status || '').toLowerCase())}}">${{escapeHtml(check.status)}}</span></p>`;
             html += `<p><strong>Reason:</strong> ${{escapeHtml(check.reason || 'Not recorded')}}</p>`;
             html += `<p><strong>Attempts:</strong></p>`;
@@ -2471,6 +2782,7 @@ class ReportComposer:
             if (e.key === 'Escape') closeModal();
         }});
 
+        renderVisualDiffs();
         renderTable();
     </script>
 </body>

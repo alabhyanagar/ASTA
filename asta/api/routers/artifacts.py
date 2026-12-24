@@ -24,6 +24,9 @@ router = APIRouter(prefix="/api/v1", tags=["artifacts"])
 
 _SAFE_CONTENT_TYPES: dict[str, tuple[str, bool]] = {
     "screenshot": ("image/png", False),
+    "visual_baseline": ("image/png", False),
+    "visual_diff": ("image/png", False),
+    "layout_audit": ("application/json", True),
     "video": ("video/webm", False),
     "trace": ("application/zip", True),
     "axe_results": ("application/json; charset=utf-8", True),
@@ -162,6 +165,9 @@ def get_artifact_content(
     )
     ext_map = {
         "screenshot": "png",
+        "visual_baseline": "png",
+        "visual_diff": "png",
+        "layout_audit": "json",
         "video": "webm",
         "trace": "zip",
         "axe_results": "json",

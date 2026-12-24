@@ -126,6 +126,57 @@ export interface RunCheckRow {
   worker_id?: string | null;
   error_message?: string | null;
   completed_at?: string | null;
+  browser?: string | null;
+  viewport?: string | null;
+  theme?: string | null;
+}
+
+export interface VisualDiffRecord {
+  snapshot_key: string;
+  browser: string;
+  viewport: string;
+  theme: string;
+  status: 'passed' | 'failed' | 'no_baseline' | 'error';
+  baseline_sha256?: string | null;
+  actual_sha256?: string | null;
+  diff_sha256?: string | null;
+  width?: number;
+  height?: number;
+  baseline_width?: number | null;
+  baseline_height?: number | null;
+  total_pixels?: number;
+  changed_pixels?: number;
+  diff_ratio?: number;
+  max_diff_ratio?: number;
+  channel_tolerance?: number;
+  dimension_mismatch?: boolean;
+  dom_changes?: string[];
+  reason?: string | null;
+  baseline_artifact_id?: string | null;
+  actual_artifact_id?: string | null;
+  diff_artifact_id?: string | null;
+  check_id?: string | null;
+}
+
+export interface ReportCheck {
+  check_id?: string | null;
+  check_key: string;
+  capability_id: string;
+  test_type: string;
+  domain?: string | null;
+  browser?: string | null;
+  viewport?: string | null;
+  theme?: string | null;
+  status: string;
+  reason?: string;
+}
+
+export interface RunReport {
+  run_id: string;
+  verdict?: string;
+  quality_disposition?: string;
+  checks?: ReportCheck[];
+  visual_diffs?: VisualDiffRecord[];
 }
 
 export interface RunDetail {

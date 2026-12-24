@@ -2,11 +2,27 @@ import { useEffect, useState } from 'react';
 import { useParams } from 'react-router-dom';
 
 import { apiFetchBlob, apiRequest } from '../api/client';
-import type { ArtifactMeta, BugCard } from '../api/types';
+import type { ArtifactMeta, BugCard, ReportCheck, RunReport, VisualDiffRecord } from '../api/types';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { MediaViewer } from '../components/MediaViewer';
 import { SourceBadge } from '../components/SourceBadge';
 import { StatusBadge } from '../components/StatusBadge';
+
+const MEDIA_PRIORITY = ['visual_diff', 'trace', 'video', 'visual_baseline', 'screenshot'] as const;
+
+function pickDefaultMedia(artifacts: ArtifactMeta[]): ArtifactMeta | null {
+  for (const kind of MEDIA_PRIORITY) {
+    const match = artifacts.find((a) => a.artifact_type === kind);
+    if (match) return match;
+  }
+  return null;
+}
+
+function visualStatusBadgeClass(status: VisualDiffRecord['status']): string {
+  if (status === 'passed') return 'badge badge-ok';
+  if (status === 'failed' || status === 'error') return 'badge badge-fail';
+  return 'badge badge-warn';
+}
 
 interface ReportFormatRow {
   format: string;
@@ -33,10 +49,12 @@ export function ReportPage() {
   const [bugData, setBugData] = useState<BugCardsPayload | null>(null);
   const [artifacts, setArtifacts] = useState<ArtifactMeta[]>([]);
   const [formats, setFormats] = useState<ReportFormatRow[]>([]);
+  const [checks, setChecks] = useState<ReportCheck[]>([]);
+  const [visualDiffs, setVisualDiffs] = useState<VisualDiffRecord[]>([]);
   const [selectedArtifact, setSelectedArtifact] = useState<ArtifactMeta | null>(null);
   const [error, setError] = useState<unknown>(null);
 
-  const loadAll = async () => {
+  const loadAll = async (isCancelled?: () => boolean, resetSelection = false) => {
     setError(null);
     try {
       const [bugs, arts, reps] = await Promise.all([
@@ -44,27 +62,50 @@ export function ReportPage() {
         apiRequest<{ artifacts: ArtifactMeta[] }>(`/api/v1/runs/${encodeURIComponent(runId)}/artifacts`),
         apiRequest<{ formats: ReportFormatRow[] }>(`/api/v1/runs/${encodeURIComponent(runId)}/reports`),
       ]);
+      const hasJsonReport = reps.formats.some((f) => f.format === 'json' && f.exists);
+      let nextChecks: ReportCheck[] = [];
+      let nextVisualDiffs: VisualDiffRecord[] = [];
+      if (hasJsonReport) {
+        const repJson = await apiRequest<RunReport>(
+          `/api/v1/runs/${encodeURIComponent(runId)}/reports/json`,
+        ).catch(() => null);
+        nextChecks = Array.isArray(repJson?.checks) ? repJson.checks : [];
+        nextVisualDiffs = Array.isArray(repJson?.visual_diffs) ? repJson.visual_diffs : [];
+      } else {
+        const findingsPayload = await apiRequest<{ checks?: ReportCheck[]; visual_diffs?: VisualDiffRecord[] }>(
+          `/api/v1/runs/${encodeURIComponent(runId)}/findings`,
+        ).catch(() => null);
+        nextChecks = Array.isArray(findingsPayload?.checks) ? findingsPayload.checks : [];
+        nextVisualDiffs = Array.isArray(findingsPayload?.visual_diffs) ? findingsPayload.visual_diffs : [];
+      }
+      if (isCancelled?.()) return;
       setBugData(bugs);
       setArtifacts(arts.artifacts);
       setFormats(reps.formats);
-      if (!selectedArtifact) {
-        const firstMedia = arts.artifacts.find((a) =>
-          ['trace', 'video', 'screenshot'].includes(a.artifact_type),
-        );
-        if (firstMedia) setSelectedArtifact(firstMedia);
-      }
+      setChecks(nextChecks);
+      setVisualDiffs(nextVisualDiffs);
+      setSelectedArtifact((prev) => {
+        if (resetSelection || !prev) return pickDefaultMedia(arts.artifacts);
+        return prev;
+      });
     } catch (err) {
-      setError(err);
+      if (!isCancelled?.()) setError(err);
     }
   };
 
   useEffect(() => {
+    let cancelled = false;
     setBugData(null);
     setArtifacts([]);
     setFormats([]);
+    setChecks([]);
+    setVisualDiffs([]);
     setSelectedArtifact(null);
     setError(null);
-    void loadAll();
+    void loadAll(() => cancelled, true);
+    return () => {
+      cancelled = true;
+    };
   }, [runId]);
 
   const generateFormat = async (format: string) => {
@@ -152,6 +193,99 @@ export function ReportPage() {
 
       {tab === 'bugs' && (
         <div>
+          {visualDiffs.length > 0 && (
+            <section className="card" aria-label="Visual diffs summary">
+              <h2 style={{ marginTop: 0, fontSize: '1.1rem' }}>
+                Visual Diffs ({visualDiffs.length})
+              </h2>
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th scope="col">Snapshot</th>
+                      <th scope="col">Browser / Viewport / Theme</th>
+                      <th scope="col">Status</th>
+                      <th scope="col">Diff Ratio</th>
+                      <th scope="col">Dimensions</th>
+                      <th scope="col">DOM Changes</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {visualDiffs.map((vd, idx) => (
+                      <tr key={`${vd.snapshot_key}-${vd.browser}-${vd.viewport}-${vd.theme}-${idx}`}>
+                        <td className="mono">{vd.snapshot_key}</td>
+                        <td>
+                          <div className="row-actions" style={{ gap: 4 }}>
+                            {vd.browser && <span className="badge badge-info">{vd.browser}</span>}
+                            {vd.viewport && <span className="badge badge-neutral">{vd.viewport}</span>}
+                            {vd.theme && <span className="badge badge-neutral">{vd.theme}</span>}
+                          </div>
+                        </td>
+                        <td>
+                          <span className={visualStatusBadgeClass(vd.status)}>{vd.status}</span>
+                        </td>
+                        <td className="mono">
+                          {typeof vd.diff_ratio === 'number'
+                            ? `${(vd.diff_ratio * 100).toFixed(2)}%`
+                            : '—'}
+                        </td>
+                        <td>
+                          {vd.dimension_mismatch ? (
+                            <span className="badge badge-fail">Mismatch</span>
+                          ) : vd.width && vd.height ? (
+                            <span className="mono">
+                              {vd.width}x{vd.height}
+                            </span>
+                          ) : (
+                            '—'
+                          )}
+                        </td>
+                        <td>
+                          {vd.dom_changes && vd.dom_changes.length > 0
+                            ? vd.dom_changes.join('; ')
+                            : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
+          {checks.length > 0 && (
+            <section className="card" aria-label="Checks provenance">
+              <h2 style={{ marginTop: 0, fontSize: '1.1rem' }}>Checks ({checks.length})</h2>
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th scope="col">Check</th>
+                      <th scope="col">Provenance</th>
+                      <th scope="col">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {checks.map((chk, idx) => (
+                      <tr key={chk.check_id || `${chk.check_key}-${idx}`}>
+                        <td className="mono">{chk.check_key}</td>
+                        <td>
+                          <div className="row-actions" style={{ gap: 4 }}>
+                            {chk.browser && <span className="badge badge-info">{chk.browser}</span>}
+                            {chk.viewport && <span className="badge badge-neutral">{chk.viewport}</span>}
+                            {chk.theme && <span className="badge badge-neutral">{chk.theme}</span>}
+                            {!chk.browser && !chk.viewport && !chk.theme && '—'}
+                          </div>
+                        </td>
+                        <td>
+                          <StatusBadge status={chk.status} />
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
           {(bugData?.bug_cards || []).map((card) => (
             <article key={card.bug_id} className="card">
               <div className="row-actions" style={{ justifyContent: 'space-between' }}>

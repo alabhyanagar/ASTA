@@ -4,6 +4,18 @@ import { apiFetchBlob, apiRequest } from '../api/client';
 import type { ArtifactMeta, TraceSummary } from '../api/types';
 import { ErrorBanner } from './ErrorBanner';
 
+const IMAGE_ARTIFACT_TYPES = new Set(['screenshot', 'visual_baseline', 'visual_diff']);
+
+function imageAltText(artifact: ArtifactMeta): string {
+  if (artifact.artifact_type === 'visual_baseline') {
+    return `Visual baseline ${artifact.artifact_id}`;
+  }
+  if (artifact.artifact_type === 'visual_diff') {
+    return `Visual diff ${artifact.artifact_id}`;
+  }
+  return `Playwright screenshot ${artifact.artifact_id}`;
+}
+
 export function MediaViewer({ artifact }: { artifact: ArtifactMeta }) {
   const searchInputId = useId();
   const ticketReqRef = useRef(0);
@@ -42,7 +54,7 @@ export function MediaViewer({ artifact }: { artifact: ArtifactMeta }) {
     setTrace(null);
     setTraceQuery('');
 
-    if (artifact.artifact_type === 'screenshot') {
+    if (IMAGE_ARTIFACT_TYPES.has(artifact.artifact_type)) {
       setLoading(true);
       apiFetchBlob(`/api/v1/artifacts/${artifact.artifact_id}`)
         .then((blob) => {
@@ -89,7 +101,7 @@ export function MediaViewer({ artifact }: { artifact: ArtifactMeta }) {
       const ext =
         artifact.artifact_type === 'trace'
           ? 'zip'
-          : artifact.artifact_type === 'screenshot'
+          : IMAGE_ARTIFACT_TYPES.has(artifact.artifact_type)
             ? 'png'
             : artifact.artifact_type === 'video'
               ? 'webm'
@@ -137,9 +149,9 @@ export function MediaViewer({ artifact }: { artifact: ArtifactMeta }) {
       <ErrorBanner error={error} />
       {loading && <p>Loading media evidence…</p>}
 
-      {artifact.artifact_type === 'screenshot' && blobUrl && (
+      {IMAGE_ARTIFACT_TYPES.has(artifact.artifact_type) && blobUrl && (
         <figure style={{ margin: 0 }}>
-          <img src={blobUrl} alt={`Playwright screenshot ${artifact.artifact_id}`} />
+          <img src={blobUrl} alt={imageAltText(artifact)} />
         </figure>
       )}
 
