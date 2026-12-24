@@ -530,6 +530,66 @@ def test_triage_layout_defect_and_visual_regression_categories_and_no_ai() -> No
             assert not any(f in node.module.lower() for f in forbidden)
 
 
+def test_triage_explicit_kind_precedence_and_enum_return_types() -> None:
+    from asta.triage import _classify_item
+
+    # Explicit typed kinds take precedence over conflicting heuristic substrings.
+    report = {
+        "run_id": "run_triage_precedence",
+        "evidence": [],
+        "checks": [],
+        "findings": [
+            {
+                "check_id": "p_a11y",
+                "kind": "a11y_violation",
+                "title": "Button contrast",
+                "severity": "medium",
+                "status": "Failed",
+                "actual": "contrast_low detected on submit button",
+            },
+            {
+                "check_id": "p_visual",
+                "kind": "visual_regression",
+                "title": "Card snapshot changed",
+                "severity": "high",
+                "status": "Failed",
+                "actual": "clipped_text in diff region",
+            },
+            {
+                "check_id": "p_layout",
+                "kind": "layout_defect",
+                "title": "Overflow regression",
+                "severity": "medium",
+                "status": "Failed",
+                "actual": "waiting for selector .nav caused horizontal overflow",
+            },
+        ],
+    }
+    triage = build_triage_report(report)
+    by_check = {c.check_ids[0]: c.category for c in triage.clusters}
+    assert by_check["p_a11y"] is TriageCategory.A11Y_DEFECT
+    assert by_check["p_visual"] is TriageCategory.VISUAL_REGRESSION
+    assert by_check["p_layout"] is TriageCategory.LAYOUT_DEFECT
+
+    # Every branch of _classify_item returns a TriageCategory enum member.
+    samples = [
+        {"kind": "security_finding", "status": "Failed", "title": "eval()", "actual": "", "domain": "security"},
+        {"kind": "layout_defect", "status": "Failed", "title": "wrap", "actual": "waiting for selector x", "domain": "ui"},
+        {"kind": "visual_regression", "status": "Failed", "title": "diff", "actual": "clipped_text", "domain": "ui"},
+        {"kind": "a11y_violation", "status": "Failed", "title": "contrast", "actual": "contrast_low", "domain": "ui"},
+        {"kind": "test_failure", "status": "Failed", "title": "db", "actual": "postgres connection refused", "domain": "integration"},
+        {"kind": "test_failure", "status": "Blocked", "title": "proxy", "actual": "egress proxy denied", "domain": "api"},
+        {"kind": "flaky_result", "status": "Flaky", "title": "btn", "actual": "strict mode violation", "domain": "ui"},
+        {"kind": "execution_error", "status": "Error", "title": "boom", "actual": "ModuleNotFoundError", "domain": "unit"},
+        {"kind": "test_failure", "status": "Failed", "title": "api", "actual": "OpenAPI schema violation", "domain": "api"},
+        {"kind": "test_failure", "status": "Failed", "title": "math", "actual": "AssertionError", "domain": "unit"},
+        {"kind": "other", "status": "Inconclusive", "title": "mystery", "actual": "dunno", "domain": "unknown"},
+    ]
+    for kwargs in samples:
+        cat = _classify_item(**kwargs)[0]
+        assert isinstance(cat, TriageCategory), f"{kwargs} returned {type(cat)!r}: {cat!r}"
+
+
 def test_report_replay_byte_identical_and_ai_free_with_visual_data(tmp_path: Path) -> None:
     script = r"""
 import json

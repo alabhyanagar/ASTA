@@ -185,7 +185,37 @@ def _classify_item(
         loc = package_name or file_path or "global"
         sig = f"security|{ident}|{loc}"
         label = f"Security finding: {rule_id or advisory_id or title}"[:120]
-        return "security_finding", sig, label, "high", False
+        return TriageCategory.SECURITY_FINDING, sig, label, "high", False
+
+    if kind == "layout_defect":
+        norm = _normalize_signature_text(rule_id or file_path or title or actual)
+        return (
+            TriageCategory.LAYOUT_DEFECT,
+            f"layout_defect|{norm}",
+            f"Layout defect: {(rule_id or title or actual)[:80]}",
+            "high",
+            False,
+        )
+
+    if kind == "visual_regression":
+        norm = _normalize_signature_text(rule_id or file_path or title or actual)
+        return (
+            TriageCategory.VISUAL_REGRESSION,
+            f"visual_regression|{norm}",
+            f"Visual regression: {(rule_id or title or actual)[:80]}",
+            "high",
+            False,
+        )
+
+    if kind == "a11y_violation":
+        norm = _normalize_signature_text(rule_id or title or actual)
+        return (
+            TriageCategory.A11Y_DEFECT,
+            f"a11y_defect|{norm}",
+            f"Accessibility defect: {(rule_id or title or actual)[:80]}",
+            "high",
+            False,
+        )
 
     # Shared sidecar / dependency infrastructure outages collapse across layers.
     sidecar_match = _SIDECAR_NAME_RE.search(blob)
@@ -220,7 +250,7 @@ def _classify_item(
             svc = "mysql"
         sig = f"shared_sidecar_crash|{svc}"
         return (
-            "shared_sidecar_crash",
+            TriageCategory.SHARED_SIDECAR_CRASH,
             sig,
             f"Shared {svc} sidecar unavailable or crashed",
             "high",
@@ -241,7 +271,7 @@ def _classify_item(
     ):
         sig = f"network_egress_block|{_normalize_signature_text(title or actual)}"
         return (
-            "network_egress_block",
+            TriageCategory.NETWORK_EGRESS_BLOCK,
             sig,
             f"Network egress or policy block: {(title or actual)[:80]}",
             "high",
@@ -261,14 +291,14 @@ def _classify_item(
     ):
         norm = _normalize_signature_text(file_path or title or actual)
         return (
-            "selector_flake",
+            TriageCategory.SELECTOR_FLAKE,
             f"selector_flake|{norm}",
             f"Flaky test or unstable selector: {(title or actual)[:80]}",
             "high" if status == "Flaky" or kind == "flaky_result" else "medium",
             False,
         )
 
-    if kind == "layout_defect" or any(
+    if any(
         tok in blob
         for tok in (
             "layout_defect",
@@ -283,11 +313,11 @@ def _classify_item(
             TriageCategory.LAYOUT_DEFECT,
             f"layout_defect|{norm}",
             f"Layout defect: {(rule_id or title or actual)[:80]}",
-            "high" if kind == "layout_defect" else "medium",
+            "medium",
             False,
         )
 
-    if kind == "visual_regression" or any(
+    if any(
         tok in blob
         for tok in (
             "visual_regression",
@@ -301,11 +331,11 @@ def _classify_item(
             TriageCategory.VISUAL_REGRESSION,
             f"visual_regression|{norm}",
             f"Visual regression: {(rule_id or title or actual)[:80]}",
-            "high" if kind == "visual_regression" else "medium",
+            "medium",
             False,
         )
 
-    if kind == "a11y_violation" or domain == "accessibility" or any(
+    if domain == "accessibility" or any(
         tok in blob
         for tok in ("axe-core", "wcag", "image-alt", "landmark-one-main", "html-has-lang", "a11y")
     ):
@@ -334,7 +364,7 @@ def _classify_item(
     ) or kind == "execution_error":
         norm = _normalize_signature_text(actual or title)
         return (
-            "environment_or_setup_error",
+            TriageCategory.ENVIRONMENT_OR_SETUP_ERROR,
             f"env_setup|{norm}",
             f"Environment or setup error: {(title or actual)[:80]}",
             "high",
@@ -347,7 +377,7 @@ def _classify_item(
     ):
         norm = _normalize_signature_text(file_path or title or actual)
         return (
-            "api_contract_defect",
+            TriageCategory.API_CONTRACT_DEFECT,
             f"api_contract|{norm}",
             f"API contract defect: {(title or actual)[:80]}",
             "medium",
@@ -359,7 +389,7 @@ def _classify_item(
         if file_path:
             norm = f"{file_path.lower()}|{norm}"
         return (
-            "app_bug",
+            TriageCategory.APP_BUG,
             f"app_bug|{norm}",
             f"Application failure: {(title or actual)[:80]}",
             "medium",
@@ -368,7 +398,7 @@ def _classify_item(
 
     norm = _normalize_signature_text(title or actual or "unknown")
     return (
-        "unknown_failure",
+        TriageCategory.UNKNOWN_FAILURE,
         f"unknown|{norm}",
         f"Unclassified failure: {(title or actual or 'unknown')[:80]}",
         "low",
