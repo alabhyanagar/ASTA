@@ -261,8 +261,8 @@ Options :
   --json                 [FLAG] Emit structured JSON (command="project.add").
   -h, --help             Show help.
 Examples:
-  asta project add D:\repos\my-app --types unit,integration --confirm-ownership
-  asta project add D:\repos\my-app --types unit,security --risk-approval high --confirm-ownership --json
+  asta project add D:\repos\my-app --types "unit,integration" --confirm-ownership
+  asta project add D:\repos\my-app --types "unit,security" --risk-approval high --confirm-ownership --json
   asta project add https://staging.example.com --black-box --confirm-ownership --types api --json
 
 --------------------------------------------------------------------------------
@@ -307,7 +307,7 @@ Options :
   --json                 [FLAG] Emit structured JSON (command="project.update").
   -h, --help             Show help.
 Examples:
-  asta project update D:\repos\my-app --types unit,integration,api --risk-approval medium
+  asta project update D:\repos\my-app --types "unit,integration,api" --risk-approval medium
   asta project update D:\repos\my-app --timeout-seconds 180
   asta project update D:\repos\my-app --status active
 
@@ -611,14 +611,14 @@ Options :
                          (command="plan", "plan.list", or "plan.select").
   -h, --help             Show help.
 Examples:
-  asta plan D:\repos\my-app --types unit,integration --name pr-baseline
+  asta plan D:\repos\my-app --types "unit,integration" --name pr-baseline
   asta plan D:\repos\my-app --list
   asta plan D:\repos\my-app --select pr-baseline
   asta plan D:\repos\my-app --select 1 --json
   asta plan D:\repos\my-app --nl "run unit tests and security scan" --confirm-scope --json
   asta plan D:\repos\api --types api --openapi-spec openapi.yaml --sidecar --start-cmd "uvicorn app:app --host 0.0.0.0 --port 8000" --health-url /health --service-sidecar postgres,redis
   asta plan http://localhost:8000 --types api --openapi-spec auto --name polycalc-api
-  asta plan http://localhost:3000 --types ui,accessibility --import-spec .\calculator.spec.ts --name manual-ui
+  asta plan http://localhost:3000 --types "ui,accessibility" --import-spec .\calculator.spec.ts --name manual-ui
   asta plan D:\repos\my-app --types unit --changed-since main
 
 --------------------------------------------------------------------------------
@@ -702,9 +702,9 @@ Options :
   --json                 [FLAG] Emit structured JSON (command="test").
   -h, --help             Show help.
 Examples:
-  asta test D:\repos\my-app --types unit,integration --confirm-ownership
+  asta test D:\repos\my-app --types "unit,integration" --confirm-ownership
   asta test D:\repos\my-app --types unit --name dev-baseline --confirm-ownership
-  asta test D:\repos\my-app --types unit,security --changed-since HEAD~1 --fail-fast
+  asta test D:\repos\my-app --types "unit,security" --changed-since HEAD~1 --fail-fast
   asta test D:\repos\my-app --types unit --dry-run --json
 
 --------------------------------------------------------------------------------
@@ -999,11 +999,11 @@ Interactive Slash Commands:
 10. END-TO-END WORKFLOWS, asta.toml SECTIONS & DOCKER WORKER QUICK REFERENCE
 ================================================================================
 Multi-Plan + Named-Run Workflow Example:
-  asta project add D:\repos\my-app --types unit,integration --confirm-ownership
+  asta project add D:\repos\my-app --types "unit,integration" --confirm-ownership
   asta project list
   asta plan D:\repos\my-app --types unit --name smoke-unit
   asta approve D:\repos\my-app --confirm-all
-  asta plan D:\repos\my-app --types unit,integration --name full-pr
+  asta plan D:\repos\my-app --types "unit,integration" --name full-pr
   asta plan D:\repos\my-app --list
   asta plan D:\repos\my-app --select smoke-unit
   asta run D:\repos\my-app --name baseline
@@ -1021,10 +1021,10 @@ Black-Box PolyCalc & Manual Playwright Recording Workflow (v1.8.0):
 
   # Live PolyCalc Frontend (:3000) crawl + optional manual codegen replay + axe-core
   npx playwright codegen http://localhost:3000 -o calculator.spec.ts
-  asta project add http://localhost:3000 --black-box --confirm-ownership --types ui,accessibility
+  asta project add http://localhost:3000 --black-box --confirm-ownership --types "ui,accessibility"
   asta inspect http://localhost:3000 --crawl --max-pages 5
   asta draft http://localhost:3000
-  asta plan http://localhost:3000 --types ui,accessibility --import-spec .\calculator.spec.ts --name polycalc-ui
+  asta plan http://localhost:3000 --types "ui,accessibility" --import-spec .\calculator.spec.ts --name polycalc-ui
   asta approve http://localhost:3000 --confirm-all
   asta run http://localhost:3000 --name polycalc-ui-run
 

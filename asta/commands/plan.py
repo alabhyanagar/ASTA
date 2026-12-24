@@ -984,6 +984,7 @@ def sta_plan(
             llm_client=llm_client,
             ai_enabled=True,
             confirm_remote_cb=confirm_remote_cb,
+            intake_mode=getattr(project, "intake_mode", "local"),
         )
         if advisory is not None:
             advisory_payload = advisory.model_dump()
@@ -1107,7 +1108,11 @@ def sta_plan(
         click.echo(f"Generated: {plan.generated_at}")
         click.echo(f"Scope Types: {', '.join(plan.scope_types)}")
         click.echo(f"Risk Approval: {plan.risk_approval}")
-        click.echo(f"AI-Off: {plan.ai_off}")
+        click.echo(
+            "Execution: deterministic (AI never decides pass/fail); "
+            f"AI advisory: {'on' if advisory_payload is not None else ('enabled, no advisory' if effective_ai else 'off')}; "
+            f"AI drafts bound: {not plan.ai_off}"
+        )
         click.echo("")
 
         click.echo("--- Included Checks ---")
@@ -1169,7 +1174,7 @@ def sta_plan(
         click.echo(f"  Scope: {plan.provenance.scope_types}")
         click.echo(f"  Plan revision: {plan.provenance.plan_revision}")
         click.echo(f"  Content hash: {plan.provenance.content_hash}")
-        click.echo(f"  AI-off: {plan.provenance.ai_off}")
+        click.echo(f"  AI drafts bound: {not plan.provenance.ai_off} (execution deterministic)")
         if plan.provenance.draft_dir:
             click.echo(f"  Draft dir: {plan.provenance.draft_dir}")
             if plan.provenance.draft_bundle_sha256:

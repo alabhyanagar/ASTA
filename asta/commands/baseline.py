@@ -106,6 +106,8 @@ def _build_candidate(
     redaction_state = str(entry.get("redaction_state") or "").strip() or None
 
     return {
+        "capability": str(check.get("capability_id") or check.get("capability") or ""),
+        "test_type": str(check.get("test_type") or check.get("test_level") or ""),
         "snapshot_key": snapshot_key,
         "browser": browser,
         "viewport": viewport,
@@ -403,7 +405,34 @@ def _verify_candidate_artifact(
         "content_hash": content_hash,
         "artifact_id": artifact_id,
         "dom_fingerprint": candidate["dom_fingerprint"],
+        "capability": candidate.get("capability", ""),
+        "test_type": candidate.get("test_type", ""),
     }
+
+
+def _dedupe_visual_candidates(
+    verified: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
+    """Deduplicate candidates by matrix key, preferring UI captures.
+
+    UI and accessibility checks capture the same page under the same
+    matrix key; baseline identity is the matrix key, so duplicates must
+    collapse deterministically instead of blocking approval.
+    """
+
+    def _pref(item: dict[str, Any]) -> int:
+        cap = f"{item.get('capability', '')} {item.get('test_type', '')}".lower()
+        return 0 if "playwright_ui" in cap or cap.strip().endswith(" ui") else 1
+
+    deduped: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    skipped = 0
+    for item in sorted(verified, key=_pref):
+        matrix_key = (item["snapshot_key"], item["browser"], item["viewport"], item["theme"])
+        if matrix_key in deduped:
+            skipped += 1
+            continue
+        deduped[matrix_key] = item
+    return list(deduped.values()), skipped
 
 
 def _render_baselines_table(rows: list[dict[str, Any]], project_name: str) -> None:
@@ -637,22 +666,7 @@ def baseline_approve(
         for cand in matched
     ]
 
-    seen_keys: dict[tuple[str, str, str, str], str] = {}
-    for item in verified:
-        matrix_key = (item["snapshot_key"], item["browser"], item["viewport"], item["theme"])
-        if matrix_key in seen_keys:
-            raise AstaCliError(
-                "Duplicate visual candidates for the same matrix key "
-                f"{matrix_key} (artifacts {seen_keys[matrix_key]} and "
-                f"{item['artifact_id']}); approve one explicitly with --snapshot-key "
-                "and narrower filters.",
-                exit_code=EXIT_BLOCKED_OR_INVALID,
-                status="blocked",
-                error_code="duplicate_candidates",
-                data={"snapshot_key": item["snapshot_key"]},
-                command="baseline.approve",
-            )
-        seen_keys[matrix_key] = str(item["artifact_id"])
+    verified, duplicates_skipped = _dedupe_visual_candidates(verified)
 
     audit = AuditFacade(pm.db_path)
     approved_rows: list[dict[str, Any]] = []
@@ -715,6 +729,8 @@ def baseline_approve(
             if skipped_unkeyed
             else ""
         )
+        if duplicates_skipped:
+            skip_note += f" (deduplicated {duplicates_skipped} duplicate matrix candidate(s))"
         click.echo(
             f"Approved {len(approved_rows)} visual baseline(s) for '{project.name}' "
             f"from run '{resolved_run_id}'{skip_note}."
@@ -737,6 +753,7 @@ def baseline_approve(
             "run_id": resolved_run_id,
             "count": len(approved_rows),
             "skipped_unkeyed": skipped_unkeyed,
+            "duplicates_skipped": duplicates_skipped,
             "baselines": approved_rows,
         },
     )

@@ -1396,7 +1396,7 @@ def approve_command_impl(
     _say(f"Content Hash: {plan.content_hash[:12]}...")
     _say(f"Scope Types: {', '.join(plan.scope_types)}")
     _say(f"Risk Approval: {plan.risk_approval}")
-    _say(f"AI-Off: {plan.ai_off}")
+    _say(f"Execution: deterministic (AI never decides pass/fail); AI drafts bound: {not plan.ai_off}")
     # Check for draft bundle info
     draft_bundle_info = None
     for check in included:

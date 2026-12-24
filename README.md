@@ -25,8 +25,9 @@ ASTA is a local-first, user-directed testing platform that inspects projects sta
 ## Quickstart (Windows PowerShell)
 
 ```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+uv sync --extra dev --extra api
+# Note: a uv-managed .venv has no pip — always install via `uv sync`,
+# never `python -m pip install` (fails with "No module named pip").
 
 docker build -t asta-worker:1.0 -f asta/worker/Dockerfile .
 .\.venv\Scripts\python.exe -m asta.cli --help
@@ -53,5 +54,17 @@ $testBase = Join-Path $env:TEMP ("asta-tests-" + [guid]::NewGuid().ToString("N")
 .\.venv\Scripts\python.exe -m pytest -q -o addopts= -p no:cacheprovider --basetemp $testBase
 uv run --no-sync ruff check asta/ tests/
 ```
+
+### Manual-testing notes (Windows)
+
+- **PowerShell comma trap:** quote comma-separated lists — `--types "unit,integration"`.
+  Unquoted, PowerShell splits them into separate arguments and the CLI errors.
+- **Inspect context flag** is `asta inspect <path> --context` (not `--include-context`).
+- **PolyCalc black-box target:** Vite binds `localhost` (IPv6 `::1`) by default, so
+  `http://127.0.0.1:3000` refuses connections. Start it pinned to IPv4:
+  `cd polycalc\frontend; npm run dev -- --host 127.0.0.1`.
+- **Gemini models:** older models (e.g. `gemini-2.5-flash`) may be listed by the API
+  but discontinued for `generateContent` (404). Use a current model such as
+  `gemini-3.5-flash` and verify with `asta ai setup ... --verify`.
 
 See [docs/reference/README.md](docs/reference/README.md) and [docs/reference/CLI_USER_GUIDE.md](docs/reference/CLI_USER_GUIDE.md) for full setup, worker Dockerfiles, and CLI examples.

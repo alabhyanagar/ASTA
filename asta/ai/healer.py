@@ -47,6 +47,7 @@ class HealOutcome(StrEnum):
     HALTED_APP_BUG = "halted_app_bug"
     GUARDRAIL_REJECTED = "guardrail_rejected"
     BUDGET_EXHAUSTED = "budget_exhausted"
+    PROVIDER_UNAVAILABLE = "provider_unavailable"
     DOCKER_UNAVAILABLE = "docker_unavailable"
     AI_DISABLED = "ai_disabled"
     UNSUPPORTED_ONLY = "unsupported_only"
@@ -70,7 +71,7 @@ class HealAttemptRecord(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     attempt: int
-    stage: Literal["diagnostic", "patch_applied", "guardrail_rejected", "app_bug_halted", "budget_stopped"]
+    stage: Literal["diagnostic", "patch_applied", "guardrail_rejected", "app_bug_halted", "budget_stopped", "provider_unavailable"]
     raw_outcome: str
     classification: Literal["HEALED", "APP_BUG", "TEST_ERROR", "UNSUPPORTED", "LIMIT"]
     duration_seconds: float = 0.0
@@ -154,14 +155,17 @@ def _classify_diagnostic_result(
         return "LIMIT", out.failure_reason or f"Execution {out.raw_outcome}"
     if out.raw_outcome == "passed" and out.exit_code == 0 and out.junit_valid and out.tests_executed > 0:
         return "HEALED", f"All {out.tests_executed} executed test(s) passed"
-    if out.raw_outcome == "failed" or out.failed_count > 0:
-        return "APP_BUG", out.failure_reason or "Application assertion or runtime failure detected"
+    # Collection/import/usage errors are test wiring, never an app bug —
+    # check them before failed_count, which collection errors can inflate
+    # (manual-testing bug: same ImportError halted as app bug, then TEST_ERROR).
     if (
         out.raw_outcome in ("error", "malformed_output")
         or out.error_count > 0
         or out.exit_code in (2, 3, 4)
     ):
         return "TEST_ERROR", out.failure_reason or f"Pytest error exit_code={out.exit_code}"
+    if out.raw_outcome == "failed" or out.failed_count > 0:
+        return "APP_BUG", out.failure_reason or "Application assertion or runtime failure detected"
     return "UNSUPPORTED", out.failure_reason or f"Unsupported diagnostic outcome: {out.raw_outcome}"
 
 
@@ -525,18 +529,18 @@ class SelfHealingEngine:
                 attempts.append(
                     HealAttemptRecord(
                         attempt=attempt_idx,
-                        stage="budget_stopped",
+                        stage="provider_unavailable",
                         raw_outcome="error",
                         classification="TEST_ERROR",
-                        note=f"AI gateway call failed: {exc}",
+                        note=f"AI provider unavailable: {exc}",
                     )
                 )
                 return _finalize(
-                    outcome=HealOutcome.BUDGET_EXHAUSTED,
+                    outcome=HealOutcome.PROVIDER_UNAVAILABLE,
                     converged=False,
                     attempts_used=attempt_idx,
                     bundle_after=_commit_partial_or_current(attempt_idx),
-                    message=f"AI heal call failed cleanly: {exc}",
+                    message=f"AI provider unavailable; heal not attempted: {exc}",
                 )
 
             call_tokens = max(

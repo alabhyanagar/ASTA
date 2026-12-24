@@ -403,7 +403,7 @@ class AstaInteractiveShell:
             f"[dim]Workspace:[/dim] {self.workspace_path}\n"
             f"[dim]Project:[/dim]   {parts['project']}  |  [dim]Plan:[/dim] {parts['plan']}  |  "
             f"[dim]Last Run:[/dim] {parts['last_run']}\n"
-            f"[dim]Policy:[/dim]    Deterministic AI-off Execution (DockerSandbox)  •  "
+            f"[dim]Policy:[/dim]    Deterministic execution — AI assists drafting/advisory only, never pass/fail (DockerSandbox)  •  "
             f"Type [bold]/help[/bold] for slash commands or press [bold]Tab[/bold]"
         )
         self.console.print(Panel.fit(body, border_style="cyan", box=box.ROUNDED, padding=(0, 1)))

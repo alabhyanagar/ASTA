@@ -67,6 +67,7 @@ def _format_ai_toml(ai_section: dict[str, Any]) -> str:
         "provider",
         "endpoint",
         "model",
+        "vision_model",
         "credential_ref",
         "allow_remote",
         "require_preview_confirmation",
@@ -261,6 +262,9 @@ def ai_setup(
         "provider": normalized_provider,
         "endpoint": clean_endpoint,
         "model": clean_model,
+        # Vision tasks must use a model the configured provider actually
+        # serves; loopback Ollama keeps its local vision default (None).
+        **({} if is_loopback_ollama else {"vision_model": clean_model}),
         "credential_ref": credential_ref,
         "allow_remote": effective_allow_remote,
         "require_preview_confirmation": effective_require_preview,
@@ -380,6 +384,7 @@ def ai_status(path: str | None, workspace: Path | None, json_mode: bool) -> None
     provider = merged.get("provider")
     endpoint = merged.get("endpoint")
     model = merged.get("model")
+    vision_model = merged.get("vision_model")
     credential_ref = merged.get("credential_ref")
     env_present = _credential_env_present(credential_ref)
 
@@ -390,6 +395,7 @@ def ai_status(path: str | None, workspace: Path | None, json_mode: bool) -> None
         "provider": provider,
         "endpoint": endpoint,
         "model": model,
+        "vision_model": vision_model,
         "credential_ref": credential_ref,
         "env_var_present": env_present,
         "allow_remote": bool(merged.get("allow_remote", False)),
@@ -402,6 +408,7 @@ def ai_status(path: str | None, workspace: Path | None, json_mode: bool) -> None
             click.echo(f"Provider       : {provider or '(unset)'}")
             click.echo(f"Endpoint       : {endpoint or '(default)'}")
             click.echo(f"Model          : {model or '(unset)'}")
+            click.echo(f"Vision model   : {vision_model or model or '(provider default)'}")
             click.echo(
                 f"Credential Ref : {credential_ref or '(unset)'}"
                 + (

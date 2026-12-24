@@ -93,7 +93,7 @@ class AIConfig(BaseModel):
     enabled: bool = False
     provider: ProviderName = "ollama"
     model: str = "qwen2.5-coder:7b"
-    vision_model: str = "qwen2.5vl:7b"
+    vision_model: str | None = None  # None = provider default (local qwen VL / configured model remotely)
     endpoint: str = "http://127.0.0.1:11434"
     credential_ref: str | None = None
     allow_remote: bool = False
@@ -203,7 +203,14 @@ class LLMClient:
         route = self.config.task_routing.get(task.value)
         provider: ProviderName = (route.provider if route and route.provider else None) or self.config.provider
         if task == AITask.EXPLORE_VISION and not (route and route.model):
-            model = self.config.vision_model
+            if self.config.vision_model:
+                model = self.config.vision_model
+            elif provider == "ollama" and _is_loopback_endpoint(self.config.endpoint):
+                model = "qwen2.5vl:7b"
+            else:
+                # Never send the local-Ollama vision default to a remote
+                # provider (manual-testing bug: qwen2.5vl:7b -> Gemini 404).
+                model = self.config.model
         else:
             model = (route.model if route and route.model else None) or self.config.model
         default_endpoint = self.config.endpoint

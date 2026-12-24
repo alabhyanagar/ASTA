@@ -182,14 +182,10 @@ class AstaMCPService:
                     "error": f"Sandboxed Playwright crawl failed: {exc}",
                 }
             payload["pages"] = [p.model_dump() for p in pages]
-            failed_pages = [p for p in pages if p.status_code is None or p.status_code >= 500]
-            if failed_pages:
-                sample = failed_pages[0]
-                err_hint = f" ({sample.console_errors[0]})" if sample.console_errors else ""
-                payload["crawl_warnings"] = [
-                    f"{len(failed_pages)}/{len(pages)} crawled page(s) failed with HTTP "
-                    f"{sample.status_code or 'error'}{err_hint}."
-                ]
+            from asta.adapters.playwright_crawler import crawl_failure_warning
+            _crawl_warning = crawl_failure_warning(pages)
+            if _crawl_warning:
+                payload["crawl_warnings"] = [_crawl_warning]
         if include_context:
             from asta.adapters.playwright_crawler import load_page_contexts
             from asta.inspection import save_project_context

@@ -95,6 +95,7 @@ export interface PlanDetail {
 export interface RunSummary {
   run_id: string;
   project_id?: string;
+  project_name?: string;
   run_name?: string | null;
   plan_revision?: number;
   state?: string;

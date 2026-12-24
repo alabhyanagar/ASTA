@@ -20,4 +20,7 @@ def mcp_serve() -> None:
 
     workspace_path = resolve_workspace_path()
     server = create_mcp_server(workspace_path=workspace_path)
-    server.run(transport="stdio")
+    try:
+        server.run(transport="stdio")
+    except KeyboardInterrupt:
+        click.echo("MCP server stopped.", err=True)

@@ -124,13 +124,13 @@ Use in CI, formal QA reviews, API/sidecar testing, or whenever you want to inspe
 
 ```powershell
 # 1. Register project and confirm ownership
-asta project add D:\path\to\repo --types unit,integration --risk-approval low --confirm-ownership
+asta project add D:\path\to\repo --types "unit,integration" --risk-approval low --confirm-ownership
 
 # 2. Inspect detected language, frameworks, manifests, and build/test commands
 asta inspect D:\path\to\repo
 
 # 3. Generate a deterministic, hashed execution plan
-asta plan D:\path\to\repo --types unit,integration
+asta plan D:\path\to\repo --types "unit,integration"
 
 # 4. Review plan checks (non-mutating preview) and then approve
 asta approve D:\path\to\repo --show-plan
@@ -149,10 +149,10 @@ asta report D:\path\to\repo --format markdown,json,sarif
 Use when integration, API, or system tests need a locally booted app server (`--sidecar`) and/or backing containers (`--service-sidecar`):
 
 ```powershell
-asta project add D:\path\to\api-repo --types unit,api,integration --risk-approval medium --confirm-ownership
+asta project add D:\path\to\api-repo --types "unit,api,integration" --risk-approval medium --confirm-ownership
 
 asta plan D:\path\to\api-repo `
-  --types unit,integration,api `
+  --types "unit,integration,api" `
   --openapi-spec openapi.yaml `
   --sidecar `
   --start-cmd "uvicorn app:app --host 0.0.0.0 --port 8000" `
@@ -270,7 +270,7 @@ Command group for managing project registrations and lifecycle state inside ASTA
 - **Options:**
   - `--black-box` *(flag, M2c)* — Register an authorized HTTP(S) web URL without local source directories (non-executing).
   - `--risk-approval [low|medium|high|critical]` — Set the project's allowed check risk ceiling (defaults to config/`low` if unset).
-  - `--types TEXT` *(repeatable)* — Select initial scope types (repeatable or comma-separated, e.g., `--types unit,integration` or `--types unit --types api`). Valid taxonomy types include `unit`, `integration`, `api`, `regression`, `system`, `ui`, `accessibility`, `security`, etc.
+  - `--types TEXT` *(repeatable)* — Select initial scope types (repeatable or comma-separated, e.g., `--types "unit,integration"` or `--types unit --types api`). Valid taxonomy types include `unit`, `integration`, `api`, `regression`, `system`, `ui`, `accessibility`, `security`, etc.
   - `--confirm-ownership` *(flag)* — Explicitly confirm you own or are authorized to test the target repository/URL without interactive prompting (**required** when `--json` is used).
   - `--storage-state-ref TEXT` — Credential reference (`env:NAME` or `os-keyring:SERVICE:ACCOUNT`) for Playwright `storageState` auth (stored under `[auth]` in the project's `asta.toml`, never literal secrets).
   - `--json` *(flag)* — Emit structured JSON (`command: "project.add"`, `status: "created"`).
@@ -278,10 +278,10 @@ Command group for managing project registrations and lifecycle state inside ASTA
 - **Examples:**
   ```powershell
   # Interactive ownership prompt
-  asta project add D:\repos\my-app --types unit,integration
+  asta project add D:\repos\my-app --types "unit,integration"
 
   # Non-interactive / scriptable registration
-  asta project add D:\repos\my-app --types unit,integration,api --risk-approval medium --confirm-ownership --json
+  asta project add D:\repos\my-app --types "unit,integration,api" --risk-approval medium --confirm-ownership --json
 
   # URL-only black-box intake (M2c)
   asta project add https://staging.example.com --black-box --confirm-ownership --types api --json
@@ -335,7 +335,7 @@ Command group for managing project registrations and lifecycle state inside ASTA
   - `-h`, `--help` — Show command help.
 - **Examples:**
   ```powershell
-  asta project update D:\repos\my-app --types unit,integration,api --risk-approval high
+  asta project update D:\repos\my-app --types "unit,integration,api" --risk-approval high
   asta project update D:\repos\my-app --timeout-seconds 600 --max-workers 2
   asta project update D:\repos\my-app --status active
   ```
@@ -609,7 +609,7 @@ Command group for managing project registrations and lifecycle state inside ASTA
   - `PATH` *(optional, text)* — Registered active project path. Prompts if omitted unless `--json` is enabled.
 - **Options:**
   - `--risk-approval [low|medium|high|critical]` — Override configured risk approval ceiling for this plan revision.
-  - `--types TEXT` *(repeatable)* — Select or replace test scope (repeatable or comma-separated, e.g., `--types unit,integration,api`). Falls back to `[scope].types` in `asta.toml` or the saved project scope.
+  - `--types TEXT` *(repeatable)* — Select or replace test scope (repeatable or comma-separated, e.g., `--types "unit,integration,api"`). Falls back to `[scope].types` in `asta.toml` or the saved project scope.
   - `--target-url TEXT` — Explicitly authorize an HTTP(S) base URL (without credentials, query string, or fragment) for `api`, `ui`, or `accessibility` checks. Loopback targets (`localhost`, `127.0.0.1`, `[::1]`) are automatically routed via `host.docker.internal` inside Docker workers while keeping host metadata IPs blocked.
   - `--openapi-spec TEXT` — OpenAPI `3.0.x` / `3.1.x` `.json`/`.yaml`/`.yml` spec (max 2 MiB): a relative path inside source, an `http(s)://...` URL (same-origin when `--target-url` is set), or `auto` to probe `/openapi.json`, `/openapi.yaml`, `/swagger.json`, `/v3/api-docs` on `--target-url` and cache a SHA-256 snapshot for `schemathesis_api`.
   - `--import-spec PATH` *(repeatable, `v1.3.2`)* — Import external Playwright spec files (`.spec.ts`/`.spec.js`/`.spec.mjs`, max 512 KiB each) into `.asta/projects/<id>/specs/` with content hashes verified before Docker execution.
@@ -640,14 +640,14 @@ Command group for managing project registrations and lifecycle state inside ASTA
 - **Examples:**
   ```powershell
   # Standard unit + integration named plan
-  asta plan D:\repos\my-app --types unit,integration --name full-pr
+  asta plan D:\repos\my-app --types "unit,integration" --name full-pr
 
   # Inspect saved plans and switch back to an earlier approved revision
   asta plan D:\repos\my-app --list
   asta plan D:\repos\my-app --select smoke-unit
 
   # API contract + sidecar + Postgres & Redis
-  asta plan D:\repos\api --types unit,integration,api --openapi-spec openapi.yaml --sidecar --start-cmd "uvicorn app:app --host 0.0.0.0 --port 8000" --health-url /health --service-sidecar postgres,redis
+  asta plan D:\repos\api --types "unit,integration,api" --openapi-spec openapi.yaml --sidecar --start-cmd "uvicorn app:app --host 0.0.0.0 --port 8000" --health-url /health --service-sidecar postgres,redis
   ```
 
 ---
@@ -701,7 +701,7 @@ Command group for managing project registrations and lifecycle state inside ASTA
 - **Arguments:**
   - `PATH` *(optional, text)* — Path to target project directory (defaults to `.` when omitted). If not yet registered in the current workspace, `asta test` initializes it via `project add` semantics (requiring interactive confirmation or `--confirm-ownership`).
 - **Options:**
-  - `--types TEXT` *(repeatable)* — Test types to run (repeatable or comma-separated, e.g., `--types unit,integration`; defaults to `unit,integration` if neither `--types` nor `--level` is supplied).
+  - `--types TEXT` *(repeatable)* — Test types to run (repeatable or comma-separated, e.g., `--types "unit,integration"`; defaults to `unit,integration` if neither `--types` nor `--level` is supplied).
   - `--level [unit|integration|regression|system|api|ui|accessibility]` — Add/run a single named test level.
   - `--changed-since TEXT` — Run tests affected by changes since a Git reference (e.g., `main`).
   - `--full-suite` *(flag)* — Override `--changed-since` scoping and run the full selected suite.
@@ -735,7 +735,7 @@ Command group for managing project registrations and lifecycle state inside ASTA
   asta test D:\repos\polycalc --level unit --dry-run --confirm-ownership
 
   # Run unit + integration with fail-fast and ephemeral postgres
-  asta test D:\repos\my-app --types unit,integration --service-sidecar postgres --fail-fast --timeout 120
+  asta test D:\repos\my-app --types "unit,integration" --service-sidecar postgres --fail-fast --timeout 120
   ```
 
 ---
@@ -1005,10 +1005,10 @@ npm run dev -- --host 0.0.0.0 --port 3000
 .\.venv\Scripts\python.exe -m asta.cli report http://localhost:8000 --run-id api-smoke --format markdown,json
 
 # B) Black-box browser UI + axe-core WCAG crawl/audit against frontend (:3000)
-.\.venv\Scripts\python.exe -m asta.cli project add http://localhost:3000 --black-box --confirm-ownership --types ui,accessibility
+.\.venv\Scripts\python.exe -m asta.cli project add http://localhost:3000 --black-box --confirm-ownership --types "ui,accessibility"
 .\.venv\Scripts\python.exe -m asta.cli inspect http://localhost:3000 --crawl --max-pages 5
 .\.venv\Scripts\python.exe -m asta.cli draft http://localhost:3000
-.\.venv\Scripts\python.exe -m asta.cli plan http://localhost:3000 --types ui,accessibility --name polycalc-ui
+.\.venv\Scripts\python.exe -m asta.cli plan http://localhost:3000 --types "ui,accessibility" --name polycalc-ui
 .\.venv\Scripts\python.exe -m asta.cli approve http://localhost:3000 --confirm-all
 .\.venv\Scripts\python.exe -m asta.cli run http://localhost:3000 --name ui-smoke
 .\.venv\Scripts\python.exe -m asta.cli report http://localhost:3000 --run-id ui-smoke --format markdown,json
@@ -1025,9 +1025,9 @@ To perform interactive exploratory testing in your browser and have ASTA execute
 npx playwright codegen http://localhost:3000 -o calculator.spec.ts
 
 # 2. Import the recorded spec and generate a crawl-backed plan (UI + accessibility)
-asta project add http://localhost:3000 --black-box --confirm-ownership --types ui,accessibility
+asta project add http://localhost:3000 --black-box --confirm-ownership --types "ui,accessibility"
 asta inspect http://localhost:3000 --crawl --max-pages 5
-asta plan http://localhost:3000 --types ui,accessibility --import-spec .\calculator.spec.ts --name manual-e2e
+asta plan http://localhost:3000 --types "ui,accessibility" --import-spec .\calculator.spec.ts --name manual-e2e
 asta approve http://localhost:3000 --confirm-all
 asta run http://localhost:3000 --name manual-run
 asta report http://localhost:3000 --run-id manual-run --format html,junit,json

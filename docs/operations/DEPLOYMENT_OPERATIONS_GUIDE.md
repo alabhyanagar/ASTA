@@ -36,9 +36,9 @@ Run all commands from a consistent current working directory: ASTA stores `.asta
 
 ```powershell
 $project = 'D:\path\to\authorized-project'
-asta project add $project --types unit,integration --confirm-ownership
+asta project add $project --types "unit,integration" --confirm-ownership
 asta inspect $project
-asta plan $project --types unit,integration
+asta plan $project --types "unit,integration"
 asta approve $project --confirm-all
 asta run $project
 asta status $project
@@ -104,9 +104,9 @@ docker image inspect asta-worker:1.1 --format 'ImageID={{.Id}}'
 
 # 6. Smoke CLI journey
 $project = 'D:\path\to\test-project'
-asta project add $project --types unit,integration --confirm-ownership
+asta project add $project --types "unit,integration" --confirm-ownership
 asta inspect $project
-asta plan $project --types unit,integration
+asta plan $project --types "unit,integration"
 asta approve $project --confirm-all
 asta run $project
 asta status $project
@@ -207,9 +207,9 @@ print('DB OK:', pm.verify_integrity())
 Run this drill quarterly:
 
 - [ ] **Setup**: Create test project with known data
-  - `asta project add test-project --types unit,integration --confirm-ownership`
+  - `asta project add test-project --types "unit,integration" --confirm-ownership`
   - `asta inspect test-project`
-  - `asta plan test-project --types unit,integration`
+  - `asta plan test-project --types "unit,integration"`
   - `asta approve test-project --confirm-all`
   - `asta run test-project`
   - `asta report test-project --run-id <id> --format all`

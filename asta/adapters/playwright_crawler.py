@@ -240,6 +240,29 @@ def _origin_for_url(url: str) -> str:
     return f"{parsed.scheme}://{host}"
 
 
+def crawl_failure_warning(pages: list[Any]) -> str | None:
+    """Human-accurate warning for failed crawled pages.
+
+    A 502 here comes from ASTA's egress proxy when the upstream target
+    refuses the connection (e.g. dev server bound to IPv6 ::1 while the
+    target is 127.0.0.1) — report unreachable, not "HTTP 502" as if the
+    app itself answered (manual-testing bug).
+    """
+    failed = [p for p in pages if p.status_code is None or p.status_code >= 500]
+    if not failed:
+        return None
+    sample = failed[0]
+    hint = f" ({sample.console_errors[0]})" if sample.console_errors else ""
+    if sample.status_code == 502 or sample.status_code is None:
+        return (
+            f"{len(failed)}/{len(pages)} crawled page(s) unreachable: target did not "
+            f"accept the connection (egress proxy HTTP {sample.status_code or 'error'}). "
+            f"Check the server is running and bound to the target host/port "
+            f"(e.g. Vite: npm run dev -- --host 127.0.0.1){hint}."
+        )
+    return f"{len(failed)}/{len(pages)} crawled page(s) failed with HTTP {sample.status_code}{hint}."
+
+
 def parse_crawl_result_bytes(raw: bytes, *, extra_canaries: list[str] | tuple[str, ...] = ()) -> list[PageContext]:
     """Validate and redact raw crawler JSON into typed PageContext records."""
     redacted_json, _ = SecretRedactor.redact_json_text(
