@@ -28,7 +28,7 @@ _MIN_VIEWPORT_WIDTH = 240
 _MAX_VIEWPORT_WIDTH = 3840
 _MIN_VIEWPORT_HEIGHT = 240
 _MAX_VIEWPORT_HEIGHT = 2160
-_VIEWPORT_RE = re.compile(r"^(\d+)x(\d+)$")
+_VIEWPORT_RE = re.compile(r"^([0-9]+)x([0-9]+)$")
 
 
 def parse_viewport_spec(raw: str) -> tuple[str, int, int]:
@@ -440,10 +440,10 @@ LAYOUT_AUDIT_JS_FUNCTION: str = r"""(enabledChecks) => {
       if (skipClipTags.has(el.tagName)) continue;
       if (el.closest && el.closest('svg')) continue;
       if (!hasDirectText(el)) continue;
-      scanned += 1;
       if (!isVisible(el)) continue;
       const r = getRect(el);
       if (isSrOnlyBox(el, r)) continue;
+      scanned += 1;
       const st = getStyle(el);
       if (st.textOverflow === 'ellipsis') continue;
       const clipX = (st.overflowX === 'hidden' || st.overflowX === 'clip')
@@ -481,10 +481,10 @@ LAYOUT_AUDIT_JS_FUNCTION: str = r"""(enabledChecks) => {
       if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
       if (el.closest && el.closest('[aria-disabled="true"], [disabled]')) continue;
       if (!hasDirectText(el)) continue;
-      scanned += 1;
       if (!isVisible(el)) continue;
       const r = getRect(el);
       if (isSrOnlyRect(r)) continue;
+      scanned += 1;
       const st = getStyle(el);
       const rawFg = parseRgba(st.color);
       if (!rawFg || rawFg.a <= 0) continue;

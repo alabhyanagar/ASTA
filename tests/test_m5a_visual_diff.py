@@ -225,10 +225,11 @@ def test_oversized_pixel_header_bomb_fails_closed(monkeypatch: pytest.MonkeyPatc
         (0.005, -1),
         (0.005, 256),
         (0.005, True),
+        (0.005, 8.5),
     ],
 )
 def test_invalid_thresholds_raise_value_error(
-    max_diff_ratio: float, channel_tolerance: int
+    max_diff_ratio: float, channel_tolerance: object
 ) -> None:
     png = _make_png_bytes((10, 10), (0, 0, 0, 255))
     with pytest.raises(ValueError):
@@ -236,8 +237,31 @@ def test_invalid_thresholds_raise_value_error(
             png,
             png,
             max_diff_ratio=max_diff_ratio,
-            channel_tolerance=channel_tolerance,
+            channel_tolerance=channel_tolerance,  # type: ignore[arg-type]
         )
+
+
+def test_open_safe_rgba_serializes_pillow_decode_with_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    prev_limit = Image.MAX_IMAGE_PIXELS
+    png = _make_png_bytes((12, 12), (20, 40, 60, 255))
+    real_open = Image.open
+    lock_states: list[bool] = []
+
+    def _checked_open(*args, **kwargs):
+        lock_states.append(visual_diff._PIL_DECODE_LOCK.locked())
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(Image, "open", _checked_open)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _: compare_png_bytes(png, png)[0].status, range(8)))
+
+    assert results == ["passed"] * 8
+    assert lock_states and all(lock_states)
+    assert Image.MAX_IMAGE_PIXELS == prev_limit
 
 
 def test_diff_dom_fingerprints_detects_added_removed_shifted_and_ignores_jitter() -> None:

@@ -273,7 +273,7 @@ ASTA_TOML_SCHEMA = {
                     "minItems": 1,
                     "items": {
                         "type": "string",
-                        "pattern": "^(mobile|tablet|desktop|\\d{3,4}x\\d{3,4})$",
+                        "pattern": "^(mobile|tablet|desktop|[0-9]{3,4}x[0-9]{3,4})$",
                     },
                 },
                 "themes": {
@@ -287,6 +287,7 @@ ASTA_TOML_SCHEMA = {
                 "fail_on_missing_baseline": {"type": "boolean"},
                 "responsive_checks": {
                     "type": "array",
+                    "minItems": 1,
                     "uniqueItems": True,
                     "items": {
                         "type": "string",

@@ -3725,8 +3725,7 @@ class WorkerRunner:
                     if rel.endswith("storageState.json"):
                         continue  # ephemeral auth material is never evidence (ASTA-214)
                     lower = rel.lower()
-                    basename = rel.rsplit("/", 1)[-1].lower()
-                    if basename == "layout_audit.json":
+                    if lower == "pw_artifacts/layout_audit.json":
                         kind = "layout_audit"
                         priority = 0
                     elif "axe" in lower and lower.endswith(".json"):
@@ -4020,7 +4019,12 @@ class WorkerRunner:
                     attempt_id, kind, content, redaction_state=redaction_state
                 )
                 artifact_refs[ref_key] = media_art
-                if kind == "screenshot" and filename.startswith("visual__"):
+                if (
+                    kind == "screenshot"
+                    and rel.count("/") == 1
+                    and rel.lower().startswith("pw_artifacts/")
+                    and filename.startswith("visual__")
+                ):
                     visual_artifacts_by_filename[filename] = {
                         "ref_key": ref_key,
                         "artifact": media_art,
@@ -4147,12 +4151,21 @@ class WorkerRunner:
                     }:
                         updates["raw_outcome"] = "error"
                         updates["failure_reason"] = visual_eval.reason_override
-                    elif (
-                        visual_eval.raw_outcome_override == "visual_regression"
-                        and adapter_output.raw_outcome == "passed"
-                    ):
-                        updates["raw_outcome"] = "visual_regression"
-                        updates["failure_reason"] = visual_eval.reason_override
+                    elif visual_eval.raw_outcome_override == "visual_regression":
+                        if adapter_output.raw_outcome == "passed":
+                            updates["raw_outcome"] = "visual_regression"
+                            updates["failure_reason"] = visual_eval.reason_override
+                        elif (
+                            adapter_output.raw_outcome == "failed"
+                            and visual_eval.reason_override
+                        ):
+                            base_reason = (adapter_output.failure_reason or "").strip()
+                            if visual_eval.reason_override not in base_reason:
+                                updates["failure_reason"] = (
+                                    f"{base_reason}; visual regression: {visual_eval.reason_override}"
+                                    if base_reason
+                                    else visual_eval.reason_override
+                                )
                     elif visual_eval.raw_outcome_override == "layout_defect":
                         if adapter_output.raw_outcome == "passed":
                             updates["raw_outcome"] = "layout_defect"

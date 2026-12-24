@@ -20,7 +20,7 @@ from asta.commands.common import (
     resolve_project_for_cli,
 )
 from asta.models import resolve_workspace_path
-from asta.persistence import PersistenceManager
+from asta.persistence import PersistenceManager, _is_sha256_hex
 from asta.reporting import ReportComposer, ReportError
 from asta.visual_diff import make_snapshot_key
 from asta.worker.layout_audit import (
@@ -78,10 +78,13 @@ def _build_candidate(
     raw_url_or_route = str(entry.get("url") or entry.get("route") or "").strip()
     if raw_snapshot_key:
         snapshot_key = raw_snapshot_key
+        has_explicit_key = True
     elif raw_url_or_route:
         snapshot_key = make_snapshot_key(raw_url_or_route)
+        has_explicit_key = True
     elif artifact_id:
         snapshot_key = artifact_id
+        has_explicit_key = False
     else:
         return None
 
@@ -108,6 +111,7 @@ def _build_candidate(
         "content_hash": content_hash,
         "dom_fingerprint": dom_fingerprint,
         "redaction_state": redaction_state,
+        "has_explicit_key": has_explicit_key,
     }
 
 
@@ -186,7 +190,25 @@ def _verify_candidate_artifact(
     run_id: str,
 ) -> dict[str, Any]:
     artifact_id = candidate.get("artifact_id")
-    snapshot_key = candidate["snapshot_key"]
+    snapshot_key = str(candidate.get("snapshot_key") or "").strip()
+    browser = str(candidate.get("browser") or "").strip().lower()
+    viewport = str(candidate.get("viewport") or "").strip().lower()
+    theme = str(candidate.get("theme") or "").strip().lower()
+    if not snapshot_key or not browser or not viewport or not theme:
+        raise AstaCliError(
+            "Candidate is missing required non-empty snapshot_key, browser, viewport, or theme.",
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="blocked",
+            error_code="baseline_validation_failed",
+            data={
+                "artifact_id": artifact_id,
+                "snapshot_key": snapshot_key,
+                "browser": browser,
+                "viewport": viewport,
+                "theme": theme,
+            },
+            command="baseline.approve",
+        )
     if not artifact_id:
         raise AstaCliError(
             f"Candidate '{snapshot_key}' is missing artifact_id and cannot be verified.",
@@ -316,11 +338,38 @@ def _verify_candidate_artifact(
             command="baseline.approve",
         )
 
+    if not _is_sha256_hex(content_hash):
+        raise AstaCliError(
+            f"Artifact '{artifact_id}' ({snapshot_key}) has invalid content_hash '{content_hash}'.",
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="blocked",
+            error_code="artifact_integrity_failed",
+            data={"artifact_id": artifact_id, "snapshot_key": snapshot_key},
+            command="baseline.approve",
+        )
+    hash_path = (
+        pm.artifacts_dir / "by_hash" / content_hash[:2] / content_hash[2:4] / content_hash
+    )
+    artifacts_root = pm.artifacts_dir.resolve()
+    if (
+        hash_path.is_symlink()
+        or not hash_path.is_file()
+        or not hash_path.resolve().is_relative_to(artifacts_root)
+    ):
+        raise AstaCliError(
+            f"Artifact '{artifact_id}' ({snapshot_key}) failed canonical blob path verification.",
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="blocked",
+            error_code="artifact_integrity_failed",
+            data={"artifact_id": artifact_id, "snapshot_key": snapshot_key},
+            command="baseline.approve",
+        )
+
     return {
         "snapshot_key": snapshot_key,
-        "browser": candidate["browser"],
-        "viewport": candidate["viewport"],
-        "theme": candidate["theme"],
+        "browser": browser,
+        "viewport": viewport,
+        "theme": theme,
         "content_hash": content_hash,
         "artifact_id": artifact_id,
         "dom_fingerprint": candidate["dom_fingerprint"],
@@ -510,6 +559,7 @@ def baseline_approve(
 
     candidates = _extract_visual_candidates(summary)
     matched: list[dict[str, Any]] = []
+    skipped_unkeyed = 0
     for cand in candidates:
         if cleaned_snapshot_key is not None and not _matches_snapshot_filter(
             cand["snapshot_key"], cleaned_snapshot_key
@@ -523,15 +573,31 @@ def baseline_approve(
             continue
         if norm_theme is not None and cand["theme"] != norm_theme:
             continue
+        if (
+            approve_all
+            and cleaned_snapshot_key is None
+            and not cand.get("has_explicit_key", True)
+        ):
+            skipped_unkeyed += 1
+            continue
         matched.append(cand)
 
     if not matched:
+        skip_note = (
+            f" ({skipped_unkeyed} unkeyed screenshot(s) skipped)"
+            if skipped_unkeyed
+            else ""
+        )
         raise AstaCliError(
-            f"No visual snapshot candidates matched selection in run '{resolved_run_id}'.",
+            f"No visual snapshot candidates matched selection in run '{resolved_run_id}'{skip_note}.",
             exit_code=EXIT_BLOCKED_OR_INVALID,
             status="not_found",
             error_code="no_matching_candidates",
-            data={"project_id": project.id, "run_id": resolved_run_id},
+            data={
+                "project_id": project.id,
+                "run_id": resolved_run_id,
+                "skipped_unkeyed": skipped_unkeyed,
+            },
             command="baseline.approve",
         )
 
@@ -591,9 +657,14 @@ def baseline_approve(
         approved_rows.append(row)
 
     if not json_mode:
+        skip_note = (
+            f" (skipped {skipped_unkeyed} unkeyed screenshot(s))"
+            if skipped_unkeyed
+            else ""
+        )
         click.echo(
             f"Approved {len(approved_rows)} visual baseline(s) for '{project.name}' "
-            f"from run '{resolved_run_id}'."
+            f"from run '{resolved_run_id}'{skip_note}."
         )
         for row in approved_rows:
             click.echo(
@@ -612,6 +683,7 @@ def baseline_approve(
             "project_name": project.name,
             "run_id": resolved_run_id,
             "count": len(approved_rows),
+            "skipped_unkeyed": skipped_unkeyed,
             "baselines": approved_rows,
         },
     )

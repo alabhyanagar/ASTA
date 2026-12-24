@@ -2594,9 +2594,13 @@ class ReportComposer:
             visualDiffsSection.hidden = false;
             const parts = [`<h2>Visual Diff Comparisons (${{visualDiffsData.length}})</h2>`];
             visualDiffsData.forEach((vd, idx) => {{
-                const baseMeta = vd.baseline_artifact_id && Object.prototype.hasOwnProperty.call(mediaManifest, vd.baseline_artifact_id) ? mediaManifest[vd.baseline_artifact_id] : null;
-                const actualMeta = vd.actual_artifact_id && Object.prototype.hasOwnProperty.call(mediaManifest, vd.actual_artifact_id) ? mediaManifest[vd.actual_artifact_id] : null;
-                const diffMeta = vd.diff_artifact_id && Object.prototype.hasOwnProperty.call(mediaManifest, vd.diff_artifact_id) ? mediaManifest[vd.diff_artifact_id] : null;
+                const isVisualImage = (m) => Boolean(m && ['screenshot', 'visual_baseline', 'visual_diff'].includes(m.artifact_type));
+                const rawBaseMeta = vd.baseline_artifact_id && Object.prototype.hasOwnProperty.call(mediaManifest, vd.baseline_artifact_id) ? mediaManifest[vd.baseline_artifact_id] : null;
+                const rawActualMeta = vd.actual_artifact_id && Object.prototype.hasOwnProperty.call(mediaManifest, vd.actual_artifact_id) ? mediaManifest[vd.actual_artifact_id] : null;
+                const rawDiffMeta = vd.diff_artifact_id && Object.prototype.hasOwnProperty.call(mediaManifest, vd.diff_artifact_id) ? mediaManifest[vd.diff_artifact_id] : null;
+                const baseMeta = isVisualImage(rawBaseMeta) ? rawBaseMeta : null;
+                const actualMeta = isVisualImage(rawActualMeta) ? rawActualMeta : null;
+                const diffMeta = isVisualImage(rawDiffMeta) ? rawDiffMeta : null;
                 const defaultTab = diffMeta ? 'diff' : (actualMeta ? 'actual' : 'baseline');
                 const statusKey = ['passed', 'failed', 'no_baseline', 'error'].includes(vd.status) ? vd.status : 'error';
                 const ratioPct = typeof vd.diff_ratio === 'number' ? `${{(vd.diff_ratio * 100).toFixed(2)}}%` : 'N/A';

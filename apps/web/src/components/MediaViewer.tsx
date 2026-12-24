@@ -105,7 +105,9 @@ export function MediaViewer({ artifact }: { artifact: ArtifactMeta }) {
             ? 'png'
             : artifact.artifact_type === 'video'
               ? 'webm'
-              : 'bin';
+              : artifact.artifact_type === 'layout_audit'
+                ? 'json'
+                : 'bin';
       a.download = `${artifact.artifact_id}.${ext}`;
       document.body.appendChild(a);
       a.click();

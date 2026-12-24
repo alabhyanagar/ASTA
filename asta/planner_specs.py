@@ -66,9 +66,9 @@ def resolve_visual_config(
     cfg = dict(toml_visual or {})
     has_override = any(
         (
-            browsers is not None and (browsers != [] if isinstance(browsers, list) else bool(str(browsers).strip())),
-            viewports is not None and (viewports != [] if isinstance(viewports, list) else bool(str(viewports).strip())),
-            themes is not None and (themes != [] if isinstance(themes, list) else bool(str(themes).strip())),
+            browsers is not None,
+            viewports is not None,
+            themes is not None,
             bool(responsive),
             visual is not None,
             visual_threshold is not None,
@@ -108,6 +108,8 @@ def resolve_visual_config(
 
     eff_visual = bool(visual) if visual is not None else bool(cfg.get("enabled", False))
     eff_responsive = bool(responsive) or bool(cfg.get("responsive_checks"))
+    if eff_responsive and not parsed_rc:
+        raise ValueError("responsive_checks cannot be empty when responsive audit is enabled")
 
     raw_ratio = visual_threshold if visual_threshold is not None else cfg.get("max_diff_ratio", 0.005)
     if isinstance(raw_ratio, bool) or not isinstance(raw_ratio, (int, float)):

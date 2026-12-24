@@ -324,6 +324,8 @@ def _classify_item(
             "visual regression",
             "dimension_mismatch",
             "visual diff exceeded",
+            "missing visual baseline",
+            "fail_on_missing_baseline",
         )
     ):
         norm = _normalize_signature_text(rule_id or file_path or title or actual)

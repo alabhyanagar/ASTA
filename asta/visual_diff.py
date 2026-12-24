@@ -10,6 +10,7 @@ import hashlib
 import io
 import math
 import re
+import threading
 import warnings
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -25,6 +26,7 @@ _OVERLAY_HIGHLIGHT_RGBA: tuple[int, int, int, int] = (255, 46, 99, 170)
 _BACKDROP_RGBA: tuple[int, int, int, int] = (18, 20, 26, 255)
 _DOM_SHIFT_THRESHOLD_PX: float = 4.0
 _SLUG_MAX_LEN: int = 48
+_PIL_DECODE_LOCK = threading.Lock()
 
 _DECODE_ERRORS = (
     Image.DecompressionBombError,
@@ -103,23 +105,24 @@ def _open_safe_rgba(raw_bytes: bytes) -> Image.Image:
     if pixel_limit <= 0:
         raise ValueError("MAX_VISUAL_IMAGE_PIXELS must be positive")
 
-    prev_limit = Image.MAX_IMAGE_PIXELS
-    try:
-        Image.MAX_IMAGE_PIXELS = pixel_limit
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(io.BytesIO(raw_bytes)) as img:
-                w, h = img.size
-                if w <= 0 or h <= 0:
-                    raise ValueError(f"Invalid image dimensions: {w}x{h}")
-                if w * h > pixel_limit:
-                    raise Image.DecompressionBombError(
-                        f"Image size ({w * h} pixels) exceeds limit ({pixel_limit} pixels)"
-                    )
-                img.load()
-                return img.convert("RGBA") if img.mode != "RGBA" else img.copy()
-    finally:
-        Image.MAX_IMAGE_PIXELS = prev_limit
+    with _PIL_DECODE_LOCK:
+        prev_limit = Image.MAX_IMAGE_PIXELS
+        try:
+            Image.MAX_IMAGE_PIXELS = pixel_limit
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", Image.DecompressionBombWarning)
+                with Image.open(io.BytesIO(raw_bytes)) as img:
+                    w, h = img.size
+                    if w <= 0 or h <= 0:
+                        raise ValueError(f"Invalid image dimensions: {w}x{h}")
+                    if w * h > pixel_limit:
+                        raise Image.DecompressionBombError(
+                            f"Image size ({w * h} pixels) exceeds limit ({pixel_limit} pixels)"
+                        )
+                    img.load()
+                    return img.convert("RGBA") if img.mode != "RGBA" else img.copy()
+        finally:
+            Image.MAX_IMAGE_PIXELS = prev_limit
 
 
 def _encode_png(image: Image.Image) -> bytes:
@@ -296,8 +299,12 @@ def compare_png_bytes(
     """Compare baseline and actual PNG bytes deterministically with Pillow."""
     if isinstance(max_diff_ratio, bool) or not (0.0 <= max_diff_ratio <= 1.0):
         raise ValueError(f"max_diff_ratio must be in [0.0, 1.0], got {max_diff_ratio!r}")
-    if isinstance(channel_tolerance, bool) or not (0 <= channel_tolerance <= 255):
-        raise ValueError(f"channel_tolerance must be in [0, 255], got {channel_tolerance!r}")
+    if (
+        not isinstance(channel_tolerance, int)
+        or isinstance(channel_tolerance, bool)
+        or not (0 <= channel_tolerance <= 255)
+    ):
+        raise ValueError(f"channel_tolerance must be an integer in [0, 255], got {channel_tolerance!r}")
 
     baseline_sha256 = hashlib.sha256(baseline_png).hexdigest()
     actual_sha256 = hashlib.sha256(actual_png).hexdigest()

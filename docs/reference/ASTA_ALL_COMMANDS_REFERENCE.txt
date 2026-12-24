@@ -590,7 +590,6 @@ Options :
                          (e.g. HEAD~1, main), falling back safely when uncertain.
   --full-suite           [FLAG, default: False] Override --changed-since narrowing.
   --shard TEXT           Playwright shard slice in form current/total (e.g. 1/4).
-  --shard TEXT           Playwright shard slice in form current/total (e.g. 1/4).
   --browsers TEXT        [MULTI] Playwright engine(s): chromium, firefox, webkit.
   --viewports TEXT       [MULTI] Viewport preset(s) or WxH (mobile, tablet, desktop).
   --themes TEXT          [MULTI] Color-scheme theme(s): light, dark.

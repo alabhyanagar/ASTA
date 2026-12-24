@@ -65,12 +65,14 @@ export function ReportPage() {
       const hasJsonReport = reps.formats.some((f) => f.format === 'json' && f.exists);
       let nextChecks: ReportCheck[] = [];
       let nextVisualDiffs: VisualDiffRecord[] = [];
-      if (hasJsonReport) {
-        const repJson = await apiRequest<RunReport>(
-          `/api/v1/runs/${encodeURIComponent(runId)}/reports/json`,
-        ).catch(() => null);
-        nextChecks = Array.isArray(repJson?.checks) ? repJson.checks : [];
-        nextVisualDiffs = Array.isArray(repJson?.visual_diffs) ? repJson.visual_diffs : [];
+      const repJson = hasJsonReport
+        ? await apiRequest<RunReport>(
+            `/api/v1/runs/${encodeURIComponent(runId)}/reports/json`,
+          ).catch(() => null)
+        : null;
+      if (repJson) {
+        nextChecks = Array.isArray(repJson.checks) ? repJson.checks : [];
+        nextVisualDiffs = Array.isArray(repJson.visual_diffs) ? repJson.visual_diffs : [];
       } else {
         const findingsPayload = await apiRequest<{ checks?: ReportCheck[]; visual_diffs?: VisualDiffRecord[] }>(
           `/api/v1/runs/${encodeURIComponent(runId)}/findings`,

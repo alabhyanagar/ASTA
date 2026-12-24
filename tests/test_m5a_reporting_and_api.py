@@ -372,6 +372,7 @@ def test_export_html_media_visual_guards_and_csp_safe_diff_viewer(tmp_path: Path
     # Interactive Baseline / Actual / Diff viewer present with zero inline event handlers.
     assert "Baseline" in html_text and "Actual" in html_text and "Diff" in html_text
     assert "visual-diffs-section" in html_text
+    assert "['screenshot', 'visual_baseline', 'visual_diff'].includes(m.artifact_type)" in html_text
     html_without_data = re.sub(
         r"const (?:checksData|mediaManifest|visualDiffsData) = .*?;",
         "",
@@ -424,12 +425,63 @@ def test_api_visual_artifact_content_types_and_cross_project_acl(tmp_path: Path)
 
     audit_resp = client.get(f"/api/v1/artifacts/{audit_art['artifact_id']}", headers=headers_a)
     assert audit_resp.status_code == 200
-    assert audit_resp.headers["content-type"] == "application/json"
+    assert audit_resp.headers["content-type"] == "application/json; charset=utf-8"
     assert (
         audit_resp.headers.get("content-disposition")
         == f'attachment; filename="{audit_art["artifact_id"]}.json"'
     )
     assert audit_resp.content == audit_bytes
+
+    # /findings exposes visual_diffs even before report.json export is generated.
+    runs_dir = proj_a.get_runs_dir(ws)
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    (runs_dir / "run_1.json").write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "project_id": proj_a.id,
+                "status": "failed",
+                "verdict": "Failures found",
+                "quality_disposition": "Rejected",
+                "scope_types": ["ui"],
+                "plan_revision": 1,
+                "content_hash": "f" * 64,
+                "checks": [
+                    {
+                        "check_id": "chk_a",
+                        "check_key": "Check(capability=playwright_ui, browser=chromium)",
+                        "capability_id": "playwright_ui",
+                        "test_type": "ui",
+                        "status": "Failed",
+                        "attempts": [
+                            {
+                                "attempt_id": "att_a",
+                                "attempt_number": 1,
+                                "status": "Failed",
+                                "visual_diffs": [
+                                    {
+                                        "snapshot_key": "home_api",
+                                        "browser": "chromium",
+                                        "viewport": "desktop",
+                                        "theme": "light",
+                                        "status": "failed",
+                                        "diff_ratio": 0.1,
+                                        "diff_artifact_id": diff_art["artifact_id"],
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    findings_resp = client.get(f"/api/v1/runs/{run_id}/findings", headers=headers_a)
+    assert findings_resp.status_code == 200
+    findings_body = findings_resp.json()
+    assert len(findings_body["visual_diffs"]) == 1
+    assert findings_body["visual_diffs"][0]["snapshot_key"] == "home_api"
 
     # Cross-project ACL denied with 403.
     for art in (diff_art, base_art, audit_art):
@@ -510,13 +562,29 @@ def test_triage_layout_defect_and_visual_regression_categories_and_no_ai() -> No
                 "status": "Failed",
                 "actual": "visual diff exceeded threshold 0.005",
             },
+            {
+                "check_id": "c9",
+                "kind": "test_failure",
+                "title": "Baseline gate failed",
+                "severity": "high",
+                "status": "Failed",
+                "actual": "Missing visual baseline(s) (1 snapshot(s))",
+            },
+            {
+                "check_id": "c10",
+                "kind": "test_failure",
+                "title": "Baseline policy gate failed",
+                "severity": "high",
+                "status": "Failed",
+                "actual": "Blocked by fail_on_missing_baseline=True",
+            },
         ],
     }
     triage = build_triage_report(report)
     by_check = {c.check_ids[0]: c.category for c in triage.clusters}
     for cid in ("c1", "c2", "c3", "c4", "c5"):
         assert by_check[cid] == TriageCategory.LAYOUT_DEFECT, f"{cid} -> {by_check[cid]}"
-    for cid in ("c6", "c7", "c8"):
+    for cid in ("c6", "c7", "c8", "c9", "c10"):
         assert by_check[cid] == TriageCategory.VISUAL_REGRESSION, f"{cid} -> {by_check[cid]}"
 
     triage_src = Path(__file__).parents[1] / "asta" / "triage.py"

@@ -26,7 +26,7 @@ _SAFE_CONTENT_TYPES: dict[str, tuple[str, bool]] = {
     "screenshot": ("image/png", False),
     "visual_baseline": ("image/png", False),
     "visual_diff": ("image/png", False),
-    "layout_audit": ("application/json", True),
+    "layout_audit": ("application/json; charset=utf-8", True),
     "video": ("video/webm", False),
     "trace": ("application/zip", True),
     "axe_results": ("application/json; charset=utf-8", True),

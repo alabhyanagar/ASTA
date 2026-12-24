@@ -882,3 +882,144 @@ def test_baseline_viewport_preset_and_dimensions_matching(
     )
     assert approve_tablet.exit_code == 2, approve_tablet.output
     assert json.loads(approve_tablet.stdout)["error"]["code"] == "no_matching_candidates"
+
+
+def test_baseline_approve_all_skips_unkeyed_and_validates_batch_atomically(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from asta.commands.baseline import _verify_candidate_artifact
+
+    workspace = tmp_path / "ws_atomic"
+    workspace.mkdir()
+    repo = _make_python_repo(tmp_path, "atomicapp")
+    monkeypatch.chdir(workspace)
+
+    runner = CliRunner()
+    add_res = runner.invoke(
+        cli,
+        ["project", "add", str(repo), "--types", "unit", "--confirm-ownership", "--json"],
+    )
+    assert add_res.exit_code == 0, add_res.output
+    project = Project.load(str(repo), workspace)
+    assert project is not None
+
+    pm = PersistenceManager(workspace)
+    run_id = "run_atomic_001"
+    check_id = "chk_atomic_001"
+    attempt_id = "att_atomic_001"
+    _seed_state_machine_attempt(
+        pm,
+        project_id=project.id,
+        run_id=run_id,
+        check_id=check_id,
+        attempt_id=attempt_id,
+    )
+
+    keyed_art_1 = pm.artifact_manager.store_artifact(
+        attempt_id, "screenshot", b"\x89PNG\r\n\x1a\nKEYED1", redaction_state="checked_clean"
+    )
+    keyed_art_2 = pm.artifact_manager.store_artifact(
+        attempt_id, "screenshot", b"\x89PNG\r\n\x1a\nKEYED2", redaction_state="checked_clean"
+    )
+    unkeyed_art = pm.artifact_manager.store_artifact(
+        attempt_id, "screenshot", b"\x89PNG\r\n\x1a\nFAIL1", redaction_state="checked_clean"
+    )
+
+    # 1. _verify_candidate_artifact rejects blank/whitespace identity fields before commit.
+    with pytest.raises(Exception) as exc_info:
+        _verify_candidate_artifact(
+            pm,
+            {
+                "snapshot_key": "   ",
+                "browser": "chromium",
+                "viewport": "1280x720",
+                "theme": "light",
+                "artifact_id": keyed_art_1["artifact_id"],
+                "content_hash": keyed_art_1["content_hash"],
+                "dom_fingerprint": None,
+            },
+            project_id=project.id,
+            run_id=run_id,
+        )
+    assert getattr(exc_info.value, "error_code", None) == "baseline_validation_failed"
+
+    summary = {
+        "run_id": run_id,
+        "project_id": project.id,
+        "status": "completed",
+        "verdict": "Passed in tested scope",
+        "quality_disposition": "Accepted",
+        "started_at": "2026-12-24T00:00:00Z",
+        "completed_at": "2026-12-24T00:01:00Z",
+        "checks": [
+            {
+                "check_id": check_id,
+                "check_key": "Check(test_level=ui)",
+                "capability_id": "playwright_ui",
+                "test_type": "ui",
+                "status": "Passed",
+                "attempts": [
+                    {
+                        "attempt_id": attempt_id,
+                        "attempt_number": 1,
+                        "status": "Passed",
+                        "artifacts": {
+                            "screenshot": {
+                                **keyed_art_1,
+                                "snapshot_key": "home_ok",
+                                "browser": "chromium",
+                                "viewport": "1280x720",
+                                "theme": "light",
+                            },
+                            "screenshot_2": {
+                                **keyed_art_2,
+                                "snapshot_key": "about_ok",
+                                "browser": "chromium",
+                                "viewport": "1280x720",
+                                "theme": "light",
+                            },
+                            "screenshot_3": {
+                                **unkeyed_art,
+                                "browser": "chromium",
+                                "viewport": "1280x720",
+                                "theme": "light",
+                            },
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+    _write_run_summary(workspace, project.id, summary)
+
+    # 2. If candidate #2 fails canonical by_hash symlink check, candidate #1 is NOT committed.
+    second_hash = keyed_art_2["content_hash"]
+    orig_is_symlink = Path.is_symlink
+
+    def _fake_is_symlink(self: Path) -> bool:
+        if self.name == second_hash:
+            return True
+        return orig_is_symlink(self)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "is_symlink", _fake_is_symlink)
+        fail_res = runner.invoke(
+            cli,
+            ["baseline", "approve", str(repo), "--run-id", run_id, "--all", "--json"],
+        )
+    assert fail_res.exit_code == 2, fail_res.output
+    assert json.loads(fail_res.stdout)["error"]["code"] == "artifact_integrity_failed"
+    assert pm.list_visual_baselines(project.id) == []
+
+    # 3. With clean blobs, `--all` approves only the 2 keyed screenshots and skips the unkeyed one.
+    ok_res = runner.invoke(
+        cli,
+        ["baseline", "approve", str(repo), "--run-id", run_id, "--all", "--json"],
+    )
+    assert ok_res.exit_code == 0, ok_res.output
+    payload = json.loads(ok_res.stdout)
+    assert payload["data"]["count"] == 2
+    assert payload["data"]["skipped_unkeyed"] == 1
+    keys = {row["snapshot_key"] for row in payload["data"]["baselines"]}
+    assert keys == {"home_ok", "about_ok"}
+    assert unkeyed_art["artifact_id"] not in keys

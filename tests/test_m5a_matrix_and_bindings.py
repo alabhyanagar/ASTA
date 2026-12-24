@@ -190,12 +190,30 @@ def test_visual_schema_accepts_valid_config() -> None:
         {"channel_tolerance": 256},
         {"channel_tolerance": -1},
         {"channel_tolerance": 8.5},
+        {"responsive_checks": []},
         {"responsive_checks": ["bogus_defect"]},
     ],
 )
 def test_visual_schema_rejects_invalid_config(bad_visual: dict) -> None:
     validator = jsonschema.Draft7Validator(ASTA_TOML_SCHEMA)
     assert list(validator.iter_errors(_base_toml_dict(bad_visual)))
+
+
+def test_resolve_visual_config_rejects_empty_overrides_and_empty_responsive_checks() -> None:
+    from asta.planner_specs import resolve_visual_config
+
+    assert resolve_visual_config(None) is None
+
+    for base_cfg in (None, {"enabled": True}):
+        with pytest.raises(ValueError, match="browser"):
+            resolve_visual_config(base_cfg, browsers=[])
+        with pytest.raises(ValueError, match="viewport"):
+            resolve_visual_config(base_cfg, viewports=[])
+        with pytest.raises(ValueError, match="theme"):
+            resolve_visual_config(base_cfg, themes=[])
+
+    with pytest.raises(ValueError, match="responsive_checks"):
+        resolve_visual_config({"responsive_checks": []}, responsive=True)
 
 
 def test_load_toml_rejects_out_of_bounds_viewport(tmp_path: Path) -> None:

@@ -91,11 +91,30 @@ def test_parse_viewport_spec_valid(raw: str, expected: tuple[str, int, int]) -> 
         "x720",
         "1280*720",
         "-390x844",
+        "١٢٨٠x٧٢٠",
+        "３９０x８４４",
     ],
 )
 def test_parse_viewport_spec_invalid(raw: str) -> None:
     with pytest.raises(ValueError):
         parse_viewport_spec(raw)
+
+
+def test_toml_schema_viewport_rejects_unicode_digits() -> None:
+    import jsonschema
+
+    from asta.schema import ASTA_TOML_SCHEMA
+
+    validator = jsonschema.Draft7Validator(ASTA_TOML_SCHEMA)
+    for bad_vp in ("١٢٨٠x٧٢٠", "３９０x８４４"):
+        doc = {
+            "schema_version": 1,
+            "project": {"name": "demo", "source": "."},
+            "scope": {"types": ["ui"], "risk_approval": "high"},
+            "execution": {"timeout_seconds": 60, "max_workers": 1},
+            "visual": {"enabled": True, "viewports": [bad_vp]},
+        }
+        assert list(validator.iter_errors(doc)), f"Expected schema rejection for {bad_vp!r}"
 
 
 def test_parse_viewports_list_dedup_and_comma_string() -> None:
@@ -611,3 +630,115 @@ console.log(JSON.stringify(scenarios));
     assert len(results["inline_low_contrast"]["defects"]) == 1
     assert results["inline_low_contrast"]["defects"][0]["kind"] == "contrast_low"
     assert results["inline_low_contrast"]["defects"][0]["selector"] == "#muted-inline"
+
+
+def test_hidden_and_sr_only_nodes_do_not_exhaust_scan_caps(tmp_path: Path) -> None:
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        pytest.skip("node binary is not installed")
+
+    harness = tmp_path / "scan_cap_harness.mjs"
+    harness.write_text(
+        f"const auditFn = {LAYOUT_AUDIT_JS_FUNCTION};\n"
+        r"""
+function makeEl(opts) {
+  return {
+    nodeType: 1,
+    tagName: (opts.tag || 'P').toUpperCase(),
+    id: opts.id || '',
+    classList: [],
+    childNodes: opts.text ? [{ nodeType: 3, nodeValue: opts.text }] : [],
+    parentElement: opts.parent || null,
+    clientWidth: opts.clientWidth ?? 100,
+    clientHeight: opts.clientHeight ?? 20,
+    scrollWidth: opts.scrollWidth ?? 100,
+    scrollHeight: opts.scrollHeight ?? 20,
+    disabled: false,
+    children: [],
+    getAttribute: () => null,
+    closest: () => null,
+    getBoundingClientRect: () => ({
+      left: 0, top: 0, right: opts.width ?? 100, bottom: opts.height ?? 20,
+      width: opts.width ?? 100, height: opts.height ?? 20,
+    }),
+    _style: {
+      display: 'block',
+      visibility: 'visible',
+      opacity: '1',
+      pointerEvents: 'auto',
+      overflowX: 'visible',
+      overflowY: 'visible',
+      textOverflow: 'clip',
+      backgroundImage: 'none',
+      backgroundColor: 'rgba(0, 0, 0, 0)',
+      color: 'rgb(0, 0, 0)',
+      fontSize: '16px',
+      fontWeight: '400',
+      colorScheme: 'light',
+      ...(opts.style || {}),
+    },
+  };
+}
+
+const docEl = makeEl({ tag: 'HTML', style: { backgroundColor: 'rgb(255, 255, 255)' } });
+const body = makeEl({ tag: 'BODY', parent: docEl });
+const nodes = [];
+for (let i = 0; i < 300; i += 1) {
+  nodes.push(makeEl({
+    id: `hidden-${i}`,
+    parent: body,
+    text: 'Hidden text',
+    style: { display: 'none', color: 'rgb(200, 200, 200)', overflowX: 'hidden' },
+    scrollWidth: 200,
+  }));
+}
+for (let i = 0; i < 250; i += 1) {
+  nodes.push(makeEl({
+    id: `sr-${i}`,
+    parent: body,
+    text: 'Screen reader text',
+    width: 1,
+    height: 1,
+    clientWidth: 1,
+    clientHeight: 1,
+    scrollWidth: 200,
+    style: { color: 'rgb(200, 200, 200)', overflowX: 'hidden' },
+  }));
+}
+nodes.push(makeEl({
+  id: 'real-clipped',
+  parent: body,
+  text: 'Visible clipped text',
+  clientWidth: 50,
+  scrollWidth: 200,
+  style: { overflowX: 'hidden', color: 'rgb(0, 0, 0)' },
+}));
+nodes.push(makeEl({
+  id: 'real-low-contrast',
+  parent: body,
+  text: 'Visible low contrast',
+  style: { color: 'rgb(210, 210, 210)' },
+}));
+
+globalThis.window = {
+  innerWidth: 1280,
+  innerHeight: 720,
+  getComputedStyle: (el) => el._style,
+};
+globalThis.document = {
+  documentElement: docEl,
+  body: { querySelectorAll: () => nodes },
+  querySelectorAll: () => [],
+};
+console.log(JSON.stringify(auditFn(['clipped_text', 'contrast_low'])));
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.run([node_bin, str(harness)], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    defects = json.loads(proc.stdout)["defects"]
+    by_kind = {d["kind"]: d["selector"] for d in defects}
+    assert by_kind == {
+        "clipped_text": "#real-clipped",
+        "contrast_low": "#real-low-contrast",
+    }

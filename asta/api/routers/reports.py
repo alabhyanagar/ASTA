@@ -64,6 +64,7 @@ def get_findings(
         "quality_disposition": report.get("quality_disposition"),
         "findings": report.get("findings") or [],
         "checks": report.get("checks") or [],
+        "visual_diffs": report.get("visual_diffs") or [],
     }
 
 
