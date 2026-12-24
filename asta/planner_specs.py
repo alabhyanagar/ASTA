@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -14,9 +15,151 @@ from asta.planner_selectors import (
     resolve_subproject_dir,
     selectors_use_marker,
 )
+from asta.worker.layout_audit import (
+    DEFAULT_THEMES,
+    DEFAULT_VIEWPORTS,
+    RESPONSIVE_DEFECT_KINDS,
+    parse_browsers_list,
+    parse_themes_list,
+    parse_viewports_list,
+)
 
 if TYPE_CHECKING:
     from asta.planner import PlanCheck
+
+_CHECK_BROWSER_RE = re.compile(r",\s*browser=([a-z0-9_-]+)\)$")
+
+
+def _flatten_csv_tokens(raw: list[str] | str) -> list[str] | str:
+    if isinstance(raw, str):
+        return raw
+    tokens: list[str] = []
+    for item in raw:
+        for part in str(item).split(","):
+            stripped = part.strip()
+            if stripped:
+                tokens.append(stripped)
+    return tokens
+
+
+def extract_browser_from_check_key(check_key: str) -> str | None:
+    """Return the browser engine suffix from a matrix check key, if present."""
+    match = _CHECK_BROWSER_RE.search(check_key)
+    return match.group(1) if match else None
+
+
+def resolve_visual_config(
+    toml_visual: dict[str, Any] | None = None,
+    *,
+    browsers: list[str] | str | None = None,
+    viewports: list[str] | str | None = None,
+    themes: list[str] | str | None = None,
+    responsive: bool = False,
+    visual: bool | None = None,
+    visual_threshold: float | None = None,
+) -> dict[str, Any] | None:
+    """Resolve visual/cross-browser execution policy from asta.toml and overrides.
+
+    Returns ``None`` when neither ``[visual]`` nor any explicit flag is supplied so
+    legacy single-browser plans keep their exact ``execution_spec`` and content hash.
+    """
+    cfg = dict(toml_visual or {})
+    has_override = any(
+        (
+            browsers is not None and (browsers != [] if isinstance(browsers, list) else bool(str(browsers).strip())),
+            viewports is not None and (viewports != [] if isinstance(viewports, list) else bool(str(viewports).strip())),
+            themes is not None and (themes != [] if isinstance(themes, list) else bool(str(themes).strip())),
+            bool(responsive),
+            visual is not None,
+            visual_threshold is not None,
+        )
+    )
+    if not cfg and not has_override:
+        return None
+
+    raw_browsers = browsers if browsers is not None else (cfg.get("browsers") or ["chromium"])
+    parsed_browsers = parse_browsers_list(_flatten_csv_tokens(raw_browsers))
+
+    raw_viewports = (
+        viewports
+        if viewports is not None
+        else (cfg.get("viewports") or list(DEFAULT_VIEWPORTS.keys()))
+    )
+    parsed_viewports = parse_viewports_list(_flatten_csv_tokens(raw_viewports))
+
+    raw_themes = themes if themes is not None else (cfg.get("themes") or list(DEFAULT_THEMES))
+    parsed_themes = parse_themes_list(_flatten_csv_tokens(raw_themes))
+
+    raw_rc = cfg.get("responsive_checks")
+    if raw_rc is None:
+        parsed_rc = list(RESPONSIVE_DEFECT_KINDS)
+    else:
+        parsed_rc = []
+        seen_rc: set[str] = set()
+        for item in raw_rc:
+            token = str(item).strip().lower()
+            if token not in RESPONSIVE_DEFECT_KINDS:
+                raise ValueError(
+                    f"Unsupported responsive check {item!r}; allowed: {', '.join(RESPONSIVE_DEFECT_KINDS)}"
+                )
+            if token not in seen_rc:
+                seen_rc.add(token)
+                parsed_rc.append(token)
+
+    eff_visual = bool(visual) if visual is not None else bool(cfg.get("enabled", False))
+    eff_responsive = bool(responsive) or bool(cfg.get("responsive_checks"))
+
+    raw_ratio = visual_threshold if visual_threshold is not None else cfg.get("max_diff_ratio", 0.005)
+    if isinstance(raw_ratio, bool) or not isinstance(raw_ratio, (int, float)):
+        raise ValueError("max_diff_ratio must be a number in [0.0, 1.0]")
+    max_diff_ratio = float(raw_ratio)
+    if not (0.0 <= max_diff_ratio <= 1.0):
+        raise ValueError(f"max_diff_ratio {max_diff_ratio} out of bounds [0.0, 1.0]")
+
+    raw_tol = cfg.get("channel_tolerance", 8)
+    if isinstance(raw_tol, bool) or not isinstance(raw_tol, int) or not (0 <= raw_tol <= 255):
+        raise ValueError(f"channel_tolerance {raw_tol!r} must be an integer in [0, 255]")
+
+    return {
+        "browsers": parsed_browsers,
+        "viewports": parsed_viewports,
+        "themes": parsed_themes,
+        "responsive": eff_responsive,
+        "responsive_checks": parsed_rc,
+        "visual": eff_visual,
+        "max_diff_ratio": max_diff_ratio,
+        "channel_tolerance": int(raw_tol),
+        "fail_on_missing_baseline": bool(cfg.get("fail_on_missing_baseline", False)),
+    }
+
+
+def _build_visual_spec_fields(
+    check_key: str,
+    visual_cfg: dict[str, Any] | None,
+) -> dict[str, Any]:
+    if not visual_cfg:
+        return {}
+    browsers = list(visual_cfg.get("browsers") or ["chromium"])
+    assigned_browser = extract_browser_from_check_key(check_key) or browsers[0]
+    default_vps = [
+        {"name": name, "width": dims[0], "height": dims[1]}
+        for name, dims in DEFAULT_VIEWPORTS.items()
+    ]
+    return {
+        "browser": assigned_browser,
+        "viewports": [dict(vp) for vp in (visual_cfg.get("viewports") or default_vps)],
+        "themes": list(visual_cfg.get("themes") or list(DEFAULT_THEMES)),
+        "responsive": bool(visual_cfg.get("responsive", False)),
+        "responsive_checks": list(
+            visual_cfg.get("responsive_checks")
+            if visual_cfg.get("responsive_checks") is not None
+            else RESPONSIVE_DEFECT_KINDS
+        ),
+        "visual": bool(visual_cfg.get("visual", False)),
+        "max_diff_ratio": float(visual_cfg.get("max_diff_ratio", 0.005)),
+        "channel_tolerance": int(visual_cfg.get("channel_tolerance", 8)),
+        "fail_on_missing_baseline": bool(visual_cfg.get("fail_on_missing_baseline", False)),
+    }
 
 
 def _limits_from_manifest(manifest: Any, timeout_override: int | None = None) -> dict[str, Any]:
@@ -60,6 +203,7 @@ def bind_execution_specs(
     )
 
     authorization_manifest = authorization_manifest or {}
+    visual_cfg = authorization_manifest.get("visual_config")
     api = authorization_manifest.get("api_execution") or {}
     sidecar_cfg = dict(api.get("sidecar") or {})
     service_sidecars = sorted(
@@ -562,6 +706,7 @@ def bind_execution_specs(
                 "limits": limits_dict,
                 "expectation_source": "ai_draft_human_approved" if draft_binding and container_draft_selectors else "existing_test",
                 "evidence_requirements": ["exit_code", "stdout", "stderr", "junit_xml"],
+                **_build_visual_spec_fields(check.key, visual_cfg),
             }
             if service_sidecars and check.capability_id == "jest_integration":
                 spec_payload["service_sidecars"] = service_sidecars
@@ -841,6 +986,7 @@ def bind_execution_specs(
                         "junit_xml",
                         *(["axe_results"] if check.capability_id == "playwright_accessibility" else []),
                     ],
+                    **_build_visual_spec_fields(check.key, visual_cfg),
                 }
                 _pw_auth = authorization_manifest.get("auth_session")
                 if isinstance(_pw_auth, dict) and _pw_auth.get("mode"):
@@ -936,6 +1082,7 @@ def bind_execution_specs(
                 "limits": limits_dict,
                 "expectation_source": "ai_draft_human_approved" if draft_binding and container_draft_selectors else "existing_test",
                 "evidence_requirements": ["exit_code", "stdout", "stderr", "junit_xml"],
+                **_build_visual_spec_fields(check.key, visual_cfg),
             }
             _pw_auth = authorization_manifest.get("auth_session")
             if isinstance(_pw_auth, dict) and _pw_auth.get("mode"):

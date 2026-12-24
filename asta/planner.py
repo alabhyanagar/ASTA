@@ -9,6 +9,7 @@ No AI dependency. All decisions traceable to evidence.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 from dataclasses import asdict, dataclass, field
@@ -387,12 +388,16 @@ class DeterministicPlanner:
                     check.state = "included"
                     check.reason = "Included via verified human-reviewed draft bundle"
 
-        # Resolve non-overlapping pytest selectors and bind execution details without mutating caller dict.
         spec_manifest = (
             {**authorization_manifest, "draft_binding": draft_binding}
             if draft_binding
             else authorization_manifest
         )
+
+        # Expand Playwright checks into per-browser matrix entries when requested.
+        checks = self._expand_playwright_browsers(checks, spec_manifest)
+
+        # Resolve non-overlapping pytest selectors and bind execution details without mutating caller dict.
         checks = self._bind_execution_specs(
             project,
             checks,
@@ -672,6 +677,33 @@ class DeterministicPlanner:
             draft_bundle_sha256=draft_bundle_sha256,
             ai_advisory_used=ai_advisory_used,
         )
+
+    @staticmethod
+    def _expand_playwright_browsers(
+        checks: list[PlanCheck],
+        authorization_manifest: dict[str, Any] | None,
+    ) -> list[PlanCheck]:
+        """Emit distinct per-browser PlanChecks when non-default or multi-browser matrix is requested."""
+        visual_cfg = (authorization_manifest or {}).get("visual_config")
+        if not visual_cfg:
+            return checks
+        browsers = list(visual_cfg.get("browsers") or ["chromium"])
+        if browsers == ["chromium"]:
+            return checks
+        expanded: list[PlanCheck] = []
+        for check in checks:
+            if check.adapter_id != "playwright_adapter" or check.state != "included":
+                expanded.append(check)
+                continue
+            for browser in browsers:
+                clone = copy.deepcopy(check)
+                clone.key = (
+                    f"Check(test_level={check.test_type}, "
+                    f"capability={check.capability_id}, browser={browser})"
+                )
+                clone.title = f"{check.title} ({browser})"
+                expanded.append(clone)
+        return expanded
 
     def _bind_execution_specs(
         self,
@@ -1083,7 +1115,19 @@ def observe_and_propose_next_plan(
     ui_findings = [
         f
         for f in explore_findings
-        if f.get("category") in ("console_error", "page_error", "http_4xx", "http_5xx", "broken_asset", "layout_overflow", "nav_error")
+        if f.get("category")
+        in (
+            "console_error",
+            "page_error",
+            "http_4xx",
+            "http_5xx",
+            "broken_asset",
+            "layout_overflow",
+            "element_overlap",
+            "clipped_text",
+            "contrast_low",
+            "nav_error",
+        )
     ]
     if ui_findings or explore_draft_dir or (discovered_routes and "playwright_ui" not in [c.capability_id for c in plan.get_included_checks()]):
         ev_list = [f"{explore_id}:{f.get('finding_id')}:{f.get('url')}" for f in ui_findings[:4]]

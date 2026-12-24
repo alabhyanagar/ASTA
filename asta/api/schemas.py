@@ -88,6 +88,12 @@ class PlanCreateRequest(_StrictModel):
     from_run_id: str | None = None
     no_ai: bool = False
     model: str | None = None
+    browsers: list[str] | None = None
+    viewports: list[str] | None = None
+    themes: list[str] | None = None
+    responsive: bool = False
+    visual: bool | None = None
+    visual_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 class PlanPatchRequest(_StrictModel):

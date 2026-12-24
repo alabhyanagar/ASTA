@@ -102,6 +102,12 @@ async def create_plan(
         from_run_id=payload.from_run_id,
         no_ai=payload.no_ai,
         model=payload.model,
+        browsers=payload.browsers,
+        viewports=payload.viewports,
+        themes=payload.themes,
+        responsive=payload.responsive,
+        visual=payload.visual,
+        visual_threshold=payload.visual_threshold,
     )
     if not res.get("ok"):
         status_map = {

@@ -211,6 +211,12 @@ class AstaMCPService:
         from_run_id: str | None = None,
         no_ai: bool = False,
         model: str | None = None,
+        browsers: list[str] | None = None,
+        viewports: list[str] | None = None,
+        themes: list[str] | None = None,
+        responsive: bool = False,
+        visual: bool | None = None,
+        visual_threshold: float | None = None,
     ) -> dict[str, Any]:
         """Generate and persist a content-hashed test plan via DeterministicPlanner."""
         if from_run_id is not None and not propose_next:
@@ -423,6 +429,21 @@ class AstaMCPService:
             if advisory is not None:
                 advisory_payload = advisory.model_dump()
 
+        from asta.planner_specs import resolve_visual_config
+
+        try:
+            visual_config = resolve_visual_config(
+                config_data.get("visual"),
+                browsers=browsers,
+                viewports=viewports,
+                themes=themes,
+                responsive=responsive,
+                visual=visual,
+                visual_threshold=visual_threshold,
+            )
+        except ValueError as exc:
+            return {"ok": False, "status": "invalid_usage", "error": str(exc)}
+
         sec_cfg = config_data.get("security") or {}
         has_req_oracles = (
             registered_oracles := (
@@ -444,6 +465,7 @@ class AstaMCPService:
             "quality_gates": config_data.get("quality_gates") or {},
             "has_requirement_oracles": has_req_oracles,
             "playwright_shard": shard,
+            **({"visual_config": visual_config} if visual_config is not None else {}),
             **(
                 {"include_drafts": str(Path(include_drafts).resolve())}
                 if include_drafts
@@ -1177,6 +1199,12 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
         from_run_id: str | None = None,
         no_ai: bool = False,
         model: str | None = None,
+        browsers: list[str] | None = None,
+        viewports: list[str] | None = None,
+        themes: list[str] | None = None,
+        responsive: bool = False,
+        visual: bool | None = None,
+        visual_threshold: float | None = None,
     ) -> dict[str, Any]:
         """Create and persist a deterministic content-hashed test plan."""
         return service.plan(
@@ -1202,6 +1230,12 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
             from_run_id=from_run_id,
             no_ai=no_ai,
             model=model,
+            browsers=browsers,
+            viewports=viewports,
+            themes=themes,
+            responsive=responsive,
+            visual=visual,
+            visual_threshold=visual_threshold,
         )
 
     @mcp.tool()

@@ -106,6 +106,11 @@ class Recommendation:
         return data
 
 
+def _dedupe_preserve_order(items: list[str]) -> list[str]:
+    """Deduplicate string identifiers while keeping first-seen order."""
+    return list(dict.fromkeys(items))
+
+
 @dataclass
 class ApprovalBinding:
     """
@@ -120,7 +125,7 @@ class ApprovalBinding:
     scope_types: list[str]
     risk_approval: str
     policy_version: str
-    approved_checks: list[str] = field(default_factory=list)  # Check keys
+    approved_checks: list[str] = field(default_factory=list)  # Capability IDs (legacy)
     excluded_checks: list[str] = field(default_factory=list)
     approved_recommendations: list[str] = field(default_factory=list)  # recommendation_ids
     declined_recommendations: list[str] = field(default_factory=list)
@@ -134,6 +139,9 @@ class ApprovalBinding:
     invalidated_at: str | None = None
     source_path: str = ""
     execution_bindings: dict[str, Any] = field(default_factory=dict)
+    check_key_bindings: dict[str, dict[str, Any]] = field(default_factory=dict)
+    approved_check_keys: list[str] = field(default_factory=list)
+    excluded_check_keys: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -156,7 +164,23 @@ class ApprovalBinding:
             "invalidated_at": self.invalidated_at,
             "source_path": self.source_path,
             "execution_bindings": self.execution_bindings,
+            "check_key_bindings": self.check_key_bindings,
+            "approved_check_keys": self.approved_check_keys,
+            "excluded_check_keys": self.excluded_check_keys,
         }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ApprovalBinding:
+        """Deserialize current or legacy (pre-M5a) approval bindings cleanly."""
+        known_fields = set(cls.__dataclass_fields__.keys())
+        filtered = {k: v for k, v in data.items() if k in known_fields}
+        if "check_key_bindings" in filtered and filtered["check_key_bindings"] is None:
+            filtered["check_key_bindings"] = {}
+        if "approved_check_keys" in filtered and filtered["approved_check_keys"] is None:
+            filtered["approved_check_keys"] = []
+        if "excluded_check_keys" in filtered and filtered["excluded_check_keys"] is None:
+            filtered["excluded_check_keys"] = []
+        return cls(**filtered)
 
 
 # ==============================================================================
@@ -345,6 +369,9 @@ class ApprovalBindingManager:
         approved_by: str,
         source_path: str = "",
         execution_bindings: dict[str, Any] | None = None,
+        check_key_bindings: dict[str, dict[str, Any]] | None = None,
+        approved_check_keys: list[str] | None = None,
+        excluded_check_keys: list[str] | None = None,
     ) -> ApprovalBinding:
         """Create an approval binding for a plan."""
 
@@ -377,6 +404,11 @@ class ApprovalBindingManager:
             approved_by=approved_by,
             source_path=source_path,
             execution_bindings=dict(execution_bindings or {}),
+            check_key_bindings={
+                k: dict(v) for k, v in (check_key_bindings or {}).items()
+            },
+            approved_check_keys=list(approved_check_keys or []),
+            excluded_check_keys=list(excluded_check_keys or []),
         )
 
         self.bindings[binding_id] = binding
@@ -537,7 +569,7 @@ class RecommendationReviewWorkflow:
         if bindings_file.exists():
             data = json.loads(bindings_file.read_text())
             for bind_data in data:
-                binding = ApprovalBinding(**bind_data)
+                binding = ApprovalBinding.from_dict(bind_data)
                 self.binding_manager.bindings[binding.binding_id] = binding
 
     def _save_to_workspace(self):
@@ -643,6 +675,9 @@ class RecommendationReviewWorkflow:
         source_path: str = "",
         execution_bindings: dict[str, Any] | None = None,
         project_id: str | None = None,
+        check_key_bindings: dict[str, dict[str, Any]] | None = None,
+        approved_check_keys: list[str] | None = None,
+        excluded_check_keys: list[str] | None = None,
     ) -> dict:
         """Create approval binding after recommendation review."""
 
@@ -665,7 +700,7 @@ class RecommendationReviewWorkflow:
         ]
 
         # Determine approved checks (included + legacy unpromoted recommendations)
-        all_approved_checks = list(approved_checks)
+        all_approved_checks = _dedupe_preserve_order(list(approved_checks))
         for rec in approved_recs:
             cap = self.capability_registry.get(rec.capability_id)
             if (
@@ -688,6 +723,9 @@ class RecommendationReviewWorkflow:
             approved_by=reviewer,
             source_path=source_path,
             execution_bindings=execution_bindings,
+            check_key_bindings=check_key_bindings,
+            approved_check_keys=approved_check_keys,
+            excluded_check_keys=excluded_check_keys,
         )
 
         self._save_to_workspace()
@@ -770,8 +808,17 @@ def _resolve_plan_check_exclusions(
         return [], None
 
     resolved: list[Any] = []
-    seen_caps: set[str] = set()
-    available = ", ".join(c.capability_id for c in plan.checks) or "none"
+    seen_keys: set[str] = set()
+    cap_counts: dict[str, int] = {}
+    for c in plan.checks:
+        cap_counts[c.capability_id] = cap_counts.get(c.capability_id, 0) + 1
+    available = (
+        ", ".join(
+            c.key if cap_counts.get(c.capability_id, 0) > 1 else c.capability_id
+            for c in plan.checks
+        )
+        or "none"
+    )
 
     for token in tokens:
         matches = [c for c in plan.checks if c.capability_id == token or c.key == token]
@@ -781,10 +828,15 @@ def _resolve_plan_check_exclusions(
                 f"Unknown check ID '{token}' in --exclude. Available checks: {available}",
             )
         if len(matches) > 1:
-            return [], f"Ambiguous check ID '{token}' matched multiple checks in plan."
+            match_keys = ", ".join(m.key for m in matches)
+            return (
+                [],
+                f"Ambiguous check ID '{token}' matched multiple checks in plan: {match_keys}. "
+                "Specify the exact check key.",
+            )
         match = matches[0]
-        if match.capability_id not in seen_caps:
-            seen_caps.add(match.capability_id)
+        if match.key not in seen_keys:
+            seen_keys.add(match.key)
             resolved.append(match)
 
     return resolved, None
@@ -1023,10 +1075,17 @@ def approve_command_impl(
             "data": {"project_id": project.id, "project_name": project.name},
         }
 
+    cap_counts: dict[str, int] = {}
+    for chk in plan.checks:
+        cap_counts[chk.capability_id] = cap_counts.get(chk.capability_id, 0) + 1
     newly_excluded_ids: list[str] = []
     for target_check in excluded_targets:
         if target_check.state != "excluded":
-            newly_excluded_ids.append(target_check.capability_id)
+            newly_excluded_ids.append(
+                target_check.key
+                if cap_counts.get(target_check.capability_id, 0) > 1
+                else target_check.capability_id
+            )
             target_check.state = "excluded"
             target_check.reason = "Excluded by user during approval"
             target_check.execution_spec = {}
@@ -1138,6 +1197,8 @@ def approve_command_impl(
             existing_service_sidecars: list[str] = []
             existing_sidecar: dict[str, Any] | None = None
             existing_pw_shard: str | None = None
+            prev_visual_cfg: dict[str, Any] | None = None
+            prev_browsers: list[str] = []
             for prev_chk in plan.checks:
                 prev_spec = getattr(prev_chk, "execution_spec", None) or {}
                 if not existing_target and prev_spec.get("target_url"):
@@ -1148,6 +1209,37 @@ def approve_command_impl(
                     existing_sidecar = dict(prev_spec["sidecar"])
                 if existing_pw_shard is None and prev_spec.get("playwright_shard"):
                     existing_pw_shard = str(prev_spec["playwright_shard"])
+                if prev_spec.get("browser") and str(prev_spec["browser"]) not in prev_browsers:
+                    prev_browsers.append(str(prev_spec["browser"]))
+                if prev_visual_cfg is None and any(
+                    k in prev_spec
+                    for k in ("viewports", "themes", "responsive", "visual", "max_diff_ratio")
+                ):
+                    prev_visual_cfg = {
+                        k: prev_spec[k]
+                        for k in (
+                            "viewports",
+                            "themes",
+                            "responsive",
+                            "responsive_checks",
+                            "visual",
+                            "max_diff_ratio",
+                            "channel_tolerance",
+                            "fail_on_missing_baseline",
+                        )
+                        if k in prev_spec
+                    }
+
+            from asta.planner_specs import resolve_visual_config
+
+            rebind_visual_cfg: dict[str, Any] | None = None
+            if prev_visual_cfg is not None:
+                rebind_visual_cfg = {
+                    **prev_visual_cfg,
+                    "browsers": prev_browsers or ["chromium"],
+                }
+            elif cfg_data.get("visual"):
+                rebind_visual_cfg = resolve_visual_config(cfg_data.get("visual"))
 
             api_exec, _ = _resolve_api_plan_inputs(
                 Path(project.source_path),
@@ -1190,6 +1282,7 @@ def approve_command_impl(
                 ),
                 **({"sidecar": existing_sidecar} if existing_sidecar is not None else {}),
                 **({"playwright_shard": existing_pw_shard} if existing_pw_shard else {}),
+                **({"visual_config": rebind_visual_cfg} if rebind_visual_cfg is not None else {}),
             }
             active_draft = Path(plan_draft_dir) if plan_draft_dir else draft_override
             if active_draft is not None:
@@ -1298,6 +1391,14 @@ def approve_command_impl(
         for check in pending_recs:
             _say(f"  [PENDING RECOMMENDATION] {check.capability_id}: {check.title} ({check.reason})")
 
+    approved_caps = _dedupe_preserve_order([c.capability_id for c in included])
+    approved_caps_set = set(approved_caps)
+    excluded_caps = _dedupe_preserve_order(
+        [c.capability_id for c in excluded if c.capability_id not in approved_caps_set]
+    )
+    approved_check_keys = _dedupe_preserve_order([c.key for c in included])
+    excluded_check_keys = _dedupe_preserve_order([c.key for c in excluded])
+
     base_data = {
         "project_id": project.id,
         "project_name": project.name,
@@ -1306,8 +1407,10 @@ def approve_command_impl(
         "content_hash": new_hash,
         "previous_plan_hash": old_hash,
         "scope_types": list(plan.scope_types),
-        "included_checks": [c.capability_id for c in included],
-        "excluded_checks": [c.capability_id for c in excluded],
+        "included_checks": approved_caps,
+        "excluded_checks": excluded_caps,
+        "approved_check_keys": approved_check_keys,
+        "excluded_check_keys": excluded_check_keys,
         "newly_excluded_checks": list(newly_excluded_ids),
         "pending_recommendations": [c.capability_id for c in pending_recs],
         "approved_recommendations": list(promoted_rec_ids),
@@ -1381,8 +1484,12 @@ def approve_command_impl(
         workflow._save_to_workspace()
         plan.save(ws_path, project.id)
 
-    execution_bindings = {
-        c.capability_id: dict(c.execution_spec)
+    execution_bindings: dict[str, Any] = {}
+    for c in included:
+        if getattr(c, "execution_spec", None):
+            execution_bindings.setdefault(c.capability_id, dict(c.execution_spec))
+    check_key_bindings = {
+        c.key: dict(c.execution_spec)
         for c in included
         if getattr(c, "execution_spec", None)
     }
@@ -1391,21 +1498,26 @@ def approve_command_impl(
         project_name=project.name,
         scope_types=plan.scope_types,
         risk_approval=plan.risk_approval,
-        approved_checks=[c.capability_id for c in included],
-        excluded_checks=[c.capability_id for c in excluded],
+        approved_checks=approved_caps,
+        excluded_checks=excluded_caps,
         reviewer=actor_id,
         source_path=str(Path(project.source_path).resolve()),
         execution_bindings=execution_bindings,
         project_id=project.id,
+        check_key_bindings=check_key_bindings,
+        approved_check_keys=approved_check_keys,
+        excluded_check_keys=excluded_check_keys,
     )
 
     current_plan = project.get_current_plan(ws_path)
     if current_plan is None or current_plan.plan_revision == plan.plan_revision:
-        project.checks_included = [c.capability_id for c in included]
-        project.checks_excluded = [c.capability_id for c in excluded]
-        project.checks_blocked = [c.capability_id for c in blocked]
-        project.checks_unsupported = [c.capability_id for c in unsupported]
-        project.checks_awaiting_authorization = [c.capability_id for c in awaiting_auth]
+        project.checks_included = list(approved_caps)
+        project.checks_excluded = list(excluded_caps)
+        project.checks_blocked = _dedupe_preserve_order([c.capability_id for c in blocked])
+        project.checks_unsupported = _dedupe_preserve_order([c.capability_id for c in unsupported])
+        project.checks_awaiting_authorization = _dedupe_preserve_order(
+            [c.capability_id for c in awaiting_auth]
+        )
         if promoted_cap_ids:
             project.scope.types = list(plan.scope_types)
         project.save(ws_path)
@@ -1427,7 +1539,8 @@ def approve_command_impl(
             reason="User excluded check(s) during approval.",
             metadata={
                 "excluded_checks": newly_excluded_ids,
-                "all_excluded_checks": [c.capability_id for c in excluded],
+                "all_excluded_checks": list(excluded_caps),
+                "all_excluded_check_keys": list(excluded_check_keys),
                 "previous_plan_hash": old_hash,
                 "new_plan_hash": new_hash,
             },
@@ -1437,13 +1550,13 @@ def approve_command_impl(
         actor_source=actor_source,
         plan_id=f"{project.id}:{plan.plan_revision}",
         plan_hash=plan.content_hash,
-        approved_checks=[check.capability_id for check in included],
+        approved_checks=list(approved_caps),
         approved_recommendations=promoted_rec_ids,
-        excluded_checks=[c.capability_id for c in excluded],
+        excluded_checks=list(excluded_caps),
         reason="User approved the exact persisted plan revision.",
     )
 
-    _say(f"Approved {len(binding.approved_checks)} check(s) (binding: {binding.binding_id})")
+    _say(f"Approved {len(binding.approved_check_keys or binding.approved_checks)} check(s) (binding: {binding.binding_id})")
     if awaiting_auth:
         _say(f"  {len(awaiting_auth)} high-risk check(s) still await separate authorization.")
 

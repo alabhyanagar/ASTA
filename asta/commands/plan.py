@@ -485,6 +485,43 @@ def _render_plan_list(project: Any, rows: list[dict[str, Any]]) -> None:
     help="Playwright shard for batched suites, form current/total (e.g. 1/4).",
 )
 @click.option(
+    "--browsers",
+    "browsers",
+    multiple=True,
+    help="Playwright browser engine(s): chromium, firefox, webkit (comma-separated or repeatable).",
+)
+@click.option(
+    "--viewports",
+    "viewports",
+    multiple=True,
+    help="Viewport preset(s) or WxH (mobile, tablet, desktop, e.g. 1440x900).",
+)
+@click.option(
+    "--themes",
+    "themes",
+    multiple=True,
+    help="Color-scheme theme(s): light, dark (comma-separated or repeatable).",
+)
+@click.option(
+    "--responsive",
+    is_flag=True,
+    default=False,
+    help="Enable multi-viewport deterministic layout audit checks.",
+)
+@click.option(
+    "--visual/--no-visual",
+    "visual",
+    default=None,
+    help="Enable or disable visual regression diffing against approved baselines.",
+)
+@click.option(
+    "--visual-threshold",
+    "visual_threshold",
+    type=float,
+    default=None,
+    help="Maximum allowed pixel diff ratio for visual regression checks (0.0..1.0).",
+)
+@click.option(
     "--nl",
     "nl_scope",
     default=None,
@@ -582,6 +619,12 @@ def sta_plan(
     from_run_id: str | None = None,
     ai_enabled: bool | None = None,
     model_override: str | None = None,
+    browsers: tuple[str, ...] = (),
+    viewports: tuple[str, ...] = (),
+    themes: tuple[str, ...] = (),
+    responsive: bool = False,
+    visual: bool | None = None,
+    visual_threshold: float | None = None,
 ) -> None:
     """Create and persist a versioned plan from the explicit project scope."""
     workspace_path = resolve_workspace_path()
@@ -923,6 +966,27 @@ def sta_plan(
         if advisory is not None:
             advisory_payload = advisory.model_dump()
 
+    from asta.planner_specs import resolve_visual_config
+
+    try:
+        visual_config = resolve_visual_config(
+            config_data.get("visual"),
+            browsers=list(browsers) if browsers else None,
+            viewports=list(viewports) if viewports else None,
+            themes=list(themes) if themes else None,
+            responsive=responsive,
+            visual=visual,
+            visual_threshold=visual_threshold,
+        )
+    except ValueError as exc:
+        raise AstaCliError(
+            str(exc),
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="invalid_usage",
+            error_code="invalid_config",
+            command="plan",
+        ) from exc
+
     previous_plan = project.get_current_plan(workspace_path)
     max_existing_rev = max((p.plan_revision for p in existing_plans), default=0)
     plan_revision = max_existing_rev + 1
@@ -943,6 +1007,7 @@ def sta_plan(
         "quality_gates": config_data.get("quality_gates") or {},
         "playwright_shard": shard,
         "has_requirement_oracles": has_requirement_oracles,
+        **({"visual_config": visual_config} if visual_config is not None else {}),
         **({"include_drafts": str(include_drafts.resolve())} if include_drafts is not None else {}),
         **({"ai_advisory_used": True} if advisory_payload is not None else {}),
     }

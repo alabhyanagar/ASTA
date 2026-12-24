@@ -255,6 +255,52 @@ ASTA_TOML_SCHEMA = {
             },
             "additionalProperties": False,
         },
+        "visual": {
+            "type": "object",
+            "properties": {
+                "enabled": {"type": "boolean"},
+                "browsers": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": True,
+                    "items": {
+                        "type": "string",
+                        "enum": ["chromium", "firefox", "webkit"],
+                    },
+                },
+                "viewports": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "string",
+                        "pattern": "^(mobile|tablet|desktop|\\d{3,4}x\\d{3,4})$",
+                    },
+                },
+                "themes": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": True,
+                    "items": {"type": "string", "enum": ["light", "dark"]},
+                },
+                "max_diff_ratio": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                "channel_tolerance": {"type": "integer", "minimum": 0, "maximum": 255},
+                "fail_on_missing_baseline": {"type": "boolean"},
+                "responsive_checks": {
+                    "type": "array",
+                    "uniqueItems": True,
+                    "items": {
+                        "type": "string",
+                        "enum": [
+                            "horizontal_overflow",
+                            "element_overlap",
+                            "clipped_text",
+                            "contrast_low",
+                        ],
+                    },
+                },
+            },
+            "additionalProperties": False,
+        },
     },
     "additionalProperties": False,
 }
@@ -373,6 +419,32 @@ def load_toml(config_path: Path) -> tuple[dict[str, Any] | None, list[str]]:
                 return None, [
                     "Invalid asta.toml ai.endpoint: must be an http(s) URL without embedded credentials."
                 ]
+    visual_cfg = config.get("visual") or {}
+    if visual_cfg:
+        from asta.worker.layout_audit import (
+            parse_browsers_list,
+            parse_themes_list,
+            parse_viewports_list,
+        )
+
+        visual_errors: list[str] = []
+        if "browsers" in visual_cfg:
+            try:
+                parse_browsers_list(visual_cfg["browsers"])
+            except ValueError as exc:
+                visual_errors.append(f"Invalid asta.toml visual.browsers: {exc}")
+        if "viewports" in visual_cfg:
+            try:
+                parse_viewports_list(visual_cfg["viewports"])
+            except ValueError as exc:
+                visual_errors.append(f"Invalid asta.toml visual.viewports: {exc}")
+        if "themes" in visual_cfg:
+            try:
+                parse_themes_list(visual_cfg["themes"])
+            except ValueError as exc:
+                visual_errors.append(f"Invalid asta.toml visual.themes: {exc}")
+        if visual_errors:
+            return None, visual_errors
     return config, []
 
 

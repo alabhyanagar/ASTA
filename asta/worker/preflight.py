@@ -17,6 +17,13 @@ from asta.planner import PlanCheck
 from asta.recommendation import ApprovalBinding
 from asta.worker.auth_session import STORAGE_STATE_CONTAINER_PATH
 from asta.worker.docker_sandbox import DockerSandbox
+from asta.worker.layout_audit import (
+    DEFAULT_THEMES,
+    DEFAULT_VIEWPORTS,
+    RESPONSIVE_DEFECT_KINDS,
+    SUPPORTED_BROWSERS,
+    parse_viewport_spec,
+)
 
 
 class PreflightError(ValueError):
@@ -38,6 +45,98 @@ class BlockedExecutionError(RuntimeError):
 
 class SecurityIntegrityError(RuntimeError):
     """Raised when source tree mutates unexpectedly during an isolated run."""
+
+
+def _validate_playwright_visual_spec(check: PlanCheck, spec: dict[str, Any]) -> None:
+    """Validate optional M5a visual/cross-browser fields inside a Playwright execution spec."""
+    label = check.key or check.capability_id
+    if "browser" in spec and spec["browser"] is not None:
+        browser = spec["browser"]
+        if not isinstance(browser, str) or browser not in SUPPORTED_BROWSERS:
+            raise PreflightError(
+                f"Playwright check '{label}' specifies unsupported browser {browser!r}; "
+                f"allowed: {', '.join(SUPPORTED_BROWSERS)}."
+            )
+    if "viewports" in spec and spec["viewports"] is not None:
+        viewports = spec["viewports"]
+        if not isinstance(viewports, list) or not viewports:
+            raise PreflightError(
+                f"Playwright check '{label}' viewports must be a non-empty list."
+            )
+        for idx, entry in enumerate(viewports):
+            if not isinstance(entry, dict):
+                raise PreflightError(
+                    f"Playwright check '{label}' viewports[{idx}] must be an object with name/width/height."
+                )
+            name = entry.get("name")
+            width = entry.get("width")
+            height = entry.get("height")
+            if not isinstance(name, str) or not name.strip():
+                raise PreflightError(
+                    f"Playwright check '{label}' viewports[{idx}].name must be a non-empty string."
+                )
+            if (
+                isinstance(width, bool)
+                or not isinstance(width, int)
+                or isinstance(height, bool)
+                or not isinstance(height, int)
+            ):
+                raise PreflightError(
+                    f"Playwright check '{label}' viewports[{idx}] width/height must be integers."
+                )
+            try:
+                parse_viewport_spec(f"{width}x{height}")
+            except ValueError as exc:
+                raise PreflightError(
+                    f"Playwright check '{label}' viewports[{idx}] is invalid: {exc}"
+                ) from exc
+            norm_name = name.strip().lower()
+            if norm_name in DEFAULT_VIEWPORTS and (width, height) != DEFAULT_VIEWPORTS[norm_name]:
+                raise PreflightError(
+                    f"Playwright check '{label}' viewports[{idx}] preset '{name}' does not match expected dimensions."
+                )
+    if "themes" in spec and spec["themes"] is not None:
+        themes = spec["themes"]
+        if not isinstance(themes, list) or not themes:
+            raise PreflightError(
+                f"Playwright check '{label}' themes must be a non-empty list."
+            )
+        for theme in themes:
+            if not isinstance(theme, str) or theme not in DEFAULT_THEMES:
+                raise PreflightError(
+                    f"Playwright check '{label}' specifies unsupported theme {theme!r}; "
+                    f"allowed: {', '.join(DEFAULT_THEMES)}."
+                )
+    if "max_diff_ratio" in spec and spec["max_diff_ratio"] is not None:
+        ratio = spec["max_diff_ratio"]
+        if (
+            isinstance(ratio, bool)
+            or not isinstance(ratio, (int, float))
+            or not (0.0 <= float(ratio) <= 1.0)
+        ):
+            raise PreflightError(
+                f"Playwright check '{label}' max_diff_ratio must be a number in [0.0, 1.0]."
+            )
+    if "channel_tolerance" in spec and spec["channel_tolerance"] is not None:
+        tol = spec["channel_tolerance"]
+        if isinstance(tol, bool) or not isinstance(tol, int) or not (0 <= tol <= 255):
+            raise PreflightError(
+                f"Playwright check '{label}' channel_tolerance must be an integer in [0, 255]."
+            )
+    if "responsive_checks" in spec and spec["responsive_checks"] is not None:
+        rc = spec["responsive_checks"]
+        if not isinstance(rc, list) or any(
+            not isinstance(item, str) or item not in RESPONSIVE_DEFECT_KINDS for item in rc
+        ):
+            raise PreflightError(
+                f"Playwright check '{label}' responsive_checks must be a subset of "
+                f"{', '.join(RESPONSIVE_DEFECT_KINDS)}."
+            )
+    for bool_field in ("responsive", "visual", "fail_on_missing_baseline"):
+        if bool_field in spec and spec[bool_field] is not None and not isinstance(spec[bool_field], bool):
+            raise PreflightError(
+                f"Playwright check '{label}' field '{bool_field}' must be a boolean."
+            )
 
 
 def _validate_draft_spec_binding(check: PlanCheck, spec: dict[str, Any]) -> bool:
@@ -212,26 +311,44 @@ def validate_approval_and_execution_bindings(
 
     cap_registry = CapabilityRegistry()
 
+    approved_keys = list(getattr(binding, "approved_check_keys", None) or [])
+    excluded_keys = list(getattr(binding, "excluded_check_keys", None) or [])
+    check_key_bindings = getattr(binding, "check_key_bindings", None) or {}
+
     for check in included_checks:
-        if check.capability_id in getattr(binding, "excluded_checks", []):
-            raise PreflightError(
-                f"Check '{check.capability_id}' is marked excluded in approval binding '{binding.binding_id}'."
-            )
-        if check.capability_id not in binding.approved_checks:
-            raise PreflightError(
-                f"Check '{check.capability_id}' is not covered by approval binding '{binding.binding_id}'. "
-                "Re-approve with 'asta approve'."
-            )
+        if approved_keys:
+            if check.key in excluded_keys:
+                raise PreflightError(
+                    f"Check '{check.key}' is marked excluded in approval binding '{binding.binding_id}'."
+                )
+            if check.key not in approved_keys:
+                raise PreflightError(
+                    f"Check '{check.key}' is not covered by approval binding '{binding.binding_id}'. "
+                    "Re-approve with 'asta approve'."
+                )
+        else:
+            if check.capability_id in getattr(binding, "excluded_checks", []):
+                raise PreflightError(
+                    f"Check '{check.capability_id}' is marked excluded in approval binding '{binding.binding_id}'."
+                )
+            if check.capability_id not in binding.approved_checks:
+                raise PreflightError(
+                    f"Check '{check.capability_id}' is not covered by approval binding '{binding.binding_id}'. "
+                    "Re-approve with 'asta approve'."
+                )
         spec = check.execution_spec
         if not spec:
             raise PreflightError(
-                f"Plan check '{check.capability_id}' lacks M1b execution bindings. "
+                f"Plan check '{check.key}' lacks M1b execution bindings. "
                 "Regenerate the plan with 'asta plan' and create a fresh approval with 'asta approve'."
             )
-        bound_spec = binding.execution_bindings.get(check.capability_id)
+        if check_key_bindings:
+            bound_spec = check_key_bindings.get(check.key)
+        else:
+            bound_spec = binding.execution_bindings.get(check.capability_id)
         if bound_spec != spec:
             raise PreflightError(
-                f"Approval binding does not match execution specification for '{check.capability_id}'. "
+                f"Approval binding does not match execution specification for '{check.key}'. "
                 "Regenerate the plan and re-approve."
             )
         if spec.get("source_path") != resolved_source:
@@ -336,6 +453,7 @@ def validate_approval_and_execution_bindings(
                     list(spec.get("command_argv", [])),
                     allow_draft_selectors=allow_drafts,
                 )
+            _validate_playwright_visual_spec(check, spec)
             _pw_auth = spec.get("auth_session")
             if isinstance(_pw_auth, dict) and _pw_auth.get("mode"):
                 if _pw_auth.get("mode") not in {"header_token", "token_exchange", "storage_state"}:

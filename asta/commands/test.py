@@ -30,6 +30,43 @@ from asta.scope import normalize_scope_types
 @click.option("--changed-since", help="Run tests affected by changes since git ref (e.g., main)")
 @click.option("--full-suite", is_flag=True, default=False, help="Override --changed-since scoping and run the full selected suite")
 @click.option("--shard", default=None, help="Playwright shard for batched suites, form current/total (e.g. 1/4)")
+@click.option(
+    "--browsers",
+    "browsers",
+    multiple=True,
+    help="Playwright browser engine(s): chromium, firefox, webkit (comma-separated or repeatable).",
+)
+@click.option(
+    "--viewports",
+    "viewports",
+    multiple=True,
+    help="Viewport preset(s) or WxH (mobile, tablet, desktop, e.g. 1440x900).",
+)
+@click.option(
+    "--themes",
+    "themes",
+    multiple=True,
+    help="Color-scheme theme(s): light, dark (comma-separated or repeatable).",
+)
+@click.option(
+    "--responsive",
+    is_flag=True,
+    default=False,
+    help="Enable multi-viewport deterministic layout audit checks.",
+)
+@click.option(
+    "--visual/--no-visual",
+    "visual",
+    default=None,
+    help="Enable or disable visual regression diffing against approved baselines.",
+)
+@click.option(
+    "--visual-threshold",
+    "visual_threshold",
+    type=float,
+    default=None,
+    help="Maximum allowed pixel diff ratio for visual regression checks (0.0..1.0).",
+)
 @click.option("--sidecar/--no-sidecar", default=False, help="Start a sidecar service for API/system tests")
 @click.option("--start-cmd", help="Command to start sidecar service")
 @click.option("--health-url", help="Health check URL for sidecar readiness")
@@ -136,6 +173,12 @@ def sta_test(
     generate_drafts: bool = False,
     allow_ai_drafts: bool = False,
     include_drafts: Path | None = None,
+    browsers: tuple[str, ...] = (),
+    viewports: tuple[str, ...] = (),
+    themes: tuple[str, ...] = (),
+    responsive: bool = False,
+    visual: bool | None = None,
+    visual_threshold: float | None = None,
 ) -> None:
     """Run tests with a single command: inspect → plan → approve → run."""
     if include_drafts is not None and not allow_ai_drafts:
@@ -292,6 +335,27 @@ def sta_test(
 
     _security_cfg = _project_config.get("security") or {}
 
+    from asta.planner_specs import resolve_visual_config
+
+    try:
+        visual_config = resolve_visual_config(
+            _project_config.get("visual"),
+            browsers=list(browsers) if browsers else None,
+            viewports=list(viewports) if viewports else None,
+            themes=list(themes) if themes else None,
+            responsive=responsive,
+            visual=visual,
+            visual_threshold=visual_threshold,
+        )
+    except ValueError as exc:
+        raise AstaCliError(
+            str(exc),
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="invalid_usage",
+            error_code="invalid_config",
+            command="test",
+        ) from exc
+
     # Create authorization manifest
     authorization_manifest = {
         "allowed_targets": list(api_execution.get("allowed_targets") or []),
@@ -306,6 +370,7 @@ def sta_test(
         "quality_gates": _project_config.get("quality_gates") or {},
         "playwright_shard": shard,
         "config_digest": config_digest,
+        **({"visual_config": visual_config} if visual_config is not None else {}),
     }
 
     # Resolve --changed-since scoping before planning (full-suite overrides).
@@ -422,6 +487,12 @@ def sta_test(
         and not changed_since
         and not full_suite
         and not shard
+        and not browsers
+        and not viewports
+        and not themes
+        and not responsive
+        and visual is None
+        and visual_threshold is None
         and not start_cmd
         and not health_url
         and sidecar_port == 8000
