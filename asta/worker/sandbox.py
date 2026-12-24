@@ -15,6 +15,9 @@ All implementations must guarantee:
 
 from __future__ import annotations
 
+import os
+import sys
+import tempfile
 import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -264,9 +267,23 @@ class BaseSandbox(ABC):
             if not any(pattern in upper_key for pattern in blocked_patterns):
                 scrubbed[key] = value
 
-        # Ensure minimal safe environment
-        scrubbed.setdefault("PATH", "/usr/bin:/bin")
-        scrubbed.setdefault("HOME", "/tmp")
+        # Ensure minimal safe environment. PATH must resolve the host
+        # interpreter (`python`) and standard tools without inheriting the
+        # host PATH (which may contain user-writable dirs); the interpreter
+        # directory is not a secret and the subprocess backend is reduced
+        # isolation by design. Docker workers set their own PATH in-image.
+        if "PATH" not in scrubbed:
+            exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+            if sys.platform == "win32":
+                system_root = os.environ.get("SystemRoot", r"C:\Windows")
+                scrubbed["PATH"] = os.pathsep.join(
+                    [exe_dir, os.path.join(system_root, "System32"), system_root]
+                )
+            else:
+                scrubbed["PATH"] = os.pathsep.join(
+                    [exe_dir, "/usr/local/bin", "/usr/bin", "/bin"]
+                )
+        scrubbed.setdefault("HOME", tempfile.gettempdir())
         scrubbed.setdefault("USER", "asta")
         scrubbed.setdefault("LANG", "C.UTF-8")
         scrubbed.setdefault("LC_ALL", "C.UTF-8")

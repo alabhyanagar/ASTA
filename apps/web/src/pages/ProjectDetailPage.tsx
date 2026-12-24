@@ -70,10 +70,24 @@ export function ProjectDetailPage() {
   };
 
   const onArchive = async () => {
+    if (!window.confirm('Archive this project? You can reactivate it afterwards.')) return;
     setError(null);
     try {
       await apiRequest(`/api/v1/projects/${encodeURIComponent(projectId)}/archive`, {
         method: 'POST',
+      });
+      await load();
+    } catch (err) {
+      setError(err);
+    }
+  };
+
+  const onReactivate = async () => {
+    setError(null);
+    try {
+      await apiRequest(`/api/v1/projects/${encodeURIComponent(projectId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: 'active' }),
       });
       await load();
     } catch (err) {
@@ -106,9 +120,15 @@ export function ProjectDetailPage() {
           <Link className="btn btn-primary" to={`/projects/${encodeURIComponent(projectId)}/plans`}>
             Plans &amp; Approvals
           </Link>
-          <button type="button" className="btn" onClick={() => void onArchive()}>
-            Archive
-          </button>
+          {project?.status === 'archived' ? (
+            <button type="button" className="btn" onClick={() => void onReactivate()}>
+              Reactivate
+            </button>
+          ) : (
+            <button type="button" className="btn" onClick={() => void onArchive()}>
+              Archive
+            </button>
+          )}
           <button type="button" className="btn btn-danger" onClick={() => setDeleteOpen(true)}>
             Delete state
           </button>

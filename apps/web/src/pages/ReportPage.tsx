@@ -70,15 +70,25 @@ export function ReportPage() {
             `/api/v1/runs/${encodeURIComponent(runId)}/reports/json`,
           ).catch(() => null)
         : null;
+      // A stale pre-M5a report.json must not hide visual diffs that the
+      // live findings endpoint has; merge, preferring whichever has data.
+      const findingsPayload = await apiRequest<{ checks?: ReportCheck[]; visual_diffs?: VisualDiffRecord[] }>(
+        `/api/v1/runs/${encodeURIComponent(runId)}/findings`,
+      ).catch(() => null);
+      const findingsChecks = Array.isArray(findingsPayload?.checks) ? findingsPayload.checks : [];
+      const findingsVisual = Array.isArray(findingsPayload?.visual_diffs)
+        ? findingsPayload.visual_diffs
+        : [];
       if (repJson) {
-        nextChecks = Array.isArray(repJson.checks) ? repJson.checks : [];
-        nextVisualDiffs = Array.isArray(repJson.visual_diffs) ? repJson.visual_diffs : [];
+        nextChecks = Array.isArray(repJson.checks) && repJson.checks.length > 0
+          ? repJson.checks
+          : findingsChecks;
+        nextVisualDiffs = Array.isArray(repJson.visual_diffs) && repJson.visual_diffs.length > 0
+          ? repJson.visual_diffs
+          : findingsVisual;
       } else {
-        const findingsPayload = await apiRequest<{ checks?: ReportCheck[]; visual_diffs?: VisualDiffRecord[] }>(
-          `/api/v1/runs/${encodeURIComponent(runId)}/findings`,
-        ).catch(() => null);
-        nextChecks = Array.isArray(findingsPayload?.checks) ? findingsPayload.checks : [];
-        nextVisualDiffs = Array.isArray(findingsPayload?.visual_diffs) ? findingsPayload.visual_diffs : [];
+        nextChecks = findingsChecks;
+        nextVisualDiffs = findingsVisual;
       }
       if (isCancelled?.()) return;
       setBugData(bugs);

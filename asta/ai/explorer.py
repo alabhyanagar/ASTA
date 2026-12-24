@@ -442,13 +442,47 @@ async function main() {
           Math.min(20, Math.floor(maxTotalLayoutFindings / Math.max(1, viewports.length))),
         );
         let layoutFindingsAdded = 0;
+        try {
         for (const vp of viewports) {
           if (layoutFindingsAdded >= maxTotalLayoutFindings) break;
-          await page.setViewportSize({ width: vp.width, height: vp.height });
-          await page.waitForTimeout(50);
-          const layoutAudit = await runAstaLayoutAudit(page);
-          const defects = layoutAudit && Array.isArray(layoutAudit.defects) ? layoutAudit.defects : [];
-          for (const d of defects.slice(0, perViewportCap)) {
+          let defects = [];
+          try {
+            await page.setViewportSize({ width: vp.width, height: vp.height });
+            await page.waitForTimeout(150);
+            const layoutAudit = await runAstaLayoutAudit(page);
+            defects = layoutAudit && Array.isArray(layoutAudit.defects) ? layoutAudit.defects : [];
+          } catch (auditErr) {
+            pushStepFinding({
+              category: 'layout_audit_error',
+              severity: 'low',
+              url: target,
+              step_index: currentStep,
+              viewport: vp.name,
+              theme,
+              browser: browserName,
+              detail: `[${vp.name}] Layout audit failed: ${String(auditErr).slice(0, 200)}`,
+            });
+            continue;
+          }
+          // Round-robin by kind so one noisy kind cannot starve the rest.
+          const byKind = new Map();
+          for (const d of defects) {
+            const k = d.kind || 'layout_defect';
+            if (!byKind.has(k)) byKind.set(k, []);
+            byKind.get(k).push(d);
+          }
+          const balanced = [];
+          let progressed = true;
+          while (balanced.length < perViewportCap && progressed) {
+            progressed = false;
+            for (const queue of byKind.values()) {
+              if (queue.length > 0 && balanced.length < perViewportCap) {
+                balanced.push(queue.shift());
+                progressed = true;
+              }
+            }
+          }
+          for (const d of balanced) {
             if (layoutFindingsAdded >= maxTotalLayoutFindings) break;
             const cat = d.kind === 'horizontal_overflow' ? 'layout_overflow' : d.kind;
             pushStepFinding({
@@ -465,7 +499,11 @@ async function main() {
             layoutFindingsAdded += 1;
           }
         }
-        await page.setViewportSize({ width: primaryViewport.width, height: primaryViewport.height });
+        } finally {
+          try {
+            await page.setViewportSize({ width: primaryViewport.width, height: primaryViewport.height });
+          } catch (_) {}
+        }
 
         // Bounded click interaction on one visible safe control matching focus if steps remain
         if (currentStep < maxSteps && domCheck.clickableCount > 0) {

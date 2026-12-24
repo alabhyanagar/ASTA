@@ -108,7 +108,7 @@ def parse_semgrep_report(data: Any, *, extra_canaries: tuple = ()) -> list[dict[
             {
                 "tool": "semgrep",
                 "rule_id": rule_id,
-                "severity": severity_map.get(str(extra.get("severity", "")).upper(), "info"),
+                "severity": severity_map.get(str(extra.get("severity", "")).upper(), "high"),
                 "title": str(extra.get("message") or rule_id),
                 "file_path": _strip_source_prefix(item.get("path")),
                 "line": _safe_line(start.get("line")),
@@ -130,7 +130,7 @@ def parse_bandit_report(data: Any, *, extra_canaries: tuple = ()) -> list[dict[s
             {
                 "tool": "bandit",
                 "rule_id": rule_id,
-                "severity": str(item.get("issue_severity") or "info").lower(),
+                "severity": str(item.get("issue_severity") or "high").lower() if str(item.get("issue_severity") or "").lower() in {"critical","high","medium","low","info"} else "high",
                 "title": str(item.get("issue_text") or rule_id),
                 "file_path": _strip_source_prefix(item.get("filename")),
                 "line": _safe_line(item.get("line_number")),
@@ -588,7 +588,7 @@ class SecurityAdapter(BaseAdapter):
         # exit >= 2 is a tool failure for every scanner here, and exit 1
         # with zero findings contradicts gitleaks/semgrep/pip-audit/osv
         # exit-code semantics (bandit exit 1 means findings were emitted).
-        fatal = exit_code >= 2 or (exit_code == 1 and not findings)
+        fatal = exit_code not in (0, 1) or (exit_code == 1 and not findings)
         if fatal:
             return self._base_output(
                 tool,

@@ -12,14 +12,15 @@ from typing import Any
 from asta.adapters.manifest import AdapterRegistry, validate_command_args
 from asta.draft_manifest import load_and_verify_draft_dir
 from asta.language_boundary import LanguageBoundaryEngine
-from asta.models import Plan, Project, resolve_workspace_path
-from asta.planner import PlanCheck
+from asta.models import Project, resolve_workspace_path
+from asta.planner import Plan, PlanCheck
 from asta.recommendation import ApprovalBinding
 from asta.worker.auth_session import STORAGE_STATE_CONTAINER_PATH
 from asta.worker.docker_sandbox import DockerSandbox
 from asta.worker.layout_audit import (
     DEFAULT_THEMES,
     DEFAULT_VIEWPORTS,
+    MAX_VIEWPORTS,
     RESPONSIVE_DEFECT_KINDS,
     SUPPORTED_BROWSERS,
     parse_viewport_spec,
@@ -63,6 +64,13 @@ def _validate_playwright_visual_spec(check: PlanCheck, spec: dict[str, Any]) -> 
             raise PreflightError(
                 f"Playwright check '{label}' viewports must be a non-empty list."
             )
+        if len(viewports) > MAX_VIEWPORTS:
+            raise PreflightError(
+                f"Playwright check '{label}' has too many viewports "
+                f"({len(viewports)}); maximum is {MAX_VIEWPORTS}."
+            )
+        seen_vp_names: set[str] = set()
+        seen_vp_dims: set[tuple[int, int]] = set()
         for idx, entry in enumerate(viewports):
             if not isinstance(entry, dict):
                 raise PreflightError(
@@ -91,6 +99,16 @@ def _validate_playwright_visual_spec(check: PlanCheck, spec: dict[str, Any]) -> 
                     f"Playwright check '{label}' viewports[{idx}] is invalid: {exc}"
                 ) from exc
             norm_name = name.strip().lower()
+            if norm_name in seen_vp_names:
+                raise PreflightError(
+                    f"Playwright check '{label}' has duplicate viewport name '{name}'."
+                )
+            if (width, height) in seen_vp_dims:
+                raise PreflightError(
+                    f"Playwright check '{label}' has duplicate viewport dimensions {width}x{height}."
+                )
+            seen_vp_names.add(norm_name)
+            seen_vp_dims.add((width, height))
             if norm_name in DEFAULT_VIEWPORTS and (width, height) != DEFAULT_VIEWPORTS[norm_name]:
                 raise PreflightError(
                     f"Playwright check '{label}' viewports[{idx}] preset '{name}' does not match expected dimensions."
@@ -123,6 +141,10 @@ def _validate_playwright_visual_spec(check: PlanCheck, spec: dict[str, Any]) -> 
             raise PreflightError(
                 f"Playwright check '{label}' channel_tolerance must be an integer in [0, 255]."
             )
+    if spec.get("responsive") is True and not spec.get("responsive_checks"):
+        raise PreflightError(
+            f"Playwright check '{label}' enables responsive audit but responsive_checks is empty."
+        )
     if "responsive_checks" in spec and spec["responsive_checks"] is not None:
         rc = spec["responsive_checks"]
         if not isinstance(rc, list) or any(
@@ -447,6 +469,30 @@ def validate_approval_and_execution_bindings(
                         raise PreflightError(
                             f"Playwright black-box check '{check.capability_id}' references an unsafe spec filename."
                         )
+                from urllib.parse import urlsplit as _urlsplit
+
+                _target = str(spec.get("target_url") or "")
+                _tp = _urlsplit(_target)
+                if _tp.scheme not in {"http", "https"} or not _tp.hostname or _tp.username or _tp.password:
+                    raise PreflightError(
+                        f"Playwright black-box check '{check.capability_id}' target_url is invalid."
+                    )
+                _allowed = {
+                    str(t) for t in (net_policy.get("allowed_targets") or [])
+                }
+                for _u in spec.get("black_box_urls") or []:
+                    _up = _urlsplit(str(_u))
+                    if _up.scheme not in {"http", "https"} or not _up.hostname or _up.username or _up.password:
+                        raise PreflightError(
+                            f"Playwright black-box check '{check.capability_id}' has an invalid black_box_url: {_u!r}"
+                        )
+                    _origin = f"{_up.scheme}://{_up.netloc}"
+                    if _allowed and _origin not in _allowed and str(_u) not in _allowed:
+                        # Same-origin as target is always allowed.
+                        if _origin != f"{_tp.scheme}://{_tp.netloc}":
+                            raise PreflightError(
+                                f"Playwright black-box check '{check.capability_id}' black_box_url outside allowed targets: {_u!r}"
+                            )
                 if spec.get("workspace_specs") and (
                     not isinstance(spec.get("workspace_specs_sha256"), str)
                     or len(str(spec.get("workspace_specs_sha256"))) != 64

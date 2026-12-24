@@ -226,11 +226,15 @@ def test_shell_windows_tokens_approve_and_inspect_options(tmp_path: Path, monkey
     from asta.models import Project
     from asta.ui.shell import _split_shell_tokens
 
+    real_os_name = os.name
     monkeypatch.setattr(os, "name", "nt")
     tokens = _split_shell_tokens(r"/add D:\Alabhya\ASTA\polycalc --types unit")
     assert tokens == ["/add", r"D:\Alabhya\ASTA\polycalc", "--types", "unit"]
     quoted = _split_shell_tokens(r"/add 'D:\Alabhya\My App' --confirm-ownership")
     assert quoted == ["/add", r"D:\Alabhya\My App", "--confirm-ownership"]
+    # Restore before exercising the CLI: a leaked os.name="nt" breaks
+    # pathlib on POSIX hosts (this test previously only passed on Windows).
+    monkeypatch.setattr(os, "name", real_os_name)
 
     workspace = tmp_path / "ws_ux"
     workspace.mkdir()

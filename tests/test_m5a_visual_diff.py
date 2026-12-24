@@ -150,9 +150,10 @@ def test_dimension_mismatch_renders_padded_canvas_and_fails() -> None:
 
     assert result.status == "failed"
     assert result.dimension_mismatch is True
-    assert result.diff_ratio == 1.0
+    # Real changed-pixel ratio on the padded canvas (not fabricated 1.0).
+    assert 0.9 < result.diff_ratio <= 1.0
     assert result.total_pixels == 120 * 100
-    assert result.changed_pixels == result.total_pixels
+    assert result.changed_pixels == round(result.diff_ratio * result.total_pixels)
     assert result.baseline_width == 100
     assert result.baseline_height == 100
     assert diff_png is not None
@@ -317,15 +318,16 @@ def test_make_snapshot_key_normalizes_and_distinguishes_routes() -> None:
         "/users/123?tab=settings",
         "/users/123/tab=profile",
         "https://example.com:8443/Dashboard/Overview?filter=All+Items#top",
-        "",
     ]
     keys = [make_snapshot_key(r) for r in routes]
 
     for key in keys:
-        assert re.fullmatch(r"[a-z0-9_-]+_[0-9a-f]{8}", key), f"Unsafe snapshot key: {key}"
+        assert re.fullmatch(r"[a-z0-9_-]+_[0-9a-f]{12}", key), f"Unsafe snapshot key: {key}"
 
     assert len(set(keys)) == len(routes)
     assert make_snapshot_key("/users/123?tab=profile") == keys[2]
+    # Empty route is the root route.
+    assert make_snapshot_key("") == keys[0]
 
 
 def test_ast_zero_ai_imports_in_visual_diff() -> None:

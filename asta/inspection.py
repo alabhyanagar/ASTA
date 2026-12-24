@@ -1354,19 +1354,27 @@ def extract_project_context(
 
 def save_project_context(workspace_path: Path, project_id: str, bundle: Any) -> Path:
     """Persist redacted ContextBundle under .asta/projects/<id>/context/symbol_context.json."""
+    from asta.fs_utils import atomic_write_text, validate_safe_id
+
+    validate_safe_id(project_id, kind="project ID")
     target_dir = Path(workspace_path) / ".asta" / "projects" / project_id / "context"
     target_dir.mkdir(parents=True, exist_ok=True)
     target = target_dir / "symbol_context.json"
     if hasattr(bundle, "project_id"):
         bundle.project_id = project_id
-    target.write_text(bundle.model_dump_json(indent=2), encoding="utf-8")
+    atomic_write_text(target, bundle.model_dump_json(indent=2))
     return target
 
 
 def load_project_context(workspace_path: Path, project_id: str) -> Any | None:
     """Load persisted ContextBundle from .asta/projects/<id>/context/symbol_context.json."""
     from asta.context_extractor import ContextBundle
+    from asta.fs_utils import validate_safe_id
 
+    try:
+        validate_safe_id(project_id, kind="project ID")
+    except ValueError:
+        return None
     target = Path(workspace_path) / ".asta" / "projects" / project_id / "context" / "symbol_context.json"
     if not target.is_file():
         return None

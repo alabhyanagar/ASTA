@@ -68,10 +68,24 @@ def build_playwright_auth_headers_payload(
 
 
 def write_private_file(path: Path, content: str) -> None:
-    """Write a secret-bearing scratch file atomically private (0o600 from creation)."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    """Write a secret-bearing scratch file private (0o600), never via symlink."""
+    # Remove any pre-existing entry (incl. symlink) so O_EXCL creation
+    # cannot follow a planted link or inherit loose permissions.
     try:
-        os.write(fd, content.encode("utf-8"))
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags, 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        data = content.encode("utf-8")
+        while data:
+            written = os.write(fd, data)
+            data = data[written:]
     finally:
         os.close(fd)
 

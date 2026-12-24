@@ -68,8 +68,10 @@ def load_effective_ai_dict(
                 raw_ws = tomllib.load(f).get("ai", {})
                 if isinstance(raw_ws, dict):
                     workspace_ai = raw_ws
-        except Exception:
-            pass
+        except Exception as exc:
+            raise ValueError(
+                f"Invalid workspace AI configuration {workspace_ai_path}: {exc}"
+            ) from exc
 
     # Load project AI config if project_path provided
     project_ai: dict[str, Any] = {}

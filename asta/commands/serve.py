@@ -64,6 +64,14 @@ def sta_serve(
             command="serve",
         ) from exc
 
+    if web_dist is not None and not web_dist.is_dir():
+        raise AstaCliError(
+            f"--web-dist directory does not exist: {web_dist}",
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="not_found",
+            error_code="path_not_found",
+            command="serve",
+        )
     workspace = resolve_workspace_path()
     resolved_dist = web_dist
     if resolved_dist is None:
@@ -87,7 +95,16 @@ def sta_serve(
         allowed_origins=safe_origins or DEFAULT_ALLOWED_ORIGINS,
         serve_static_dir=resolved_dist,
     )
-    app = create_app(workspace, settings=settings)
+    try:
+        app = create_app(workspace, settings=settings)
+    except ValueError as exc:
+        raise AstaCliError(
+            str(exc),
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="invalid_config",
+            error_code="invalid_config",
+            command="serve",
+        ) from exc
 
     url = f"http://{host}:{port}"
     click.echo(f"ASTA API listening on {url}/api/v1")

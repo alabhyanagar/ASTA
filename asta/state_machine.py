@@ -1455,7 +1455,12 @@ class StateMachineEngine:
         """Log state transition to audit log."""
         transition_id = f"trans_{hashlib.sha256(f'{entity_type}{entity_id}{to_state}{datetime.now(UTC).isoformat()}'.encode()).hexdigest()[:12]}"
         timestamp = datetime.now(UTC).isoformat().replace("+00:00", "Z")
-        safe_metadata = metadata or {}
+        from asta.audit import SecretRedactor
+
+        safe_metadata, _redacted = SecretRedactor.redact(metadata or {})
+        reason, _ = SecretRedactor.redact_text(reason or "")
+        entity_id, _ = SecretRedactor.redact_text(entity_id or "")
+        actor, _ = SecretRedactor.redact_text(actor or "")
         conn.execute(
             """
             INSERT INTO state_transitions
@@ -1471,7 +1476,7 @@ class StateMachineEngine:
                 timestamp,
                 actor,
                 reason,
-                json.dumps(safe_metadata, sort_keys=True),
+                json.dumps(safe_metadata, sort_keys=True, default=str),
             ),
         )
         event_types = {
@@ -1517,8 +1522,8 @@ class StateMachineEngine:
                     reason,
                     "1.0",
                     "success",
-                    json.dumps(safe_metadata, sort_keys=True),
-                    "[]",
+                    json.dumps(safe_metadata, sort_keys=True, default=str),
+                    json.dumps(_redacted),
                 ),
             )
 

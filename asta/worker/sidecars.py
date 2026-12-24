@@ -192,14 +192,18 @@ class SidecarManager:
             raise RuntimeError(f"Failed to create sidecar network: {exc}") from exc
 
     def _ensure_image(self, image: str) -> None:
-        """Pull sidecar image on host if absent so internal=True network needs no internet."""
+        """Require a pre-pulled sidecar image (pull_policy=never invariant).
+
+        ASTA never pulls arbitrary mutable tags at run time; the operator
+        pre-pulls pinned images exactly like worker images.
+        """
         try:
             self._client.images.get(image)
-        except Exception:
-            try:
-                self._client.images.pull(image)
-            except (APIError, DockerException) as exc:
-                raise RuntimeError(f"Failed to pull sidecar image {image}: {exc}") from exc
+        except Exception as exc:
+            raise RuntimeError(
+                f"Sidecar image {image} is not present locally; pre-pull it "
+                f"(docker pull {image}). ASTA does not pull images at run time."
+            ) from exc
 
     def start_sidecar(
         self,
@@ -213,6 +217,9 @@ class SidecarManager:
             if spec is None:
                 raise ValueError(f"Unknown sidecar: {name}. Available: {list(SIDECAR_REGISTRY.keys())}")
 
+        with self._lock:
+            if name in self._containers:
+                raise ValueError(f"Sidecar already running: {name}")
         actual_seed = seed or spec.seed or f"{name}-{uuid.uuid4().hex[:8]}"
         env = dict(spec.env)
         env["ASTA_SIDECAR_SEED"] = actual_seed
@@ -234,6 +241,14 @@ class SidecarManager:
             if vol.startswith("/"):
                 parts = vol.split(":")
                 host_path = Path(parts[0]).resolve()
+                _home = Path.home().resolve()
+                if (
+                    str(host_path) in {"/", "/etc", "/var", "/var/run", "/home", "/root"}
+                    or host_path == _home
+                    or _home in host_path.parents and host_path.name in {".ssh", ".aws", ".gnupg"}
+                    or any(part in {".ssh", ".aws", ".gnupg"} for part in host_path.parts)
+                ):
+                    raise ValueError(f"Refusing sensitive sidecar volume source: {host_path}")
                 container_path = parts[1] if len(parts) > 1 else parts[0]
                 mounts.append(MountSpec(
                     source=str(host_path),
@@ -268,7 +283,13 @@ class SidecarManager:
                 {"Source": m.source, "Target": m.target, "ReadOnly": m.read_only, "Type": m.mount_type}
                 for m in mounts
             ],
-            port_bindings={f"{spec.port}/tcp": None} if spec.port else None,
+            # No host port publishing: workers reach sidecars by network
+            # alias on the internal network only. Publishing would expose
+            # test-credential databases to the LAN.
+            port_bindings=None,
+            mem_limit="512m",
+            cpu_quota=50000,
+            pids_limit=256,
             tmpfs={
                 "/tmp": "size=128m,nosuid,nodev",
                 "/var/lib/postgresql/data": "size=256m",
@@ -408,21 +429,23 @@ class SidecarManager:
         }
 
     def cleanup_sidecar(self, name: str) -> bool:
-        """Stop and remove a sidecar container."""
+        """Stop and remove a sidecar container. False if removal failed."""
         with self._lock:
-            container = self._containers.pop(name, None)
+            container = self._containers.get(name)
+
+        if container is None:
+            return True
+        try:
+            container.kill(signal="SIGTERM")
+        except Exception:
+            pass
+        try:
+            container.remove(v=True, force=True)
+        except Exception:
+            return False  # keep tracking so cleanup can be retried/reported
+        with self._lock:
+            self._containers.pop(name, None)
             self._sidecar_specs.pop(name, None)
-
-        if container:
-            try:
-                container.kill(signal="SIGTERM")
-            except Exception:
-                pass
-            try:
-                container.remove(v=True, force=True)
-            except Exception:
-                pass
-
         return True
 
     def cleanup_all(self) -> None:
@@ -500,6 +523,10 @@ def create_sidecar_cluster(
     manager = SidecarManager(docker_socket=docker_socket)
     manager.create_network(network_name)
     containers = {}
-    for name in names:
-        containers[name] = manager.start_sidecar(name)
+    try:
+        for name in names:
+            containers[name] = manager.start_sidecar(name)
+    except BaseException:
+        manager.cleanup_all()
+        raise
     return manager, containers

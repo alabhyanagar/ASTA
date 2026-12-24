@@ -82,6 +82,15 @@ def _collect_runs(workspace: Path, *, project_id: str | None = None) -> list[dic
                     merged["checks_failed"] = data.get("checks_failed", 0)
                     by_id[rid] = merged
 
+    # Resolve display names so the Web UI never shows raw proj_ ids.
+    names: dict[str, str] = {}
+    for entry in by_id.values():
+        pid = entry.get("project_id")
+        if pid and str(pid) not in names:
+            proj = Project.load(str(pid), workspace)
+            names[str(pid)] = proj.name if proj is not None else str(pid)
+        if pid:
+            entry.setdefault("project_name", names[str(pid)])
     items = list(by_id.values())
     items.sort(key=lambda r: str(r.get("started_at") or r.get("created_at") or ""), reverse=True)
     return items

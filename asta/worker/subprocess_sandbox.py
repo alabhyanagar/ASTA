@@ -84,6 +84,7 @@ class SubprocessSandbox(BaseSandbox):
         self._deadline: float | None = None
         self._timed_out = False
         self._killed = False
+        self._last_monitor = 0.0
 
         # Register cleanup on interpreter exit
         atexit.register(self.cleanup)
@@ -104,6 +105,14 @@ class SubprocessSandbox(BaseSandbox):
             "prepared": self._prepared,
             "psutil_available": PSUTIL_AVAILABLE,
             "platform": sys.platform,
+            # Honest isolation contract: this backend is reduced isolation.
+            # It does NOT provide filesystem, network, or privilege
+            # isolation; only DockerSandbox does. Callers must not claim
+            # otherwise.
+            "isolation_level": "reduced",
+            "filesystem_isolation": False,
+            "network_isolation": False,
+            "privilege_isolation": False,
             "temp_dirs": [str(p) for p in self._temp_dirs],
             "jailed_workdir": str(self._jailed_workdir) if self._jailed_workdir else None,
         }
@@ -147,8 +156,10 @@ class SubprocessSandbox(BaseSandbox):
         # Scrub environment
         scrubbed_env = self._scrub_environment(request.env)
 
-        # Apply resource limits (best effort)
-        self._apply_resource_limits(request.resource_limits)
+        # Resource limits are applied in the CHILD via preexec_fn (see
+        # _start_process). Never call setrlimit in this host process: hard
+        # RLIMIT_AS/NPROC/CPU limits are irreversible and would permanently
+        # cripple ASTA itself after the first subprocess run.
 
         # Set deadline
         self._deadline = time.monotonic() + request.timeout_seconds
@@ -191,9 +202,11 @@ class SubprocessSandbox(BaseSandbox):
 
     def cleanup(self) -> None:
         """Release all resources. Idempotent and exception-safe."""
-        # 1. Kill process group if running
-        if self._process and self._process.poll() is None:
+        # 1. Kill process group unconditionally: grandchildren can outlive
+        # the main process in the same group.
+        if self._process_group_id is not None:
             self._kill_process_group(self._process_group_id)
+        if self._process and self._process.poll() is None:
             try:
                 self._process.wait(timeout=2)
             except subprocess.TimeoutExpired:
@@ -220,6 +233,10 @@ class SubprocessSandbox(BaseSandbox):
         self._prepared_request = None
         self._process = None
         self._process_group_id = None
+        try:
+            atexit.unregister(self.cleanup)
+        except Exception:
+            pass
         logger.debug(f"Subprocess sandbox {self.sandbox_id} cleaned up")
 
     # =========================================================================
@@ -235,12 +252,18 @@ class SubprocessSandbox(BaseSandbox):
         # Create workdir inside jail
         # workdir is like "/workspace" - make it relative
         rel_workdir = workdir.lstrip("/")
+        if ".." in Path(rel_workdir).parts:
+            raise ValueError(f"Workdir traversal disallowed: {workdir}")
         jailed_workdir = jail_root / rel_workdir
         jailed_workdir.mkdir(parents=True, exist_ok=True)
 
         # Bind-mount or copy sources
         for mount in mounts:
             source = Path(mount.source).resolve()
+            if any(part in {".ssh", ".aws", ".gnupg"} for part in source.parts) or source == Path.home().resolve():
+                raise ValueError(f"Sensitive mount source disallowed: {source}")
+            if ".." in Path(mount.target).parts:
+                raise ValueError(f"Mount target traversal disallowed: {mount.target}")
             # Mount target is absolute path inside sandbox (e.g., "/workspace/rw_mount")
             # We need to map it relative to the workdir, not the jail root
             # So "/workspace/rw_mount" with workdir="/workspace" -> "rw_mount"
@@ -249,7 +272,9 @@ class SubprocessSandbox(BaseSandbox):
                 target_rel = target_rel[len(rel_workdir) + 1 :]
             elif target_rel == rel_workdir:
                 target_rel = "."
-            target = jailed_workdir / target_rel
+            target = (jailed_workdir / target_rel).resolve()
+            if not target.is_relative_to(jail_root.resolve()):
+                raise ValueError(f"Mount target escapes jail: {mount.target}")
             target.parent.mkdir(parents=True, exist_ok=True)
 
             if sys.platform == "linux" and mount.read_only:
@@ -277,7 +302,21 @@ class SubprocessSandbox(BaseSandbox):
             else:
                 dst.unlink()
         if src.is_dir():
-            shutil.copytree(src, dst, dirs_exist_ok=True)
+
+            def _ignore_unsafe(dirpath: str, names: list[str]) -> list[str]:
+                # Never copy symlinks (they would point outside the jail or
+                # leak target content) or special files (fifo/socket/device).
+                ignored = []
+                for name in names:
+                    entry = Path(dirpath) / name
+                    try:
+                        if entry.is_symlink() or not (entry.is_dir() or entry.is_file()):
+                            ignored.append(name)
+                    except OSError:
+                        ignored.append(name)
+                return ignored
+
+            shutil.copytree(src, dst, dirs_exist_ok=True, ignore=_ignore_unsafe)
         else:
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
@@ -300,33 +339,84 @@ class SubprocessSandbox(BaseSandbox):
             except Exception:
                 pass
 
-    def _apply_resource_limits(self, limits: ResourceLimits) -> None:
-        """Apply resource limits best-effort."""
-        if RESOURCE_AVAILABLE and sys.platform != "win32":
+    @staticmethod
+    def _count_uid_processes() -> int:
+        """Count processes for the current real UID (Linux /proc scan)."""
+        try:
+            uid = os.getuid()  # type: ignore[attr-defined]
+        except AttributeError:
+            return 0
+        count = 0
+        try:
+            entries = os.listdir("/proc")
+        except OSError:
+            return 0
+        for entry in entries:
+            if not entry.isdigit():
+                continue
             try:
-                # Memory limit (virtual memory)
-                if limits.memory_mb > 0:
-                    mem_bytes = limits.memory_mb * 1024 * 1024
-                    resource.setrlimit(resource.RLIMIT_AS, (mem_bytes, mem_bytes))
+                with open(f"/proc/{entry}/status", encoding="utf-8", errors="ignore") as fh:
+                    for line in fh:
+                        if line.startswith("Uid:"):
+                            if int(line.split()[1]) == uid:
+                                count += 1
+                            break
+            except (OSError, ValueError, IndexError):
+                continue
+        return count
 
-                # Process limit
-                if limits.max_processes > 0:
-                    resource.setrlimit(
-                        resource.RLIMIT_NPROC, (limits.max_processes, limits.max_processes)
-                    )
+    @staticmethod
+    def _child_resource_limits(limits: ResourceLimits, nproc_soft: int = 0) -> None:
+        """Apply resource limits in the forked child (preexec_fn only).
 
-                # CPU time (soft limit)
-                if limits.wall_clock_seconds > 0:
-                    resource.setrlimit(
-                        resource.RLIMIT_CPU,
-                        (limits.wall_clock_seconds, limits.wall_clock_seconds + 1),
-                    )
-
-            except (ValueError, OSError) as e:
-                logger.debug(f"Could not set rlimit: {e}")
-        else:
-            # Windows or no resource module: limits enforced via polling in _monitor_resources
-            logger.debug("Resource limits enforced via polling (Windows or no resource module)")
+        Soft limits only: lowering a hard limit is irreversible for the
+        child tree and unnecessary. RLIMIT_NPROC counts processes per real
+        UID, not per process tree, so the caller passes nproc_soft =
+        (current UID process count + max_processes): the child tree may add
+        at most max_processes processes, and a fork bomb hits the kernel
+        limit immediately instead of relying on polling. Host-side
+        monitoring in _monitor_resources is the second line of defence.
+        """
+        if not RESOURCE_AVAILABLE or sys.platform == "win32":
+            return
+        try:
+            if limits.memory_mb > 0:
+                mem_bytes = limits.memory_mb * 1024 * 1024
+                _soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+                resource.setrlimit(
+                    resource.RLIMIT_AS,
+                    (min(mem_bytes, hard) if hard != resource.RLIM_INFINITY else mem_bytes,
+                     hard if hard != resource.RLIM_INFINITY else mem_bytes),
+                )
+            if limits.wall_clock_seconds > 0:
+                _soft, hard = resource.getrlimit(resource.RLIMIT_CPU)
+                cpu = limits.wall_clock_seconds
+                resource.setrlimit(
+                    resource.RLIMIT_CPU,
+                    (min(cpu, hard) if hard != resource.RLIM_INFINITY else cpu,
+                     hard if hard != resource.RLIM_INFINITY else cpu + 1),
+                )
+            if limits.disk_mb > 0:
+                disk_bytes = limits.disk_mb * 1024 * 1024
+                _soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+                resource.setrlimit(
+                    resource.RLIMIT_FSIZE,
+                    (min(disk_bytes, hard) if hard != resource.RLIM_INFINITY else disk_bytes,
+                     hard if hard != resource.RLIM_INFINITY else disk_bytes),
+                )
+            if nproc_soft > 0:
+                _soft, hard = resource.getrlimit(resource.RLIMIT_NPROC)
+                resource.setrlimit(
+                    resource.RLIMIT_NPROC,
+                    (
+                        min(nproc_soft, hard) if hard != resource.RLIM_INFINITY else nproc_soft,
+                        hard if hard != resource.RLIM_INFINITY else nproc_soft,
+                    ),
+                )
+            # No core dumps from sandboxed code.
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        except (ValueError, OSError):
+            pass
 
     def _start_process(self, request: ExecutionRequest, env: dict[str, str]) -> subprocess.Popen:
         """Start process in new process group."""
@@ -348,12 +438,20 @@ class SubprocessSandbox(BaseSandbox):
                 creationflags=creation_flags,
             )
         else:
-            # Unix: setpgid in preexec_fn
+            # Unix: setpgid + child-only resource limits in preexec_fn
+            limits = request.resource_limits
+            nproc_soft = (
+                self._count_uid_processes() + limits.max_processes
+                if limits.max_processes > 0
+                else 0
+            )
+
             def preexec():
                 os.setpgrp()
                 # Reset signal handlers
                 signal.signal(signal.SIGINT, signal.SIG_DFL)
                 signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                SubprocessSandbox._child_resource_limits(limits, nproc_soft)
 
             self._process = subprocess.Popen(
                 request.command,
@@ -368,13 +466,19 @@ class SubprocessSandbox(BaseSandbox):
                 preexec_fn=preexec,
             )
 
-        # Send stdin if provided
+        # Send stdin in a thread: a child that never reads must not block
+        # past the execution deadline.
         if request.stdin_input and self._process.stdin:
-            try:
-                self._process.stdin.write(request.stdin_input)
-                self._process.stdin.close()
-            except Exception:
-                pass
+            import threading as _threading
+
+            def _feed() -> None:
+                try:
+                    self._process.stdin.write(request.stdin_input)
+                    self._process.stdin.close()
+                except Exception:
+                    pass
+
+            _threading.Thread(target=_feed, daemon=True).start()
 
         return self._process
 
@@ -406,9 +510,8 @@ class SubprocessSandbox(BaseSandbox):
                         remaining = output_limit - current_size
                         chunks.append(line[:remaining] + "\n[TRUNCATED]")
                         setattr(self, size_var, output_limit)
-                        break
-                    else:
-                        break
+                    # else: keep draining/discarding so the child never
+                    # blocks on a full pipe and dies as a false timeout.
         except Exception:
             pass
 
@@ -432,9 +535,14 @@ class SubprocessSandbox(BaseSandbox):
                 self._killed = True
                 break
 
-            # Check resource limits (Windows/monitoring)
-            if sys.platform == "win32" and PSUTIL_AVAILABLE:
+            # Check resource limits via host-side monitoring (all platforms;
+            # process-count/RSS cannot be enforced by rlimits alone).
+            now = time.monotonic()
+            if now - getattr(self, "_last_monitor", 0.0) >= 0.25:
+                self._last_monitor = now
                 self._monitor_resources(request.resource_limits)
+                if self._killed:
+                    break
 
             # Progress callback
             if progress:
@@ -443,7 +551,27 @@ class SubprocessSandbox(BaseSandbox):
 
             time.sleep(poll_interval)
 
-        # Wait for reader threads
+        # Kill any surviving grandchildren in the group, then reap.
+        self._kill_process_group(self._process_group_id)
+        try:
+            self._process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self._kill_process_group(self._process_group_id)
+            try:
+                self._process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        # Let reader threads drain buffered output, then close pipes (a
+        # surviving grandchild could otherwise hold them open forever).
+        for thread in (self._stdout_thread, self._stderr_thread):
+            if thread and thread.is_alive():
+                thread.join(timeout=2)
+        for stream in (self._process.stdout, self._process.stderr, self._process.stdin):
+            try:
+                if stream:
+                    stream.close()
+            except Exception:
+                pass
         for thread in (self._stdout_thread, self._stderr_thread):
             if thread and thread.is_alive():
                 thread.join(timeout=1)
@@ -462,6 +590,8 @@ class SubprocessSandbox(BaseSandbox):
 
         # Collect resource usage
         resource_usage = self._collect_resource_usage()
+        resource_usage.setdefault("isolation_level", "reduced")
+        resource_usage.setdefault("network_isolation", "not_enforced_subprocess")
 
         return ExecutionResult(
             exit_code=exit_code,
@@ -494,46 +624,88 @@ class SubprocessSandbox(BaseSandbox):
             logger.error(f"Failed to kill process group {pgid}: {e}")
             return False
 
+    def _process_tree_stats(self) -> tuple[int, float] | None:
+        """Return (process_count, total_rss_mb) for the child tree, or None."""
+        if not self._process:
+            return None
+        root_pid = self._process.pid
+        if PSUTIL_AVAILABLE:
+            try:
+                proc = psutil.Process(root_pid)
+                children = proc.children(recursive=True)
+                rss = proc.memory_info().rss
+                for child in children:
+                    try:
+                        rss += child.memory_info().rss
+                    except Exception:
+                        pass
+                return len(children) + 1, rss / 1024 / 1024
+            except Exception:
+                return None
+        if sys.platform.startswith("linux"):
+            # /proc scan: build ppid map, walk descendants of root_pid.
+            try:
+                ppid_by_pid: dict[int, int] = {}
+                rss_by_pid: dict[int, int] = {}
+                page_kb = os.sysconf("SC_PAGE_SIZE") // 1024
+                for entry in os.listdir("/proc"):
+                    if not entry.isdigit():
+                        continue
+                    try:
+                        with open(f"/proc/{entry}/stat", "rb") as fh:
+                            stat = fh.read()
+                        # comm may contain spaces/parens; fields after last ')'
+                        rest = stat[stat.rfind(b")") + 2 :].split()
+                        ppid_by_pid[int(entry)] = int(rest[1])
+                        rss_by_pid[int(entry)] = int(rest[21]) * page_kb
+                    except (OSError, ValueError, IndexError):
+                        continue
+                if root_pid not in ppid_by_pid:
+                    return None
+                count = 0
+                rss_kb = 0
+                stack = [root_pid]
+                seen: set[int] = set()
+                children_map: dict[int, list[int]] = {}
+                for pid, ppid in ppid_by_pid.items():
+                    children_map.setdefault(ppid, []).append(pid)
+                while stack:
+                    pid = stack.pop()
+                    if pid in seen:
+                        continue
+                    seen.add(pid)
+                    count += 1
+                    rss_kb += rss_by_pid.get(pid, 0)
+                    stack.extend(children_map.get(pid, []))
+                return count, rss_kb / 1024
+            except OSError:
+                return None
+        return None
+
     def _monitor_resources(self, limits: ResourceLimits) -> None:
-        """Monitor resource usage and kill if exceeded (Windows/psutil)."""
-        if not PSUTIL_AVAILABLE or not self._process:
+        """Kill the process group if tree process-count/RSS limits are exceeded."""
+        if not self._process or self._process.poll() is not None:
             return
-
-        try:
-            proc = psutil.Process(self._process.pid)
-
-            # Memory
-            mem_mb = proc.memory_info().rss / 1024 / 1024
-            if mem_mb > limits.memory_mb:
-                logger.warning(f"Memory limit exceeded: {mem_mb:.1f}MB > {limits.memory_mb}MB")
-                self._kill_process_group(self._process_group_id)
-                self._killed = True
-                return
-
-            # CPU time
-            cpu_time = proc.cpu_times().user + proc.cpu_times().system
-            if cpu_time > limits.wall_clock_seconds:
-                logger.warning(
-                    f"CPU time limit exceeded: {cpu_time:.1f}s > {limits.wall_clock_seconds}s"
-                )
-                self._kill_process_group(self._process_group_id)
-                self._killed = True
-                return
-
-            # Process count
-            children = proc.children(recursive=True)
-            if len(children) + 1 > limits.max_processes:
-                logger.warning(
-                    f"Process limit exceeded: {len(children) + 1} > {limits.max_processes}"
-                )
-                self._kill_process_group(self._process_group_id)
-                self._killed = True
-                return
-
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            pass
-        except Exception as e:
-            logger.debug(f"Resource monitoring error: {e}")
+        stats = self._process_tree_stats()
+        if stats is None:
+            return
+        count, rss_mb = stats
+        if limits.max_processes > 0 and count > limits.max_processes:
+            logger.warning(
+                f"Process limit exceeded: {count} > {limits.max_processes}; killing group"
+            )
+            self._kill_process_group(self._process_group_id)
+            self._killed = True
+            return
+        # RSS check only when a tight limit is set; RLIMIT_AS is the primary
+        # memory guard and RSS of a fresh interpreter can exceed small limits
+        # that are meant as virtual-memory caps in tests.
+        if limits.memory_mb > 0 and rss_mb > limits.memory_mb * 4:
+            logger.warning(
+                f"Memory limit exceeded: {rss_mb:.1f}MB RSS > {limits.memory_mb}MB; killing group"
+            )
+            self._kill_process_group(self._process_group_id)
+            self._killed = True
 
     def _collect_resource_usage(self) -> dict[str, Any]:
         """Collect resource usage stats."""

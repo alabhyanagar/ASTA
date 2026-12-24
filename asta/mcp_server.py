@@ -48,12 +48,35 @@ class AstaMCPService:
         spec_files: list[str] | None = None,
         include_context: bool = False,
         crawl: bool = False,
-        max_pages: int = 10,
+        max_pages: int = 15,
         max_depth: int = 2,
         no_ai: bool = False,
         model: str | None = None,
     ) -> dict[str, Any]:
         """Inspect a local directory or registered black-box project without executing code."""
+        if not str(path_or_url or "").strip():
+            return {
+                "ok": False,
+                "status": "invalid_usage",
+                "error_code": "missing_argument",
+                "error": "Project path or URL cannot be empty.",
+            }
+        if max_pages < 1 or max_pages > 100 or max_depth < 0 or max_depth > 10:
+            return {
+                "ok": False,
+                "status": "invalid_usage",
+                "error_code": "invalid_argument",
+                "error": "max_pages must be 1-100 and max_depth 0-10.",
+            }
+        if crawl:
+            _reg = Project.load(path_or_url, self.workspace_path)
+            if _reg is None or not _reg.target_url:
+                return {
+                    "ok": False,
+                    "status": "invalid_usage",
+                    "error_code": "crawl_requires_black_box",
+                    "error": "Live crawl requires a registered --black-box project with target_url.",
+                }
         registered = Project.load(path_or_url, self.workspace_path)
         if registered is not None and registered.intake_mode == "black_box":
             target_path = Path(registered.source_path)
@@ -159,14 +182,10 @@ class AstaMCPService:
                     "error": f"Sandboxed Playwright crawl failed: {exc}",
                 }
             payload["pages"] = [p.model_dump() for p in pages]
-            failed_pages = [p for p in pages if p.status_code is None or p.status_code >= 500]
-            if failed_pages:
-                sample = failed_pages[0]
-                err_hint = f" ({sample.console_errors[0]})" if sample.console_errors else ""
-                payload["crawl_warnings"] = [
-                    f"{len(failed_pages)}/{len(pages)} crawled page(s) failed with HTTP "
-                    f"{sample.status_code or 'error'}{err_hint}."
-                ]
+            from asta.adapters.playwright_crawler import crawl_failure_warning
+            _crawl_warning = crawl_failure_warning(pages)
+            if _crawl_warning:
+                payload["crawl_warnings"] = [_crawl_warning]
         if include_context:
             from asta.adapters.playwright_crawler import load_page_contexts
             from asta.inspection import save_project_context
@@ -214,7 +233,7 @@ class AstaMCPService:
         browsers: list[str] | None = None,
         viewports: list[str] | None = None,
         themes: list[str] | None = None,
-        responsive: bool = False,
+        responsive: bool | None = None,
         visual: bool | None = None,
         visual_threshold: float | None = None,
     ) -> dict[str, Any]:
@@ -374,6 +393,22 @@ class AstaMCPService:
                 api_execution["allowed_hosts"] = [origin]
                 api_execution["allow_private_targets"] = True
 
+        # Validate visual config before any side effects (spec import, AI advisory).
+        from asta.planner_specs import resolve_visual_config
+
+        try:
+            visual_config = resolve_visual_config(
+                config_data.get("visual"),
+                browsers=browsers,
+                viewports=viewports,
+                themes=themes,
+                responsive=responsive,
+                visual=visual,
+                visual_threshold=visual_threshold,
+            )
+        except ValueError as exc:
+            return {"ok": False, "status": "invalid_usage", "error": str(exc)}
+
         from asta.adapters.playwright_crawler import (
             import_workspace_playwright_specs,
             prepare_black_box_plan_inputs,
@@ -428,21 +463,6 @@ class AstaMCPService:
             )
             if advisory is not None:
                 advisory_payload = advisory.model_dump()
-
-        from asta.planner_specs import resolve_visual_config
-
-        try:
-            visual_config = resolve_visual_config(
-                config_data.get("visual"),
-                browsers=browsers,
-                viewports=viewports,
-                themes=themes,
-                responsive=responsive,
-                visual=visual,
-                visual_threshold=visual_threshold,
-            )
-        except ValueError as exc:
-            return {"ok": False, "status": "invalid_usage", "error": str(exc)}
 
         sec_cfg = config_data.get("security") or {}
         has_req_oracles = (
@@ -1158,7 +1178,7 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
         spec_files: list[str] | None = None,
         include_context: bool = False,
         crawl: bool = False,
-        max_pages: int = 10,
+        max_pages: int = 15,
         max_depth: int = 2,
         no_ai: bool = False,
         model: str | None = None,
@@ -1202,7 +1222,7 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
         browsers: list[str] | None = None,
         viewports: list[str] | None = None,
         themes: list[str] | None = None,
-        responsive: bool = False,
+        responsive: bool | None = None,
         visual: bool | None = None,
         visual_threshold: float | None = None,
     ) -> dict[str, Any]:

@@ -271,6 +271,7 @@ ASTA_TOML_SCHEMA = {
                 "viewports": {
                     "type": "array",
                     "minItems": 1,
+                    "maxItems": 12,
                     "items": {
                         "type": "string",
                         "pattern": "^(mobile|tablet|desktop|[0-9]{3,4}x[0-9]{3,4})$",
@@ -312,7 +313,7 @@ def load_toml(config_path: Path) -> tuple[dict[str, Any] | None, list[str]]:
     config_path = Path(config_path)
     try:
         raw = config_path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         return None, [f"Cannot read configuration file {config_path}: {exc}"]
 
     try:
@@ -420,6 +421,88 @@ def load_toml(config_path: Path) -> tuple[dict[str, Any] | None, list[str]]:
                 return None, [
                     "Invalid asta.toml ai.endpoint: must be an http(s) URL without embedded credentials."
                 ]
+    # --- Wave-3 hardening: URLs, refs, secret headers, non-finite numbers ---
+    import math as _math
+    import re as _re
+    from urllib.parse import urlsplit as _urlsplit
+
+    def _bad_url(value: object) -> bool:
+        parsed = _urlsplit(str(value))
+        return (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or bool(parsed.username or parsed.password)
+        )
+
+    for _field, _value in (
+        ("api.target_url", (config.get("api") or {}).get("target_url")),
+        ("integrations.github_api_base", (config.get("integrations") or {}).get("github_api_base")),
+        ("integrations.gitlab_api_base", (config.get("integrations") or {}).get("gitlab_api_base")),
+        ("integrations.jira_base_url", (config.get("integrations") or {}).get("jira_base_url")),
+        ("integrations.linear_api_base", (config.get("integrations") or {}).get("linear_api_base")),
+    ):
+        if _value and _bad_url(_value):
+            return None, [
+                f"Invalid asta.toml {_field}: must be an http(s) URL without embedded credentials."
+            ]
+    _ref_re = _re.compile(r"^(os-keyring:[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+|env:[A-Za-z_][A-Za-z0-9_]*)$")
+    for _field, _value in (
+        ("api.credential_reference", (config.get("api") or {}).get("credential_reference")),
+        ("auth.credential_reference", (config.get("auth") or {}).get("credential_reference")),
+        ("auth.storage_state_ref", (config.get("auth") or {}).get("storage_state_ref")),
+        ("ai.credential_ref", (config.get("ai") or {}).get("credential_ref")),
+        ("integrations.credential_ref", (config.get("integrations") or {}).get("credential_ref")),
+    ):
+        if _value and not _ref_re.match(str(_value)):
+            return None, [
+                f"Invalid asta.toml {_field}: use env:NAME or os-keyring:SERVICE:ACCOUNT."
+            ]
+    _cred_ref = (config.get("credentials") or {}).get("reference")
+    if _cred_ref and str(_cred_ref).startswith("file:"):
+        _file_part = str(_cred_ref)[5:]
+        if not _file_part or _file_part.startswith(("/", "\\")) or ".." in _file_part.split("/"):
+            return None, [
+                "Invalid asta.toml credentials.reference: file: must be a relative path inside the project."
+            ]
+    for _index, _assertion in enumerate(config.get("api", {}).get("assertions", [])):
+        for _name in _assertion.get("headers", {}):
+            _lname = str(_name).lower()
+            if any(tok in _lname for tok in ("api-key", "apikey", "token", "secret", "password")):
+                return None, [
+                    f"Invalid asta.toml api.assertions[{_index}].headers: secret headers must use api.credential_reference."
+                ]
+
+    def _nonfinite(value: object, path: str) -> str | None:
+        if isinstance(value, float) and not _math.isfinite(value):
+            return path
+        if isinstance(value, dict):
+            for _k, _v in value.items():
+                _found = _nonfinite(_v, f"{path}.{_k}" if path else str(_k))
+                if _found:
+                    return _found
+        if isinstance(value, list):
+            for _i, _v in enumerate(value):
+                _found = _nonfinite(_v, f"{path}[{_i}]")
+                if _found:
+                    return _found
+        return None
+
+    _bad_num = _nonfinite(config, "")
+    if _bad_num:
+        return None, [f"Invalid asta.toml {_bad_num}: value must be a finite number."]
+    # Task routing must obey the same remote/endpoint rules as top-level ai.
+    for _task, _route in ((config.get("ai") or {}).get("task_routing") or {}).items():
+        if not isinstance(_route, dict):
+            continue
+        _provider = _route.get("provider", "ollama")
+        if _provider != "ollama" and not (config.get("ai") or {}).get("allow_remote", False):
+            return None, [
+                f"Invalid asta.toml ai.task_routing.{_task}: remote provider '{_provider}' requires ai.allow_remote = true."
+            ]
+        if _route.get("endpoint") and _bad_url(_route["endpoint"]):
+            return None, [
+                f"Invalid asta.toml ai.task_routing.{_task}.endpoint: must be an http(s) URL without embedded credentials."
+            ]
     visual_cfg = config.get("visual") or {}
     if visual_cfg:
         from asta.worker.layout_audit import (

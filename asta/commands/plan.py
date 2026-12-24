@@ -503,10 +503,10 @@ def _render_plan_list(project: Any, rows: list[dict[str, Any]]) -> None:
     help="Color-scheme theme(s): light, dark (comma-separated or repeatable).",
 )
 @click.option(
-    "--responsive",
-    is_flag=True,
-    default=False,
-    help="Enable multi-viewport deterministic layout audit checks.",
+    "--responsive/--no-responsive",
+    "responsive",
+    default=None,
+    help="Enable or disable multi-viewport deterministic layout audit checks.",
 )
 @click.option(
     "--visual/--no-visual",
@@ -622,7 +622,7 @@ def sta_plan(
     browsers: tuple[str, ...] = (),
     viewports: tuple[str, ...] = (),
     themes: tuple[str, ...] = (),
-    responsive: bool = False,
+    responsive: bool | None = None,
     visual: bool | None = None,
     visual_threshold: float | None = None,
 ) -> None:
@@ -876,6 +876,28 @@ def sta_plan(
             api_execution["allowed_hosts"] = [origin]
             api_execution["allow_private_targets"] = True
 
+    # Validate visual config before any side effects (spec import, AI advisory).
+    from asta.planner_specs import resolve_visual_config
+
+    try:
+        visual_config = resolve_visual_config(
+            config_data.get("visual"),
+            browsers=list(browsers) if browsers else None,
+            viewports=list(viewports) if viewports else None,
+            themes=list(themes) if themes else None,
+            responsive=responsive,
+            visual=visual,
+            visual_threshold=visual_threshold,
+        )
+    except ValueError as exc:
+        raise AstaCliError(
+            str(exc),
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="invalid_usage",
+            error_code="invalid_config",
+            command="plan",
+        ) from exc
+
     from asta.adapters.playwright_crawler import (
         import_workspace_playwright_specs,
         prepare_black_box_plan_inputs,
@@ -962,30 +984,10 @@ def sta_plan(
             llm_client=llm_client,
             ai_enabled=True,
             confirm_remote_cb=confirm_remote_cb,
+            intake_mode=getattr(project, "intake_mode", "local"),
         )
         if advisory is not None:
             advisory_payload = advisory.model_dump()
-
-    from asta.planner_specs import resolve_visual_config
-
-    try:
-        visual_config = resolve_visual_config(
-            config_data.get("visual"),
-            browsers=list(browsers) if browsers else None,
-            viewports=list(viewports) if viewports else None,
-            themes=list(themes) if themes else None,
-            responsive=responsive,
-            visual=visual,
-            visual_threshold=visual_threshold,
-        )
-    except ValueError as exc:
-        raise AstaCliError(
-            str(exc),
-            exit_code=EXIT_BLOCKED_OR_INVALID,
-            status="invalid_usage",
-            error_code="invalid_config",
-            command="plan",
-        ) from exc
 
     previous_plan = project.get_current_plan(workspace_path)
     max_existing_rev = max((p.plan_revision for p in existing_plans), default=0)
@@ -1106,7 +1108,11 @@ def sta_plan(
         click.echo(f"Generated: {plan.generated_at}")
         click.echo(f"Scope Types: {', '.join(plan.scope_types)}")
         click.echo(f"Risk Approval: {plan.risk_approval}")
-        click.echo(f"AI-Off: {plan.ai_off}")
+        click.echo(
+            "Execution: deterministic (AI never decides pass/fail); "
+            f"AI advisory: {'on' if advisory_payload is not None else ('enabled, no advisory' if effective_ai else 'off')}; "
+            f"AI drafts bound: {not plan.ai_off}"
+        )
         click.echo("")
 
         click.echo("--- Included Checks ---")
@@ -1168,7 +1174,7 @@ def sta_plan(
         click.echo(f"  Scope: {plan.provenance.scope_types}")
         click.echo(f"  Plan revision: {plan.provenance.plan_revision}")
         click.echo(f"  Content hash: {plan.provenance.content_hash}")
-        click.echo(f"  AI-off: {plan.provenance.ai_off}")
+        click.echo(f"  AI drafts bound: {not plan.provenance.ai_off} (execution deterministic)")
         if plan.provenance.draft_dir:
             click.echo(f"  Draft dir: {plan.provenance.draft_dir}")
             if plan.provenance.draft_bundle_sha256:

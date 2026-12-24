@@ -12,7 +12,7 @@ import jsonschema
 
 from asta.models import Project, project_add_command
 from asta.persistence import PersistenceManager
-from asta.reporting import REPORT_JSON_SCHEMA, ReportComposer
+from asta.reporting import REPORT_JSON_SCHEMA, ReportComposer, ReportError
 from asta.sqlite_utils import connect_sqlite
 from asta.state_machine import RunStateMachine
 
@@ -225,5 +225,8 @@ def test_report_html_refuses_symlinked_media_dir(tmp_path: Path) -> None:
             }
         ],
     }
-    ReportComposer(ws).generate(summary=summary, project=proj.to_dict(), report_format="html")
+    # Consistent with run-directory symlink refusal: ReportError, handled
+    # cleanly by CLI/API/MCP callers; nothing is written outside.
+    with pytest.raises(ReportError, match="symlinked media"):
+        ReportComposer(ws).generate(summary=summary, project=proj.to_dict(), report_format="html")
     assert not (outside / f"{png_art['artifact_id']}.png").exists()

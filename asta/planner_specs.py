@@ -54,7 +54,7 @@ def resolve_visual_config(
     browsers: list[str] | str | None = None,
     viewports: list[str] | str | None = None,
     themes: list[str] | str | None = None,
-    responsive: bool = False,
+    responsive: bool | None = None,
     visual: bool | None = None,
     visual_threshold: float | None = None,
 ) -> dict[str, Any] | None:
@@ -69,7 +69,7 @@ def resolve_visual_config(
             browsers is not None,
             viewports is not None,
             themes is not None,
-            bool(responsive),
+            responsive is not None,
             visual is not None,
             visual_threshold is not None,
         )
@@ -107,7 +107,7 @@ def resolve_visual_config(
                 parsed_rc.append(token)
 
     eff_visual = bool(visual) if visual is not None else bool(cfg.get("enabled", False))
-    eff_responsive = bool(responsive) or bool(cfg.get("responsive_checks"))
+    eff_responsive = bool(responsive) if responsive is not None else bool(cfg.get("responsive_checks"))
     if eff_responsive and not parsed_rc:
         raise ValueError("responsive_checks cannot be empty when responsive audit is enabled")
 

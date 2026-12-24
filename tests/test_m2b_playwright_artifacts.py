@@ -175,7 +175,7 @@ class TestFinalReviewFixes:
         good = json.dumps({"violations": [{"id": "good-rule", "nodes": []}]}).encode()
         merged = _merge_axe_reports([b"not json", good])
         findings = parse_axe_results(json.loads(merged))
-        assert [f["rule_id"] for f in findings] == ["good-rule"]
+        assert [f["rule_id"] for f in findings] == ["asta-axe-report-malformed", "good-rule"]
 
     def test_contains_any_canary_binary_scan(self) -> None:
         from asta.worker.runner import _contains_any_canary

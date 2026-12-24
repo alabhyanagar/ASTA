@@ -56,7 +56,7 @@ export function RunsPage() {
                         {r.run_id}
                       </div>
                     </td>
-                    <td className="mono">{r.project_id || '—'}</td>
+                    <td>{r.project_name || r.project_id || '—'}</td>
                     <td>{r.plan_revision != null ? `rev ${r.plan_revision}` : '—'}</td>
                     <td>
                       <StatusBadge status={r.state || r.status} />

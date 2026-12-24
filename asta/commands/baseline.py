@@ -22,7 +22,7 @@ from asta.commands.common import (
 from asta.models import resolve_workspace_path
 from asta.persistence import PersistenceManager, _is_sha256_hex
 from asta.reporting import ReportComposer, ReportError
-from asta.visual_diff import make_snapshot_key
+from asta.visual_diff import make_snapshot_key, validate_png_bytes
 from asta.worker.layout_audit import (
     parse_browsers_list,
     parse_themes_list,
@@ -88,14 +88,17 @@ def _build_candidate(
     else:
         return None
 
+    # No invented defaults: a candidate without explicit browser/viewport/
+    # theme identity is invalid and will be rejected at verification,
+    # never silently approved as chromium/1280x720/light.
     browser = str(
-        entry.get("browser") or attempt.get("browser") or check.get("browser") or "chromium"
+        entry.get("browser") or attempt.get("browser") or check.get("browser") or ""
     ).strip().lower()
     viewport = str(
-        entry.get("viewport") or attempt.get("viewport") or check.get("viewport") or "1280x720"
+        entry.get("viewport") or attempt.get("viewport") or check.get("viewport") or ""
     ).strip().lower()
     theme = str(
-        entry.get("theme") or attempt.get("theme") or check.get("theme") or "light"
+        entry.get("theme") or attempt.get("theme") or check.get("theme") or ""
     ).strip().lower()
     dom_fp_raw = entry.get("dom_fingerprint")
     dom_fingerprint = dom_fp_raw if isinstance(dom_fp_raw, list) else None
@@ -103,6 +106,8 @@ def _build_candidate(
     redaction_state = str(entry.get("redaction_state") or "").strip() or None
 
     return {
+        "capability": str(check.get("capability_id") or check.get("capability") or ""),
+        "test_type": str(check.get("test_type") or check.get("test_level") or ""),
         "snapshot_key": snapshot_key,
         "browser": browser,
         "viewport": viewport,
@@ -194,6 +199,22 @@ def _verify_candidate_artifact(
     browser = str(candidate.get("browser") or "").strip().lower()
     viewport = str(candidate.get("viewport") or "").strip().lower()
     theme = str(candidate.get("theme") or "").strip().lower()
+    # Validate + canonicalize claimed identity against allowlists.
+    try:
+        from asta.persistence import _canonical_baseline_identity
+
+        snapshot_key, browser, viewport, theme = _canonical_baseline_identity(
+            snapshot_key, browser, viewport, theme
+        )
+    except ValueError as exc:
+        raise AstaCliError(
+            f"Candidate has invalid visual identity: {exc}",
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="blocked",
+            error_code="baseline_validation_failed",
+            data={"artifact_id": artifact_id, "snapshot_key": snapshot_key},
+            command="baseline.approve",
+        ) from exc
     if not snapshot_key or not browser or not viewport or not theme:
         raise AstaCliError(
             "Candidate is missing required non-empty snapshot_key, browser, viewport, or theme.",
@@ -327,6 +348,17 @@ def _verify_candidate_artifact(
             command="baseline.approve",
         )
 
+    try:
+        validate_png_bytes(content)
+    except ValueError as exc:
+        raise AstaCliError(
+            f"Artifact '{artifact_id}' ({snapshot_key}) is not a valid PNG: {exc}",
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="blocked",
+            error_code="artifact_not_png",
+            data={"artifact_id": artifact_id, "snapshot_key": snapshot_key},
+            command="baseline.approve",
+        ) from exc
     actual_hash = hashlib.sha256(content).hexdigest()
     if actual_hash != content_hash:
         raise AstaCliError(
@@ -373,7 +405,34 @@ def _verify_candidate_artifact(
         "content_hash": content_hash,
         "artifact_id": artifact_id,
         "dom_fingerprint": candidate["dom_fingerprint"],
+        "capability": candidate.get("capability", ""),
+        "test_type": candidate.get("test_type", ""),
     }
+
+
+def _dedupe_visual_candidates(
+    verified: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
+    """Deduplicate candidates by matrix key, preferring UI captures.
+
+    UI and accessibility checks capture the same page under the same
+    matrix key; baseline identity is the matrix key, so duplicates must
+    collapse deterministically instead of blocking approval.
+    """
+
+    def _pref(item: dict[str, Any]) -> int:
+        cap = f"{item.get('capability', '')} {item.get('test_type', '')}".lower()
+        return 0 if "playwright_ui" in cap or cap.strip().endswith(" ui") else 1
+
+    deduped: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    skipped = 0
+    for item in sorted(verified, key=_pref):
+        matrix_key = (item["snapshot_key"], item["browser"], item["viewport"], item["theme"])
+        if matrix_key in deduped:
+            skipped += 1
+            continue
+        deduped[matrix_key] = item
+    return list(deduped.values()), skipped
 
 
 def _render_baselines_table(rows: list[dict[str, Any]], project_name: str) -> None:
@@ -573,11 +632,10 @@ def baseline_approve(
             continue
         if norm_theme is not None and cand["theme"] != norm_theme:
             continue
-        if (
-            approve_all
-            and cleaned_snapshot_key is None
-            and not cand.get("has_explicit_key", True)
-        ):
+        if cleaned_snapshot_key is None and not cand.get("has_explicit_key", True):
+            # Bulk filters (--all/--browser/--viewport/--theme) must never
+            # approve unkeyed screenshots keyed by artifact_id: they can
+            # never match a future baseline lookup.
             skipped_unkeyed += 1
             continue
         matched.append(cand)
@@ -608,6 +666,8 @@ def baseline_approve(
         for cand in matched
     ]
 
+    verified, duplicates_skipped = _dedupe_visual_candidates(verified)
+
     audit = AuditFacade(pm.db_path)
     approved_rows: list[dict[str, Any]] = []
     for item in verified:
@@ -625,11 +685,18 @@ def baseline_approve(
                 approved_by="local_user",
             )
         except ValueError as exc:
+            partial = (
+                f" ({len(approved_rows)} baseline(s) were already approved before "
+                "this failure; re-run to approve the rest)"
+                if approved_rows
+                else ""
+            )
             raise AstaCliError(
-                str(exc),
+                f"{exc}{partial}",
                 exit_code=EXIT_BLOCKED_OR_INVALID,
                 status="blocked",
                 error_code="baseline_validation_failed",
+                data={"approved_before_failure": len(approved_rows)},
                 command="baseline.approve",
             ) from exc
 
@@ -662,6 +729,8 @@ def baseline_approve(
             if skipped_unkeyed
             else ""
         )
+        if duplicates_skipped:
+            skip_note += f" (deduplicated {duplicates_skipped} duplicate matrix candidate(s))"
         click.echo(
             f"Approved {len(approved_rows)} visual baseline(s) for '{project.name}' "
             f"from run '{resolved_run_id}'{skip_note}."
@@ -684,6 +753,7 @@ def baseline_approve(
             "run_id": resolved_run_id,
             "count": len(approved_rows),
             "skipped_unkeyed": skipped_unkeyed,
+            "duplicates_skipped": duplicates_skipped,
             "baselines": approved_rows,
         },
     )

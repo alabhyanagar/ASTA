@@ -1,6 +1,6 @@
 # AGENTS.md — ASTA
 
-Local-first testing platform (`v2.0.0` M1–M2d + M3a–M3d + M4a parallel worker pool; M4b next — see [docs/plans/current_plan.md](docs/plans/current_plan.md)): inspect a project → reviewable plan → approved checks run in a Docker worker → deterministic evaluation → evidence/reports. Python ≥3.12, Windows-first (verified baseline: Win11 + Docker Desktop/WSL2). See [README.md](README.md), [CLAUDE.md](CLAUDE.md), [docs/reference/README.md](docs/reference/README.md), and [docs/reference/CLI_USER_GUIDE.md](docs/reference/CLI_USER_GUIDE.md).
+Local-first testing platform (`v2.3.1` M1–M2d + M3a–M3d + M4a–M4c + M5a; M5b next — see [docs/plans/current_plan.md](docs/plans/current_plan.md)): inspect a project → reviewable plan → approved checks run in a Docker worker → deterministic evaluation → evidence/reports. Python ≥3.12, Windows-first (verified baseline: Win11 + Docker Desktop/WSL2). See [README.md](README.md), [CLAUDE.md](CLAUDE.md), [docs/reference/README.md](docs/reference/README.md), and [docs/reference/CLI_USER_GUIDE.md](docs/reference/CLI_USER_GUIDE.md).
 
 ## Commands (repo root, PowerShell)
 
@@ -21,7 +21,7 @@ Local-first testing platform (`v2.0.0` M1–M2d + M3a–M3d + M4a parallel worke
 ## Layout — what is real vs placeholder
 
 - `asta/` is the only shipped package (setuptools `include = ["asta*"]`). Entry: `asta/cli.py` registers handlers from `asta/commands/`; core logic in `asta/*.py` (planner, evaluator, persistence, schema, scope, credentials…).
-- `apps/api/`, `apps/web/` are empty Phase-3 placeholders (docstring/minimal stubs) — no runtime to extend yet. `apps/cli/main.py` wraps `asta.cli`, and `apps/mcp/server.py` is the live Phase 2 MCP stdio launcher delegating to `asta/mcp_server.py`.
+- `apps/api/`, `apps/web/` are the live M4b FastAPI + React Web UI (also `asta/api/` package). `apps/cli/main.py` wraps `asta.cli`, and `apps/mcp/server.py` is the live Phase 2 MCP stdio launcher delegating to `asta/mcp_server.py`.
 - `asta/worker/Dockerfile` → `asta-worker:1.0` (verified pytest/Schemathesis path); M2a–M2c adapter `Dockerfile.*` build `:1.1` images (`asta-worker-node:1.1`, `asta-worker-go:1.1`, `asta-worker-playwright:1.1`, `asta-worker-security:1.1`, `asta-worker-java:1.1`, `asta-worker-dotnet:1.1`) — check `asta/adapters/manifest.py` and `docs/plans/current_plan.md` before assuming every adapter flag is finished.
 - `polycalc/` and `ASTA_Smoke_Fixtures/` are separate demo/fixture projects with their own configs, not part of the `asta` package. **Never modify `polycalc/`** (`polycalc/backend/app.py` keeps intentional OpenAPI schema flaws). Point ASTA at one fixture project folder (e.g. `ASTA_Smoke_Fixtures/projects/passing_python`), never the parent.
 - When searching, exclude local/generated state: `.venv/`, `.asta/`, `reports/`, `dist/`, `__pycache__/`, `work/`, `Other-Older-demo-ref-docs/`.

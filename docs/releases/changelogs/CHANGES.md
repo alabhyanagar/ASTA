@@ -1,6 +1,19 @@
 # ASTA Project - Recent Changes Log
 
-## Last Updated: 2026-12-11
+## Last Updated: 2026-12-24
+
+---
+
+## v2.3.1 - 2026-12-24 - Stability release on M5a
+
+Bug/leak/UX stabilization only; no new roadmap features (M5b not started).
+
+- Wave 1: subprocess sandbox no longer cripples the host process with hard rlimits on Linux; safe PATH in scrubbed env; honest isolation reporting; HTTP clients ignore proxy env. Non-Docker suite green on Linux.
+- Wave 2: all M5a review findings closed (visual+specs evidence wipe, approve-time visual injection, snapshot-key secret leak/normalization, baseline identity/PNG validation, layout evidence fail-closed, viewport/probe caps, explorer isolation, GC/migration races).
+- Wave 5 (manual-testing fixes, 2026-12-24): baseline approve deduplicates ui/accessibility matrix candidates; explore vision model follows configured remote model (no local qwen default sent to Gemini); AI drafts rejecting invented project symbols; heal collection errors classify TEST_ERROR and provider failures report provider_unavailable; report carries measured coverage; crawl unreachable target no longer reported as app HTTP 502; deterministic-execution/AI-advisory labels clarified; black-box advisory intake-aware; Web UI Runs shows project names; MCP Ctrl+C graceful; PowerShell/uv/Vite/Gemini docs corrected. Verification (Linux): 782 passed, 34 skipped (Docker E2E skipped, no Docker); ruff clean; web build + Vitest 6 passed.
+- Wave 3: whole-app audit + UX pass — shell slash-command errors print exactly once (was red+white duplicate), abort exit code 3, `--version`, `init` refuses overwrite, secret redaction by key name, approval binding recomputes hash, ID traversal guards, atomic state writes, sidecars publish no host ports and never pull images, parser false-pass fixes, scoped API tokens cannot self-renew, schemathesis warning root-caused (suite warnings now 0).
+- Verification (Linux): non-Docker suite 774 passed, 10 skipped, 0 warnings; ruff clean; apps/web build + Vitest 6 passed; fresh-user smoke passed with Docker-blocked run message clear. Docker E2E (24) and Windows retest pending user manual testing.
+- Compatibility: snapshot keys (12-hex digest, normalized URLs), canonical viewport names, and plan content hash coverage changed — re-approve visual baselines/plans from before v2.3.1 if they appear orphaned/unapproved.
 
 ---
 

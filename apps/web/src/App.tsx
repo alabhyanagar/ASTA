@@ -41,7 +41,16 @@ export function App() {
             <Route path="/runs/:runId/report" element={<ReportPage />} />
             <Route path="/diff" element={<DiffPage />} />
           </Route>
-          <Route path="*" element={<Navigate to="/" replace />} />
+          <Route
+            path="*"
+            element={
+              <div style={{ padding: 24 }}>
+                <h1>Page not found</h1>
+                <p>The page you requested does not exist.</p>
+                <a href="/projects">Go to projects</a>
+              </div>
+            }
+          />
         </Routes>
       </BrowserRouter>
     </AuthProvider>

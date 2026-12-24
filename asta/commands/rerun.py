@@ -86,7 +86,7 @@ def sta_rerun(
             click.echo("  No prior runs found.")
             click.echo("  Use 'asta plan' to create a plan first.")
             click.echo("")
-            click.echo("  Rerun planning (AI-off):")
+            click.echo("  Rerun planning (deterministic):")
             click.echo(f"  - Scope: {', '.join(project.scope.types)}")
         finish_command(
             json_mode=json_mode,

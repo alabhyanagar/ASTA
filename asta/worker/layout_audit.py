@@ -29,6 +29,7 @@ _MAX_VIEWPORT_WIDTH = 3840
 _MIN_VIEWPORT_HEIGHT = 240
 _MAX_VIEWPORT_HEIGHT = 2160
 _VIEWPORT_RE = re.compile(r"^([0-9]+)x([0-9]+)$")
+MAX_VIEWPORTS: int = 12  # matrix explosion guard (browsers x themes x viewports x urls)
 
 
 def parse_viewport_spec(raw: str) -> tuple[str, int, int]:
@@ -69,6 +70,10 @@ def parse_viewports_list(raw_list: list[str] | str) -> list[dict[str, Any]]:
         tokens = list(raw_list)
     if not tokens:
         raise ValueError("At least one viewport must be specified")
+    if len(tokens) > MAX_VIEWPORTS:
+        raise ValueError(
+            f"Too many viewports ({len(tokens)}); maximum is {MAX_VIEWPORTS}"
+        )
     seen_dims: set[tuple[int, int]] = set()
     parsed: list[dict[str, Any]] = []
     for item in tokens:
@@ -130,6 +135,7 @@ LAYOUT_AUDIT_JS_FUNCTION: str = r"""(enabledChecks) => {
   ];
   const checks = new Set(Array.isArray(enabledChecks) ? enabledChecks : defaultChecks);
   const defects = [];
+  let partialAudit = false;
   const vw = window.innerWidth || 0;
   const vh = window.innerHeight || 0;
   const styleCache = new WeakMap();
@@ -199,7 +205,9 @@ LAYOUT_AUDIT_JS_FUNCTION: str = r"""(enabledChecks) => {
   const effectiveOpacity = (el) => {
     let alpha = 1;
     let cur = el;
-    while (cur && cur.nodeType === 1) {
+    let depth = 0;
+    while (cur && cur.nodeType === 1 && depth < 50) {
+      depth += 1;
       const val = parseFloat(getStyle(cur).opacity || '1');
       if (Number.isFinite(val)) {
         alpha *= Math.max(0, Math.min(1, val));
@@ -230,7 +238,9 @@ LAYOUT_AUDIT_JS_FUNCTION: str = r"""(enabledChecks) => {
 
   const hasOverflowScrollAncestor = (el) => {
     let cur = el.parentElement;
-    while (cur && cur !== document.body && cur !== document.documentElement) {
+    let depth = 0;
+    while (cur && cur !== document.body && cur !== document.documentElement && depth < 50) {
+      depth += 1;
       const ox = getStyle(cur).overflowX;
       if (ox === 'auto' || ox === 'scroll' || ox === 'hidden' || ox === 'clip') return true;
       cur = cur.parentElement;
@@ -299,7 +309,9 @@ LAYOUT_AUDIT_JS_FUNCTION: str = r"""(enabledChecks) => {
     const layers = [];
     let opaque = false;
     let cur = el;
-    while (cur && cur.nodeType === 1) {
+    let depth = 0;
+    while (cur && cur.nodeType === 1 && depth < 50) {
+      depth += 1;
       const st = getStyle(cur);
       const opVal = parseFloat(st.opacity || '1');
       if (Number.isFinite(opVal) && opVal < 1) return null;
@@ -322,7 +334,7 @@ LAYOUT_AUDIT_JS_FUNCTION: str = r"""(enabledChecks) => {
       base = layers.pop();
     } else {
       const rootScheme = (getStyle(document.documentElement).colorScheme || '').toLowerCase();
-      if (rootScheme.includes('dark')) return null;
+      if (rootScheme.includes('dark') && !rootScheme.includes('light')) return null;
       base = { r: 255, g: 255, b: 255, a: 1 };
     }
     while (layers.length > 0) {
@@ -333,19 +345,21 @@ LAYOUT_AUDIT_JS_FUNCTION: str = r"""(enabledChecks) => {
 
   if (checks.has('horizontal_overflow')) {
     const scrollW = document.documentElement.scrollWidth || 0;
-    if (scrollW > vw + 2) {
+    const clientW = document.documentElement.clientWidth || vw;
+    if (scrollW > clientW + 2) {
       const skipTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'META', 'LINK']);
       const offenders = [];
       const offenderEls = new Set();
       const allEls = document.body ? document.body.querySelectorAll('*') : [];
       const scanCap = Math.min(allEls.length, 1500);
+      if (allEls.length > scanCap) partialAudit = true;
       for (let i = 0; i < scanCap; i += 1) {
         const el = allEls[i];
         if (skipTags.has(el.tagName)) continue;
         if (!isVisible(el)) continue;
         if (hasOverflowScrollAncestor(el)) continue;
         const r = getRect(el);
-        if (r.right <= vw + 2 && r.left >= -2) continue;
+        if (r.right <= clientW + 2 && r.left >= -2) continue;
         let hasOffenderParent = false;
         let p = el.parentElement;
         while (p && p !== document.body) {
@@ -359,7 +373,7 @@ LAYOUT_AUDIT_JS_FUNCTION: str = r"""(enabledChecks) => {
         offenderEls.add(el);
         offenders.push({
           selector: selectorFor(el),
-          overflowPx: Math.round(Math.max(r.right - vw, -r.left)),
+          overflowPx: Math.round(Math.max(r.right - clientW, -r.left)),
         });
       }
       offenders.sort((a, b) => b.overflowPx - a.overflowPx);
@@ -369,9 +383,9 @@ LAYOUT_AUDIT_JS_FUNCTION: str = r"""(enabledChecks) => {
         severity: 'medium',
         selector: topSelectors[0] || 'html',
         selectors: topSelectors,
-        overflow_px: Math.round(scrollW - vw),
+        overflow_px: Math.round(scrollW - clientW),
         detail: (
-          `Horizontal overflow: scrollWidth=${Math.round(scrollW)}px > innerWidth=${Math.round(vw)}px`
+          `Horizontal overflow: scrollWidth=${Math.round(scrollW)}px > clientWidth=${Math.round(clientW)}px`
           + (topSelectors.length > 0 ? ` (offenders: ${topSelectors.join(', ')})` : '')
         ),
       });
@@ -379,9 +393,11 @@ LAYOUT_AUDIT_JS_FUNCTION: str = r"""(enabledChecks) => {
   }
 
   if (checks.has('element_overlap')) {
-    const candidates = Array.from(
+    const overlapPool = Array.from(
       document.querySelectorAll('a, button, input, select, textarea, [role="button"], h1, h2, h3, h4')
-    ).filter((el) => {
+    );
+    if (overlapPool.length > 2000) partialAudit = true;
+    const candidates = overlapPool.slice(0, 2000).filter((el) => {
       if (el.tagName === 'INPUT' && (el.getAttribute('type') || '').toLowerCase() === 'hidden') {
         return false;
       }
@@ -435,7 +451,7 @@ LAYOUT_AUDIT_JS_FUNCTION: str = r"""(enabledChecks) => {
     const allEls = document.body ? document.body.querySelectorAll('*') : [];
     let scanned = 0;
     let clippedCount = 0;
-    for (let i = 0; i < allEls.length && scanned < 500 && clippedCount < 20; i += 1) {
+    for (let i = 0; i < Math.min(allEls.length, 5000) && scanned < 500 && clippedCount < 20; i += 1) {
       const el = allEls[i];
       if (skipClipTags.has(el.tagName)) continue;
       if (el.closest && el.closest('svg')) continue;
@@ -474,7 +490,7 @@ LAYOUT_AUDIT_JS_FUNCTION: str = r"""(enabledChecks) => {
     const allEls = document.body ? document.body.querySelectorAll('*') : [];
     let scanned = 0;
     let lowCount = 0;
-    for (let i = 0; i < allEls.length && scanned < 300 && lowCount < 15; i += 1) {
+    for (let i = 0; i < Math.min(allEls.length, 5000) && scanned < 300 && lowCount < 15; i += 1) {
       const el = allEls[i];
       if (skipContrastTags.has(el.tagName)) continue;
       if (el.closest && el.closest('svg')) continue;
@@ -521,13 +537,15 @@ LAYOUT_AUDIT_JS_FUNCTION: str = r"""(enabledChecks) => {
     '[role="banner"]', '[role="navigation"]', '[role="main"]', '[role="contentinfo"]',
     'h1', 'h2', 'h3', 'h4', 'a', 'button', 'input', 'select', 'textarea', '[role="button"]',
   ].join(', ');
-  const domFingerprint = Array.from(document.querySelectorAll(fpSelector))
+  const fpPool = Array.from(document.querySelectorAll(fpSelector));
+  if (fpPool.length > 2000) partialAudit = true;
+  const domFingerprint = fpPool.slice(0, 2000)
     .filter((el) => isVisible(el))
     .map((el) => {
       const r = getRect(el);
       return {
-        tag: el.tagName.toLowerCase(),
-        role: (el.getAttribute('role') || '').toLowerCase(),
+        tag: el.tagName.toLowerCase().slice(0, 64),
+        role: (el.getAttribute('role') || '').toLowerCase().slice(0, 64),
         x: round2(r.left),
         y: round2(r.top),
         w: round2(r.width),
@@ -544,7 +562,7 @@ LAYOUT_AUDIT_JS_FUNCTION: str = r"""(enabledChecks) => {
     ))
     .slice(0, 150);
 
-  return { defects, domFingerprint };
+  return { defects, domFingerprint, partial: partialAudit };
 }"""
 
 
@@ -553,7 +571,9 @@ def build_layout_audit_snippet() -> str:
     return (
         f"const runAstaLayoutAuditFn = {LAYOUT_AUDIT_JS_FUNCTION};\n"
         "async function runAstaLayoutAudit(page, enabledChecks) {\n"
-        "  return await page.evaluate(runAstaLayoutAuditFn, enabledChecks);\n"
+        "  const timeout = new Promise((_, reject) =>\n"
+        "    setTimeout(() => reject(new Error('layout audit timed out after 15000ms')), 15000));\n"
+        "  return await Promise.race([page.evaluate(runAstaLayoutAuditFn, enabledChecks), timeout]);\n"
         "}\n"
     )
 
@@ -566,6 +586,7 @@ __all__ = [
     "LAYOUT_AUDIT_JS_FUNCTION",
     "parse_viewport_spec",
     "parse_viewports_list",
+    "MAX_VIEWPORTS",
     "parse_browsers_list",
     "parse_themes_list",
     "build_layout_audit_snippet",

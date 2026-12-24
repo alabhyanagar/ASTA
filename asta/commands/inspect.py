@@ -86,6 +86,14 @@ def sta_inspect(
     model_override: str | None = None,
 ) -> None:
     """Inspect project profile, symbols, specs, or black-box live pages cleanly."""
+    if path is not None and not path.strip():
+        raise AstaCliError(
+            "Project path or URL cannot be empty.",
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="invalid_usage",
+            error_code="missing_argument",
+            command="inspect",
+        )
     if path is None:
         if json_mode:
             raise AstaCliError(
@@ -193,16 +201,10 @@ def sta_inspect(
                 ),
             )
             data["pages"] = [p.model_dump() for p in pages]
-            failed_pages = [p for p in pages if p.status_code is None or p.status_code >= 500]
-            if failed_pages:
-                sample = failed_pages[0]
-                err_hint = (
-                    f" ({sample.console_errors[0]})" if sample.console_errors else ""
-                )
-                data["crawl_warnings"] = [
-                    f"{len(failed_pages)}/{len(pages)} crawled page(s) failed with HTTP "
-                    f"{sample.status_code or 'error'}{err_hint}."
-                ]
+            from asta.adapters.playwright_crawler import crawl_failure_warning
+            _crawl_warning = crawl_failure_warning(pages)
+            if _crawl_warning:
+                data["crawl_warnings"] = [_crawl_warning]
         except Exception as exc:
             raise AstaCliError(
                 f"Sandboxed Playwright crawl failed: {exc}",

@@ -56,6 +56,7 @@ def recommend_plan_with_ai(
     llm_client: Any = None,
     ai_enabled: bool = False,
     confirm_remote_cb: Callable[[Any], bool] | None = None,
+    intake_mode: str = "local",
 ) -> PlanAdvisoryPayload | None:
     """Return a non-authoritative AI plan recommendation, or ``None`` on fallback."""
     if not ai_enabled or llm_client is None:
@@ -87,11 +88,20 @@ def recommend_plan_with_ai(
         parsed = result.parsed
         if not isinstance(parsed, PlanAdvisoryPayload):
             parsed = PlanAdvisoryPayload.model_validate(parsed)
+        # Black-box projects have no source: unit/integration/security
+        # scopes cannot run, so never recommend them (manual-testing bug).
+        allowed_scopes = (
+            {"ui", "accessibility", "api"}
+            if intake_mode == "black_box"
+            else _VALID_SCOPE_TYPES
+        )
         filtered_scopes = [
             s.strip().lower()
             for s in parsed.recommended_scope_types
-            if isinstance(s, str) and s.strip().lower() in _VALID_SCOPE_TYPES
+            if isinstance(s, str) and s.strip().lower() in allowed_scopes
         ]
+        if intake_mode == "black_box" and not filtered_scopes:
+            filtered_scopes = ["ui", "accessibility"]
         risk = (parsed.recommended_risk_approval or "low").strip().lower()
         if risk not in _VALID_RISK_LEVELS:
             risk = "low"

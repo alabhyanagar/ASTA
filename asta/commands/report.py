@@ -246,10 +246,23 @@ def sta_report(
             command="report",
         ) from exc
 
-    unmeasured = summary.get("unmeasured") or {
-        "coverage": "not measured",
-        "mutation_score": "not measured",
-    }
+    unmeasured = dict(summary.get("unmeasured") or {})
+    unmeasured.setdefault("mutation_score", "not measured")
+    # Carry measured coverage into the summary instead of parroting the
+    # stored "not measured" placeholder (manual-testing bug: 66.5% run
+    # reported as coverage=not measured).
+    from asta.coverage import normalize_coverage_dict
+
+    measured_coverage = normalize_coverage_dict(summary.get("coverage"))
+    if measured_coverage is not None:
+        unmeasured.pop("coverage", None)
+        coverage_label = (
+            f"{float(measured_coverage['line_rate']) * 100:.1f}% line "
+            f"({measured_coverage.get('tool', 'measured')})"
+        )
+    else:
+        unmeasured.setdefault("coverage", "not measured")
+        coverage_label = "not measured"
     data = {
         "run_id": summary.get("run_id"),
         "run_status": summary.get("status"),
@@ -260,6 +273,7 @@ def sta_report(
         "excluded_checks": summary.get("excluded_checks", []),
         "replay": replay,
         "unmeasured": unmeasured,
+        **({"coverage": measured_coverage} if measured_coverage is not None else {}),
         **(
             {
                 "triage": {
@@ -295,7 +309,7 @@ def sta_report(
         if summary.get("excluded_checks"):
             click.echo(f"Excluded checks: {', '.join(summary['excluded_checks'])}")
         click.echo(
-            f"Measurements: coverage={unmeasured.get('coverage', 'not measured')}; "
+            f"Measurements: coverage={coverage_label}; "
             f"mutation_score={unmeasured.get('mutation_score', 'not measured')}"
         )
         click.echo("Generated reports:")

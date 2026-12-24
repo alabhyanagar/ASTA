@@ -1,8 +1,8 @@
-# ASTA - Autonomous Software Testing Platform (`v2.0.0`)
+# ASTA - Autonomous Software Testing Platform (`v2.3.1`)
 
 ASTA is a local-first, user-directed software testing platform. It inspects a project, identifies supported checks, builds a reviewable plan, runs approved checks in an isolated Docker worker, evaluates results deterministically, and produces evidence-backed reports.
 
-## Current Verified Baseline (`v2.0.0` — M1 + M2a–M2d + M3a–M3d + M4a)
+## Current Verified Baseline (`v2.3.1` — M1 + M2a–M2d + M3a–M3d + M4a–M4c + M5a)
 
 - **Environment:** Windows 11, host Python `>=3.12` (`.venv/`), Docker Desktop with its WSL2 Linux engine, base image `asta-worker:1.0` (worker Python `3.12` inside Linux containers), plus `:1.1` adapter images (`asta-worker-node:1.1`, `asta-worker-go:1.1`, `asta-worker-playwright:1.1`, `asta-worker-security:1.1`, `asta-worker-java:1.1`, `asta-worker-dotnet:1.1`).
 - **Intake and Check Slices:** Local project folders (`--confirm-ownership`) and live URLs (`--black-box` + `--crawl`). Supported domains include Python (`pytest`), OpenAPI/HTTP (`schemathesis`, `httpx`), JS/TS (`vitest`/`jest`), Go (`go test`), Java (`junit`), .NET (`dotnet test`), browser UI/accessibility (`playwright` + `axe-core`), and offline security scanners (`semgrep`, `bandit`, `gitleaks`, `pip-audit`, `osv-scanner`).
@@ -137,6 +137,6 @@ The Docker Gate C tests separately exercise the worker isolation boundary on the
 - **M3c (`v1.7.0`) Implemented:** Cross-layer root-cause triage (`asta/ai/triage.py`, `build_triage_report`), standalone `--format bug-cards` (`bug_cards.json`, `bug_cards.md`, `bug_card_<bug_id>.md`), Markdown/HTML/SARIF triage panels, `asta status --run-id` triage summary, `asta_report` MCP parity, and strictly evidence-cited `explain_triage_with_ai` rejecting nonexistent citations (`ASTA-305`, `ASTA-306`).
 - **M3d (`v1.8.0`) Implemented:** Opt-in branch-isolated `asta fix --allow-source-fix` (`asta/ai/fixer.py`, `asta/commands/fix.py`, `WorkerRunner.execute_source_fix_regression()`), preserving the primary source checkout hash, restricting edits to confirmed `app_bug` findings, blocking export unless Docker regression checks pass, with `/fix` shell and `asta_fix` MCP parity (`ASTA-307`, `ASTA-308`). Active planning and archive pointers live in [docs/plans/current_plan.md](../plans/current_plan.md).
 
-See the [CLI User Guide & Manual (`v2.0.0`)](CLI_USER_GUIDE.md) for the complete reference covering every command and flag. Also see the [M1 backlog](../planning/milestones/ASTA_M1_CLI_IMPLEMENTATION_BACKLOG.md), [M2–M6 completion backlog](../planning/milestones/ASTA_M2_M6_IMPLEMENTATION_BACKLOG.md), [implementation roadmap](../memory/implementation-roadmap.md), [traceability matrix](../architecture/specs/TRACEABILITY_MATRIX.md), [benchmark report](../testing/BUG_GARDEN_BENCHMARK_REPORT.md), and [open decisions](../stakeholder/decisions/RISKS_ASSUMPTIONS_OPEN_DECISIONS.md).
+See the [CLI User Guide & Manual (`v2.3.1`)](CLI_USER_GUIDE.md) for the complete reference covering every command and flag. Also see the [M1 backlog](../planning/milestones/ASTA_M1_CLI_IMPLEMENTATION_BACKLOG.md), [M2–M6 completion backlog](../planning/milestones/ASTA_M2_M6_IMPLEMENTATION_BACKLOG.md), [implementation roadmap](../memory/implementation-roadmap.md), [traceability matrix](../architecture/specs/TRACEABILITY_MATRIX.md), [benchmark report](../testing/BUG_GARDEN_BENCHMARK_REPORT.md), and [open decisions](../stakeholder/decisions/RISKS_ASSUMPTIONS_OPEN_DECISIONS.md).
 
 No automated test suite can prove an application is entirely defect-free.

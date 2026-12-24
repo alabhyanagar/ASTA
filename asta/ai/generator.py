@@ -212,6 +212,75 @@ def _count_python_assertions_and_stubs(tree: ast.AST) -> tuple[int, list[str]]:
     return assertions, errors
 
 
+
+def _project_python_symbols(project_path: Path) -> dict[str, set[str]]:
+    """Map dotted module name -> top-level symbols defined/imported there.
+
+    Deterministic AST scan used to reject AI drafts that invent symbols
+    (manual-testing bug: validate_discount vs validate_discount_percent).
+    """
+    symbols: dict[str, set[str]] = {}
+    skip = {".venv", "venv", "__pycache__", ".git", "node_modules", ".asta"}
+    for py in sorted(project_path.rglob("*.py")):
+        if any(part in skip for part in py.relative_to(project_path).parts):
+            continue
+        rel = py.relative_to(project_path)
+        parts = list(rel.with_suffix("").parts)
+        if parts and parts[-1] == "__init__":
+            parts.pop()
+        if not parts:
+            continue
+        # Register both full path and suffixes (src layout: src/pkg/mod).
+        try:
+            tree = ast.parse(py.read_text(encoding="utf-8", errors="ignore"))
+        except (OSError, SyntaxError):
+            continue
+        names: set[str] = set()
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.add(node.name)
+            elif isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        names.add(tgt.id)
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                names.add(node.target.id)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    names.add((alias.asname or alias.name).split(".")[0])
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name != "*":
+                        names.add(alias.asname or alias.name)
+        for i in range(len(parts)):
+            symbols.setdefault(".".join(parts[i:]), set()).update(names)
+    return symbols
+
+
+def validate_draft_imports(content: str, symbols: dict[str, set[str]]) -> list[str]:
+    """Flag `from <project-module> import <invented>` in a Python draft."""
+    errors: list[str] = []
+    try:
+        tree = ast.parse(content)
+    except SyntaxError:
+        return errors
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ImportFrom) or not node.module or node.level:
+            continue
+        known = symbols.get(node.module)
+        if known is None:
+            continue  # external/stdlib module: not ours to judge
+        for alias in node.names:
+            if alias.name == "*":
+                continue
+            if alias.name not in known and f"{node.module}.{alias.name}" not in symbols:
+                errors.append(
+                    f"Draft imports invented symbol '{alias.name}' from "
+                    f"'{node.module}' (not defined in project); draft rejected."
+                )
+    return errors
+
+
 def validate_generated_draft(
     rel_path: str,
     content: str,
@@ -408,6 +477,13 @@ class DraftGenerator:
                 allowed_targets=allowed_targets,
                 is_ai_generated=used_ai,
             )
+            if valid and draft_file.filename.endswith(".py"):
+                import_errors = validate_draft_imports(
+                    scrubbed_content, _project_python_symbols(resolved_project)
+                )
+                if import_errors:
+                    valid = False
+                    val_errors = [*val_errors, *import_errors]
             if not valid:
                 warnings.extend(val_errors)
                 continue

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from asta.schema import MAX_WORKERS_LIMIT
 
@@ -38,7 +38,7 @@ class ProjectTokenRequest(_StrictModel):
 class ProjectCreateRequest(_StrictModel):
     path_or_url: str = Field(min_length=1)
     scope_types: list[str] = Field(default_factory=list)
-    risk_approval: Literal["low", "medium", "high"] = "high"
+    risk_approval: Literal["low", "medium", "high", "critical"] = "high"
     black_box: bool = False
     confirm_ownership: bool = False
     storage_state_ref: str | None = None
@@ -46,7 +46,7 @@ class ProjectCreateRequest(_StrictModel):
 
 class ProjectUpdateRequest(_StrictModel):
     scope_types: list[str] | None = None
-    risk_approval: Literal["low", "medium", "high"] | None = None
+    risk_approval: Literal["low", "medium", "high", "critical"] | None = None
     status: Literal["active", "archived"] | None = None
 
 
@@ -60,7 +60,7 @@ class InspectionRequest(_StrictModel):
     spec_files: list[str] | None = None
     include_context: bool = False
     crawl: bool = False
-    max_pages: int = Field(default=10, ge=1, le=200)
+    max_pages: int = Field(default=15, ge=1, le=200)
     max_depth: int = Field(default=2, ge=0, le=10)
     no_ai: bool = False
     model: str | None = None
@@ -75,7 +75,7 @@ class PlanCreateRequest(_StrictModel):
     changed_since: str | None = None
     full_suite: bool = False
     plan_name: str | None = None
-    risk_approval: Literal["low", "medium", "high"] | None = None
+    risk_approval: Literal["low", "medium", "high", "critical"] | None = None
     sidecar: bool = False
     start_cmd: str | None = None
     health_url: str | None = None
@@ -88,12 +88,19 @@ class PlanCreateRequest(_StrictModel):
     from_run_id: str | None = None
     no_ai: bool = False
     model: str | None = None
-    browsers: list[str] | None = None
-    viewports: list[str] | None = None
-    themes: list[str] | None = None
-    responsive: bool = False
+    browsers: list[str] | None = Field(default=None, max_length=3)
+    viewports: list[str] | None = Field(default=None, max_length=12)
+    themes: list[str] | None = Field(default=None, max_length=2)
+    responsive: bool | None = None
     visual: bool | None = None
     visual_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+
+    @field_validator("visual_threshold", mode="before")
+    @classmethod
+    def _reject_bool_threshold(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("visual_threshold must be a number, not a boolean")
+        return value
 
 
 class PlanPatchRequest(_StrictModel):

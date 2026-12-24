@@ -116,8 +116,8 @@ def _parse_non_negative_float(raw: str | None, field_name: str) -> float:
         raise JUnitValidationError(
             f"Invalid float for JUnit attribute '{field_name}': {raw!r}"
         ) from exc
-    if value < 0.0:
-        raise JUnitValidationError(f"Negative JUnit duration '{field_name}': {value}")
+    if value < 0.0 or value != value or value in (float("inf"), float("-inf")):
+        raise JUnitValidationError(f"Invalid JUnit duration '{field_name}': {value}")
     return value
 
 
@@ -221,7 +221,24 @@ def parse_junit_xml(
             f"JUnit testcase count mismatch: suite tests={total_attr_sum}, testcase elements={len(cases)}"
         )
 
-    passed_count = max(0, total_attr_sum - failures_attr_sum - errors_attr_sum - skipped_attr_sum)
+    if cases:
+        _case_failures = sum(1 for c in cases if c.outcome == "failed")
+        _case_errors = sum(1 for c in cases if c.outcome == "error")
+        _case_skipped = sum(1 for c in cases if c.outcome == "skipped")
+        if (_case_failures, _case_errors, _case_skipped) != (
+            failures_attr_sum,
+            errors_attr_sum,
+            skipped_attr_sum,
+        ):
+            raise JUnitValidationError(
+                "JUnit suite counts disagree with testcase outcomes: "
+                f"attrs failures={failures_attr_sum} errors={errors_attr_sum} "
+                f"skipped={skipped_attr_sum}, cases failures={_case_failures} "
+                f"errors={_case_errors} skipped={_case_skipped}"
+            )
+    if failures_attr_sum + errors_attr_sum + skipped_attr_sum > total_attr_sum:
+        raise JUnitValidationError("JUnit suite counts exceed total tests")
+    passed_count = total_attr_sum - failures_attr_sum - errors_attr_sum - skipped_attr_sum
     tests_executed = max(0, total_attr_sum - skipped_attr_sum)
     return JUnitSummary(
         tests_total=total_attr_sum,
@@ -471,9 +488,11 @@ class JUnitAdapter(BaseAdapter):
         if worker_meta_bytes:
             try:
                 meta = json.loads(worker_meta_bytes.decode("utf-8"))
+                if not isinstance(meta, dict):
+                    meta = {}
                 ver = meta.get("maven_version") or meta.get("mvn_version") or meta.get("gradle_version")
                 if isinstance(ver, str) and ver.strip():
-                    return ver.strip()
+                    return ver.strip()[:64]
             except (UnicodeDecodeError, json.JSONDecodeError):
                 pass
         # Fallback

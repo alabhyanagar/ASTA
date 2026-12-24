@@ -1,15 +1,15 @@
-# ASTA — Autonomous Software Testing Platform (`v2.3.0`)
+# ASTA — Autonomous Software Testing Platform (`v2.3.1`)
 
 ASTA is a local-first, user-directed testing platform that inspects projects statically, generates deterministic reviewable test plans, executes approved checks inside isolated Docker containers, evaluates results without AI verdicts, and produces evidence-backed reports.
 
-- **Current Version:** `2.3.0` (Milestones **M1 + M2a–M2d + M3a–M3d + M4a–M4c + M5a** implemented; **M5b** next)
+- **Current Version:** `2.3.1` (Milestones **M1 + M2a–M2d + M3a–M3d + M4a–M4c + M5a** implemented; **M5b** next)
 - **Runtime Baseline:** Windows 11 · Python `>= 3.12` (`.venv\`) · Docker Desktop / Linux containers (WSL2) · Node `>= 20` (optional for Web UI dev/build)
-- **Documentation:** [Full Reference Overview](docs/reference/README.md) · [CLI User Guide (`v2.3.0`)](docs/reference/CLI_USER_GUIDE.md) · [All Commands Reference](docs/reference/ASTA_ALL_COMMANDS_REFERENCE.txt)
+- **Documentation:** [Full Reference Overview](docs/reference/README.md) · [CLI User Guide (`v2.3.1`)](docs/reference/CLI_USER_GUIDE.md) · [All Commands Reference](docs/reference/ASTA_ALL_COMMANDS_REFERENCE.txt)
 - **Agent Guides:** [CLAUDE.md](CLAUDE.md) · [AGENTS.md](AGENTS.md)
 
 ---
 
-## Key Capabilities (`v2.3.0`)
+## Key Capabilities (`v2.3.1`)
 
 - **Project Intake & Discovery:** Local project folders (`--confirm-ownership`) and live URLs (`--black-box`); static language/framework/route/symbol extraction (`asta inspect --context`, `--spec`, `--crawl`) with `.asta.toml` schema v1 config.
 - **Single-API AI, Self-Healing, Exploratory, Triage & Isolated Fix (`M2d`–`M3d`):** Optional `asta ai setup` configures `.asta/ai.toml` for zero-flag `inspect`, `suggest`, `draft` (4-step pipeline + 6-category synthetic data factory + `--auto-heal`), `heal` (`ERROR`-only bounded repair in Docker with AST assertion-integrity and anti-mocking guardrails, halting immediately on `APP_BUG`), `explore` (bounded Docker Playwright explorer capturing findings, traces, and signed candidate `.spec.ts` drafts with `Inconclusive` verdict), `plan --propose-next` (proposing follow-up checks strictly as `Pending` recommendations until `--approve-recommendation`), `report` (cross-layer root-cause triage clusters, per-bug `bug-cards` Markdown/JSON exports, and evidence-cited `inferred` explanations that reject nonexistent artifact IDs), and opt-in `fix --allow-source-fix` (branch-isolated `app_bug` patches leaving the primary checkout untouched with Docker regression-gated `--export`), with `--no-ai` opt-out and `--replay` AI bypass.
@@ -25,8 +25,9 @@ ASTA is a local-first, user-directed testing platform that inspects projects sta
 ## Quickstart (Windows PowerShell)
 
 ```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+uv sync --extra dev --extra api
+# Note: a uv-managed .venv has no pip — always install via `uv sync`,
+# never `python -m pip install` (fails with "No module named pip").
 
 docker build -t asta-worker:1.0 -f asta/worker/Dockerfile .
 .\.venv\Scripts\python.exe -m asta.cli --help
@@ -53,5 +54,17 @@ $testBase = Join-Path $env:TEMP ("asta-tests-" + [guid]::NewGuid().ToString("N")
 .\.venv\Scripts\python.exe -m pytest -q -o addopts= -p no:cacheprovider --basetemp $testBase
 uv run --no-sync ruff check asta/ tests/
 ```
+
+### Manual-testing notes (Windows)
+
+- **PowerShell comma trap:** quote comma-separated lists — `--types "unit,integration"`.
+  Unquoted, PowerShell splits them into separate arguments and the CLI errors.
+- **Inspect context flag** is `asta inspect <path> --context` (not `--include-context`).
+- **PolyCalc black-box target:** Vite binds `localhost` (IPv6 `::1`) by default, so
+  `http://127.0.0.1:3000` refuses connections. Start it pinned to IPv4:
+  `cd polycalc\frontend; npm run dev -- --host 127.0.0.1`.
+- **Gemini models:** older models (e.g. `gemini-2.5-flash`) may be listed by the API
+  but discontinued for `generateContent` (404). Use a current model such as
+  `gemini-3.5-flash` and verify with `asta ai setup ... --verify`.
 
 See [docs/reference/README.md](docs/reference/README.md) and [docs/reference/CLI_USER_GUIDE.md](docs/reference/CLI_USER_GUIDE.md) for full setup, worker Dockerfiles, and CLI examples.
