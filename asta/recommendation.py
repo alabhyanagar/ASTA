@@ -1402,7 +1402,10 @@ def approve_command_impl(
         [c.capability_id for c in excluded if c.capability_id not in approved_caps_set]
     )
     approved_check_keys = _dedupe_preserve_order([c.key for c in included])
-    excluded_check_keys = _dedupe_preserve_order([c.key for c in excluded])
+    approved_check_keys_set = set(approved_check_keys)
+    excluded_check_keys = _dedupe_preserve_order(
+        [c.key for c in excluded if c.key not in approved_check_keys_set]
+    )
 
     base_data = {
         "project_id": project.id,
@@ -1493,11 +1496,18 @@ def approve_command_impl(
     for c in included:
         if getattr(c, "execution_spec", None):
             execution_bindings.setdefault(c.capability_id, dict(c.execution_spec))
-    check_key_bindings = {
-        c.key: dict(c.execution_spec)
-        for c in included
-        if getattr(c, "execution_spec", None)
-    }
+    from collections import Counter
+
+    check_key_counts = Counter(
+        c.key for c in included if getattr(c, "execution_spec", None)
+    )
+    check_key_bindings: dict[str, dict[str, Any]] = {}
+    for c in included:
+        if getattr(c, "execution_spec", None):
+            binding_key = (
+                f"{c.key}::{c.capability_id}" if check_key_counts[c.key] > 1 else c.key
+            )
+            check_key_bindings[binding_key] = dict(c.execution_spec)
     binding = workflow.create_approval_binding(
         plan=plan,
         project_name=project.name,

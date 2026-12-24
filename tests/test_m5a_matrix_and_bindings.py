@@ -942,3 +942,90 @@ def test_approve_rebind_expands_promoted_playwright_rec_and_preserves_excluded_b
     )
     assert len(validated) == 5
 
+
+def test_shared_check_key_api_bindings_do_not_collide_in_preflight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """schemathesis_api and httpx_api_assert share Check(test_level=api) and must bind distinctly."""
+    source = tmp_path / "api_proj"
+    ws = tmp_path / "ws_api"
+    source.mkdir()
+    ws.mkdir()
+    (source / "openapi.yaml").write_text(
+        "openapi: 3.0.3\ninfo:\n  title: Demo\n  version: 1.0.0\n"
+        "paths:\n  /ping:\n    get:\n      responses:\n        '200':\n          description: ok\n",
+        encoding="utf-8",
+    )
+    (source / "asta.toml").write_text(
+        'schema_version = 1\n\n[project]\nname = "api-demo"\nsource = "."\n\n'
+        '[scope]\ntypes = ["api"]\nrisk_approval = "high"\n\n'
+        '[execution]\ntimeout_seconds = 60\nmax_workers = 1\n\n'
+        '[api]\nallow_private_targets = true\nopenapi_spec = "openapi.yaml"\n'
+        'assertions = [{ id = "ping-ok", path = "/ping", expected_status = 200 }]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(ws)
+    cli_runner = CliRunner()
+    assert (
+        cli_runner.invoke(
+            cli, ["project", "add", str(source), "--types", "api", "--confirm-ownership"]
+        ).exit_code
+        == 0
+    )
+    assert cli_runner.invoke(cli, ["inspect", str(source)]).exit_code == 0
+    plan_cli = cli_runner.invoke(
+        cli,
+        ["plan", str(source), "--target-url", "http://127.0.0.1:8000", "--openapi-spec", "openapi.yaml"],
+    )
+    assert plan_cli.exit_code == 0, plan_cli.output
+
+    project = Project.load(str(source), ws)
+    assert project is not None
+    plan = project.get_current_plan(ws)
+    assert plan is not None
+    api_checks = [c for c in plan.get_included_checks() if c.key == "Check(test_level=api)"]
+    assert {c.capability_id for c in api_checks} == {"schemathesis_api", "httpx_api_assert"}
+
+    res = approve_command_impl(
+        path=str(source),
+        confirm_all=True,
+        show_plan=False,
+        workspace_path=ws,
+        exclude_checks=[],
+        approve_recommendations=[],
+        decline_recommendations=[],
+        non_interactive=True,
+        quiet=True,
+    )
+    assert res["ok"] is True
+
+    wf = RecommendationReviewWorkflow(CapabilityRegistry(), ws)
+    binding = wf.binding_manager.get_binding_for_plan(
+        project.name, plan.plan_revision, plan.content_hash
+    )
+    assert binding is not None
+    assert "Check(test_level=api)::schemathesis_api" in binding.check_key_bindings
+    assert "Check(test_level=api)::httpx_api_assert" in binding.check_key_bindings
+
+    validated = validate_approval_and_execution_bindings(
+        project=Project.load(project.id, ws),  # type: ignore[arg-type]
+        plan=plan,
+        binding=binding,
+        selected_types=["api"],
+        adapter_registry=AdapterRegistry(),
+    )
+    assert {c.capability_id for c in validated} == {"schemathesis_api", "httpx_api_assert"}
+
+    # Tampering with either shared-key check spec must fail preflight.
+    tampered = next(c for c in plan.get_included_checks() if c.capability_id == "schemathesis_api")
+    tampered.execution_spec["timeout_seconds"] = 999
+    with pytest.raises(PreflightError, match="does not match execution specification"):
+        validate_approval_and_execution_bindings(
+            project=Project.load(project.id, ws),  # type: ignore[arg-type]
+            plan=plan,
+            binding=binding,
+            selected_types=["api"],
+            adapter_registry=AdapterRegistry(),
+        )
+
+

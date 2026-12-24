@@ -317,7 +317,9 @@ def validate_approval_and_execution_bindings(
 
     for check in included_checks:
         if approved_keys:
-            if check.key in excluded_keys:
+            if check.key in excluded_keys or check.capability_id in getattr(
+                binding, "excluded_checks", []
+            ):
                 raise PreflightError(
                     f"Check '{check.key}' is marked excluded in approval binding '{binding.binding_id}'."
                 )
@@ -343,7 +345,12 @@ def validate_approval_and_execution_bindings(
                 "Regenerate the plan with 'asta plan' and create a fresh approval with 'asta approve'."
             )
         if check_key_bindings:
-            bound_spec = check_key_bindings.get(check.key)
+            composite_key = f"{check.key}::{check.capability_id}"
+            bound_spec = (
+                check_key_bindings.get(composite_key)
+                if composite_key in check_key_bindings
+                else check_key_bindings.get(check.key)
+            )
         else:
             bound_spec = binding.execution_bindings.get(check.capability_id)
         if bound_spec != spec:
