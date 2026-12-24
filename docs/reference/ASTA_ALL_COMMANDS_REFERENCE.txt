@@ -1,7 +1,7 @@
 ================================================================================
 ASTA COMPLETE CLI COMMANDS, OPTIONS & USAGE REFERENCE
 ================================================================================
-Version       : v2.2.0 (M1 + M2a–M2d + M3a–M3d + M4a–M4c)
+Version       : v2.3.0 (M1 + M2a–M2d + M3a–M3d + M4a–M4c + M5a)
 Entrypoints   : asta, python -m asta.cli, python -m apps.mcp.server, uvicorn apps.api.app:app
 Requirements  : Host Python >= 3.12 (.venv/), Docker Desktop / Linux Docker Engine
                 (worker containers run Python 3.12 inside asta-worker:1.0)
@@ -47,6 +47,7 @@ TABLE OF CONTENTS
    - asta mcp serve
    - asta serve
    - asta publish (pr | issues)
+   - asta baseline (list | approve | delete)
 9. Interactive Terminal UI (TUI) Slash Commands & Workflow
 10. End-to-End Workflows, asta.toml Sections & Docker Worker Quick Reference
 
@@ -589,6 +590,13 @@ Options :
                          (e.g. HEAD~1, main), falling back safely when uncertain.
   --full-suite           [FLAG, default: False] Override --changed-since narrowing.
   --shard TEXT           Playwright shard slice in form current/total (e.g. 1/4).
+  --shard TEXT           Playwright shard slice in form current/total (e.g. 1/4).
+  --browsers TEXT        [MULTI] Playwright engine(s): chromium, firefox, webkit.
+  --viewports TEXT       [MULTI] Viewport preset(s) or WxH (mobile, tablet, desktop).
+  --themes TEXT          [MULTI] Color-scheme theme(s): light, dark.
+  --responsive           [FLAG] Enable multi-viewport deterministic layout audit.
+  --visual / --no-visual [FLAG] Enable/disable visual regression diffing.
+  --visual-threshold NUM Max allowed pixel diff ratio for visual checks (0.0..1.0).
   --name TEXT            Optional unique memorable label for this plan revision
                          (cannot be purely numeric).
   --list                 [FLAG] List all saved plan revisions and exit (read-only).
@@ -925,6 +933,21 @@ Key Options :
   --min-severity TEXT    low | medium | high | critical (issues).
 
 
+--------------------------------------------------------------------------------
+COMMAND: asta baseline
+--------------------------------------------------------------------------------
+Purpose : Manage approved visual regression baselines (ASTA-502) backed by
+          verified checked_clean content-addressed PNG artifacts.
+Usage   :
+  asta baseline list [PATH] [--browser B] [--viewport V] [--theme T] [--json]
+  asta baseline approve [PATH] --run-id ID [--snapshot-key K] [--browser B] [--viewport V] [--theme T] [--all] [--json]
+  asta baseline delete [PATH] BASELINE_ID [--json]
+Examples :
+  asta baseline list http://localhost:3000 --browser chromium
+  asta baseline approve http://localhost:3000 --run-id run_123 --all
+  asta baseline delete http://localhost:3000 bl_abc123
+
+
 ================================================================================
 9. INTERACTIVE TERMINAL UI (TUI) SLASH COMMANDS & WORKFLOW
 ================================================================================
@@ -1009,7 +1032,7 @@ Black-Box PolyCalc & Manual Playwright Recording Workflow (v1.8.0):
 Schema-v1 asta.toml sections:
   Required : [project], [scope], [execution]
   Optional : [dependencies], [credentials], [quality_gates], [security],
-             [auth], [api], [ai]
+             [auth], [api], [ai], [integrations], [visual]
 
 Docker Worker Images:
   asta-worker:1.0             Python (pytest, schemathesis, httpx)

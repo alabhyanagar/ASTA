@@ -1,6 +1,6 @@
 # ASTA CLI User Guide & Command Manual
 
-**Latest ASTA Version:** `v2.2.0` *(Package metadata: `asta 2.2.0` · Milestone baseline: `M1 + M2a–M2d + M3a–M3d + M4a Parallel Pool + M4b REST API & Web UI + M4c PR/Issue Sync`)*  
+**Latest ASTA Version:** `v2.3.0` *(Package metadata: `asta 2.3.0` · Milestone baseline: `M1 + M2a–M2d + M3a–M3d + M4a Parallel Pool + M4b REST API & Web UI + M4c PR/Issue Sync + M5a Visual Regression & Cross-Browser Matrix`)*  
 **CLI Entrypoints:** `asta` (`python -m asta.cli`)  
 **Required Runtime:** Host Python `>= 3.12` (`.venv/`), Docker Desktop / Linux Docker Engine (worker containers run Python `3.12` inside `asta-worker:1.0`)
 
@@ -45,6 +45,7 @@
     - [`asta mcp serve`](#asta-mcp-serve)
     - [`asta serve`](#asta-serve)
     - [`asta publish`](#asta-publish)
+    - [`asta baseline`](#asta-baseline)
 11. [Black-Box Web/API & Manual Web-Page Testing Guide (`v1.8.0`)](#11-black-box-webapi--manual-web-page-testing-guide-v180)
     - [Testing `polycalc` End-to-End (Live API + React UI)](#testing-polycalc-end-to-end-live-api--react-ui)
     - [Testing Any Web Page with Manual Playwright Scripts (`codegen` -> `--import-spec`)](#testing-any-web-page-with-manual-playwright-scripts-codegen----import-spec)
@@ -617,6 +618,13 @@ Command group for managing project registrations and lifecycle state inside ASTA
   - `--health-url TEXT` — Health check endpoint path/URL for sidecar readiness (defaults to `/health` when `--sidecar` is enabled).
   - `--sidecar-port INTEGER` *(default: `8000`)* — Container TCP port (`1`–`65535`) exposed by the app sidecar service.
   - `--service-sidecar TEXT` *(repeatable)* — Ephemeral infrastructure sidecar(s) to start for `integration` / `system` / API checks: `postgres`, `redis`, `mysql`, `kafka` (repeatable or comma-separated).
+  - `--shard TEXT` — Playwright shard for batched suites, form `current/total` (e.g., `1/4`).
+  - `--browsers TEXT` *(repeatable, M5a)* — Playwright browser engine(s): `chromium`, `firefox`, `webkit` (comma-separated or repeatable).
+  - `--viewports TEXT` *(repeatable, M5a)* — Viewport preset(s) or `WxH` (`mobile`, `tablet`, `desktop`, e.g., `1440x900`).
+  - `--themes TEXT` *(repeatable, M5a)* — Color-scheme theme(s): `light`, `dark` (comma-separated or repeatable).
+  - `--responsive` *(flag, M5a)* — Enable multi-viewport deterministic layout audit checks (`horizontal_overflow`, `element_overlap`, `clipped_text`, `contrast_low`).
+  - `--visual / --no-visual` *(M5a)* — Enable or disable visual regression diffing against approved baselines.
+  - `--visual-threshold FLOAT` *(M5a)* — Maximum allowed pixel diff ratio for visual regression checks (`0.0`..`1.0`).
   - `--nl TEXT` *(M2c)* — Natural-language test scope description normalized via deterministic rules first (and optional `[ai]` fallback) into proposed test types (requires confirmation).
   - `--confirm-scope` *(flag, M2c)* — Confirm the `--nl` scope proposal without interactive prompting (**required** with `--nl --json`).
   - `--include-drafts DIR` *(M2d)* — Verify `draft_manifest.json` SHA-256 digests and bind validated draft tests into `/workspace/drafts:ro` (`ai_draft_human_approved`).
@@ -953,6 +961,24 @@ Command group for managing project registrations and lifecycle state inside ASTA
 
 ---
 
+### `asta baseline`
+
+**Purpose:** Manage approved visual regression baselines (`ASTA-502`) stored in SQLite (`visual_baselines`) backed by SHA-256 content-addressed PNG blobs.
+
+- **Subcommands:**
+  - `asta baseline list [PATH] [--browser ENGINE] [--viewport PRESET|WxH] [--theme light|dark] [--json]` — List approved visual baselines for a project.
+  - `asta baseline approve [PATH] --run-id ID [--snapshot-key KEY|URL] [--browser ENGINE] [--viewport PRESET|WxH] [--theme light|dark] [--all] [--json]` — Verify `checked_clean` screenshot artifacts from a run and promote them to approved baselines. Requires `--all` or at least one explicit filter.
+  - `asta baseline delete [PATH] BASELINE_ID [--json]` — Delete a visual baseline record without deleting shared content-addressed blobs.
+- **Examples:**
+  ```powershell
+  asta baseline list http://localhost:3000 --browser chromium
+  asta baseline approve http://localhost:3000 --run-id run_123 --all
+  asta baseline approve http://localhost:3000 --run-id run_123 --viewport desktop --theme light
+  asta baseline delete http://localhost:3000 bl_abc123
+  ```
+
+---
+
 ## 11. Black-Box Web/API & Manual Web-Page Testing Guide (`v1.8.0`)
 
 ASTA `v1.8.0` (capability introduced in `v1.4.0`) supports live black-box testing against running local (`localhost` / `127.0.0.1`) or authorized staging HTTP(S) servers without modifying the target repository, alongside manual Playwright script recording and Dockerized replay.
@@ -1067,6 +1093,16 @@ max_workers = 1         # integer 1..16 (parallel per-check worker pool; default
 # max_tokens_per_run = 32000
 # max_retries = 2
 # timeout_seconds = 60
+
+[visual]          # optional, M5a (ASTA-501 / ASTA-502) — deterministic layout & visual regression
+# enabled = false
+# browsers = ["chromium"]              # chromium | firefox | webkit
+# viewports = ["mobile", "tablet", "desktop"]   # presets or WxH (e.g. "1440x900")
+# themes = ["light", "dark"]           # light | dark
+# max_diff_ratio = 0.005               # float 0.0..1.0
+# channel_tolerance = 8                # int 0..255 per RGBA channel
+# fail_on_missing_baseline = false
+# responsive_checks = ["horizontal_overflow", "element_overlap", "clipped_text", "contrast_low"]
 ```
 
 > **Security rule:** Never place plaintext API keys or passwords inside `asta.toml`. Always use `credential_reference` / `credential_ref` pointing to an OS keyring entry or environment variable reference.
