@@ -1,6 +1,6 @@
-# CLAUDE.md — ASTA Repository Guide (`v2.0.0`)
+# CLAUDE.md — ASTA Repository Guide (`v2.3.1`)
 
-> **Stage:** **M1 + M2a–M2d + M3a–M3d + M4a (`v2.0.0`)** implemented (last executed plan: [docs/plans/executed-plans/last-implemented-plan.md](docs/plans/executed-plans/last-implemented-plan.md); next milestone status in [docs/plans/current_plan.md](docs/plans/current_plan.md)).  
+> **Stage:** **M1 + M2a–M2d + M3a–M3d + M4a–M4c + M5a (`v2.3.1` stability)** implemented (last executed plan: [docs/plans/executed-plans/last-implemented-plan.md](docs/plans/executed-plans/last-implemented-plan.md); next milestone status in [docs/plans/current_plan.md](docs/plans/current_plan.md)).  
 > **Guardrails:** Always follow [.claude/rules/execution-guardrails.md](.claude/rules/execution-guardrails.md) (keep your session understanding, verify exact line numbers/signatures/counts on disk, inspect `git diff --name-only` after every wave).  
 > **Never modify `polycalc/`** (`polycalc/backend/app.py` is intentionally kept with OpenAPI contract flaws for testing demonstrations).
 

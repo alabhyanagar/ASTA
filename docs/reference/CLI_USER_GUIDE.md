@@ -1,6 +1,6 @@
 # ASTA CLI User Guide & Command Manual
 
-**Latest ASTA Version:** `v2.3.0` *(Package metadata: `asta 2.3.0` · Milestone baseline: `M1 + M2a–M2d + M3a–M3d + M4a Parallel Pool + M4b REST API & Web UI + M4c PR/Issue Sync + M5a Visual Regression & Cross-Browser Matrix`)*  
+**Latest ASTA Version:** `v2.3.1` *(Package metadata: `asta 2.3.1` · Milestone baseline: `M1 + M2a–M2d + M3a–M3d + M4a Parallel Pool + M4b REST API & Web UI + M4c PR/Issue Sync + M5a Visual Regression & Cross-Browser Matrix`)*  
 **CLI Entrypoints:** `asta` (`python -m asta.cli`)  
 **Required Runtime:** Host Python `>= 3.12` (`.venv/`), Docker Desktop / Linux Docker Engine (worker containers run Python `3.12` inside `asta-worker:1.0`)
 

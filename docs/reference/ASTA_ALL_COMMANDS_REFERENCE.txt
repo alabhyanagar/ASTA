@@ -1,7 +1,7 @@
 ================================================================================
 ASTA COMPLETE CLI COMMANDS, OPTIONS & USAGE REFERENCE
 ================================================================================
-Version       : v2.3.0 (M1 + M2a–M2d + M3a–M3d + M4a–M4c + M5a)
+Version       : v2.3.1 (M1 + M2a–M2d + M3a–M3d + M4a–M4c + M5a)
 Entrypoints   : asta, python -m asta.cli, python -m apps.mcp.server, uvicorn apps.api.app:app
 Requirements  : Host Python >= 3.12 (.venv/), Docker Desktop / Linux Docker Engine
                 (worker containers run Python 3.12 inside asta-worker:1.0)

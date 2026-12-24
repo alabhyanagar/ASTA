@@ -1,4 +1,6 @@
-# Current Plan — ASTA (`v2.3.0`, M5b Next)
+# Current Plan — ASTA (`v2.3.1` stability, M5b Next)
+
+**Stability release v2.3.1 (2026-12-24):** four-wave bug/leak/UX stabilization on M5a (host-damage + Linux suite green; all M5a review findings; whole-app audit incl. duplicate shell error; docs/version). Verified on Linux: non-Docker suite `774 passed, 10 skipped, 0 warnings`; ruff clean; web build + Vitest 6 passed; fresh-user smoke (add/inspect/plan/approve, run blocked clearly without Docker, API health/auth, MCP handshake). NOT re-verified here: 24 Docker E2E, Windows, live browsers — pending user manual test on Windows. Note: snapshot-key digest/viewport canonicalization and plan-hash coverage changed; re-approve visual baselines and plans created before v2.3.1 if they show as unapproved/orphaned.
 
 **Baseline:** M1–M3d + M4a (`v2.0.0`) + M4b (`v2.1.0`, commit `3af98eb`) + M4c (`v2.2.0`, `ASTA-405` & `ASTA-406`) + M5a (`v2.3.0`, `ASTA-501` & `ASTA-502`) implemented and verified (host + live Docker E2E across Chromium, Firefox, and WebKit).  
 **Last Executed Plan:** [executed-plans/last-implemented-plan.md](executed-plans/last-implemented-plan.md) ([m5a-v2.3.0-plan.md](executed-plans/m5a-v2.3.0-plan.md)).  
