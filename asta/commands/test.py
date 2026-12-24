@@ -49,10 +49,10 @@ from asta.scope import normalize_scope_types
     help="Color-scheme theme(s): light, dark (comma-separated or repeatable).",
 )
 @click.option(
-    "--responsive",
-    is_flag=True,
-    default=False,
-    help="Enable multi-viewport deterministic layout audit checks.",
+    "--responsive/--no-responsive",
+    "responsive",
+    default=None,
+    help="Enable or disable multi-viewport deterministic layout audit checks.",
 )
 @click.option(
     "--visual/--no-visual",
@@ -176,7 +176,7 @@ def sta_test(
     browsers: tuple[str, ...] = (),
     viewports: tuple[str, ...] = (),
     themes: tuple[str, ...] = (),
-    responsive: bool = False,
+    responsive: bool | None = None,
     visual: bool | None = None,
     visual_threshold: float | None = None,
 ) -> None:
@@ -490,7 +490,7 @@ def sta_test(
         and not browsers
         and not viewports
         and not themes
-        and not responsive
+        and responsive is None
         and visual is None
         and visual_threshold is None
         and not start_cmd

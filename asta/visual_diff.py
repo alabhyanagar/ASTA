@@ -14,12 +14,13 @@ import threading
 import warnings
 from dataclasses import dataclass
 from typing import Any, Literal
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from PIL import Image, ImageChops, ImageDraw
 from pydantic import BaseModel, ConfigDict, Field
 
 MAX_VISUAL_IMAGE_PIXELS: int = 32_000_000
+MAX_VISUAL_IMAGE_BYTES: int = 96 * 1024 * 1024  # input byte cap before decode
 
 _HIGHLIGHT_RGBA: tuple[int, int, int, int] = (255, 46, 99, 255)  # #ff2e63
 _OVERLAY_HIGHLIGHT_RGBA: tuple[int, int, int, int] = (255, 46, 99, 170)
@@ -75,16 +76,51 @@ class _DomNode:
     role: str
 
 
+def _normalize_url_for_key(raw: str) -> tuple[str, str]:
+    """Return (slug_source_path, normalized_identity) without leaking secrets.
+
+    Slug comes from the path only — never the query, which may carry
+    tokens. Identity normalizes scheme/host case, default ports, fragment,
+    trailing slash and query ordering so equivalent URLs share a baseline,
+    while different queries still digest differently.
+    """
+    parsed = urlsplit(raw)
+    if parsed.scheme and parsed.netloc:
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").lower()
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+            port = None
+        authority = f"{host}:{port}" if port else host
+        path = parsed.path or "/"
+        if len(path) > 1:
+            path = path.rstrip("/")
+        query = urlencode(sorted(parse_qsl(parsed.query, keep_blank_values=True)))
+        identity = f"{scheme}://{authority}{path}"
+        if query:
+            identity += f"?{query}"
+        return path, identity
+    # Route-only input: strip query/fragment from slug and identity alike.
+    path = raw.split("?", 1)[0].split("#", 1)[0] or "/"
+    if len(path) > 1:
+        path = path.rstrip("/")
+    query = ""
+    if "?" in raw:
+        query = urlencode(
+            sorted(parse_qsl(raw.split("?", 1)[1].split("#", 1)[0], keep_blank_values=True))
+        )
+    identity = path + (f"?{query}" if query else "")
+    return path, identity
+
+
 def make_snapshot_key(url_or_route: str) -> str:
     """Normalize a URL or route into a deterministic filename-safe snapshot key."""
     raw = url_or_route.strip()
-    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
-
-    parsed = urlsplit(raw)
-    if parsed.scheme and parsed.netloc:
-        slug_source = f"{parsed.path} {parsed.query}".strip()
-    else:
-        slug_source = raw
+    slug_source, identity = _normalize_url_for_key(raw)
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:12]
 
     normalized = re.sub(r"[^a-z0-9_-]+", "-", slug_source.lower())
     normalized = re.sub(r"-{2,}", "-", normalized).strip("-_")
@@ -96,10 +132,33 @@ def make_snapshot_key(url_or_route: str) -> str:
     return f"{normalized}_{digest}"
 
 
+def canonical_viewport_name(raw: str) -> str:
+    """Canonicalize a viewport preset/WxH to ``WxH`` (baseline identity)."""
+    from asta.worker.layout_audit import parse_viewport_spec
+
+    _name, width, height = parse_viewport_spec(str(raw).strip().lower())
+    return f"{width}x{height}"
+
+
+def validate_png_bytes(raw_bytes: bytes) -> tuple[int, int]:
+    """Validate bytes are a decodable PNG within caps; return (width, height)."""
+    img = _open_safe_rgba(raw_bytes)
+    try:
+        return img.size
+    finally:
+        img.close()
+
+
 def _open_safe_rgba(raw_bytes: bytes) -> Image.Image:
     """Decode PNG/image bytes to RGBA while enforcing ``MAX_VISUAL_IMAGE_PIXELS``."""
     if not raw_bytes:
         raise ValueError("Empty image bytes")
+    if len(raw_bytes) > MAX_VISUAL_IMAGE_BYTES:
+        raise ValueError(
+            f"Image byte size ({len(raw_bytes)}) exceeds limit ({MAX_VISUAL_IMAGE_BYTES})"
+        )
+    if not raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("Image is not a PNG (bad magic bytes)")
 
     pixel_limit = MAX_VISUAL_IMAGE_PIXELS
     if pixel_limit <= 0:
@@ -112,6 +171,8 @@ def _open_safe_rgba(raw_bytes: bytes) -> Image.Image:
             with warnings.catch_warnings():
                 warnings.simplefilter("error", Image.DecompressionBombWarning)
                 with Image.open(io.BytesIO(raw_bytes)) as img:
+                    if img.format != "PNG":
+                        raise ValueError(f"Image format is {img.format!r}, expected PNG")
                     w, h = img.size
                     if w <= 0 or h <= 0:
                         raise ValueError(f"Invalid image dimensions: {w}x{h}")
@@ -158,7 +219,7 @@ def _render_dimension_mismatch_diff(
     baseline_rgba: Image.Image,
     actual_rgba: Image.Image,
     channel_tolerance: int,
-) -> bytes:
+) -> tuple[bytes, int]:
     """Render a padded canvas with dimmed baseline, delta overlay, and magenta bounds."""
     w1, h1 = baseline_rgba.size
     w2, h2 = actual_rgba.size
@@ -180,6 +241,7 @@ def _render_dimension_mismatch_diff(
     overlay_layer.paste(overlay, (0, 0), delta_mask)
     canvas = Image.alpha_composite(canvas, overlay_layer)
 
+    changed_pixels = int(delta_mask.histogram()[255])
     draw = ImageDraw.Draw(canvas)
     if w1 > 0 and h1 > 0:
         draw.rectangle(
@@ -194,7 +256,7 @@ def _render_dimension_mismatch_diff(
             width=2 if min(w2, h2) >= 4 else 1,
         )
 
-    return _encode_png(canvas)
+    return _encode_png(canvas), changed_pixels
 
 
 def _normalize_dom_groups(
@@ -204,8 +266,8 @@ def _normalize_dom_groups(
     for entry in fp_list:
         if not isinstance(entry, dict):
             continue
-        tag = str(entry.get("tag") or "").strip().lower() or "unknown"
-        role = str(entry.get("role") or "").strip().lower()
+        tag = (str(entry.get("tag") or "").strip().lower() or "unknown")[:64]
+        role = str(entry.get("role") or "").strip().lower()[:64]
         try:
             x = float(entry.get("x") or 0.0)
             y = float(entry.get("y") or 0.0)
@@ -362,7 +424,7 @@ def compare_png_bytes(
                 None,
             )
 
-        mismatch_bytes = _render_dimension_mismatch_diff(
+        mismatch_bytes, mismatch_changed = _render_dimension_mismatch_diff(
             baseline_img, actual_img, int(channel_tolerance)
         )
         mismatch_sha256 = hashlib.sha256(mismatch_bytes).hexdigest()
@@ -381,8 +443,8 @@ def compare_png_bytes(
                 baseline_width=w1,
                 baseline_height=h1,
                 total_pixels=total_pixels,
-                changed_pixels=total_pixels,
-                diff_ratio=1.0,
+                changed_pixels=mismatch_changed,
+                diff_ratio=(mismatch_changed / total_pixels) if total_pixels else 0.0,
                 max_diff_ratio=float(max_diff_ratio),
                 channel_tolerance=int(channel_tolerance),
                 dimension_mismatch=True,

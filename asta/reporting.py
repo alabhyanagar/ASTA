@@ -633,6 +633,10 @@ def _single_provenance_value(value: Any) -> str | None:
     if isinstance(value, str):
         text = value.strip()
         return text or None
+    if isinstance(value, list) and len(value) > 1:
+        parts = [_single_provenance_value(item) for item in value]
+        joined = ", ".join(part for part in parts if part)
+        return joined or None
     if isinstance(value, list) and len(value) == 1:
         item = value[0]
         if isinstance(item, str):
@@ -1351,9 +1355,17 @@ class ReportComposer:
                 continue
             if check["check_id"] in checks_with_nested_findings:
                 continue
-            kind = {"Failed": "test_failure", "Flaky": "flaky_result", "Error": "execution_error"}[
-                status
-            ]
+            reason_l = str(check.get("reason") or "").lower()
+            if "visual regression" in reason_l or "missing visual baseline" in reason_l:
+                kind = "visual_regression"
+            elif "layout defect" in reason_l:
+                kind = "layout_defect"
+            else:
+                kind = {
+                    "Failed": "test_failure",
+                    "Flaky": "flaky_result",
+                    "Error": "execution_error",
+                }[status]
             findings.append(
                 {
                     "check_id": check["check_id"],

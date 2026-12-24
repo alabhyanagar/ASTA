@@ -1075,7 +1075,7 @@ def approve_command_impl(
             "data": {"project_id": project.id, "project_name": project.name},
         }
 
-    from asta.planner_specs import extract_browser_from_check_key, resolve_visual_config
+    from asta.planner_specs import extract_browser_from_check_key
 
     prev_visual_cfg: dict[str, Any] | None = None
     prev_browsers: list[str] = []
@@ -1242,8 +1242,9 @@ def approve_command_impl(
                     **prev_visual_cfg,
                     "browsers": prev_browsers or ["chromium"],
                 }
-            elif cfg_data.get("visual"):
-                rebind_visual_cfg = resolve_visual_config(cfg_data.get("visual"))
+            # Never invent visual config from current asta.toml at approve
+            # time: the approver must bind only what the reviewed plan
+            # contained. New [visual] config applies to the next plan.
 
             api_exec, _ = _resolve_api_plan_inputs(
                 Path(project.source_path),

@@ -24,6 +24,18 @@ from asta.persistence import (
 from asta.visual_diff import make_snapshot_key
 
 
+def _png_bytes(tag: str) -> bytes:
+    """Distinct valid PNG per tag (baseline approval validates PNG content)."""
+    import io
+
+    from PIL import Image
+
+    digest = hashlib.sha256(tag.encode()).digest()
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), (digest[0], digest[1], digest[2])).save(buf, format="PNG")
+    return buf.getvalue()
+
+
 def _write_blob(pm: PersistenceManager, content: bytes) -> tuple[str, Path]:
     digest = hashlib.sha256(content).hexdigest()
     path = pm.artifacts_dir / "by_hash" / digest[:2] / digest[2:4] / digest
@@ -132,8 +144,8 @@ def test_migration_1_6_0_upgrades_1_5_0_db_idempotently(tmp_path: Path) -> None:
 
 def test_upsert_get_list_delete_visual_baseline_and_validation(tmp_path: Path) -> None:
     pm = PersistenceManager(tmp_path)
-    h1, blob1 = _write_blob(pm, b"\x89PNG\r\n\x1a\nONE")
-    h2, _blob2 = _write_blob(pm, b"\x89PNG\r\n\x1a\nTWO")
+    h1, blob1 = _write_blob(pm, _png_bytes("ONE"))
+    h2, _blob2 = _write_blob(pm, _png_bytes("TWO"))
     missing_hash = hashlib.sha256(b"not-stored").hexdigest()
 
     with pytest.raises(ValueError, match="hex"):
@@ -161,8 +173,8 @@ def test_upsert_get_list_delete_visual_baseline_and_validation(tmp_path: Path) -
             content_hash=missing_hash,
         )
 
-    tampered_hash, tampered_path = _write_blob(pm, b"\x89PNG\r\n\x1a\nORIG")
-    tampered_path.write_bytes(b"\x89PNG\r\n\x1a\nTAMPERED")
+    tampered_hash, tampered_path = _write_blob(pm, _png_bytes("ORIG"))
+    tampered_path.write_bytes(_png_bytes("TAMPERED"))
     with pytest.raises(ValueError, match="mismatch"):
         pm.upsert_visual_baseline(
             project_id="proj_a",
@@ -252,7 +264,7 @@ def test_backup_validates_visual_baselines_references(tmp_path: Path) -> None:
     workspace = tmp_path / "ws_backup"
     backup_root = tmp_path / "backups"
     pm = PersistenceManager(workspace)
-    digest, blob_path = _write_blob(pm, b"\x89PNG\r\n\x1a\nBACKUP")
+    digest, blob_path = _write_blob(pm, _png_bytes("BACKUP"))
     pm.upsert_visual_baseline(
         project_id="proj_bkp",
         snapshot_key="home_bkp",
@@ -268,7 +280,7 @@ def test_backup_validates_visual_baselines_references(tmp_path: Path) -> None:
     assert backup_path.is_dir()
 
     # Corrupt blob is rejected
-    blob_path.write_bytes(b"\x89PNG\r\n\x1a\nCORRUPT")
+    blob_path.write_bytes(_png_bytes("CORRUPT"))
     with pytest.raises(BackupIntegrityError, match="visual_baselines|missing or corrupt"):
         bm.create_backup("corrupt")
 
@@ -289,8 +301,8 @@ def test_backup_validates_visual_baselines_references(tmp_path: Path) -> None:
 
 def test_delete_project_data_gc_preserves_shared_visual_baseline_blob(tmp_path: Path) -> None:
     pm = PersistenceManager(tmp_path)
-    shared_hash, shared_blob = _write_blob(pm, b"\x89PNG\r\n\x1a\nSHARED")
-    only_a_hash, only_a_blob = _write_blob(pm, b"\x89PNG\r\n\x1a\nONLY_A")
+    shared_hash, shared_blob = _write_blob(pm, _png_bytes("SHARED"))
+    only_a_hash, only_a_blob = _write_blob(pm, _png_bytes("ONLY_A"))
 
     pm.upsert_visual_baseline(
         project_id="proj_a",
@@ -371,16 +383,16 @@ def test_baseline_cli_approve_list_delete_and_guards(tmp_path: Path, monkeypatch
         attempt_id=attempt_id,
     )
 
-    clean_png = b"\x89PNG\r\n\x1a\nCLEAN1"
+    clean_png = _png_bytes("CLEAN1")
     clean_art = pm.artifact_manager.store_artifact(
         attempt_id, "screenshot", clean_png, redaction_state="checked_clean"
     )
-    route_png = b"\x89PNG\r\n\x1a\nROUTE2"
+    route_png = _png_bytes("ROUTE2")
     route_art = pm.artifact_manager.store_artifact(
         attempt_id, "screenshot", route_png, redaction_state="checked_clean"
     )
     quarantined_art = pm.artifact_manager.store_artifact(
-        attempt_id, "screenshot", b"\x89PNG\r\n\x1a\nSECRET", redaction_state="quarantined"
+        attempt_id, "screenshot", _png_bytes("SECRET"), redaction_state="quarantined"
     )
     fp = [{"tag": "button", "role": "button", "x": 4, "y": 8, "w": 80, "h": 32}]
 
@@ -551,7 +563,7 @@ def test_baseline_cli_approve_list_delete_and_guards(tmp_path: Path, monkeypatch
     assert bad_browser.exit_code == 2, bad_browser.output
 
     # 10. Tampered blob on disk blocks approval -> exit 2
-    Path(clean_art["file_path"]).write_bytes(b"\x89PNG\r\n\x1a\nTAMPERED")
+    Path(clean_art["file_path"]).write_bytes(_png_bytes("TAMPERED"))
     approve_tampered = runner.invoke(
         cli,
         [
@@ -653,7 +665,7 @@ def test_baseline_approve_rejects_non_visual_artifact_type_from_db(
         attempt_id, "stdout", b"not a screenshot", redaction_state="checked_clean"
     )
     spoofed_diff = pm.artifact_manager.store_artifact(
-        attempt_id, "visual_diff", b"\x89PNG\r\n\x1a\nDIFF", redaction_state="checked_clean"
+        attempt_id, "visual_diff", _png_bytes("DIFF"), redaction_state="checked_clean"
     )
     summary = {
         "run_id": run_id,
@@ -753,13 +765,13 @@ def test_baseline_viewport_preset_and_dimensions_matching(
     )
 
     desk_art = pm.artifact_manager.store_artifact(
-        attempt_id, "screenshot", b"\x89PNG\r\n\x1a\nDESK", redaction_state="checked_clean"
+        attempt_id, "screenshot", _png_bytes("DESK"), redaction_state="checked_clean"
     )
     mob_art = pm.artifact_manager.store_artifact(
-        attempt_id, "screenshot", b"\x89PNG\r\n\x1a\nMOB", redaction_state="checked_clean"
+        attempt_id, "screenshot", _png_bytes("MOB"), redaction_state="checked_clean"
     )
     legacy_art = pm.artifact_manager.store_artifact(
-        attempt_id, "screenshot", b"\x89PNG\r\n\x1a\nLEG", redaction_state="checked_clean"
+        attempt_id, "screenshot", _png_bytes("LEG"), redaction_state="checked_clean"
     )
     summary = {
         "run_id": run_id,
@@ -916,13 +928,13 @@ def test_baseline_approve_all_skips_unkeyed_and_validates_batch_atomically(
     )
 
     keyed_art_1 = pm.artifact_manager.store_artifact(
-        attempt_id, "screenshot", b"\x89PNG\r\n\x1a\nKEYED1", redaction_state="checked_clean"
+        attempt_id, "screenshot", _png_bytes("KEYED1"), redaction_state="checked_clean"
     )
     keyed_art_2 = pm.artifact_manager.store_artifact(
-        attempt_id, "screenshot", b"\x89PNG\r\n\x1a\nKEYED2", redaction_state="checked_clean"
+        attempt_id, "screenshot", _png_bytes("KEYED2"), redaction_state="checked_clean"
     )
     unkeyed_art = pm.artifact_manager.store_artifact(
-        attempt_id, "screenshot", b"\x89PNG\r\n\x1a\nFAIL1", redaction_state="checked_clean"
+        attempt_id, "screenshot", _png_bytes("FAIL1"), redaction_state="checked_clean"
     )
 
     # 1. _verify_candidate_artifact rejects blank/whitespace identity fields before commit.

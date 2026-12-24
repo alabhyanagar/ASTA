@@ -271,6 +271,7 @@ ASTA_TOML_SCHEMA = {
                 "viewports": {
                     "type": "array",
                     "minItems": 1,
+                    "maxItems": 12,
                     "items": {
                         "type": "string",
                         "pattern": "^(mobile|tablet|desktop|[0-9]{3,4}x[0-9]{3,4})$",

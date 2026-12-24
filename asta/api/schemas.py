@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from asta.schema import MAX_WORKERS_LIMIT
 
@@ -88,12 +88,19 @@ class PlanCreateRequest(_StrictModel):
     from_run_id: str | None = None
     no_ai: bool = False
     model: str | None = None
-    browsers: list[str] | None = None
-    viewports: list[str] | None = None
-    themes: list[str] | None = None
-    responsive: bool = False
+    browsers: list[str] | None = Field(default=None, max_length=3)
+    viewports: list[str] | None = Field(default=None, max_length=12)
+    themes: list[str] | None = Field(default=None, max_length=2)
+    responsive: bool | None = None
     visual: bool | None = None
     visual_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+
+    @field_validator("visual_threshold", mode="before")
+    @classmethod
+    def _reject_bool_threshold(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("visual_threshold must be a number, not a boolean")
+        return value
 
 
 class PlanPatchRequest(_StrictModel):

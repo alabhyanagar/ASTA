@@ -660,6 +660,17 @@ class MigrationManager:
             except Exception as exc:
                 if conn.in_transaction:
                     conn.rollback()
+                # Concurrent first-init race: another process may have
+                # applied this migration while we waited for the write lock.
+                try:
+                    row = conn.execute(
+                        "SELECT 1 FROM schema_migrations WHERE version = ?",
+                        (migration.version,),
+                    ).fetchone()
+                except Exception:
+                    row = None
+                if row is not None:
+                    return True
                 print(f"Migration {migration.version} failed: {exc}")
                 return False
 
@@ -1437,6 +1448,39 @@ class RetentionManager:
 # ==============================================================================
 
 
+_VISUAL_BROWSERS = frozenset({"chromium", "firefox", "webkit"})
+_VISUAL_THEMES = frozenset({"light", "dark"})
+
+
+def _canonical_baseline_identity(
+    snapshot_key: str, browser: str, viewport: str, theme: str
+) -> tuple[str, str, str, str]:
+    """Validate + canonicalize a visual baseline matrix identity.
+
+    Viewport presets canonicalize to WxH so "desktop" and "1280x720" are
+    the same baseline instead of silently orphaning into no_baseline.
+    """
+    import re as _re
+
+    key = str(snapshot_key or "").strip()
+    if not _re.fullmatch(r"[A-Za-z0-9._-]{1,160}", key):
+        raise ValueError(f"Invalid snapshot_key {snapshot_key!r}")
+    norm_browser = str(browser or "").strip().lower()
+    if norm_browser not in _VISUAL_BROWSERS:
+        raise ValueError(
+            f"Unsupported browser {browser!r}; allowed: {', '.join(sorted(_VISUAL_BROWSERS))}"
+        )
+    norm_theme = str(theme or "").strip().lower()
+    if norm_theme not in _VISUAL_THEMES:
+        raise ValueError(
+            f"Unsupported theme {theme!r}; allowed: {', '.join(sorted(_VISUAL_THEMES))}"
+        )
+    from asta.visual_diff import canonical_viewport_name
+
+    norm_viewport = canonical_viewport_name(str(viewport or ""))
+    return key, norm_browser, norm_viewport, norm_theme
+
+
 class PersistenceManager:
     """Main persistence manager coordinating all components."""
 
@@ -1605,10 +1649,11 @@ class PersistenceManager:
         approved_by: str = "local_user",
     ) -> dict[str, Any]:
         """Validate a content-addressed PNG blob and upsert a visual baseline record."""
-        if not project_id or not snapshot_key or not browser or not viewport or not theme:
-            raise ValueError(
-                "project_id, snapshot_key, browser, viewport, and theme must be non-empty"
-            )
+        if not project_id:
+            raise ValueError("project_id must be non-empty")
+        snapshot_key, browser, viewport, theme = _canonical_baseline_identity(
+            snapshot_key, browser, viewport, theme
+        )
         if not _is_sha256_hex(content_hash):
             raise ValueError(
                 f"content_hash must be 64 lowercase hex characters, got {content_hash!r}"
@@ -1628,6 +1673,23 @@ class PersistenceManager:
             raise ValueError(
                 f"Baseline blob integrity mismatch for {content_hash}: actual sha256={actual_hash}"
             )
+        # Baseline blobs must be real PNGs, not arbitrary bytes.
+        from asta.visual_diff import validate_png_bytes
+
+        try:
+            validate_png_bytes(hash_path.read_bytes())
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"Baseline blob is not a valid PNG: {exc}") from exc
+        if dom_fingerprint is not None:
+            sanitized_fp: list[dict[str, Any]] = []
+            for entry in list(dom_fingerprint)[:150]:
+                if not isinstance(entry, dict):
+                    continue
+                clean = dict(entry)
+                clean["tag"] = str(clean.get("tag") or "")[:64]
+                clean["role"] = str(clean.get("role") or "")[:64]
+                sanitized_fp.append(clean)
+            dom_fingerprint = sanitized_fp
 
         baseline_id = (
             "vbl_"
@@ -1698,6 +1760,12 @@ class PersistenceManager:
         theme: str = "light",
     ) -> dict[str, Any] | None:
         """Return a stored visual baseline record for the exact matrix key, or None."""
+        try:
+            snapshot_key, browser, viewport, theme = _canonical_baseline_identity(
+                snapshot_key, browser, viewport, theme
+            )
+        except ValueError:
+            return None
         with _sqlite_connection(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
             tables = ArtifactManager._existing_tables(conn)
@@ -1721,6 +1789,17 @@ class PersistenceManager:
         theme: str | None = None,
     ) -> list[dict[str, Any]]:
         """List stored visual baselines for a project with optional matrix filters."""
+        if browser is not None:
+            browser = str(browser).strip().lower()
+        if theme is not None:
+            theme = str(theme).strip().lower()
+        if viewport is not None:
+            try:
+                from asta.visual_diff import canonical_viewport_name
+
+                viewport = canonical_viewport_name(viewport)
+            except ValueError:
+                return []
         query = "SELECT * FROM visual_baselines WHERE project_id = ?"
         params: list[Any] = [project_id]
         if browser is not None:
@@ -1742,17 +1821,46 @@ class PersistenceManager:
         return [self._visual_baseline_row_to_dict(row) for row in rows]
 
     def delete_visual_baseline(self, project_id: str, baseline_id: str) -> bool:
-        """Delete a single visual baseline row for (project_id, baseline_id)."""
+        """Delete a baseline row; reclaim its blob if nothing else references it."""
         with self.get_connection(), _sqlite_connection(self.db_path) as conn:
             tables = ArtifactManager._existing_tables(conn)
             if "visual_baselines" not in tables:
                 return False
-            cursor = conn.execute(
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT content_hash, file_path FROM visual_baselines "
+                "WHERE project_id = ? AND baseline_id = ?",
+                (project_id, baseline_id),
+            ).fetchone()
+            if row is None:
+                conn.rollback()
+                return False
+            content_hash, file_path = row[0], row[1]
+            conn.execute(
                 "DELETE FROM visual_baselines WHERE project_id = ? AND baseline_id = ?",
                 (project_id, baseline_id),
             )
+            still_referenced = False
+            for table in ("visual_baselines", "artifacts", "run_artifacts"):
+                if table in tables:
+                    found = conn.execute(
+                        f"SELECT 1 FROM {table} WHERE content_hash = ? LIMIT 1",
+                        (content_hash,),
+                    ).fetchone()
+                    if found:
+                        still_referenced = True
+                        break
+            if not still_referenced and file_path:
+                # Unlink while holding the write lock so a concurrent
+                # approve cannot re-reference the blob mid-delete.
+                try:
+                    blob = Path(file_path).resolve()
+                    if blob.is_relative_to(self.artifacts_dir.resolve()) and blob.is_file():
+                        blob.unlink()
+                except OSError:
+                    pass
             conn.commit()
-            return cursor.rowcount > 0
+            return True
 
     def has_active_run_for_project(
         self, project_id: str, extra_run_ids: list[str] | None = None
@@ -2033,15 +2141,47 @@ class PersistenceManager:
             finally:
                 conn.close()
 
-        for content_hash in unreferenced_hashes:
-            file_path = Path(candidate_files[content_hash])
+        if unreferenced_hashes:
+            # Re-check references under a write lock and unlink while
+            # holding it: a concurrent baseline approve must not end up
+            # pointing at a blob deleted after our first check.
+            conn = connect_sqlite(self.db_path, timeout=30)
             try:
-                resolved_art = file_path.resolve()
-                if resolved_art.is_relative_to(artifacts_root) and resolved_art.is_file():
-                    resolved_art.unlink()
-                    removed_files.append(str(resolved_art))
-            except OSError:
-                pass
+                conn.execute("BEGIN IMMEDIATE")
+                tables = {
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    ).fetchall()
+                }
+                referenced_now: set[str] = set()
+                for table in ("artifacts", "run_artifacts", "visual_baselines"):
+                    if table in tables:
+                        referenced_now.update(
+                            row[0]
+                            for row in conn.execute(
+                                f"SELECT DISTINCT content_hash FROM {table}"
+                            ).fetchall()
+                        )
+                for content_hash in unreferenced_hashes:
+                    if content_hash in referenced_now:
+                        retained_shared_hashes.append(content_hash)
+                        continue
+                    file_path = Path(candidate_files[content_hash])
+                    try:
+                        resolved_art = file_path.resolve()
+                        if resolved_art.is_relative_to(artifacts_root) and resolved_art.is_file():
+                            resolved_art.unlink()
+                            removed_files.append(str(resolved_art))
+                    except OSError:
+                        pass
+                conn.commit()
+            except Exception:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+            finally:
+                conn.close()
 
         return {
             "project_id": project_id,

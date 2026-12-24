@@ -503,10 +503,10 @@ def _render_plan_list(project: Any, rows: list[dict[str, Any]]) -> None:
     help="Color-scheme theme(s): light, dark (comma-separated or repeatable).",
 )
 @click.option(
-    "--responsive",
-    is_flag=True,
-    default=False,
-    help="Enable multi-viewport deterministic layout audit checks.",
+    "--responsive/--no-responsive",
+    "responsive",
+    default=None,
+    help="Enable or disable multi-viewport deterministic layout audit checks.",
 )
 @click.option(
     "--visual/--no-visual",
@@ -622,7 +622,7 @@ def sta_plan(
     browsers: tuple[str, ...] = (),
     viewports: tuple[str, ...] = (),
     themes: tuple[str, ...] = (),
-    responsive: bool = False,
+    responsive: bool | None = None,
     visual: bool | None = None,
     visual_threshold: float | None = None,
 ) -> None:
@@ -876,6 +876,28 @@ def sta_plan(
             api_execution["allowed_hosts"] = [origin]
             api_execution["allow_private_targets"] = True
 
+    # Validate visual config before any side effects (spec import, AI advisory).
+    from asta.planner_specs import resolve_visual_config
+
+    try:
+        visual_config = resolve_visual_config(
+            config_data.get("visual"),
+            browsers=list(browsers) if browsers else None,
+            viewports=list(viewports) if viewports else None,
+            themes=list(themes) if themes else None,
+            responsive=responsive,
+            visual=visual,
+            visual_threshold=visual_threshold,
+        )
+    except ValueError as exc:
+        raise AstaCliError(
+            str(exc),
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="invalid_usage",
+            error_code="invalid_config",
+            command="plan",
+        ) from exc
+
     from asta.adapters.playwright_crawler import (
         import_workspace_playwright_specs,
         prepare_black_box_plan_inputs,
@@ -965,27 +987,6 @@ def sta_plan(
         )
         if advisory is not None:
             advisory_payload = advisory.model_dump()
-
-    from asta.planner_specs import resolve_visual_config
-
-    try:
-        visual_config = resolve_visual_config(
-            config_data.get("visual"),
-            browsers=list(browsers) if browsers else None,
-            viewports=list(viewports) if viewports else None,
-            themes=list(themes) if themes else None,
-            responsive=responsive,
-            visual=visual,
-            visual_threshold=visual_threshold,
-        )
-    except ValueError as exc:
-        raise AstaCliError(
-            str(exc),
-            exit_code=EXIT_BLOCKED_OR_INVALID,
-            status="invalid_usage",
-            error_code="invalid_config",
-            command="plan",
-        ) from exc
 
     previous_plan = project.get_current_plan(workspace_path)
     max_existing_rev = max((p.plan_revision for p in existing_plans), default=0)

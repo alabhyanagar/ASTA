@@ -20,6 +20,7 @@ from asta.worker.docker_sandbox import DockerSandbox
 from asta.worker.layout_audit import (
     DEFAULT_THEMES,
     DEFAULT_VIEWPORTS,
+    MAX_VIEWPORTS,
     RESPONSIVE_DEFECT_KINDS,
     SUPPORTED_BROWSERS,
     parse_viewport_spec,
@@ -63,6 +64,13 @@ def _validate_playwright_visual_spec(check: PlanCheck, spec: dict[str, Any]) -> 
             raise PreflightError(
                 f"Playwright check '{label}' viewports must be a non-empty list."
             )
+        if len(viewports) > MAX_VIEWPORTS:
+            raise PreflightError(
+                f"Playwright check '{label}' has too many viewports "
+                f"({len(viewports)}); maximum is {MAX_VIEWPORTS}."
+            )
+        seen_vp_names: set[str] = set()
+        seen_vp_dims: set[tuple[int, int]] = set()
         for idx, entry in enumerate(viewports):
             if not isinstance(entry, dict):
                 raise PreflightError(
@@ -91,6 +99,16 @@ def _validate_playwright_visual_spec(check: PlanCheck, spec: dict[str, Any]) -> 
                     f"Playwright check '{label}' viewports[{idx}] is invalid: {exc}"
                 ) from exc
             norm_name = name.strip().lower()
+            if norm_name in seen_vp_names:
+                raise PreflightError(
+                    f"Playwright check '{label}' has duplicate viewport name '{name}'."
+                )
+            if (width, height) in seen_vp_dims:
+                raise PreflightError(
+                    f"Playwright check '{label}' has duplicate viewport dimensions {width}x{height}."
+                )
+            seen_vp_names.add(norm_name)
+            seen_vp_dims.add((width, height))
             if norm_name in DEFAULT_VIEWPORTS and (width, height) != DEFAULT_VIEWPORTS[norm_name]:
                 raise PreflightError(
                     f"Playwright check '{label}' viewports[{idx}] preset '{name}' does not match expected dimensions."
@@ -123,6 +141,10 @@ def _validate_playwright_visual_spec(check: PlanCheck, spec: dict[str, Any]) -> 
             raise PreflightError(
                 f"Playwright check '{label}' channel_tolerance must be an integer in [0, 255]."
             )
+    if spec.get("responsive") is True and not spec.get("responsive_checks"):
+        raise PreflightError(
+            f"Playwright check '{label}' enables responsive audit but responsive_checks is empty."
+        )
     if "responsive_checks" in spec and spec["responsive_checks"] is not None:
         rc = spec["responsive_checks"]
         if not isinstance(rc, list) or any(

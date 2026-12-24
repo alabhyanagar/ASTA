@@ -307,7 +307,9 @@ def evaluate_playwright_visual_and_layout(
     default_browser = str(spec.get("browser") or "chromium").strip().lower()
     is_black_box = spec.get("execution_mode") == "black_box_web"
 
-    if not visual_enabled and not responsive_enabled and layout_audit_bytes is None:
+    if not visual_enabled and not responsive_enabled:
+        # A stale/fixture layout_audit.json must not fail a check that did
+        # not opt into responsive/visual auditing.
         return VisualLayoutEvaluation()
 
     try:
@@ -367,10 +369,13 @@ def evaluate_playwright_visual_and_layout(
                 raw_outcome_override="error",
                 reason_override=err_msg,
             )
-        if responsive_enabled and is_black_box:
+        if responsive_enabled:
             return VisualLayoutEvaluation(
                 raw_outcome_override="error",
-                reason_override="Required layout_audit.json evidence is missing for responsive check",
+                reason_override=(
+                    "Required layout_audit.json evidence is missing for responsive check"
+                    + ("" if is_black_box else " (responsive/visual auditing requires black-box execution)")
+                ),
             )
         return VisualLayoutEvaluation()
 
@@ -407,6 +412,118 @@ def evaluate_playwright_visual_and_layout(
             raw_outcome_override="error",
             reason_override=err_msg,
         )
+
+    # Fail-closed evidence validation: malformed, duplicate, or
+    # matrix-mismatched entries are an error, never a silent pass.
+    from asta.visual_diff import canonical_viewport_name as _canon_vp
+
+    def _evidence_error(message: str) -> VisualLayoutEvaluation:
+        return VisualLayoutEvaluation(
+            visual_diffs=(
+                [
+                    {
+                        **VisualDiffResult(
+                            snapshot_key="",
+                            browser=default_browser,
+                            viewport="",
+                            theme="",
+                            status="error",
+                            max_diff_ratio=max_diff_ratio,
+                            channel_tolerance=channel_tolerance,
+                            reason=message,
+                        ).model_dump(),
+                        "baseline_artifact_id": None,
+                        "actual_artifact_id": None,
+                        "diff_artifact_id": None,
+                    }
+                ]
+                if visual_enabled
+                else []
+            ),
+            visual_status="error" if visual_enabled else None,
+            raw_outcome_override="error",
+            reason_override=message,
+        )
+
+    expected_viewports: set[str] = set()
+    for vp in spec.get("viewports") or []:
+        raw_vp = vp.get("name") if isinstance(vp, dict) else vp
+        if isinstance(vp, dict) and vp.get("width") and vp.get("height"):
+            raw_vp = f"{vp['width']}x{vp['height']}"
+        try:
+            expected_viewports.add(_canon_vp(str(raw_vp)))
+        except ValueError:
+            return _evidence_error(f"Invalid viewport in bound execution spec: {raw_vp!r}")
+    expected_themes = {
+        str(t).strip().lower() for t in (spec.get("themes") or []) if str(t).strip()
+    }
+    allowed_defect_kinds = {
+        str(k).strip().lower()
+        for k in (spec.get("responsive_checks") or [])
+        if str(k).strip()
+    }
+    seen_matrix_keys: set[tuple[str, str, str, str]] = set()
+    seen_filenames: set[str] = set()
+    combos_by_snapshot: dict[str, set[tuple[str, str]]] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return _evidence_error("layout_audit.json contains a non-object entry")
+        e_browser = str(entry.get("browser") or default_browser).strip().lower()
+        if e_browser != default_browser:
+            return _evidence_error(
+                f"layout_audit.json browser {e_browser!r} does not match bound browser {default_browser!r}"
+            )
+        e_theme = str(entry.get("theme") or "light").strip().lower()
+        if expected_themes and e_theme not in expected_themes:
+            return _evidence_error(
+                f"layout_audit.json theme {e_theme!r} is outside the bound matrix {sorted(expected_themes)}"
+            )
+        try:
+            e_viewport = _canon_vp(str(entry.get("viewport") or "1280x720"))
+        except ValueError:
+            return _evidence_error(
+                f"layout_audit.json viewport {entry.get('viewport')!r} is invalid"
+            )
+        if expected_viewports and e_viewport not in expected_viewports:
+            return _evidence_error(
+                f"layout_audit.json viewport {e_viewport!r} is outside the bound matrix {sorted(expected_viewports)}"
+            )
+        e_snapshot = str(entry.get("snapshot_key") or "").strip()
+        if not e_snapshot and entry.get("url"):
+            e_snapshot = make_snapshot_key(str(entry["url"]))
+        matrix_key = (e_snapshot, e_browser, e_viewport, e_theme)
+        if matrix_key in seen_matrix_keys:
+            return _evidence_error(f"layout_audit.json has duplicate matrix entry {matrix_key}")
+        seen_matrix_keys.add(matrix_key)
+        combos_by_snapshot.setdefault(e_snapshot, set()).add((e_viewport, e_theme))
+        e_filename = str(entry.get("filename") or "").strip()
+        if e_filename:
+            if e_filename in seen_filenames:
+                return _evidence_error(
+                    f"layout_audit.json reuses screenshot filename {e_filename!r} for multiple entries"
+                )
+            seen_filenames.add(e_filename)
+        raw_defects_check = entry.get("defects", [])
+        if not isinstance(raw_defects_check, list) or any(
+            not isinstance(d, dict) for d in raw_defects_check
+        ):
+            return _evidence_error("layout_audit.json entry has malformed defects")
+        for defect in raw_defects_check:
+            kind = str(defect.get("kind") or "").strip().lower()
+            if not kind or (allowed_defect_kinds and kind not in allowed_defect_kinds):
+                return _evidence_error(
+                    f"layout_audit.json defect kind {kind!r} is not in the bound responsive checks"
+                )
+    if (visual_enabled or responsive_enabled) and expected_viewports and expected_themes:
+        expected_combos = {
+            (vp, theme) for vp in expected_viewports for theme in expected_themes
+        }
+        for snapshot, combos in combos_by_snapshot.items():
+            if combos != expected_combos:
+                return _evidence_error(
+                    "layout_audit.json matrix incomplete for snapshot "
+                    f"{snapshot!r}: got {sorted(combos)}, expected {sorted(expected_combos)}"
+                )
 
     layout_defects: list[dict[str, Any]] = []
     for entry in entries:
@@ -3732,18 +3849,21 @@ class WorkerRunner:
                     if lower == "pw_artifacts/layout_audit.json":
                         kind = "layout_audit"
                         priority = 0
+                    elif lower.startswith("pw_artifacts/visual__") and lower.endswith(".png"):
+                        kind = "screenshot"
+                        priority = 1
                     elif "axe" in lower and lower.endswith(".json"):
                         kind = "axe_results"
-                        priority = 1
+                        priority = 2
                     elif lower.endswith(".png"):
                         kind = "screenshot"
-                        priority = 2
+                        priority = 3
                     elif lower.endswith(".zip"):
                         kind = "trace"
-                        priority = 3
+                        priority = 4
                     elif lower.endswith(".webm"):
                         kind = "video"
-                        priority = 4
+                        priority = 5
                     else:
                         continue
                     pw_candidates.append((priority, rel, kind))

@@ -203,7 +203,7 @@ function makeFallbackSpecUrlConfig(cfg, proxyServer, storageStatePath, extraHead
 module.exports = {
   testDir: ${JSON.stringify(specsDir)},
   timeout: ${Math.max(10000, Number(cfg.timeout_seconds || 60) * 1000)},
-  outputDir: '/workspace/outputs/pw_artifacts',
+  outputDir: '/workspace/outputs/pw_spec_output', // separate: Playwright cleans outputDir; sweep evidence lives in pw_artifacts
   reporter: [['junit', { outputFile: '/workspace/outputs/specs_junit.xml' }]],
   use: {
     browserName: ${JSON.stringify(browserName)},

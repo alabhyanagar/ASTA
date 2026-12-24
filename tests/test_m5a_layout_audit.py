@@ -460,7 +460,7 @@ def test_explorer_runs_a11y_before_layout_loop_with_per_viewport_cap() -> None:
     assert a11y_pos < vp_loop_pos < layout_call_pos
     assert "maxTotalLayoutFindings" in _NODE_EXPLORE_SCRIPT
     assert "perViewportCap" in _NODE_EXPLORE_SCRIPT
-    assert "defects.slice(0, perViewportCap)" in _NODE_EXPLORE_SCRIPT
+    assert "balanced.length < perViewportCap" in _NODE_EXPLORE_SCRIPT  # round-robin by kind
 
 
 def test_contrast_skips_unparseable_bg_and_translucent_ancestor(tmp_path: Path) -> None:
