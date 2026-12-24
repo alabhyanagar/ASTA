@@ -12,8 +12,8 @@ from typing import Any
 from asta.adapters.manifest import AdapterRegistry, validate_command_args
 from asta.draft_manifest import load_and_verify_draft_dir
 from asta.language_boundary import LanguageBoundaryEngine
-from asta.models import Plan, Project, resolve_workspace_path
-from asta.planner import PlanCheck
+from asta.models import Project, resolve_workspace_path
+from asta.planner import Plan, PlanCheck
 from asta.recommendation import ApprovalBinding
 from asta.worker.auth_session import STORAGE_STATE_CONTAINER_PATH
 from asta.worker.docker_sandbox import DockerSandbox
@@ -469,6 +469,30 @@ def validate_approval_and_execution_bindings(
                         raise PreflightError(
                             f"Playwright black-box check '{check.capability_id}' references an unsafe spec filename."
                         )
+                from urllib.parse import urlsplit as _urlsplit
+
+                _target = str(spec.get("target_url") or "")
+                _tp = _urlsplit(_target)
+                if _tp.scheme not in {"http", "https"} or not _tp.hostname or _tp.username or _tp.password:
+                    raise PreflightError(
+                        f"Playwright black-box check '{check.capability_id}' target_url is invalid."
+                    )
+                _allowed = {
+                    str(t) for t in (net_policy.get("allowed_targets") or [])
+                }
+                for _u in spec.get("black_box_urls") or []:
+                    _up = _urlsplit(str(_u))
+                    if _up.scheme not in {"http", "https"} or not _up.hostname or _up.username or _up.password:
+                        raise PreflightError(
+                            f"Playwright black-box check '{check.capability_id}' has an invalid black_box_url: {_u!r}"
+                        )
+                    _origin = f"{_up.scheme}://{_up.netloc}"
+                    if _allowed and _origin not in _allowed and str(_u) not in _allowed:
+                        # Same-origin as target is always allowed.
+                        if _origin != f"{_tp.scheme}://{_tp.netloc}":
+                            raise PreflightError(
+                                f"Playwright black-box check '{check.capability_id}' black_box_url outside allowed targets: {_u!r}"
+                            )
                 if spec.get("workspace_specs") and (
                     not isinstance(spec.get("workspace_specs_sha256"), str)
                     or len(str(spec.get("workspace_specs_sha256"))) != 64

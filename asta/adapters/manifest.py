@@ -302,6 +302,38 @@ def validate_command_args(
                 raise ValueError(f"Invalid --maxfail value: {arg!r}")
             idx += 1
             continue
+        if arg in {"--headed", "--ui", "--passWithNoTests", "--forceExit"}:
+            raise ManifestValidationError(
+                f"Flag {arg!r} is not allowed in approved execution (hangs or masks results)"
+            )
+        _bounded = {
+            "--workers=": (1, 16),
+            "--maxWorkers=": (1, 16),
+            "--retries=": (0, 5),
+            "--max-failures=": (1, 1000),
+            "--count=": (1, 100),
+            "-count=": (1, 100),
+            "--parallel=": (1, 16),
+            "-parallel=": (1, 16),
+            "-p=": (1, 16),
+        }
+        for _prefix, (_lo, _hi) in _bounded.items():
+            if arg.startswith(_prefix):
+                _val = arg[len(_prefix) :]
+                if not _val.isdigit() or not (_lo <= int(_val) <= _hi):
+                    raise ManifestValidationError(
+                        f"Flag value out of bounds [{_lo},{_hi}]: {arg!r}"
+                    )
+        if arg.startswith(("--timeout=", "--global-timeout=", "-timeout=")):
+            _val = arg.split("=", 1)[1].rstrip("smh")
+            if not _val.isdigit() or int(_val) < 1:
+                raise ManifestValidationError(f"Invalid timeout flag value: {arg!r}")
+        if arg.startswith(("--reporter=", "--reporters=", "--settings=", "--config=")):
+            _val = arg.split("=", 1)[1]
+            if _val.startswith(("/", "\\")) or ".." in _val.split("/"):
+                raise ManifestValidationError(
+                    f"Config/reporter path must stay inside the project: {arg!r}"
+                )
         if any(arg.startswith(prefix) for prefix in prefix_flags):
             if any(arg.startswith(out_prefix) for out_prefix in output_path_prefixes):
                 _, val = arg.split("=", 1)

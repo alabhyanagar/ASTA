@@ -202,9 +202,11 @@ class SubprocessSandbox(BaseSandbox):
 
     def cleanup(self) -> None:
         """Release all resources. Idempotent and exception-safe."""
-        # 1. Kill process group if running
-        if self._process and self._process.poll() is None:
+        # 1. Kill process group unconditionally: grandchildren can outlive
+        # the main process in the same group.
+        if self._process_group_id is not None:
             self._kill_process_group(self._process_group_id)
+        if self._process and self._process.poll() is None:
             try:
                 self._process.wait(timeout=2)
             except subprocess.TimeoutExpired:
@@ -231,6 +233,10 @@ class SubprocessSandbox(BaseSandbox):
         self._prepared_request = None
         self._process = None
         self._process_group_id = None
+        try:
+            atexit.unregister(self.cleanup)
+        except Exception:
+            pass
         logger.debug(f"Subprocess sandbox {self.sandbox_id} cleaned up")
 
     # =========================================================================
@@ -246,12 +252,18 @@ class SubprocessSandbox(BaseSandbox):
         # Create workdir inside jail
         # workdir is like "/workspace" - make it relative
         rel_workdir = workdir.lstrip("/")
+        if ".." in Path(rel_workdir).parts:
+            raise ValueError(f"Workdir traversal disallowed: {workdir}")
         jailed_workdir = jail_root / rel_workdir
         jailed_workdir.mkdir(parents=True, exist_ok=True)
 
         # Bind-mount or copy sources
         for mount in mounts:
             source = Path(mount.source).resolve()
+            if any(part in {".ssh", ".aws", ".gnupg"} for part in source.parts) or source == Path.home().resolve():
+                raise ValueError(f"Sensitive mount source disallowed: {source}")
+            if ".." in Path(mount.target).parts:
+                raise ValueError(f"Mount target traversal disallowed: {mount.target}")
             # Mount target is absolute path inside sandbox (e.g., "/workspace/rw_mount")
             # We need to map it relative to the workdir, not the jail root
             # So "/workspace/rw_mount" with workdir="/workspace" -> "rw_mount"
@@ -260,7 +272,9 @@ class SubprocessSandbox(BaseSandbox):
                 target_rel = target_rel[len(rel_workdir) + 1 :]
             elif target_rel == rel_workdir:
                 target_rel = "."
-            target = jailed_workdir / target_rel
+            target = (jailed_workdir / target_rel).resolve()
+            if not target.is_relative_to(jail_root.resolve()):
+                raise ValueError(f"Mount target escapes jail: {mount.target}")
             target.parent.mkdir(parents=True, exist_ok=True)
 
             if sys.platform == "linux" and mount.read_only:
@@ -452,13 +466,19 @@ class SubprocessSandbox(BaseSandbox):
                 preexec_fn=preexec,
             )
 
-        # Send stdin if provided
+        # Send stdin in a thread: a child that never reads must not block
+        # past the execution deadline.
         if request.stdin_input and self._process.stdin:
-            try:
-                self._process.stdin.write(request.stdin_input)
-                self._process.stdin.close()
-            except Exception:
-                pass
+            import threading as _threading
+
+            def _feed() -> None:
+                try:
+                    self._process.stdin.write(request.stdin_input)
+                    self._process.stdin.close()
+                except Exception:
+                    pass
+
+            _threading.Thread(target=_feed, daemon=True).start()
 
         return self._process
 
@@ -490,9 +510,8 @@ class SubprocessSandbox(BaseSandbox):
                         remaining = output_limit - current_size
                         chunks.append(line[:remaining] + "\n[TRUNCATED]")
                         setattr(self, size_var, output_limit)
-                        break
-                    else:
-                        break
+                    # else: keep draining/discarding so the child never
+                    # blocks on a full pipe and dies as a false timeout.
         except Exception:
             pass
 
@@ -532,7 +551,8 @@ class SubprocessSandbox(BaseSandbox):
 
             time.sleep(poll_interval)
 
-        # Reap the child (no zombies) and close pipes so reader threads end.
+        # Kill any surviving grandchildren in the group, then reap.
+        self._kill_process_group(self._process_group_id)
         try:
             self._process.wait(timeout=5)
         except subprocess.TimeoutExpired:

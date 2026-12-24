@@ -35,7 +35,7 @@ export function Layout() {
       </a>
       <aside className="sidebar">
         <div className="brand">
-          ASTA <span>v{health?.version || '2.1.0'}</span>
+          ASTA{health?.version ? <span> v{health.version}</span> : null}
         </div>
         <nav aria-label="Primary navigation">
           <ul className="nav-list">

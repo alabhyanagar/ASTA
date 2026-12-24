@@ -117,8 +117,8 @@ def _parse_non_negative_float(raw: str | None, field_name: str) -> float:
         raise JUnitValidationError(
             f"Invalid float for JUnit attribute '{field_name}': {raw!r}"
         ) from exc
-    if value < 0.0:
-        raise JUnitValidationError(f"Negative JUnit duration '{field_name}': {value}")
+    if value < 0.0 or value != value or value in (float("inf"), float("-inf")):
+        raise JUnitValidationError(f"Invalid JUnit duration '{field_name}': {value}")
     return value
 
 
@@ -232,7 +232,24 @@ def parse_junit_xml(
             f"JUnit testcase count mismatch: suite tests={total_attr_sum}, testcase elements={len(cases)}"
         )
 
-    passed_count = max(0, total_attr_sum - failures_attr_sum - errors_attr_sum - skipped_attr_sum)
+    if cases:
+        _case_failures = sum(1 for c in cases if c.outcome == "failed")
+        _case_errors = sum(1 for c in cases if c.outcome == "error")
+        _case_skipped = sum(1 for c in cases if c.outcome == "skipped")
+        if (_case_failures, _case_errors, _case_skipped) != (
+            failures_attr_sum,
+            errors_attr_sum,
+            skipped_attr_sum,
+        ):
+            raise JUnitValidationError(
+                "JUnit suite counts disagree with testcase outcomes: "
+                f"attrs failures={failures_attr_sum} errors={errors_attr_sum} "
+                f"skipped={skipped_attr_sum}, cases failures={_case_failures} "
+                f"errors={_case_errors} skipped={_case_skipped}"
+            )
+    if failures_attr_sum + errors_attr_sum + skipped_attr_sum > total_attr_sum:
+        raise JUnitValidationError("JUnit suite counts exceed total tests")
+    passed_count = total_attr_sum - failures_attr_sum - errors_attr_sum - skipped_attr_sum
     tests_executed = max(0, total_attr_sum - skipped_attr_sum)
     return JUnitSummary(
         tests_total=total_attr_sum,
@@ -314,7 +331,8 @@ def parse_jest_json(
             elif status in {"pending", "skipped", "todo", "disabled"}:
                 outcome = "skipped"
             else:
-                outcome = "passed"
+                outcome = "error"
+                message = f"Unknown Jest assertion status: {status or '<missing>'}"
 
             cases.append(
                 JUnitCaseResult(
@@ -330,13 +348,14 @@ def parse_jest_json(
     tests_total = len(cases)
     passed_count = sum(1 for c in cases if c.outcome == "passed")
     failed_count = sum(1 for c in cases if c.outcome == "failed")
+    error_count = sum(1 for c in cases if c.outcome == "error")
     skipped_count = sum(1 for c in cases if c.outcome == "skipped")
     tests_executed = tests_total - skipped_count
 
     return JUnitSummary(
         tests_total=tests_total,
         failures_count=failed_count,
-        errors_count=0,
+        errors_count=error_count,
         skipped_count=skipped_count,
         passed_count=passed_count,
         tests_executed=tests_executed,
@@ -404,10 +423,10 @@ JEST_ADAPTER_MANIFEST = validate_manifest(
                 "--testPathIgnorePatterns=",
                 "--exclude=",
                 "--maxWorkers=",
-                "--forceExit",
+
                 "--detectOpenHandles",
                 "--no-cache",
-                "--passWithNoTests",
+
                 "--bail",
                 "--verbose",
                 "--no-file-parallelism",
@@ -630,9 +649,11 @@ class JestAdapter(BaseAdapter):
         if worker_meta_bytes:
             try:
                 meta = json.loads(worker_meta_bytes.decode("utf-8"))
+                if not isinstance(meta, dict):
+                    meta = {}
                 ver = meta.get("jest_version") or meta.get("vitest_version")
                 if isinstance(ver, str) and ver.strip():
-                    return ver.strip()
+                    return ver.strip()[:64]
             except (UnicodeDecodeError, json.JSONDecodeError):
                 pass
         # Fallback: try to parse from stdout

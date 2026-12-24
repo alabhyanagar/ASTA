@@ -186,10 +186,15 @@ def parse_trx_xml(
         except (ValueError, AttributeError):
             elapsed = 0.0
 
-        # Get test details
-        test_def = root.find(f".//trx:UnitTest[@id='{test_id}']", ns)
-        if test_def is None:
-            test_def = root.find(f".//UnitTest[@id='{test_id}']")
+        # Get test details (never interpolate target-controlled ids into XPath)
+        test_def = next(
+            (
+                el
+                for el in root.iter()
+                if el.tag.rsplit("}", 1)[-1] == "UnitTest" and el.get("id") == test_id
+            ),
+            None,
+        )
 
         classname = ""
         name = ""
@@ -210,6 +215,9 @@ def parse_trx_xml(
             failed_count += 1
         elif outcome in ("skipped", "notexecuted", "pending", "inprogress"):
             skipped_count += 1
+        else:
+            outcome = "error"
+            error_count += 1
 
         # Get error info
         msg = ""
@@ -243,8 +251,8 @@ def parse_trx_xml(
             )
         )
 
-    passed_count = max(0, total_count - failed_count - error_count - skipped_count)
-    tests_executed = max(0, total_count - skipped_count)
+    passed_count = total_count - failed_count - error_count - skipped_count
+    tests_executed = total_count - skipped_count
 
     return TRXSummary(
         tests_total=total_count,
@@ -458,9 +466,11 @@ class DotNetTestAdapter(BaseAdapter):
         if worker_meta_bytes:
             try:
                 meta = json.loads(worker_meta_bytes.decode("utf-8"))
+                if not isinstance(meta, dict):
+                    meta = {}
                 ver = meta.get("dotnet_version")
                 if isinstance(ver, str) and ver.strip():
-                    return ver.strip()
+                    return ver.strip()[:64]
             except (UnicodeDecodeError, json.JSONDecodeError):
                 pass
         # Fallback: try to parse from stdout

@@ -242,6 +242,55 @@ class SecretRedactor:
         r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
     )
     CANARY_RE = __import__("re").compile(r"\bASTA_TEST_SECRET_CANARY_[A-Za-z0-9_-]*\b")
+    # Dict keys whose values are secrets regardless of value shape.
+    _SECRET_KEY_TOKENS = frozenset(
+        {
+            "password",
+            "passwd",
+            "pwd",
+            "secret",
+            "token",
+            "auth",
+            "authorization",
+            "cookie",
+            "credential",
+            "credentials",
+            "session",
+            "apikey",
+        }
+    )
+    _SECRET_KEY_COMPOUNDS = (
+        "api_key",
+        "api-key",
+        "private_key",
+        "private-key",
+        "access_key",
+        "access-key",
+        "database_url",
+        "connection_string",
+        "secret_key",
+        "auth_token",
+        "access_token",
+        "refresh_token",
+        "session_id",
+        "sessionid",
+    )
+
+    @classmethod
+    def is_secret_key(cls, key: object) -> bool:
+        if not isinstance(key, str):
+            return False
+        lowered = key.lower()
+        if lowered.endswith(("_reference", "_ref", "_references")):
+            return False  # credential references (env:NAME) are not secrets
+        if any(compound in lowered for compound in cls._SECRET_KEY_COMPOUNDS):
+            return True
+        # Token-based: "auth" matches auth/auth_token but NOT
+        # authorized_targets / author / authority.
+        import re as _re
+
+        tokens = [t for t in _re.split(r"[^a-z0-9]+", lowered) if t]
+        return any(t in cls._SECRET_KEY_TOKENS for t in tokens)
 
     # Known secret prefixes
     SECRET_PREFIXES = [
@@ -370,11 +419,23 @@ class SecretRedactor:
         if isinstance(data, dict):
             result = {}
             for key, value in data.items():
-                current_path = f"{path}.{key}" if path else key
+                current_path = f"{path}.{key}" if path else str(key)
+                if cls.is_secret_key(key) and value not in (None, "", "[REDACTED]"):
+                    result[key] = "[REDACTED]"
+                    redacted_paths.append(current_path)
+                    continue
                 redacted_value, paths = cls.redact(value, current_path)
                 result[key] = redacted_value
                 redacted_paths.extend(paths)
             return result, redacted_paths
+
+        elif isinstance(data, tuple):
+            items = []
+            for i, item in enumerate(data):
+                redacted_item, paths = cls.redact(item, f"{path}[{i}]")
+                items.append(redacted_item)
+                redacted_paths.extend(paths)
+            return tuple(items), redacted_paths
 
         elif isinstance(data, list):
             result = []
@@ -532,8 +593,33 @@ class AuditLogger:
 
     def log(self, event: AuditEvent) -> str:
         """Log an audit event with redaction."""
-        # Redact secrets from metadata
+        # Redact secrets from metadata and every free-text field: a secret
+        # in reason/entity_id/actor_id/action must not persist verbatim.
         redacted_metadata, redacted_paths = SecretRedactor.redact(event.metadata)
+
+        def _clean(value: str, field: str) -> str:
+            cleaned, found = SecretRedactor.redact_text(value or "")
+            if found:
+                redacted_paths.append(field)
+            return cleaned
+
+        event = AuditEvent(
+            event_id=event.event_id,
+            event_type=event.event_type,
+            severity=event.severity,
+            timestamp=event.timestamp,
+            actor_type=event.actor_type,
+            actor_id=_clean(event.actor_id, "actor_id"),
+            actor_source=_clean(event.actor_source, "actor_source"),
+            entity_type=event.entity_type,
+            entity_id=_clean(event.entity_id, "entity_id"),
+            action=_clean(event.action, "action"),
+            reason=_clean(event.reason, "reason"),
+            policy_version=event.policy_version,
+            outcome=event.outcome,
+            metadata=event.metadata,
+            redacted_fields=event.redacted_fields,
+        )
 
         # Create event with redacted metadata
         redacted_event = AuditEvent(

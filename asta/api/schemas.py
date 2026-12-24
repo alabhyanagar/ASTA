@@ -38,7 +38,7 @@ class ProjectTokenRequest(_StrictModel):
 class ProjectCreateRequest(_StrictModel):
     path_or_url: str = Field(min_length=1)
     scope_types: list[str] = Field(default_factory=list)
-    risk_approval: Literal["low", "medium", "high"] = "high"
+    risk_approval: Literal["low", "medium", "high", "critical"] = "high"
     black_box: bool = False
     confirm_ownership: bool = False
     storage_state_ref: str | None = None
@@ -46,7 +46,7 @@ class ProjectCreateRequest(_StrictModel):
 
 class ProjectUpdateRequest(_StrictModel):
     scope_types: list[str] | None = None
-    risk_approval: Literal["low", "medium", "high"] | None = None
+    risk_approval: Literal["low", "medium", "high", "critical"] | None = None
     status: Literal["active", "archived"] | None = None
 
 
@@ -60,7 +60,7 @@ class InspectionRequest(_StrictModel):
     spec_files: list[str] | None = None
     include_context: bool = False
     crawl: bool = False
-    max_pages: int = Field(default=10, ge=1, le=200)
+    max_pages: int = Field(default=15, ge=1, le=200)
     max_depth: int = Field(default=2, ge=0, le=10)
     no_ai: bool = False
     model: str | None = None
@@ -75,7 +75,7 @@ class PlanCreateRequest(_StrictModel):
     changed_since: str | None = None
     full_suite: bool = False
     plan_name: str | None = None
-    risk_approval: Literal["low", "medium", "high"] | None = None
+    risk_approval: Literal["low", "medium", "high", "critical"] | None = None
     sidecar: bool = False
     start_cmd: str | None = None
     health_url: str | None = None

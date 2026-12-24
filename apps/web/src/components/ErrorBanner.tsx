@@ -6,9 +6,11 @@ export function ErrorBanner({ error }: { error: unknown }) {
     return (
       <div className="error-banner" role="alert">
         <strong>{error.message}</strong>
-        {error.details.length > 0 && (
+        {error.details.filter((d) => d.message !== error.message).length > 0 && (
           <ul>
-            {error.details.map((d, idx) => (
+            {error.details
+              .filter((d) => d.message !== error.message)
+              .map((d, idx) => (
               <li key={`${d.field}-${idx}`}>
                 <code>{d.field}</code>: {d.message}
               </li>

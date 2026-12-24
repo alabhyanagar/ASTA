@@ -279,7 +279,7 @@ class RecommendationManager:
         return [
             r
             for r in self.recommendations.values()
-            if r.status == "pending" and (r.project_id == project_id or r.project_id is None)
+            if r.status == "pending" and r.project_id == project_id
         ]
 
     def upsert_pending_recommendations(self, items: list[Recommendation]) -> list[Recommendation]:
@@ -327,6 +327,11 @@ class RecommendationManager:
         if not rec:
             return False
 
+        decision = {
+            "approve": "approved",
+            "decline": "declined",
+            "defer": "deferred",
+        }.get(decision, decision)
         if decision not in ["approved", "declined", "deferred"]:
             return False
 
@@ -452,8 +457,11 @@ class ApprovalBindingManager:
 
         if content_hash is not None:
             exact = [b for b in rev_bindings if _val(b, "plan_content_hash") == content_hash]
-            if exact:
-                return max(exact, key=lambda b: (bool(_val(b, "valid", False)), str(_val(b, "approved_at", ""))))
+            if not exact:
+                # Never substitute a binding for different plan content:
+                # callers checking existence would see a stale approval.
+                return None
+            return max(exact, key=lambda b: (bool(_val(b, "valid", False)), str(_val(b, "approved_at", ""))))
 
         return max(rev_bindings, key=lambda b: (bool(_val(b, "valid", False)), str(_val(b, "approved_at", ""))))
 
@@ -470,6 +478,29 @@ class ApprovalBindingManager:
             prov.policy_version if hasattr(prov, "policy_version") else prov["policy_version"]
         )
 
+        # Recompute the hash from the checks themselves: trusting the
+        # stored content_hash field lets an edited plan file keep a
+        # valid-looking approval.
+        try:
+            from asta.planner import PlanCheck, compute_plan_content_hash
+
+            raw_checks = plan.checks if hasattr(plan, "checks") else plan["checks"]
+            checks = [
+                c if isinstance(c, PlanCheck) else PlanCheck.from_dict(c) for c in raw_checks
+            ]
+            recomputed = compute_plan_content_hash(checks, prov)
+        except Exception:
+            recomputed = None
+        _is_sha = (
+            isinstance(content_hash, str)
+            and len(content_hash) == 64
+            and all(c in "0123456789abcdef" for c in content_hash.lower())
+        )
+        if _is_sha and recomputed is not None and recomputed != content_hash:
+            return False, "Plan content does not match its stored content hash (plan was modified after approval)"
+        if _is_sha and recomputed is not None and binding.plan_content_hash != recomputed:
+            return False, "Plan content hash changed since approval"
+
         # Check plan content hash matches
         if binding.plan_content_hash != content_hash:
             return (
@@ -480,6 +511,14 @@ class ApprovalBindingManager:
         # Check plan revision matches
         if binding.plan_revision != plan_rev:
             return False, f"Plan revision changed: {binding.plan_revision} -> {plan_rev}"
+
+        # Project / risk identity must match the binding.
+        plan_project = plan.project_name if hasattr(plan, "project_name") else plan.get("project_name")
+        if plan_project is not None and binding.project_name != plan_project:
+            return False, f"Project changed: {binding.project_name} -> {plan_project}"
+        plan_risk = plan.risk_approval if hasattr(plan, "risk_approval") else plan.get("risk_approval")
+        if plan_risk is not None and binding.risk_approval != plan_risk:
+            return False, f"Risk approval changed: {binding.risk_approval} -> {plan_risk}"
 
         # Check scope types match
         if set(binding.scope_types) != set(scope_types):
@@ -556,7 +595,10 @@ class RecommendationReviewWorkflow:
         # Load recommendations
         recs_file = workspace / "recommendations.json"
         if recs_file.exists():
-            data = json.loads(recs_file.read_text())
+            try:
+                data = json.loads(recs_file.read_text())
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                data = []
             known_fields = set(Recommendation.__dataclass_fields__.keys())
             for rec_data in data:
                 if isinstance(rec_data, dict):
@@ -567,9 +609,15 @@ class RecommendationReviewWorkflow:
         # Load bindings
         bindings_file = workspace / "approval_bindings.json"
         if bindings_file.exists():
-            data = json.loads(bindings_file.read_text())
-            for bind_data in data:
-                binding = ApprovalBinding.from_dict(bind_data)
+            try:
+                data = json.loads(bindings_file.read_text())
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                data = []
+            for bind_data in data if isinstance(data, list) else []:
+                try:
+                    binding = ApprovalBinding.from_dict(bind_data)
+                except (KeyError, TypeError, ValueError):
+                    continue
                 self.binding_manager.bindings[binding.binding_id] = binding
 
     def _save_to_workspace(self):
@@ -578,15 +626,15 @@ class RecommendationReviewWorkflow:
         workspace.mkdir(parents=True, exist_ok=True)
 
         # Save recommendations
-        recs_file = workspace / "recommendations.json"
-        recs_file.write_text(
-            json.dumps([r.to_dict() for r in self.rec_manager.recommendations.values()], indent=2)
-        )
+        from asta.fs_utils import atomic_write_text
 
-        # Save bindings
-        bindings_file = workspace / "approval_bindings.json"
-        bindings_file.write_text(
-            json.dumps([b.to_dict() for b in self.binding_manager.bindings.values()], indent=2)
+        atomic_write_text(
+            workspace / "recommendations.json",
+            json.dumps([r.to_dict() for r in self.rec_manager.recommendations.values()], indent=2),
+        )
+        atomic_write_text(
+            workspace / "approval_bindings.json",
+            json.dumps([b.to_dict() for b in self.binding_manager.bindings.values()], indent=2),
         )
 
     def generate_recommendations_for_plan(

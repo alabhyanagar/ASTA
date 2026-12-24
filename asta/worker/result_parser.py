@@ -37,13 +37,26 @@ COVERAGE_OUTPUT_FILES: dict[str, str] = {
 def merge_axe_reports(contents: list[bytes]) -> bytes:
     """Merge every axe JSON report so no spec file's violations are masked."""
     violations: list[Any] = []
+    malformed = 0
     for content in contents:
         try:
             data = json.loads(content.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
+            malformed += 1
             continue
         if isinstance(data, dict) and isinstance(data.get("violations"), list):
             violations.extend(data["violations"])
+        else:
+            malformed += 1
+    if malformed:
+        violations.append(
+            {
+                "id": "asta-axe-report-malformed",
+                "impact": "serious",
+                "help": f"{malformed} axe report(s) were malformed and could not be verified",
+                "nodes": [],
+            }
+        )
     return json.dumps({"violations": violations}).encode("utf-8")
 
 
@@ -327,18 +340,20 @@ def parse_non_api_adapter_output(
             artifact_refs=artifact_refs,
             fail_on_severity=str(spec.get("fail_on_severity") or "high"),
         )
-    return pytest_adapter.parse_output(
-        exit_code=exit_code,
-        duration_seconds=duration_seconds,
-        stdout=stdout,
-        stderr=stderr,
-        junit_xml_bytes=junit_xml_bytes,
-        timed_out=timed_out,
-        killed=killed,
-        cancelled=cancelled,
-        worker_meta_bytes=worker_meta_bytes,
-        artifact_refs=artifact_refs,
-    )
+    if adapter_id == "pytest_adapter":
+        return pytest_adapter.parse_output(
+            exit_code=exit_code,
+            duration_seconds=duration_seconds,
+            stdout=stdout,
+            stderr=stderr,
+            junit_xml_bytes=junit_xml_bytes,
+            timed_out=timed_out,
+            killed=killed,
+            cancelled=cancelled,
+            worker_meta_bytes=worker_meta_bytes,
+            artifact_refs=artifact_refs,
+        )
+    raise ValueError(f"Unknown adapter_id in approved plan: {adapter_id!r}")
 
 
 def parse_api_adapter_output(

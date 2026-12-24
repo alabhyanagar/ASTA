@@ -601,7 +601,11 @@ def _canonical_status(value: Any) -> str:
 
 def _safe_run_id(value: Any) -> str:
     run_id = str(value or "").strip()
-    if not run_id or not re.fullmatch(r"[A-Za-z0-9._-]+", run_id):
+    if (
+        not run_id
+        or run_id in {".", ".."}
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", run_id)
+    ):
         raise ReportError("Run ID is empty or contains unsafe path characters")
     return run_id
 
@@ -612,8 +616,17 @@ def _redact(value: Any, extra_canaries: Iterable[str]) -> Any:
         return SecretRedactor.redact_text(value, extra_canaries=canaries)[0]
     if isinstance(value, list):
         return [_redact(item, canaries) for item in value]
+    if isinstance(value, tuple):
+        return [_redact(item, canaries) for item in value]
     if isinstance(value, dict):
-        return {str(key): _redact(item, canaries) for key, item in value.items()}
+        return {
+            str(key): (
+                "[REDACTED]"
+                if SecretRedactor.is_secret_key(key) and item not in (None, "")
+                else _redact(item, canaries)
+            )
+            for key, item in value.items()
+        }
     return value
 
 

@@ -1044,7 +1044,12 @@ class ArtifactManager:
 
 
 class DatabaseLock:
-    """File-based database locking for SQLite concurrency."""
+    """File-based database locking for SQLite concurrency.
+
+    The lock file carries ``pid:token``. A lock whose PID is dead (crashed
+    holder) is reclaimed instead of bricking writes until manual deletion;
+    release only unlinks a lock file still carrying our token.
+    """
 
     def __init__(self, db_path: Path, timeout: float = 30.0):
         self.db_path = db_path
@@ -1052,6 +1057,25 @@ class DatabaseLock:
         self.timeout = timeout
         self._lock = threading.Lock()
         self._acquired = False
+        self._token = uuid.uuid4().hex
+
+    def _holder_is_dead(self) -> bool:
+        try:
+            raw = self.lock_path.read_text(encoding="utf-8").strip()
+            pid = int(raw.split(":", 1)[0])
+        except (OSError, ValueError):
+            return False
+        if pid == os.getpid():
+            return False
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        except OSError:
+            return False
+        return False
 
     @contextlib.contextmanager
     def acquire(self):
@@ -1059,10 +1083,11 @@ class DatabaseLock:
         start = time.time()
         while time.time() - start < self.timeout:
             try:
-                # Try to create lock file exclusively
                 fd = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.write(fd, str(os.getpid()).encode())
-                os.close(fd)
+                try:
+                    os.write(fd, f"{os.getpid()}:{self._token}".encode())
+                finally:
+                    os.close(fd)
                 self._acquired = True
                 try:
                     yield
@@ -1070,16 +1095,27 @@ class DatabaseLock:
                     self.release()
                 return
             except FileExistsError:
+                if self._holder_is_dead():
+                    with contextlib.suppress(OSError):
+                        self.lock_path.unlink()
+                    continue
                 time.sleep(0.1)
                 continue
 
         raise TimeoutError(f"Could not acquire database lock within {self.timeout}s")
 
     def release(self):
-        """Release database lock."""
-        if self._acquired and self.lock_path.exists():
-            self.lock_path.unlink()
-            self._acquired = False
+        """Release database lock (only if it is still ours)."""
+        if not self._acquired:
+            return
+        self._acquired = False
+        try:
+            raw = self.lock_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return
+        if raw.endswith(f":{self._token}"):
+            with contextlib.suppress(OSError):
+                self.lock_path.unlink()
 
 
 # ==============================================================================
@@ -1295,7 +1331,7 @@ class BackupManager:
             manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
             os.replace(staging_path, backup_path)
             if auto_prune:
-                self.prune_expired_backups(retention_days=retention_days)
+                self.prune_expired_backups(retention_days=retention_days, exclude=backup_name)
             return backup_path
         except BaseException:
             if staging_path.exists():
@@ -1307,6 +1343,7 @@ class BackupManager:
         retention_days: int = 7,
         *,
         now: datetime | None = None,
+        exclude: str | None = None,
     ) -> list[str]:
         """Remove backup directories older than retention_days (D-11)."""
         if retention_days < 0:
@@ -1322,23 +1359,27 @@ class BackupManager:
         for path in sorted(self.backup_dir.iterdir()):
             if path.is_symlink() or not path.is_dir() or path.name.startswith("."):
                 continue
+            if exclude is not None and path.name == exclude:
+                continue
             manifest_path = path / "manifest.json"
+            # Only prune directories that are verifiably ASTA backups;
+            # never delete unrelated directories in the backup folder.
+            if not manifest_path.is_file() or manifest_path.is_symlink():
+                continue
             created_at: datetime | None = None
-            if manifest_path.exists() and not manifest_path.is_symlink():
-                try:
-                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                    raw_ts = str(manifest.get("created_at", "")).strip()
-                    if raw_ts:
-                        created_at = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
-                        if created_at.tzinfo is None:
-                            created_at = created_at.replace(tzinfo=UTC)
-                except (OSError, ValueError, TypeError):
-                    created_at = None
-            if created_at is None:
-                try:
-                    created_at = datetime.fromtimestamp(path.stat().st_mtime, tz=UTC)
-                except OSError:
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if not isinstance(manifest, dict) or manifest.get("backup_name") != path.name:
                     continue
+                raw_ts = str(manifest.get("created_at", "")).strip()
+                if raw_ts:
+                    created_at = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                    if created_at.tzinfo is None:
+                        created_at = created_at.replace(tzinfo=UTC)
+            except (OSError, ValueError, TypeError):
+                continue
+            if created_at is None:
+                continue
             if created_at < cutoff:
                 shutil.rmtree(path)
                 pruned.append(path.name)
@@ -1347,12 +1388,19 @@ class BackupManager:
     def list_backups(self) -> list[dict]:
         """List available backups."""
         backups = []
+        if not self.backup_dir.exists():
+            return backups
         for path in self.backup_dir.iterdir():
             if path.is_dir() and (path / "manifest.json").exists():
-                manifest = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
+                try:
+                    manifest = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                if not isinstance(manifest, dict):
+                    continue
                 manifest["path"] = str(path)
                 backups.append(manifest)
-        return sorted(backups, key=lambda b: b["created_at"], reverse=True)
+        return sorted(backups, key=lambda b: str(b.get("created_at") or ""), reverse=True)
 
     def restore_backup(self, backup_name: str) -> bool:
         """Verify and atomically restore a database and its artifact store."""
@@ -1391,6 +1439,12 @@ class BackupManager:
                 raise BackupIntegrityError("Backup artifact SHA-256 verification failed")
             self._validate_artifact_references(staged_db, staged_artifacts, artifact_inventory)
 
+            # WAL sidecars belong to the old DB; leaving them would let a
+            # stale -wal checkpoint post-backup rows into the restored DB.
+            for suffix in ("-wal", "-shm"):
+                sidecar = self.db_path.with_name(self.db_path.name + suffix)
+                with contextlib.suppress(OSError):
+                    sidecar.unlink()
             if self.db_path.exists():
                 os.replace(self.db_path, rollback_db)
                 db_moved = True
@@ -1410,6 +1464,10 @@ class BackupManager:
             if artifacts_moved and rollback_artifacts.exists():
                 os.replace(rollback_artifacts, self.artifacts_dir)
             if db_moved and rollback_db.exists():
+                for suffix in ("-wal", "-shm"):
+                    sidecar = self.db_path.with_name(self.db_path.name + suffix)
+                    with contextlib.suppress(OSError):
+                        sidecar.unlink()
                 os.replace(rollback_db, self.db_path)
             raise
         finally:

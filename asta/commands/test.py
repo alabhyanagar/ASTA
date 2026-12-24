@@ -832,11 +832,13 @@ def _render_asta_toml(project_name: str, scope_types: list[str]) -> str:
     show_default=True,
     help="Configuration format to generate.",
 )
+@click.option("--force", is_flag=True, help="Overwrite an existing output file.")
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON summary")
 def sta_init(
     path: str,
     output: Path | None,
     output_format: str,
+    force: bool,
     json_mode: bool,
 ) -> None:
     """Create asta.toml (default) or legacy YAML/JSON configuration from project inspection."""
@@ -844,9 +846,9 @@ def sta_init(
 
     project_path = Path(path).resolve()
 
-    if not project_path.exists():
+    if not project_path.exists() or not project_path.is_dir():
         raise AstaCliError(
-            f"Path does not exist: {path}",
+            f"Path does not exist or is not a directory: {path}",
             exit_code=EXIT_BLOCKED_OR_INVALID,
             status="not_found",
             error_code="path_not_found",
@@ -860,14 +862,34 @@ def sta_init(
         "asta.json" if output_format == "json" else "asta.yaml"
     )
     output_path = output or (project_path / default_name)
+    if not output_path.parent.exists() or not output_path.parent.is_dir():
+        raise AstaCliError(
+            f"Output directory does not exist: {output_path.parent}",
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="not_found",
+            error_code="path_not_found",
+            command="init",
+        )
+    if output_path.exists() and not force:
+        raise AstaCliError(
+            f"Refusing to overwrite existing file: {output_path} (use --force to overwrite)",
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="already_exists",
+            error_code="already_exists",
+            command="init",
+        )
 
     if output_format == "toml":
         scope_types = config.get("scope", {}).get("types", ["unit", "integration"])
         toml_text = _render_asta_toml(project_path.name, scope_types)
-        output_path.write_text(toml_text, encoding="utf-8")
+        import tempfile as _tempfile
+
         from asta.schema import load_toml
 
-        _, errors = load_toml(output_path)
+        with _tempfile.TemporaryDirectory() as _tmp:
+            _probe = Path(_tmp) / "asta.toml"
+            _probe.write_text(toml_text, encoding="utf-8")
+            _, errors = load_toml(_probe)
         if errors:
             raise AstaCliError(
                 "; ".join(errors),
@@ -876,6 +898,9 @@ def sta_init(
                 error_code="invalid_generated_toml",
                 command="init",
             )
+        from asta.fs_utils import atomic_write_text
+
+        atomic_write_text(output_path, toml_text)
     elif output_format == "json":
         # Generate schema v1 compatible JSON
         scope_types = config.get("scope", {}).get("types", ["unit", "integration"])

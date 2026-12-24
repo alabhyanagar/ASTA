@@ -163,7 +163,21 @@ class SchemathesisAdapter:
                     continue
                 label = f"{operation.method.upper()} {operation.path}"
                 try:
-                    case = operation.as_strategy().example()
+                    # Deterministic single case via hypothesis.find;
+                    # Strategy.example() is interactive-only and warns.
+                    from hypothesis import find as _hyp_find
+                    from hypothesis import settings as _hyp_settings
+
+                    case = _hyp_find(
+                        operation.as_strategy(),
+                        lambda _case: True,
+                        settings=_hyp_settings(
+                            derandomize=True,
+                            max_examples=10,
+                            database=None,
+                            deadline=None,
+                        ),
+                    )
                     kwargs = case.as_transport_kwargs(base_url=target_url)
                     url = str(kwargs["url"])
                     params = kwargs.get("params") or {}

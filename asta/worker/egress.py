@@ -299,8 +299,11 @@ def _matches_allowlist_entry(parsed: ParsedTarget, entry: str) -> bool:
             or parsed.port != allowed.port
         ):
             return False
-        if allowed.path != "/" and not parsed.path.startswith(allowed.path):
-            return False
+        if allowed.path != "/":
+            # Segment-aware: /api must not match /apixyz.
+            base = allowed.path.rstrip("/")
+            if parsed.path != base and not parsed.path.startswith(base + "/"):
+                return False
         return True
 
     # host or host:port

@@ -17,13 +17,37 @@ from asta.adapters.manifest import validate_manifest
 MAX_ASSERTIONS = 100
 MAX_RESPONSE_BYTES = 1_048_576
 ALLOWED_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
-SENSITIVE_HEADERS = frozenset({"authorization", "proxy-authorization", "cookie", "set-cookie"})
+SENSITIVE_HEADERS = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "api-key",
+        "x-auth-token",
+        "x-access-token",
+    }
+)
 
 
-def _safe_response_headers(headers: dict[str, str]) -> dict[str, str]:
+def _is_sensitive_header(name: str, credential_header: str = "") -> bool:
+    lowered = name.lower()
+    return (
+        lowered in SENSITIVE_HEADERS
+        or (bool(credential_header) and lowered == credential_header.lower())
+        or any(tok in lowered for tok in ("api-key", "apikey", "token", "secret", "password"))
+    )
+
+
+def _safe_response_headers(
+    headers: dict[str, str], credential_header: str = ""
+) -> dict[str, str]:
     """Keep response evidence while removing authentication and cookie values."""
     return {
-        name: ("[REDACTED]" if name.lower() in SENSITIVE_HEADERS else str(value))
+        name: (
+            "[REDACTED]" if _is_sensitive_header(name, credential_header) else str(value)
+        )
         for name, value in headers.items()
     }
 
@@ -304,7 +328,11 @@ class HttpxAdapter:
                 "method": method,
                 "url": url,
                 "request_headers": {
-                    name.lower(): ("[REDACTED]" if name.lower() in SENSITIVE_HEADERS else value)
+                    name.lower(): (
+                        "[REDACTED]"
+                        if _is_sensitive_header(name, credential_header)
+                        else value
+                    )
                     for name, value in headers.items()
                 },
             }
@@ -360,8 +388,8 @@ class HttpxAdapter:
                             "status_code": response.status_code,
                             "elapsed_ms": elapsed_ms,
                         },
-                        "response_headers": _safe_response_headers(response.headers),
-                        "response_body": response.content[:MAX_RESPONSE_BYTES].decode(
+                        "response_headers": _safe_response_headers(response.headers, credential_header),
+                        "response_body": response.content[:65536].decode(
                             "utf-8", errors="replace"
                         ),
                         "assertions_failed": failures,

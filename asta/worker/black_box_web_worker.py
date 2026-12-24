@@ -208,7 +208,7 @@ module.exports = {
   use: {
     browserName: ${JSON.stringify(browserName)},
     baseURL: ${JSON.stringify(baseUrl)},
-    ignoreHTTPSErrors: true,
+    ignoreHTTPSErrors: ${cfg.ignore_https_errors === true ? 'true' : 'false'},
     screenshot: 'only-on-failure',
     trace: 'retain-on-failure',
     ${storageLine}
@@ -319,7 +319,8 @@ async function main() {
     ? cfg.snapshot_keys
     : {};
   const proxyServer = process.env.HTTPS_PROXY || process.env.HTTP_PROXY || null;
-  const storageStatePath = cfg.storage_state_path && fs.existsSync(cfg.storage_state_path)
+  const _underOutputs = (p) => typeof p === 'string' && (p === '/workspace/outputs' || p.startsWith('/workspace/outputs/')) && !p.includes('..');
+  const storageStatePath = cfg.storage_state_path && _underOutputs(cfg.storage_state_path) && fs.existsSync(cfg.storage_state_path)
     ? cfg.storage_state_path
     : null;
 
@@ -343,17 +344,19 @@ async function main() {
     throw new Error(`Playwright browser engine '${browserName}' is unavailable in container`);
   }
   let extraHeaders = {};
-  if (cfg.auth_headers_path && fs.existsSync(cfg.auth_headers_path)) {
+  if (cfg.auth_headers_path && _underOutputs(cfg.auth_headers_path) && fs.existsSync(cfg.auth_headers_path)) {
     const authPayload = JSON.parse(fs.readFileSync(cfg.auth_headers_path, 'utf8'));
     try { fs.unlinkSync(cfg.auth_headers_path); } catch (_) {}
     if (authPayload && authPayload.mode === 'header_token' && authPayload.headers) {
       extraHeaders = { ...authPayload.headers };
     } else if (authPayload && authPayload.mode === 'token_exchange') {
       const origin = new URL(cfg.target_url).origin;
-      const loginPath = String(authPayload.login_path || '/auth/login').startsWith('/')
-        ? String(authPayload.login_path || '/auth/login')
-        : `/${authPayload.login_path}`;
-      const apiCtxOpts = { baseURL: origin, ignoreHTTPSErrors: true };
+      const rawLoginPath = String(authPayload.login_path || '/auth/login');
+      if (rawLoginPath.startsWith('//') || rawLoginPath.startsWith('\\\\') || /^[a-z][a-z0-9+.-]*:/i.test(rawLoginPath)) {
+        throw new Error('token_exchange login_path must be a same-origin absolute path');
+      }
+      const loginPath = rawLoginPath.startsWith('/') ? rawLoginPath : `/${rawLoginPath}`;
+      const apiCtxOpts = { baseURL: origin, ignoreHTTPSErrors: cfg.ignore_https_errors === true };
       if (proxyServer) apiCtxOpts.proxy = { server: proxyServer };
       const apiCtx = await pwRequest.newContext(apiCtxOpts);
       try {
@@ -405,7 +408,7 @@ async function main() {
       browser_engine: browserName,
       browser_version: browserVersion,
     });
-    const ctxOpts = { ignoreHTTPSErrors: true };
+    const ctxOpts = { ignoreHTTPSErrors: cfg.ignore_https_errors === true };
     if (storageStatePath) ctxOpts.storageState = storageStatePath;
     if (Object.keys(extraHeaders).length > 0) ctxOpts.extraHTTPHeaders = extraHeaders;
     const context = await browser.newContext(ctxOpts);
@@ -595,6 +598,14 @@ async function main() {
   }
 
   // Execute imported workspace *.spec.ts/*.spec.js files when present and @playwright/test is installed
+  if (Array.isArray(cfg.workspace_specs) && cfg.workspace_specs.length > 0 && !fs.existsSync('/workspace/outputs/bb_specs')) {
+    testCases.push({
+      classname: 'black_box_specs',
+      name: `workspace_playwright_specs (${cfg.workspace_specs.length} file(s))`,
+      time: '0.000',
+      failure: 'Imported Playwright specs were configured but bb_specs staging is missing',
+    });
+  }
   if (Array.isArray(cfg.workspace_specs) && cfg.workspace_specs.length > 0 && fs.existsSync('/workspace/outputs/bb_specs')) {
     const startSpec = Date.now();
     const specsXmlPath = '/workspace/outputs/specs_junit.xml';
@@ -615,6 +626,7 @@ async function main() {
       specErr = err;
     }
 
+    try { fs.unlinkSync(cfgFile); } catch (_) {}
     let mergedCases = [];
     if (fs.existsSync(specsXmlPath)) {
       try {

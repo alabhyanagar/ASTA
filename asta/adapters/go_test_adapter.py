@@ -116,6 +116,8 @@ def parse_go_test_json(output: str, extra_canaries: tuple = ()) -> GoTestSummary
             continue
         try:
             event = json.loads(line)
+            if not isinstance(event, dict):
+                continue
             action = event.get("Action", "")
             test = event.get("Test", "")
 
@@ -128,7 +130,7 @@ def parse_go_test_json(output: str, extra_canaries: tuple = ()) -> GoTestSummary
                         classname=event.get("Package", ""),
                         name=test,
                         outcome="passed",
-                        time_seconds=event.get("Elapsed", 0),
+                        time_seconds=event.get("Elapsed", 0) if isinstance(event.get("Elapsed", 0), (int, float)) and event.get("Elapsed", 0) == event.get("Elapsed", 0) and abs(event.get("Elapsed", 0)) != float("inf") else 0,
                         message="",
                         details="",
                     )
@@ -142,7 +144,7 @@ def parse_go_test_json(output: str, extra_canaries: tuple = ()) -> GoTestSummary
                         classname=event.get("Package", ""),
                         name=test,
                         outcome="failed",
-                        time_seconds=event.get("Elapsed", 0),
+                        time_seconds=event.get("Elapsed", 0) if isinstance(event.get("Elapsed", 0), (int, float)) and event.get("Elapsed", 0) == event.get("Elapsed", 0) and abs(event.get("Elapsed", 0)) != float("inf") else 0,
                         message=_redact_and_bound(event.get("Output", ""), extra_canaries),
                         details="",
                     )
@@ -157,7 +159,7 @@ def parse_go_test_json(output: str, extra_canaries: tuple = ()) -> GoTestSummary
                         classname=event.get("Package", ""),
                         name=test,
                         outcome="skipped",
-                        time_seconds=event.get("Elapsed", 0),
+                        time_seconds=event.get("Elapsed", 0) if isinstance(event.get("Elapsed", 0), (int, float)) and event.get("Elapsed", 0) == event.get("Elapsed", 0) and abs(event.get("Elapsed", 0)) != float("inf") else 0,
                         message=_redact_and_bound("Test skipped", extra_canaries),
                         details="",
                     )
@@ -371,9 +373,11 @@ class GoTestAdapter(BaseAdapter):
         if worker_meta_bytes:
             try:
                 meta = json.loads(worker_meta_bytes.decode("utf-8"))
+                if not isinstance(meta, dict):
+                    meta = {}
                 ver = meta.get("go_version")
                 if isinstance(ver, str) and ver.strip():
-                    return ver.strip()
+                    return ver.strip()[:64]
             except (UnicodeDecodeError, json.JSONDecodeError):
                 pass
         # Fallback: try to parse from stdout

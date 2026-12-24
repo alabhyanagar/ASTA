@@ -13,7 +13,10 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
+
+if TYPE_CHECKING:
+    from asta.planner import Plan
 
 # ==============================================================================
 # Enums
@@ -346,11 +349,12 @@ class Project:
 
     def save(self, workspace_path: Path) -> None:
         """Save project to workspace."""
+        from asta.fs_utils import atomic_write_text, validate_safe_id
+
+        validate_safe_id(self.id, kind="project ID")
         project_dir = workspace_path / ".asta" / "projects" / self.id
         project_dir.mkdir(parents=True, exist_ok=True)
-
-        project_file = project_dir / "project.json"
-        project_file.write_text(json.dumps(self.to_dict(), indent=2))
+        atomic_write_text(project_dir / "project.json", json.dumps(self.to_dict(), indent=2))
 
     @classmethod
     def load(cls, source_path: str, workspace_path: Path) -> Optional["Project"]:
@@ -370,7 +374,12 @@ class Project:
                 continue
             project_file = project_dir / "project.json"
             if project_file.exists():
-                data = json.loads(project_file.read_text())
+                try:
+                    data = json.loads(project_file.read_text())
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                    continue  # corrupt entry must not break every lookup
+                if not isinstance(data, dict):
+                    continue
                 stored_source = data.get("source_path")
                 stored_target_url = data.get("target_url")
 
@@ -825,9 +834,18 @@ class Workspace:
 
     def get_project(self, project_id: str) -> Project | None:
         """Get project by ID."""
+        from asta.fs_utils import validate_safe_id
+
+        try:
+            validate_safe_id(project_id, kind="project ID")
+        except ValueError:
+            return None
         project_file = self.projects_dir / project_id / "project.json"
         if project_file.exists():
-            data = json.loads(project_file.read_text())
+            try:
+                data = json.loads(project_file.read_text())
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                return None
             return Project.from_dict(data)
         return None
 
@@ -838,8 +856,11 @@ class Workspace:
             for project_dir in self.projects_dir.iterdir():
                 project_file = project_dir / "project.json"
                 if project_file.exists():
-                    data = json.loads(project_file.read_text())
-                    projects.append(Project.from_dict(data))
+                    try:
+                        data = json.loads(project_file.read_text())
+                        projects.append(Project.from_dict(data))
+                    except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError):
+                        continue
         return projects
 
 
@@ -1024,6 +1045,12 @@ def _toml_value(value: Any) -> str:
         return "true" if value else "false"
     if isinstance(value, int):
         return str(value)
+    if isinstance(value, float):
+        import math
+
+        if not math.isfinite(value):
+            raise ValueError("Cannot serialize non-finite float to asta.toml")
+        return repr(value)
     if isinstance(value, list):
         return "[" + ", ".join(_toml_value(v) for v in value) + "]"
     return json.dumps(str(value))
@@ -1088,10 +1115,22 @@ def save_project_storage_state_ref(project: Project, storage_state_ref: str) -> 
     auth_block["mode"] = "storage_state"
     auth_block["storage_state_ref"] = validated_ref
     data["auth"] = auth_block
-    toml_path.write_text(_serialize_asta_toml(data), encoding="utf-8")
-    _checked, errs = load_toml(toml_path)
-    if errs:
-        raise ValueError("Failed to validate written asta.toml: " + "; ".join(errs))
+    # Validate serialized form BEFORE touching the user's file.
+    serialized = _serialize_asta_toml(data)
+    import tempfile as _tempfile
+
+    from asta.fs_utils import atomic_write_text
+
+    with _tempfile.TemporaryDirectory() as _tmp:
+        _probe = Path(_tmp) / "asta.toml"
+        _probe.write_text(serialized, encoding="utf-8")
+        _cfg, _errors = load_toml(_probe)
+        if _errors or _cfg is None:
+            raise ValueError(
+                "Refusing to rewrite asta.toml; serialized form is invalid: "
+                + "; ".join(_errors)
+            )
+    atomic_write_text(toml_path, serialized)
     return toml_path
 
 
@@ -1236,57 +1275,6 @@ def project_add_command(
         metadata={"project_id": project.id, "ownership_confirmed": True},
     )
     return project
-
-
-# ==============================================================================
-# Run/Plan Management (simplified for M1a)
-# ==============================================================================
-
-
-@dataclass
-class Plan:
-    """Versioned testing plan with provenance."""
-
-    project_name: str
-    plan_revision: int
-    content_hash: str
-    generated_at: str
-    scope_types: list[str]
-    risk_approval: str
-    checks: list[dict] = field(default_factory=list)
-    ai_off: bool = True
-
-    def to_dict(self) -> dict:
-        return {
-            "project_name": self.project_name,
-            "plan_revision": self.plan_revision,
-            "content_hash": self.content_hash,
-            "generated_at": self.generated_at,
-            "scope_types": self.scope_types,
-            "risk_approval": self.risk_approval,
-            "checks": self.checks,
-            "ai_off": self.ai_off,
-        }
-
-    @classmethod
-    def from_dict(cls, data: dict) -> "Plan":
-        return cls(
-            project_name=data["project_name"],
-            plan_revision=data["plan_revision"],
-            content_hash=data["content_hash"],
-            generated_at=data["generated_at"],
-            scope_types=data["scope_types"],
-            risk_approval=data["risk_approval"],
-            checks=data["checks"],
-            ai_off=data.get("ai_off", True),
-        )
-
-    def save(self, workspace_path: Path, project_id: str) -> None:
-        runs_dir = workspace_path / ".asta" / "projects" / project_id / "runs"
-        runs_dir.mkdir(parents=True, exist_ok=True)
-
-        plan_file = runs_dir / f"plan_{self.plan_revision}.json"
-        plan_file.write_text(json.dumps(self.to_dict(), indent=2))
 
 
 # ==============================================================================

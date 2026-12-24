@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import re
+import tempfile
 from collections.abc import Iterator, Sequence
 from collections.abc import Set as AbstractSet
 from pathlib import Path
@@ -74,3 +76,30 @@ def has_pruned_file(
 ) -> bool:
     """Return True if at least one file under ``root`` matches any pattern (pruned walk)."""
     return next(iter_pruned_files(root, patterns, ignore_dirs=ignore_dirs, sort_entries=False), None) is not None
+
+
+_SAFE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def validate_safe_id(value: str, *, kind: str = "ID") -> str:
+    """Reject IDs that could escape a directory when used as a path component."""
+    text = str(value or "")
+    if text in {".", ".."} or not _SAFE_ID_RE.fullmatch(text):
+        raise ValueError(f"Unsafe {kind}: {value!r}")
+    return text
+
+
+def atomic_write_text(path: Path, text: str, *, encoding: str = "utf-8") -> None:
+    """Write text via tmp file + os.replace so readers never see a torn file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding=encoding) as handle:
+            handle.write(text)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise

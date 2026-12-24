@@ -25,7 +25,13 @@ from rich.panel import Panel
 from rich.table import Table
 
 from asta import __version__
-from asta.commands.common import KNOWN_TOP_LEVEL_COMMANDS
+from asta.commands.common import (
+    EXIT_BLOCKED_OR_INVALID,
+    EXIT_CANCELLED,
+    EXIT_INTERNAL_ERROR,
+    KNOWN_TOP_LEVEL_COMMANDS,
+    AstaCliError,
+)
 from asta.commands.plan import summarize_project_plans
 from asta.models import Project, resolve_workspace_path, validate_run_name_available
 from asta.reporting import ReportComposer
@@ -462,35 +468,42 @@ class AstaInteractiveShell:
         return ans in {"y", "yes"}
 
     def _invoke_cli(self, argv: list[str]) -> int:
-        """Execute an ASTA Click command cleanly without terminating the REPL."""
+        """Execute an ASTA Click command cleanly without terminating the REPL.
+
+        AstaGroup.main already prints exactly one error (usage, CLI error,
+        abort, or internal) before re-raising in non-standalone mode, so the
+        shell must never print it again — doing so showed every error twice
+        (once plain, once red). The shell only maps the exception to the
+        exit-code contract and keeps the REPL alive.
+        """
         from asta.cli import cli
 
-        if self._custom_read_line is None and self.console.file is sys.stdout:
+        def _run() -> int:
             try:
                 cli.main(args=argv, prog_name="asta", standalone_mode=False)
                 return 0
             except SystemExit as exc:
                 return int(exc.code) if isinstance(exc.code, int) else 0
-            except click.ClickException as exc:
-                self.console.print(f"[red]{exc.format_message()}[/red]")
-                return int(getattr(exc, "exit_code", 2))
+            except KeyboardInterrupt:
+                return EXIT_CANCELLED
+            except AstaCliError as exc:
+                return int(exc.exit_code)
             except click.Abort:
-                self.console.print("[yellow]Command aborted.[/yellow]")
-                return 3
+                return EXIT_CANCELLED
+            except click.ClickException:
+                return EXIT_BLOCKED_OR_INVALID
+            except Exception:
+                # AstaGroup already printed "Internal error: ...".
+                return EXIT_INTERNAL_ERROR
+
+        if self._custom_read_line is None and self.console.file is sys.stdout:
+            return _run()
 
         buf = io.StringIO()
-        code = 0
-        with contextlib.redirect_stdout(buf):
-            try:
-                cli.main(args=argv, prog_name="asta", standalone_mode=False)
-            except SystemExit as exc:
-                code = int(exc.code) if isinstance(exc.code, int) else 0
-            except click.ClickException as exc:
-                buf.write(f"{exc.format_message()}\n")
-                code = int(getattr(exc, "exit_code", 2))
-            except click.Abort:
-                buf.write("Command aborted.\n")
-                code = 3
+        # Capture stderr too: Click errors are written there, and letting
+        # them escape while also buffering stdout printed errors twice.
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            code = _run()
         output = buf.getvalue().rstrip()
         if output:
             self.console.print(output, markup=False)
@@ -905,15 +918,32 @@ class AstaInteractiveShell:
         if head.startswith("/"):
             slash = head.lower()
             if slash in {"/exit", "/quit"}:
+                if args:
+                    self.console.print("[red]/exit takes no arguments.[/red]")
+                    return True
                 self.console.print("[dim]Goodbye.[/dim]")
                 return False
             if slash == "/clear":
+                if args:
+                    self.console.print("[red]/clear takes no arguments.[/red]")
+                    return True
                 self.console.clear()
                 self.render_header()
                 return True
             if slash == "/help":
+                if args:
+                    self.console.print("[red]/help takes no arguments.[/red]")
+                    return True
                 self._render_help()
                 return True
+            if slash == "/ui":
+                self.console.print("[dim]Already running inside ASTA interactive shell.[/dim]")
+                return True
+            if slash in {"/serve", "/mcp"}:
+                self.console.print(
+                    "[yellow]This starts a long-running server and blocks the shell; "
+                    "press Ctrl+C to return.[/yellow]"
+                )
             if slash == "/projects":
                 self._handle_projects(args)
                 return True

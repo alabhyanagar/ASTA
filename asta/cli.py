@@ -5,6 +5,7 @@ import sys
 
 import click
 
+from asta import __version__
 from asta.commands import (
     project_add,
     project_archive,
@@ -49,6 +50,7 @@ def _should_launch_interactive_ui() -> bool:
 
 
 @click.group(cls=AstaGroup, invoke_without_command=True, context_settings=CONTEXT_SETTINGS)
+@click.version_option(__version__, "--version", "-V", prog_name="asta")
 @click.pass_context
 def cli(ctx: click.Context) -> None:
     """ASTA - Autonomous Software Testing Platform."""

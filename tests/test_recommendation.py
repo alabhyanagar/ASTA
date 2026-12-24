@@ -502,7 +502,7 @@ class TestRecommendationReviewWorkflow:
         workflow = RecommendationReviewWorkflow(self.registry, self.project_path)
 
         plan = Plan(
-            project_name="test", plan_revision=1, content_hash="hash1",
+            project_name="test-project", plan_revision=1, content_hash="hash1",
             generated_at="2026-11-23T00:00:00Z", scope_types=["unit"], risk_approval="high",
             checks=[PlanCheck(key="c1", title="Pytest Unit", description="", capability_id="pytest_unit",
                              test_type="unit", state="included", reason="", risk_level="low")],

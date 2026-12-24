@@ -812,7 +812,19 @@ class DockerSandbox(BaseSandbox):
     def _validate_mounts(mounts: list[MountSpec]) -> None:
         """Validate mounts exist and reject Docker sockets, host home/secrets, and traversal."""
         home_dir = Path.home().resolve()
+        seen_sources: set[str] = set()
+        seen_targets: set[str] = set()
         for mount in mounts:
+            _src_key = str(Path(mount.source).resolve()).lower()
+            _tgt_key = mount.target.lower().replace("\\", "/").rstrip("/")
+            if _src_key in seen_sources:
+                raise ValueError(f"Duplicate mount source disallowed: {mount.source}")
+            if _tgt_key in seen_targets:
+                raise ValueError(f"Duplicate mount target disallowed: {mount.target}")
+            if _tgt_key in {"", "/", "/workspace", "/workspace/outputs"}:
+                raise ValueError(f"Mount target disallowed: {mount.target}")
+            seen_sources.add(_src_key)
+            seen_targets.add(_tgt_key)
             source_path = Path(mount.source).resolve()
             source_lower = str(source_path).lower().replace("\\", "/")
             target_lower = mount.target.lower().replace("\\", "/")
@@ -824,8 +836,24 @@ class DockerSandbox(BaseSandbox):
                         f"Disallowed sensitive mount rejected: {mount.source} -> {mount.target}"
                     )
 
-            if source_path == home_dir:
-                raise ValueError("Mounting host home directory is disallowed")
+            if source_path == home_dir or source_path in home_dir.parents:
+                raise ValueError("Mounting host home directory or its parent is disallowed")
+            if str(source_path).replace("\\", "/").lower() in {
+                "/",
+                "/etc",
+                "/var",
+                "/var/run",
+                "/run",
+                "/home",
+                "/root",
+                "/usr",
+                "/proc",
+                "/sys",
+                "/dev",
+            }:
+                raise ValueError(f"Mounting system directory is disallowed: {source_path}")
+            if any(part in {".ssh", ".aws", ".gnupg"} for part in source_path.parts):
+                raise ValueError(f"Mounting credential directory is disallowed: {source_path}")
 
             if ".." in Path(mount.target).parts:
                 raise ValueError(f"Mount target path traversal disallowed: {mount.target}")

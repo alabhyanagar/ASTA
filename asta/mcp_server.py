@@ -48,12 +48,35 @@ class AstaMCPService:
         spec_files: list[str] | None = None,
         include_context: bool = False,
         crawl: bool = False,
-        max_pages: int = 10,
+        max_pages: int = 15,
         max_depth: int = 2,
         no_ai: bool = False,
         model: str | None = None,
     ) -> dict[str, Any]:
         """Inspect a local directory or registered black-box project without executing code."""
+        if not str(path_or_url or "").strip():
+            return {
+                "ok": False,
+                "status": "invalid_usage",
+                "error_code": "missing_argument",
+                "error": "Project path or URL cannot be empty.",
+            }
+        if max_pages < 1 or max_pages > 100 or max_depth < 0 or max_depth > 10:
+            return {
+                "ok": False,
+                "status": "invalid_usage",
+                "error_code": "invalid_argument",
+                "error": "max_pages must be 1-100 and max_depth 0-10.",
+            }
+        if crawl:
+            _reg = Project.load(path_or_url, self.workspace_path)
+            if _reg is None or not _reg.target_url:
+                return {
+                    "ok": False,
+                    "status": "invalid_usage",
+                    "error_code": "crawl_requires_black_box",
+                    "error": "Live crawl requires a registered --black-box project with target_url.",
+                }
         registered = Project.load(path_or_url, self.workspace_path)
         if registered is not None and registered.intake_mode == "black_box":
             target_path = Path(registered.source_path)
@@ -1159,7 +1182,7 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
         spec_files: list[str] | None = None,
         include_context: bool = False,
         crawl: bool = False,
-        max_pages: int = 10,
+        max_pages: int = 15,
         max_depth: int = 2,
         no_ai: bool = False,
         model: str | None = None,

@@ -65,6 +65,13 @@ def mint_project_scoped_token(
     if "write" not in principal.scopes:
         raise ApiError("forbidden", "Write scope required to mint scoped tokens.", status_code=403)
     caller_all = "*" in principal.projects
+    if not caller_all:
+        # Scoped tokens must not self-renew indefinitely.
+        raise ApiError(
+            "forbidden",
+            "Only an operator (wildcard) token can mint scoped tokens.",
+            status_code=403,
+        )
     for proj_id in payload.projects:
         if proj_id == "*" and not caller_all:
             raise ApiError("forbidden", "Cannot broaden token to wildcard projects.", status_code=403)

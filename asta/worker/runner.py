@@ -41,9 +41,9 @@ from asta.evaluator import (
     RunEvaluation,
     analyze_executed_pytest_assertions,
 )
-from asta.models import Plan, Project, validate_run_name_available
+from asta.models import Project, validate_run_name_available
 from asta.persistence import PersistenceManager, _is_sha256_hex
-from asta.planner import PlanCheck
+from asta.planner import Plan, PlanCheck
 from asta.recommendation import ApprovalBinding, RecommendationReviewWorkflow
 from asta.reporting import ReportComposer
 from asta.schema import MAX_WORKERS_LIMIT
@@ -222,9 +222,21 @@ def compute_source_tree_hash(source_path: Path) -> str:
     if not root.exists() or not root.is_dir():
         raise ValueError(f"Source path is not an accessible directory: {root}")
 
+    import stat as _stat
+
     entries: list[Path] = []
     for current_root, dirs, files in os.walk(root):
-        dirs[:] = sorted(d for d in dirs if d not in IGNORED_HASH_DIRS)
+        # Record symlinked dirs (target swap = mutation) and never descend.
+        kept_dirs = []
+        for d in sorted(dirs):
+            if d in IGNORED_HASH_DIRS:
+                continue
+            candidate = Path(current_root) / d
+            if candidate.is_symlink():
+                entries.append(candidate)
+            else:
+                kept_dirs.append(d)
+        dirs[:] = kept_dirs
         for filename in sorted(files):
             entries.append(Path(current_root) / filename)
 
@@ -235,6 +247,10 @@ def compute_source_tree_hash(source_path: Path) -> str:
         if file_path.is_symlink():
             hasher.update(b"SYMLINK:")
             hasher.update(os.readlink(file_path).encode("utf-8", errors="replace"))
+        elif not _stat.S_ISREG(file_path.lstat().st_mode):
+            # FIFO/socket/device: opening would block forever host-side.
+            hasher.update(b"SPECIAL:")
+            hasher.update(str(file_path.lstat().st_mode).encode())
         else:
             with file_path.open("rb") as handle:
                 while chunk := handle.read(65536):
@@ -1260,6 +1276,9 @@ class WorkerRunner:
         if container:
             try:
                 container.kill(signal="SIGTERM")
+            except Exception:
+                pass
+            try:
                 container.remove(v=True, force=True)
             except Exception:
                 pass
@@ -1486,6 +1505,12 @@ class WorkerRunner:
             prior_run_id=prior_run_id,
             flake_check=True,
         )
+        try:
+            self.state_machine.start_worker(run_id, "flake-check")
+            self.state_machine.start_checks(run_id, "flake-check")
+            self.state_machine.complete_run(run_id, "flake-check", True)
+        except Exception:
+            pass
         write_run_json_summary(self.workspace_path, project, summary.to_dict())
         return summary
 

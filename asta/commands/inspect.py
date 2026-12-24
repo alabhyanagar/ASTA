@@ -86,6 +86,14 @@ def sta_inspect(
     model_override: str | None = None,
 ) -> None:
     """Inspect project profile, symbols, specs, or black-box live pages cleanly."""
+    if path is not None and not path.strip():
+        raise AstaCliError(
+            "Project path or URL cannot be empty.",
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="invalid_usage",
+            error_code="missing_argument",
+            command="inspect",
+        )
     if path is None:
         if json_mode:
             raise AstaCliError(

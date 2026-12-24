@@ -291,11 +291,14 @@ def ai_setup(
             verify_error = str(exc)
 
     ai_toml_path = workspace_ai_config_path(workspace_path)
+    if verify and not verified:
+        # Never leave a broken endpoint enabled after a failed verify.
+        ai_section = {**ai_section, "enabled": False}
     _write_workspace_ai_toml(ai_toml_path, ai_section)
 
     data: dict[str, Any] = {
         "config_path": str(ai_toml_path),
-        "enabled": True,
+        "enabled": bool(ai_section.get("enabled", True)),
         "provider": normalized_provider,
         "endpoint": clean_endpoint,
         "model": clean_model,
@@ -306,15 +309,13 @@ def ai_setup(
         **({"verified": verified, "verify_error": verify_error} if verify else {}),
     }
     if verify and not verified:
-        if not json_mode:
-            click.echo(f"Saved AI config to {ai_toml_path}, but --verify failed: {verify_error}")
         finish_command(
             json_mode=json_mode,
             command="ai.setup",
             status="ai_verify_failed",
             exit_code=EXIT_BLOCKED_OR_INVALID,
             data=data,
-            error_message=f"AI endpoint verification failed: {verify_error}",
+            error_message=f"AI endpoint verification failed: {verify_error}. Config saved disabled at {ai_toml_path}.",
             error_code="ai_verify_failed",
         )
 
@@ -355,6 +356,14 @@ def ai_status(path: str | None, workspace: Path | None, json_mode: bool) -> None
     project_path: Path | None = None
     if path:
         proj = Project.load(path, workspace_path)
+        if proj is None and not Path(path).exists() and any(c in path for c in "/\\"):
+            raise AstaCliError(
+                f"Project path does not exist: {path}",
+                exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="not_found",
+                error_code="path_not_found",
+                command="ai.status",
+            )
         project_path = Path(proj.source_path).resolve() if proj is not None else Path(path).resolve()
     try:
         merged = load_effective_ai_dict(workspace_path, project_path)
@@ -433,6 +442,18 @@ def ai_disable(workspace: Path | None, json_mode: bool) -> None:
         except (OSError, tomllib.TOMLDecodeError):
             existing = {}
 
+    if not ai_toml_path.is_file():
+        data = {"config_path": str(ai_toml_path), "enabled": False, "config_exists": False}
+        if not json_mode:
+            click.echo("AI is not configured; nothing to disable.")
+        finish_command(
+            json_mode=json_mode,
+            command="ai.disable",
+            status="ok",
+            exit_code=EXIT_SUCCESS,
+            data=data,
+        )
+        return
     existing["enabled"] = False
     _write_workspace_ai_toml(ai_toml_path, existing)
 

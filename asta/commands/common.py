@@ -430,7 +430,7 @@ class AstaGroup(click.Group):
                 emit_json_response(
                     command=cmd_name,
                     status="aborted",
-                    exit_code=EXIT_BLOCKED_OR_INVALID,
+                    exit_code=EXIT_CANCELLED,
                     data={},
                     error_message="Operation aborted.",
                     error_code="aborted",
@@ -438,7 +438,7 @@ class AstaGroup(click.Group):
             else:
                 click.echo("Aborted!", err=True)
             if standalone_mode:
-                sys.exit(EXIT_BLOCKED_OR_INVALID)
+                sys.exit(EXIT_CANCELLED)
             raise
         except SystemExit as exc:
             code = exc.code if isinstance(exc.code, int) else EXIT_BLOCKED_OR_INVALID

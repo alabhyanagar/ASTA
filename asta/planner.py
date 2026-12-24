@@ -188,9 +188,18 @@ def compute_plan_content_hash(checks: list[PlanCheck], provenance: Any) -> str:
                 "key": c.key,
                 "capability_id": c.capability_id,
                 "title": c.title,
+                "description": c.description,
+                "test_type": c.test_type,
+                "domain": c.domain,
+                "protocol": c.protocol,
+                "technique": c.technique,
+                "validation_intent": c.validation_intent,
                 "state": c.state,
+                "reason": c.reason,
+                "prerequisites": list(c.prerequisites),
                 "risk_level": c.risk_level,
                 "target": c.target,
+                "evidence": list(c.evidence),
                 "adapter_id": c.adapter_id,
                 "limits": c.limits,
                 "tool_versions": c.tool_versions,
@@ -268,10 +277,17 @@ class Plan:
 
     def save(self, workspace_path: Path, project_id: str) -> None:
         """Persist the plan outside the target source tree."""
+        from asta.fs_utils import atomic_write_text, validate_safe_id
+
+        validate_safe_id(project_id, kind="project ID")
+        if not isinstance(self.plan_revision, int) or self.plan_revision < 1:
+            raise ValueError(f"Unsafe plan revision: {self.plan_revision!r}")
         runs_dir = workspace_path / ".asta" / "projects" / project_id / "runs"
         runs_dir.mkdir(parents=True, exist_ok=True)
-        plan_file = runs_dir / f"plan_{self.plan_revision}.json"
-        plan_file.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
+        atomic_write_text(
+            runs_dir / f"plan_{self.plan_revision}.json",
+            json.dumps(self.to_dict(), indent=2),
+        )
 
     def get_included_checks(self) -> list[PlanCheck]:
         return [c for c in self.checks if c.state == "included"]
@@ -417,8 +433,13 @@ class DeterministicPlanner:
                     cfg_digest = hashlib.sha256(
                         json.dumps(cfg_data, sort_keys=True, separators=(",", ":")).encode("utf-8")
                     ).hexdigest()
-            except Exception:
-                cfg_digest = None
+            except Exception as exc:
+                # An invalid asta.toml must not silently produce a plan
+                # indistinguishable from no-config (approval would not
+                # be invalidated by later config changes).
+                raise ValueError(
+                    f"Cannot load project configuration for plan creation: {exc}"
+                ) from exc
 
         # Determine if drafts are bound
         ai_advisory_used = bool(authorization_manifest.get("ai_advisory_used", False))
