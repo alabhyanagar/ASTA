@@ -159,6 +159,22 @@ def _matches_snapshot_filter(candidate_key: str, snapshot_filter: str) -> bool:
     return False
 
 
+def _viewport_dims(raw: str) -> tuple[int, int] | None:
+    try:
+        _name, width, height = parse_viewport_spec(raw)
+        return (width, height)
+    except ValueError:
+        return None
+
+
+def _matches_viewport_filter(candidate_viewport: str, filter_viewport: str) -> bool:
+    if candidate_viewport.strip().lower() == filter_viewport.strip().lower():
+        return True
+    cand_dims = _viewport_dims(candidate_viewport)
+    filter_dims = _viewport_dims(filter_viewport)
+    return cand_dims is not None and filter_dims is not None and cand_dims == filter_dims
+
+
 def _verify_candidate_artifact(
     pm: PersistenceManager,
     candidate: dict[str, Any],
@@ -217,6 +233,22 @@ def _verify_candidate_artifact(
             status="blocked",
             error_code="artifact_project_mismatch",
             data={"artifact_id": artifact_id, "project_id": project_id},
+            command="baseline.approve",
+        )
+
+    meta_artifact_type = str(meta.get("artifact_type") or "").strip().lower()
+    if meta_artifact_type not in _VISUAL_ARTIFACT_TYPES:
+        raise AstaCliError(
+            f"Artifact '{artifact_id}' ({snapshot_key}) has non-visual artifact_type "
+            f"'{meta_artifact_type or 'unknown'}'.",
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="blocked",
+            error_code="artifact_type_invalid",
+            data={
+                "artifact_id": artifact_id,
+                "snapshot_key": snapshot_key,
+                "artifact_type": meta_artifact_type,
+            },
             command="baseline.approve",
         )
 
@@ -363,9 +395,15 @@ def baseline_list(
     rows = pm.list_visual_baselines(
         project.id,
         browser=norm_browser,
-        viewport=norm_viewport,
+        viewport=None,
         theme=norm_theme,
     )
+    if norm_viewport is not None:
+        rows = [
+            row
+            for row in rows
+            if _matches_viewport_filter(str(row.get("viewport") or ""), norm_viewport)
+        ]
     if not json_mode:
         _render_baselines_table(rows, project.name)
 
@@ -476,7 +514,9 @@ def baseline_approve(
             continue
         if norm_browser is not None and cand["browser"] != norm_browser:
             continue
-        if norm_viewport is not None and cand["viewport"] != norm_viewport:
+        if norm_viewport is not None and not _matches_viewport_filter(
+            cand["viewport"], norm_viewport
+        ):
             continue
         if norm_theme is not None and cand["theme"] != norm_theme:
             continue

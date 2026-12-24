@@ -618,3 +618,267 @@ def test_baseline_cli_approve_list_delete_and_guards(tmp_path: Path, monkeypatch
         ).exit_code
         == 2
     )
+
+
+def test_baseline_approve_rejects_non_visual_artifact_type_from_db(
+    tmp_path: Path, monkeypatch
+) -> None:
+    workspace = tmp_path / "ws_type_check"
+    workspace.mkdir()
+    repo = _make_python_repo(tmp_path, "typeapp")
+    monkeypatch.chdir(workspace)
+
+    runner = CliRunner()
+    add_res = runner.invoke(
+        cli,
+        ["project", "add", str(repo), "--types", "unit", "--confirm-ownership", "--json"],
+    )
+    assert add_res.exit_code == 0, add_res.output
+    project = Project.load(str(repo), workspace)
+    assert project is not None
+
+    pm = PersistenceManager(workspace)
+    run_id = "run_type_001"
+    check_id = "chk_type_001"
+    attempt_id = "att_type_001"
+    _seed_state_machine_attempt(
+        pm,
+        project_id=project.id,
+        run_id=run_id,
+        check_id=check_id,
+        attempt_id=attempt_id,
+    )
+
+    spoofed_stdout = pm.artifact_manager.store_artifact(
+        attempt_id, "stdout", b"not a screenshot", redaction_state="checked_clean"
+    )
+    spoofed_diff = pm.artifact_manager.store_artifact(
+        attempt_id, "visual_diff", b"\x89PNG\r\n\x1a\nDIFF", redaction_state="checked_clean"
+    )
+    summary = {
+        "run_id": run_id,
+        "project_id": project.id,
+        "status": "completed",
+        "verdict": "Passed in tested scope",
+        "quality_disposition": "Accepted",
+        "started_at": "2026-12-24T00:00:00Z",
+        "completed_at": "2026-12-24T00:01:00Z",
+        "checks": [
+            {
+                "check_id": check_id,
+                "check_key": "Check(test_level=ui)",
+                "capability_id": "playwright_ui",
+                "test_type": "ui",
+                "status": "Passed",
+                "attempts": [
+                    {
+                        "attempt_id": attempt_id,
+                        "attempt_number": 1,
+                        "status": "Passed",
+                        "artifacts": {
+                            "screenshot": {
+                                "artifact_id": spoofed_stdout["artifact_id"],
+                                "artifact_type": "screenshot",
+                                "content_hash": spoofed_stdout["content_hash"],
+                                "snapshot_key": "spoofed_stdout",
+                                "browser": "chromium",
+                                "viewport": "1280x720",
+                                "theme": "light",
+                            },
+                            "screenshot_2": {
+                                "artifact_id": spoofed_diff["artifact_id"],
+                                "artifact_type": "screenshot",
+                                "content_hash": spoofed_diff["content_hash"],
+                                "snapshot_key": "spoofed_diff",
+                                "browser": "chromium",
+                                "viewport": "1280x720",
+                                "theme": "light",
+                            },
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+    _write_run_summary(workspace, project.id, summary)
+
+    for snap_key in ("spoofed_stdout", "spoofed_diff"):
+        res = runner.invoke(
+            cli,
+            [
+                "baseline",
+                "approve",
+                str(repo),
+                "--run-id",
+                run_id,
+                "--snapshot-key",
+                snap_key,
+                "--json",
+            ],
+        )
+        assert res.exit_code == 2, res.output
+        payload = json.loads(res.stdout)
+        assert payload["error"]["code"] == "artifact_type_invalid"
+
+    assert pm.list_visual_baselines(project.id) == []
+
+
+def test_baseline_viewport_preset_and_dimensions_matching(
+    tmp_path: Path, monkeypatch
+) -> None:
+    workspace = tmp_path / "ws_viewport"
+    workspace.mkdir()
+    repo = _make_python_repo(tmp_path, "vpapp")
+    monkeypatch.chdir(workspace)
+
+    runner = CliRunner()
+    add_res = runner.invoke(
+        cli,
+        ["project", "add", str(repo), "--types", "unit", "--confirm-ownership", "--json"],
+    )
+    assert add_res.exit_code == 0, add_res.output
+    project = Project.load(str(repo), workspace)
+    assert project is not None
+
+    pm = PersistenceManager(workspace)
+    run_id = "run_vp_001"
+    check_id = "chk_vp_001"
+    attempt_id = "att_vp_001"
+    _seed_state_machine_attempt(
+        pm,
+        project_id=project.id,
+        run_id=run_id,
+        check_id=check_id,
+        attempt_id=attempt_id,
+    )
+
+    desk_art = pm.artifact_manager.store_artifact(
+        attempt_id, "screenshot", b"\x89PNG\r\n\x1a\nDESK", redaction_state="checked_clean"
+    )
+    mob_art = pm.artifact_manager.store_artifact(
+        attempt_id, "screenshot", b"\x89PNG\r\n\x1a\nMOB", redaction_state="checked_clean"
+    )
+    legacy_art = pm.artifact_manager.store_artifact(
+        attempt_id, "screenshot", b"\x89PNG\r\n\x1a\nLEG", redaction_state="checked_clean"
+    )
+    summary = {
+        "run_id": run_id,
+        "project_id": project.id,
+        "status": "completed",
+        "verdict": "Passed in tested scope",
+        "quality_disposition": "Accepted",
+        "started_at": "2026-12-24T00:00:00Z",
+        "completed_at": "2026-12-24T00:01:00Z",
+        "checks": [
+            {
+                "check_id": check_id,
+                "check_key": "Check(test_level=ui)",
+                "capability_id": "playwright_ui",
+                "test_type": "ui",
+                "status": "Passed",
+                "attempts": [
+                    {
+                        "attempt_id": attempt_id,
+                        "attempt_number": 1,
+                        "status": "Passed",
+                        "artifacts": {
+                            "screenshot": {
+                                **desk_art,
+                                "snapshot_key": "home_desk",
+                                "browser": "chromium",
+                                "viewport": "1280x720",
+                                "theme": "light",
+                            },
+                            "screenshot_2": {
+                                **mob_art,
+                                "snapshot_key": "home_mob",
+                                "browser": "chromium",
+                                "viewport": "mobile",
+                                "theme": "light",
+                            },
+                            "screenshot_3": {
+                                **legacy_art,
+                                "snapshot_key": "home_legacy",
+                                "browser": "chromium",
+                                "viewport": "legacy-custom",
+                                "theme": "light",
+                            },
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+    _write_run_summary(workspace, project.id, summary)
+
+    # Preset filter matches WxH candidate
+    approve_desk = runner.invoke(
+        cli,
+        [
+            "baseline",
+            "approve",
+            str(repo),
+            "--run-id",
+            run_id,
+            "--viewport",
+            "desktop",
+            "--json",
+        ],
+    )
+    assert approve_desk.exit_code == 0, approve_desk.output
+    desk_payload = json.loads(approve_desk.stdout)
+    assert desk_payload["data"]["count"] == 1
+    assert desk_payload["data"]["baselines"][0]["snapshot_key"] == "home_desk"
+
+    # WxH filter matches preset candidate
+    approve_mob = runner.invoke(
+        cli,
+        [
+            "baseline",
+            "approve",
+            str(repo),
+            "--run-id",
+            run_id,
+            "--viewport",
+            "390x844",
+            "--json",
+        ],
+    )
+    assert approve_mob.exit_code == 0, approve_mob.output
+    mob_payload = json.loads(approve_mob.stdout)
+    assert mob_payload["data"]["count"] == 1
+    assert mob_payload["data"]["baselines"][0]["snapshot_key"] == "home_mob"
+
+    # List mirrors preset <-> WxH equivalence
+    list_desk = runner.invoke(
+        cli, ["baseline", "list", str(repo), "--viewport", "desktop", "--json"]
+    )
+    assert list_desk.exit_code == 0, list_desk.output
+    assert [b["snapshot_key"] for b in json.loads(list_desk.stdout)["data"]["baselines"]] == [
+        "home_desk"
+    ]
+
+    list_mob = runner.invoke(
+        cli, ["baseline", "list", str(repo), "--viewport", "390x844", "--json"]
+    )
+    assert list_mob.exit_code == 0, list_mob.output
+    assert [b["snapshot_key"] for b in json.loads(list_mob.stdout)["data"]["baselines"]] == [
+        "home_mob"
+    ]
+
+    # Unparseable candidate viewport does not crash filter matching
+    approve_tablet = runner.invoke(
+        cli,
+        [
+            "baseline",
+            "approve",
+            str(repo),
+            "--run-id",
+            run_id,
+            "--viewport",
+            "tablet",
+            "--json",
+        ],
+    )
+    assert approve_tablet.exit_code == 2, approve_tablet.output
+    assert json.loads(approve_tablet.stdout)["error"]["code"] == "no_matching_candidates"
