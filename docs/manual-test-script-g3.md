@@ -162,6 +162,17 @@ generated + existing), and the summary shows `passed=21, pending=1`
 absent from the results shows as `not_executed` with the reason, which
 means deselection/collection trouble, not a pass.
 
+If you plan while still on `main` (generated branch not checked out),
+the generated cases show as pending — "applied on branch
+`asta/generated-tests-…` but not in the current checkout" — and no
+missing generated file is bound as a selector, so approve/run are not
+blocked by a non-existent path. Check out that branch and re-plan
+(new `--name`) to execute them. If the applied branch was deleted,
+regenerate (`asta codegen <project> --no-ai`): changed content resets
+tests to `proposed`; `--approve-all` then `--apply` writes a fresh
+branch. There is no state where tests show `[applied]` but cannot be
+approved or applied.
+
 ## 7. Optional: strengthen a weak case (user-confirmed oracle)
 
 Pick a weak/inferred case id from step 2 and vouch for its expected

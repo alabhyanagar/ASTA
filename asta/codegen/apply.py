@@ -242,6 +242,15 @@ def apply_codegen_bundle(
         return f"{prefix}/{safe}" if prefix else safe
 
     # --- idempotent re-apply / PR retry --------------------------------
+    if not approved and applied and bundle.applied_branch and not (
+        _branch_exists(repo, bundle.applied_branch)
+        or bundle.applied_branch == original_branch
+    ):
+        # Applied branch was deleted (or never landed): the approval
+        # still binds this exact content, so re-apply recreates the
+        # branch instead of reporting a phantom "already applied".
+        approved = applied
+        applied = []
     if not approved:
         if applied and bundle.applied_branch:
             result = ApplyResult(
@@ -268,7 +277,13 @@ def apply_codegen_bundle(
         raise ApplyError(
             "No approved generated tests to apply. Review with "
             "'asta codegen <project> --diff' and approve with "
-            "'--approve-all' (or '--approve TC-xxx') first."
+            "'--approve-all' (or '--approve TC-xxx') first"
+            + (
+                " — tests marked applied have no applied-branch record "
+                "(stale state); '--approve-all' re-approves them for "
+                "re-apply."
+                if applied else "."
+            )
         )
     if bundle.approved_hash != bundle.content_hash():
         raise ApplyError(

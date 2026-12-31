@@ -775,7 +775,9 @@ def sta_plan(
         if load_codegen(workspace_path, project.id) is not None:
             codegen_bundle = load_review_bundle(workspace_path, project.id)
         try:
-            case_payload = case_plan_payload(case_bundle, codegen_bundle)
+            case_payload = case_plan_payload(
+                case_bundle, codegen_bundle, Path(resolved_path)
+            )
         except ValueError as exc:
             raise AstaCliError(
                 str(exc), exit_code=EXIT_BLOCKED_OR_INVALID,
@@ -783,7 +785,9 @@ def sta_plan(
                 command="plan",
             ) from exc
         if not scope_types:
-            derived = scope_types_from_cases(case_bundle, codegen_bundle)
+            derived = scope_types_from_cases(
+                    case_bundle, codegen_bundle, Path(resolved_path)
+                )
             if derived:
                 scope_types = tuple(derived)
 
@@ -1162,7 +1166,7 @@ def sta_plan(
 
             mapping = map_cases_to_checks(
                 case_bundle, plan.get_included_checks(), plan.checks,
-                codegen_bundle,
+                codegen_bundle, Path(resolved_path),
             )
             click.echo("--- Test Cases (approved) ---")
             for entry in sorted(

@@ -104,16 +104,30 @@ def build_codegen_bundle(
 
     # Preserve review status for unchanged case+code; changed code is a
     # fresh proposal (staleness of a stored bundle is detected in step 4
-    # by comparing case_signature against current cases).
+    # by comparing case_signature against current cases). The *file*
+    # hash must match too: a header-only change (e.g. pytestmark) does
+    # not change any test block hash, but the applied file on the old
+    # branch no longer matches what would be written now — keeping
+    # "applied" there dead-ends approve/apply. Likewise "applied"
+    # without an applied-branch record is a stale state (branch
+    # deleted / record voided by a content change) and demotes to a
+    # fresh proposal needing re-approve + re-apply.
     if previous is not None:
         prev_by_case = {t.case_id: t for t in previous.tests}
+        prev_file_hashes = {f.path: f.hash for f in previous.files}
+        new_file_hashes = {f.path: f.hash for f in files}
         for test in tests:
             prev = prev_by_case.get(test.case_id)
             if (
                 prev is not None
                 and prev.case_signature == test.case_signature
                 and prev.content_hash == test.content_hash
+                and prev_file_hashes.get(test.target_file)
+                == new_file_hashes.get(test.target_file)
                 and prev.status in {"approved", "rejected", "applied"}
+                and not (
+                    prev.status == "applied" and not previous.applied_branch
+                )
             ):
                 test.status = prev.status
 
@@ -276,10 +290,30 @@ def set_generated_status(
 
 
 def approve_all_generated(workspace_path: Path, project_id: str) -> CodegenBundle:
-    """Approve every proposed generated test (rejected/stale untouched)."""
+    """Approve every proposed generated test (rejected/stale untouched).
+
+    Stale-applied tests — marked applied but with no applied-branch
+    record, or content changed since the approval that was applied —
+    are re-approved too, so ``--apply`` can write the current content
+    on a new branch instead of dead-ending.
+    """
     bundle = load_review_bundle(workspace_path, project_id)
-    approvable = [t for t in bundle.tests if t.status == "proposed"]
-    already = [t for t in bundle.tests if t.status in {"approved", "applied"}]
+    stale_applied = [
+        t for t in bundle.tests
+        if t.status == "applied"
+        and (
+            not bundle.applied_branch
+            or bundle.approved_hash != bundle.content_hash()
+        )
+    ]
+    approvable = [
+        t for t in bundle.tests if t.status == "proposed"
+    ] + stale_applied
+    already = [
+        t for t in bundle.tests
+        if t.status == "approved"
+        or (t.status == "applied" and t not in stale_applied)
+    ]
     if not approvable and not already:
         raise ValueError(
             "No generated tests awaiting approval "

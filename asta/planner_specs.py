@@ -458,6 +458,11 @@ def bind_execution_specs(
                     _file = str(_g.get("file") or "")
                     if not _file:
                         continue
+                    if not (source_path / Path(*_file.split("/"))).is_file():
+                        # Applied branch not checked out / deleted:
+                        # never bind a selector that does not exist
+                        # (it would block the whole run).
+                        continue
                     generated_nodes.append(str(_g.get("node_id") or _file))
                     if _file not in generated_files:
                         generated_files.append(_file)

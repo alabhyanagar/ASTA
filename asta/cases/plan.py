@@ -12,6 +12,7 @@ ids through the same node mapping (feeds G4 reporting).
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from asta.cases.models import TestCaseBundle
@@ -35,7 +36,8 @@ def approved_cases(bundle: TestCaseBundle) -> list:
 
 
 def generated_mapping(
-    bundle: TestCaseBundle, codegen_bundle: Any | None
+    bundle: TestCaseBundle, codegen_bundle: Any | None,
+    project_path: Path | str | None = None,
 ) -> dict[str, dict[str, Any]]:
     """case_id -> generated node/file hash for approved/applied tests.
 
@@ -43,6 +45,10 @@ def generated_mapping(
     bound; stale/rejected/proposed generated tests never enter a plan.
     ``file_hash`` is the hash of the approved/applied-only file content
     exactly as applied, so plan approval binds cases *and* their code.
+    When ``project_path`` is given, an applied test whose file is not
+    in the current checkout (applied branch not checked out / deleted)
+    is marked ``not_present`` — never bound as an executable selector
+    that would block the run.
     """
     if codegen_bundle is None:
         return {}
@@ -64,12 +70,22 @@ def generated_mapping(
             or case.oracle_fingerprint() != test.case_signature
         ):
             continue
+        status = test.status
+        present = True
+        if status == "applied" and project_path is not None:
+            present = (
+                Path(project_path) / Path(*test.target_file.split("/"))
+            ).is_file()
+            if not present:
+                status = "not_present"
         mapping[test.case_id] = {
             "node_id": test.node_id,
             "file": test.target_file,
             "file_hash": file_hashes.get(test.target_file, ""),
             "test_hash": test.content_hash,
-            "status": test.status,
+            "status": status,
+            "present": present,
+            "applied_branch": getattr(codegen_bundle, "applied_branch", None),
             "assertion_strength": test.assertion_strength,
             "generator": test.generator,
         }
@@ -77,7 +93,8 @@ def generated_mapping(
 
 
 def case_plan_payload(
-    bundle: TestCaseBundle, codegen_bundle: Any | None = None
+    bundle: TestCaseBundle, codegen_bundle: Any | None = None,
+    project_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Hash-bound payload stored in plan provenance."""
     approved = approved_cases(bundle)
@@ -107,7 +124,7 @@ def case_plan_payload(
             c.id for c in bundle.cases if c.status == "rejected"
         ],
         # G3: case -> generated node + file hash (plan-hash bound).
-        "generated": generated_mapping(bundle, codegen_bundle),
+        "generated": generated_mapping(bundle, codegen_bundle, project_path),
         # Cases codegen declined stay pending *with the reason*, so a
         # run summary never shows an unexplained pending case.
         "declined": (
@@ -122,7 +139,8 @@ def case_plan_payload(
 
 
 def scope_types_from_cases(
-    bundle: TestCaseBundle, codegen_bundle: Any | None = None
+    bundle: TestCaseBundle, codegen_bundle: Any | None = None,
+    project_path: Path | str | None = None,
 ) -> list[str]:
     types: list[str] = []
     for case in approved_cases(bundle):
@@ -131,7 +149,7 @@ def scope_types_from_cases(
                 types.append(case.type)
     # Applied generated tests are pytest files executed by the unit
     # (pytest) check, whatever the case type (api cases included).
-    generated = generated_mapping(bundle, codegen_bundle)
+    generated = generated_mapping(bundle, codegen_bundle, project_path)
     if any(g["status"] == "applied" for g in generated.values()):
         if "unit" not in types:
             types.append("unit")
@@ -156,6 +174,7 @@ def map_cases_to_checks(
     included_checks: list[Any],
     all_checks: list[Any] | None = None,
     codegen_bundle: Any | None = None,
+    project_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Map each approved case to included checks / generated node.
 
@@ -168,7 +187,7 @@ def map_cases_to_checks(
     reasons: dict[str, str] = {}
     manual: list[str] = []
     pending: list[str] = []
-    generated = generated_mapping(bundle, codegen_bundle)
+    generated = generated_mapping(bundle, codegen_bundle, project_path)
     generated_nodes = {cid: g["node_id"] for cid, g in generated.items()}
     gen_by_case = {}
     declined_by_case = {}
@@ -183,6 +202,23 @@ def map_cases_to_checks(
             reasons[case.id] = "manual checklist (never automated)"
             continue
         gen = generated.get(case.id)
+        if gen is not None and gen["status"] == "not_present":
+            mapping[case.id] = []
+            pending.append(case.id)
+            branch = gen.get("applied_branch")
+            where = (
+                f"applied on branch '{branch}' but not in the current "
+                f"checkout; check out '{branch}'"
+                if branch else
+                "marked applied but the file is not in the current "
+                "checkout (applied branch deleted?)"
+            )
+            reasons[case.id] = (
+                f"pending — generated {gen['node_id']} {where}, or "
+                "re-approve + re-apply with 'asta codegen <project> "
+                "--approve-all' then '--apply', then re-plan"
+            )
+            continue
         if gen is not None and gen["status"] == "applied":
             checks = _pytest_checks(included_checks)
             mapping[case.id] = [c.capability_id for c in checks[:1]]
@@ -332,6 +368,19 @@ def summarize_case_results(
             entry = {"status": "manual", "node_id": None}
         elif case_id in found:
             entry = found[case_id]
+        elif case_id in generated and generated[case_id].get(
+            "status"
+        ) == "not_present":
+            branch = generated[case_id].get("applied_branch")
+            entry = {
+                "status": "pending",
+                "node_id": generated[case_id].get("node_id"),
+                "message": (
+                    "generated file not in current checkout"
+                    + (f" (applied on branch '{branch}'; check it out)"
+                       if branch else "")
+                ),
+            }
         elif case_id in generated:
             # Node was bound into the plan but absent from JUnit:
             # deselected (e.g. marker filter) or never collected.
