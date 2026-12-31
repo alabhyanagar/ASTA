@@ -113,6 +113,9 @@ git -C D:\Alabhya\ASTA-manual-test\polycalc-copy status --short
 
 Expected: still empty — mutants only ever touched the sandbox copy.
 
+
+Note: `backend/app.py` handlers are decorated and mutmut skips decorated functions, so ASTA rewrites them as explicit registration calls in the sandbox copy only (noted in the result) and runs mutmut from `backend/`; expect dozens of mutants and a measured score, not "no mutants".
+
 ## 3. Report: mutation section + survivor suggested case
 
 ```powershell

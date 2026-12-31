@@ -17,6 +17,7 @@ adapter manifests).  Invariants:
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import re
@@ -139,9 +140,16 @@ def also_copy_for(work: Path, target_paths: list[str],
     out: list[str] = []
     for test_path in test_paths:
         clean = test_path.split("::", 1)[0].strip("/")
-        if clean and clean != "." and clean not in out:
-            if (work / Path(*clean.split("/"))).exists():
-                out.append(clean)
+        if not clean or clean == ".":
+            continue
+        candidate = work / Path(*clean.split("/"))
+        if not candidate.exists():
+            continue
+        # mutmut's copy_also_copy_files does not create parent dirs
+        # for file entries; copy the containing directory instead.
+        entry = clean.rsplit("/", 1)[0] if candidate.is_file() and "/" in clean else clean
+        if entry not in out:
+            out.append(entry)
     for child in sorted(work.iterdir(), key=lambda p: p.name):
         if child.name in source_tops or child.name in {
             "mutants", ".git", ".asta", "node_modules", ".venv",
@@ -150,6 +158,65 @@ def also_copy_for(work: Path, target_paths: list[str],
         if child.name not in out:
             out.append(child.name)
     return out
+
+
+def undecorate_top_level_functions(source: str) -> tuple[str, int]:
+    """Rewrite top-level decorators as explicit registration calls.
+
+    mutmut generates NO mutants for decorated functions (its trampoline
+    cannot wrap them), so a FastAPI/Flask route-handler file — every
+    function decorated — yields zero mutants.  In the sandbox COPY
+    only, ``@app.post(...)`` above ``async def calculate`` becomes
+    ``calculate = (app.post(...))(calculate)`` after the function,
+    which is semantically the same registration and lets mutmut mutate
+    the (now undecorated) body.  Returns (new_source, functions_changed);
+    unparseable source is returned unchanged.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return source, 0
+    targets = [
+        node for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.decorator_list
+        and node.end_lineno is not None
+    ]
+    if not targets:
+        return source, 0
+    lines = source.splitlines()
+    for node in sorted(targets, key=lambda n: -n.lineno):
+        registrations = []
+        for decorator in reversed(node.decorator_list):
+            segment = ast.get_source_segment(source, decorator)
+            if segment is None:
+                return source, 0
+            registrations.append(f"{node.name} = ({segment})({node.name})")
+        removed = 0
+        for decorator in sorted(
+            node.decorator_list, key=lambda d: -d.lineno
+        ):
+            end = decorator.end_lineno or decorator.lineno
+            del lines[decorator.lineno - 1:end]
+            removed += end - decorator.lineno + 1
+        insert_at = (node.end_lineno or node.lineno) - removed
+        lines[insert_at:insert_at] = registrations
+    return "\n".join(lines) + "\n", len(targets)
+
+
+def prepare_mutation_targets(work: Path, target_paths: list[str]) -> int:
+    """Apply undecorate_top_level_functions to target files in the copy."""
+    changed = 0
+    for target in target_paths:
+        path = work / Path(*target.split("/"))
+        if not path.is_file() or path.suffix != ".py":
+            continue
+        original = path.read_text(encoding="utf-8", errors="replace")
+        rewritten, count = undecorate_top_level_functions(original)
+        if count:
+            path.write_text(rewritten, encoding="utf-8")
+            changed += count
+    return changed
 
 
 def write_mutmut_config(
@@ -242,14 +309,62 @@ def _generate_mutants(work: Path) -> int:
         cwd=str(work), env=scrub_env(), capture_output=True, text=True,
         check=False,
     )
+    tail = ((proc.stdout or "") + (proc.stderr or ""))[-2000:].strip()
     if proc.returncode != 0:
-        tail = ((proc.stdout or "") + (proc.stderr or ""))[-2000:].strip()
         sys.stderr.write(tail)
-        return (proc.returncode, tail)
-    return proc.returncode
+    return (proc.returncode, tail)
 
 
-def collect_meta(work: Path) -> dict[str, dict[str, Any]]:
+def mutmut_root_for(
+    target_paths: list[str], test_paths: list[str]
+) -> str:
+    """Common directory prefix to run mutmut from, or "" for project root.
+
+    mutmut derives mutant keys from the file path (``backend/app.py``
+    -> ``backend.app.x_calculate``) while tests in such layouts import
+    the module top-level (``from app import app``, with ``backend/`` on
+    sys.path), so trampoline hits never match and every mutant errors.
+    When targets and tests share a directory prefix, running mutmut
+    from that prefix makes path-derived names match import names.
+    """
+    if not target_paths or not test_paths:
+        return ""
+    split = [p.split("/") for p in target_paths]
+    prefix: list[str] = []
+    for parts in zip(*split, strict=False):
+        if len(set(parts)) == 1 and len(prefix) < min(
+            len(p) for p in split
+        ) - 1:
+            prefix.append(parts[0])
+        else:
+            break
+    if not prefix:
+        return ""
+    joined = "/".join(prefix)
+    if all(
+        t == joined or t.startswith(joined + "/")
+        for t in [p.split("::", 1)[0] for p in test_paths]
+    ):
+        return joined
+    return ""
+
+
+def _rebase(paths: list[str], prefix: str) -> list[str]:
+    if not prefix:
+        return list(paths)
+    out = []
+    for path in paths:
+        clean, sep, node = path.partition("::")
+        rebased = clean[len(prefix) + 1:] if clean.startswith(
+            prefix + "/"
+        ) else clean
+        out.append(rebased + (sep + node if sep else ""))
+    return out
+
+
+def collect_meta(
+    work: Path, *, file_prefix: str = ""
+) -> dict[str, dict[str, Any]]:
     """file -> .meta payload for every generated mutant file."""
     mutants_dir = work / "mutants"
     out: dict[str, dict[str, Any]] = {}
@@ -258,6 +373,8 @@ def collect_meta(work: Path) -> dict[str, dict[str, Any]]:
     for meta_path in sorted(mutants_dir.rglob("*.py.meta")):
         rel = meta_path.relative_to(mutants_dir).as_posix()
         source_file = rel[: -len(".meta")]
+        if file_prefix:
+            source_file = f"{file_prefix}/{source_file}"
         try:
             payload = json.loads(meta_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -312,15 +429,32 @@ def run_mutmut(
     env = scrub_env()
     try:
         copy_source(source, work)
+        undecorated = prepare_mutation_targets(work, target_paths)
+        if undecorated:
+            result.notes.append(
+                f"{undecorated} top-level decorated function(s) rewritten "
+                "as explicit registration calls in the sandbox copy "
+                "(mutmut generates no mutants for decorated functions, "
+                "e.g. FastAPI route handlers); source untouched."
+            )
+        prefix = mutmut_root_for(target_paths, test_paths)
+        mutmut_root = work / Path(*prefix.split("/")) if prefix else work
+        if prefix and not mutmut_root.is_dir():
+            prefix, mutmut_root = "", work
+        if prefix:
+            result.notes.append(
+                f"mutmut run from {prefix}/ so path-derived mutant "
+                "names match the tests' top-level module imports."
+            )
         write_mutmut_config(
-            work,
-            target_paths=target_paths,
-            test_paths=test_paths,
+            mutmut_root,
+            target_paths=_rebase(target_paths, prefix),
+            test_paths=_rebase(test_paths, prefix),
             per_mutant_timeout_seconds=config.per_mutant_timeout_seconds,
             marker=marker,
         )
         generate_fn = generate or _generate_mutants
-        gen = generate_fn(work)
+        gen = generate_fn(mutmut_root)
         gen_code, gen_tail = gen if isinstance(gen, tuple) else (gen, "")
         if gen_code != 0:
             hint = ""
@@ -333,7 +467,7 @@ def run_mutmut(
                 f"{gen_tail[-500:]}; mutation score not measured"
             ).strip()
             return result
-        meta_by_file = collect_meta(work)
+        meta_by_file = collect_meta(mutmut_root, file_prefix=prefix)
         all_names: list[str] = []
         file_by_name: dict[str, str] = {}
         for file, meta in meta_by_file.items():
@@ -349,8 +483,12 @@ def run_mutmut(
         result.cap_enforced_before_run = True
         if not selected:
             result.error = (
-                "mutmut generated no mutants for the approved scope; "
-                "mutation score not measured"
+                "mutmut generated no mutants for the approved scope "
+                f"({', '.join(target_paths)}); mutation score not "
+                "measured. mutmut only mutates function bodies and "
+                "skips decorated functions/methods — check the scope "
+                "contains undecorated functions with mutable code. "
+                f"mutmut generation output: {gen_tail[-500:] or '(empty)'}"
             )
             return result
         remaining = deadline - time.monotonic()
@@ -359,7 +497,7 @@ def run_mutmut(
             return result
         proc = runner(
             _mutmut_argv("run", "--max-children", "2", *selected),
-            cwd=work, timeout=remaining, env=env,
+            cwd=mutmut_root, timeout=remaining, env=env,
         )
         if proc.returncode not in (0, 1):
             tail = ((proc.stdout or "") + (proc.stderr or ""))[-1000:]
@@ -367,7 +505,7 @@ def run_mutmut(
                 f"mutmut run failed (exit_code={proc.returncode}): {tail.strip()}"
             )
             return result
-        meta_by_file = collect_meta(work)
+        meta_by_file = collect_meta(mutmut_root, file_prefix=prefix)
         # Diffs: survivors first (they drive suggested cases), then the
         # rest while time remains.
         records_by_name: dict[str, Any] = {}
@@ -388,7 +526,7 @@ def run_mutmut(
             try:
                 show = runner(
                     _mutmut_argv("show", record.id),
-                    cwd=work, timeout=min(30.0, remaining), env=env,
+                    cwd=mutmut_root, timeout=min(30.0, remaining), env=env,
                 )
             except (subprocess.TimeoutExpired, OSError):
                 continue
