@@ -472,6 +472,42 @@ Examples:
   asta plan D:\repos\my-app --from-cases --name case-plan --no-ai
 
 --------------------------------------------------------------------------------
+COMMAND: asta codegen (G3)
+--------------------------------------------------------------------------------
+Purpose : Generate executable pytest code from APPROVED structured cases
+          (deterministic templates first for Python api/unit; opt-in AI for
+          template-declined cases, symbol/assertion-validated). Review the
+          diff, approve (hash-bound), preview-run in Docker, then apply on
+          a NEW git branch in the target repo (never the current branch,
+          new files only, no auto-merge). Inferred expectations get weak,
+          labelled assertions only; confirm an expected result with
+          'asta cases --edit TC-xxx --expected ... --confirm-expected' to
+          unlock concrete assertions. Manual/rejected/stale cases never
+          generate code.
+Usage   :
+  asta codegen [PATH] [--list] [--show TC-001] [--diff]
+               [--approve TC-001] [--reject TC-002] [--approve-all]
+               [--export patch] [--run] [--run-timeout INTEGER]
+               [--apply] [--pr] [--pr-provider github|gitlab]
+               [--pr-target owner/repo] [--pr-base BRANCH]
+               [--credential-ref env:VAR] [--allow-target]
+               [--api-base URL] [--remote origin]
+               [--ai/--no-ai] [--model TEXT] [--yes] [--json]
+Examples:
+  asta codegen D:\repos\my-app --no-ai
+  asta codegen D:\repos\my-app --show TC-005
+  asta codegen D:\repos\my-app --diff
+  asta codegen D:\repos\my-app --run
+  asta codegen D:\repos\my-app --approve-all
+  asta codegen D:\repos\my-app --apply
+  asta codegen D:\repos\my-app --apply --pr --yes
+Notes   : Generation/preview write only under .asta/projects/<id>/codegen/.
+          Apply refuses dirty/conflicting affected paths and stale or
+          hash-mismatched bundles; re-apply is a no-op. API apply requires
+          {"confirm": true, "content_hash": ...}; MCP asta_list_generated /
+          asta_generate_code never apply. Web UI: Generated Tests page.
+
+--------------------------------------------------------------------------------
 COMMAND: asta draft
 --------------------------------------------------------------------------------
 Purpose : Generate starter/acceptance test draft files from static gap analysis

@@ -45,6 +45,8 @@ KNOWN_TOP_LEVEL_COMMANDS = frozenset(
         "ui",
         "understand",
         "usecases",
+        "cases",
+        "codegen",
     }
 )
 KNOWN_PROJECT_SUBCOMMANDS = frozenset({"add", "list", "update", "archive", "delete"})

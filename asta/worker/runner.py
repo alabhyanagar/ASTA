@@ -102,6 +102,7 @@ from asta.worker.preflight import (
 from asta.worker.result_parser import (
     COVERAGE_OUTPUT_FILES,
     RunExecutionSummary,
+    attach_case_results,
     parse_coverage_bytes,
     write_run_json_summary,
 )
@@ -1438,6 +1439,7 @@ class WorkerRunner:
             exit_code=2,
             run_name=run_name,
         )
+        attach_case_results(summary, plan)
         write_run_json_summary(self.workspace_path, project, summary.to_dict())
         return summary
 
@@ -1511,6 +1513,7 @@ class WorkerRunner:
             self.state_machine.complete_run(run_id, "flake-check", True)
         except Exception:
             pass
+        attach_case_results(summary, plan)
         write_run_json_summary(self.workspace_path, project, summary.to_dict())
         return summary
 
@@ -2676,6 +2679,7 @@ class WorkerRunner:
                     flake_check=flake_check,
                 )
                 self.state_machine.snapshot(run_id)
+                attach_case_results(summary, plan)
                 write_run_json_summary(self.workspace_path, project, summary.to_dict())
                 if run_canaries is not None:
                     run_canaries.clear()
@@ -2759,6 +2763,7 @@ class WorkerRunner:
 
         set_transient_run_canaries(run_id, canary_tuple)
         try:
+            attach_case_results(summary, plan)
             write_run_json_summary(self.workspace_path, project, summary.to_dict())
             ReportComposer(self.workspace_path).generate(
                 summary.to_dict(),
@@ -2774,6 +2779,7 @@ class WorkerRunner:
             actual_status = db_row["state"] if db_row else provisional_status
             if actual_status != summary.status:
                 summary.status = actual_status
+                attach_case_results(summary, plan)
                 write_run_json_summary(self.workspace_path, project, summary.to_dict())
             snap_id = self.state_machine.snapshot(run_id)
             if not snap_id:
@@ -2792,6 +2798,7 @@ class WorkerRunner:
                 summary.status = RunState.CANCELLED.value
                 summary.exit_code = 3
                 try:
+                    attach_case_results(summary, plan)
                     write_run_json_summary(self.workspace_path, project, summary.to_dict())
                 except Exception:
                     pass
@@ -2828,6 +2835,7 @@ class WorkerRunner:
                 except Exception:
                     pass
                 try:
+                    attach_case_results(summary, plan)
                     write_run_json_summary(self.workspace_path, project, summary.to_dict())
                 except Exception:
                     pass

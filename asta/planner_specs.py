@@ -441,6 +441,31 @@ def bind_execution_specs(
                     "full_suite", list(getattr(changed_mapping, "impacted_files", []) or [])
                 )
 
+            # G3: bind applied generated files into the pytest unit
+            # check selectors (exact files, deduped, hash-bound via
+            # plan provenance test_cases.generated).
+            generated_nodes: list[str] = []
+            if check.capability_id == "pytest_unit" and not scoping_active:
+                _gen_map = (
+                    (authorization_manifest.get("test_cases") or {})
+                    .get("generated") or {}
+                )
+                for _cid in sorted(_gen_map):
+                    _g = _gen_map[_cid]
+                    if not isinstance(_g, dict) or _g.get("status") != "applied":
+                        continue
+                    _file = str(_g.get("file") or "")
+                    if not _file:
+                        continue
+                    generated_nodes.append(str(_g.get("node_id") or _file))
+                    covered = any(
+                        sel in {".", _file}
+                        or _file.startswith(sel.rstrip("/") + "/")
+                        for sel in selectors
+                    )
+                    if not covered:
+                        selectors.append(_file)
+
             candidate_level = {
                 "pytest_unit": "unit",
                 "pytest_integration": "integration",
@@ -484,6 +509,10 @@ def bind_execution_specs(
                     else {}
                 ),
                 "ignore_paths": ignore_paths,
+                **(
+                    {"generated_case_nodes": generated_nodes}
+                    if generated_nodes else {}
+                ),
                 "source_path": resolved_source,
                 "target": check.target or "local",
                 "network_policy": {

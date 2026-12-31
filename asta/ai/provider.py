@@ -48,6 +48,7 @@ class AITask(StrEnum):
     ORACLE_EXTRACT = "oracle_extract"
     USECASE_EXTRACT = "usecase_extract"
     CASE_DESIGN = "case_design"
+    CODE_GENERATION = "code_generation"
     DRAFT_SCENARIOS = "draft_scenarios"
     DRAFT_CODE = "draft_code"
     EXPLORE_VISION = "explore_vision"

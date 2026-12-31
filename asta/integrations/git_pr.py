@@ -912,3 +912,91 @@ def publish_pr_feedback(
                 summary.errors.append(st_res.detail)
 
     return summary
+
+
+class PullRequestResult(BaseModel):
+    """Outcome of creating a PR/MR for an ASTA generated-tests branch."""
+
+    provider: PrProvider
+    target: str
+    number: int | None = None
+    url: str = ""
+    head_branch: str = ""
+    base_branch: str = ""
+
+
+def create_pull_request(
+    *,
+    provider: PrProvider,
+    repo: str,
+    head_branch: str,
+    base_branch: str,
+    title: str,
+    body: str,
+    client: httpx.Client,
+    api_base: str | None = None,
+    token: str = "",
+    allow_loopback_http: bool = False,
+) -> PullRequestResult:
+    """Create a GitHub PR / GitLab MR for an already-pushed branch.
+
+    Caller enforces the allowlist policy (``validate_publish_target``)
+    and resolves the token from a credential reference; this function
+    only validates the slug/base URL and performs the API call. The
+    body is redacted before sending. No auto-merge, ever.
+    """
+    safe_repo = validate_repo_slug(repo)
+    if not head_branch.strip() or not base_branch.strip():
+        raise PublishPolicyError("Head and base branches are required for a PR.")
+    if head_branch == base_branch:
+        raise PublishPolicyError("PR head branch must differ from the base branch.")
+    if not token:
+        raise PublishPolicyError("Resolved integration token is required to create a PR.")
+    default_base = (
+        "https://api.github.com" if provider == "github" else "https://gitlab.com/api/v4"
+    )
+    base = validate_api_base_url(
+        api_base or default_base, allow_loopback_http=allow_loopback_http
+    )
+    safe_body = redact_outbound_text(body)
+    safe_title = redact_outbound_text(title)
+    if provider == "github":
+        url = f"{base}/repos/{_encode_github_repo(safe_repo)}/pulls"
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        payload = {
+            "title": safe_title,
+            "head": head_branch,
+            "base": base_branch,
+            "body": safe_body,
+        }
+    else:
+        url = f"{base}/projects/{quote(safe_repo, safe='')}/merge_requests"
+        headers = {"PRIVATE-TOKEN": token}
+        payload = {
+            "title": safe_title,
+            "source_branch": head_branch,
+            "target_branch": base_branch,
+            "description": safe_body,
+        }
+    resp = request_with_retry(client, "POST", url, headers=headers, json=payload)
+    if resp.status_code >= 300:
+        raise PublishPolicyError(
+            f"{provider} PR creation returned HTTP {resp.status_code}: "
+            f"{redact_outbound_text(resp.text[:300])}"
+        )
+    data = resp.json() if resp.content else {}
+    if not isinstance(data, dict):
+        data = {}
+    number = data.get("number") or data.get("iid")
+    return PullRequestResult(
+        provider=provider,
+        target=safe_repo,
+        number=int(number) if isinstance(number, int) else None,
+        url=str(data.get("html_url") or data.get("web_url") or ""),
+        head_branch=head_branch,
+        base_branch=base_branch,
+    )

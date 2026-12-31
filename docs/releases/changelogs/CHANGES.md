@@ -4,6 +4,16 @@
 
 ---
 
+## Unreleased - G3 test code generation + approved write-back
+
+- `asta codegen`: executable pytest code from approved structured cases only (deterministic templates for Python api/unit — FastAPI `TestClient`, indexed symbols/schemas; concretization of prose cases against the G1 index; inferred expectations get weak, labelled assertions only, never invented result values; `asta cases --edit --expected ... --confirm-expected` user-confirmed oracle unlocks concrete assertions; opt-in AI generation for template-declined cases with symbol/assertion-strength/secret validation and labelled fallback). Generation writes only under `.asta/projects/<id>/codegen/`; manual/rejected/proposed/stale cases never generate code.
+- Review/diff/approval: `--list/--show/--diff/--approve/--reject/--approve-all/--export patch`, approval bound to bundle content hash, stale detection on case change, review never regenerates or calls AI. `--run` preview-executes the review set in the Docker sandbox before write-back with per-case results.
+- Approved write-back: `--apply` writes approved new files only on a new `asta/generated-tests-<date>-<hash>` branch (never the current branch, dirty/conflict refusal, original branch restored, idempotent re-apply); optional `--apply --pr` pushes + opens a PR through the integrations allowlist policy, no auto-merge. `asta plan --from-cases` maps cases to generated `file::test_name` nodes bound into the plan approval hash; `asta run` summarizes per-case results.
+- API `GET/POST /api/v1/projects/{id}/codegen|generate|diff|approve-all|approve|reject|apply` (deterministic generation; apply requires explicit `{"confirm": true, "content_hash": ...}` payload), Web UI Generated Tests page (labels, diff, approve/reject, explicit-confirm apply), MCP `asta_list_generated`/`asta_generate_code` (list/generate only, never apply), shell `/codegen`.
+- Manual test script: `docs/manual-test-script-g3.md` (write-back against a scratch copy of PolyCalc, never `polycalc/` itself). Not merged/released until user manual verification.
+
+---
+
 ## Unreleased - G2 structured test cases + AI-proposed plan
 
 - `asta cases`: structured test cases from approved use cases only (type/level/technique selection with proposed defaults + validation matrix, deterministic boundary/equivalence/route/flow/manual-checklist generators, dedupe/caps, citation/inferred-enforced AI enrichment with deterministic fallback, approve/reject/edit review, CSV/Markdown export).

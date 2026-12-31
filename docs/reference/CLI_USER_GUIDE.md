@@ -533,6 +533,82 @@ Plain `asta plan --types ...` is unchanged.
 
 ---
 
+### `asta codegen` (G3) — generated tests + approved write-back
+
+**Purpose:** Turn **approved** structured test cases (G2) into executable
+test code, review the exact diff, and write it into the target repo only
+with explicit approval. Deterministic templates first (Python api cases →
+pytest + FastAPI `TestClient`; unit cases → pytest calling indexed
+symbols / constructing indexed schemas; same case + same index ⇒
+byte-identical code, no AI, no network). AI generation is opt-in
+(`--ai`) for cases templates decline, validated against the code index
+(no invented symbols), capped by the case's assertion strength, with
+labelled deterministic fallback. Manual, rejected, proposed, and stale
+cases never generate code; unsupported types/stacks are declined with
+the reason named. State lives in `.asta/projects/<id>/codegen/`;
+generation and preview runs never write into the target repo.
+
+**Assertion honesty:** assertion strength follows the case's expected
+source. Evidence/spec expectations get concrete assertions; `inferred`
+expectations get weak assertions only (status class, no-5xx, response
+shape, finite result), labelled `weak (inferred)` in the list, the code
+header, the diff, and the PR body — generated code never asserts an
+invented result value. To strengthen a case, vouch for its expected
+result first: `asta cases <path> --edit TC-005 --expected "result == 5
+for a=2, b=3, operation=add" --confirm-expected`, then regenerate.
+
+```powershell
+asta codegen D:\repos\my-app --no-ai
+asta codegen D:\repos\my-app --show TC-005
+asta codegen D:\repos\my-app --diff
+asta codegen D:\repos\my-app --run
+asta codegen D:\repos\my-app --approve-all
+asta codegen D:\repos\my-app --apply
+asta plan D:\repos\my-app --from-cases --name case-plan --no-ai
+```
+
+**Review:** `--list` (never regenerates), `--show TC-xxx` (concrete
+inputs, assertion plan, code), `--diff` (unified diff vs the target
+working tree; the approved set once anything is approved, else the
+proposed set), `--approve/--reject TC-xxx`, `--approve-all`,
+`--export patch`. Approval binds to the bundle content hash — if the
+code or a case changes afterwards, the generated test is flagged stale
+and apply refuses until you regenerate and re-review. `--run` executes
+the review set in the Docker sandbox before write-back (target code
+never runs on the host; Docker unavailable ⇒ reported not run, reason
+named) and reports per-case pass/fail.
+
+**Apply:** `--apply` re-verifies the hash-bound approval, refuses on a
+dirty working tree in affected paths or an existing target file with
+different content (new files only — existing test files are never
+edited), shows the diff and requires explicit confirmation (`--yes`
+for scripted use), then creates branch
+`asta/generated-tests-<yyyymmdd>-<short-hash>` in the target repo,
+writes and commits exactly the approved files there, restores your
+original branch, and prints how to inspect/merge/delete it. It never
+commits on your current branch and never merges; re-applying the same
+content is a no-op. `--apply --pr` additionally pushes the branch and
+opens a GitHub/GitLab PR (`--pr-provider`, `--pr-target`,
+`--pr-base`, `--credential-ref`, `--allow-target`, `--api-base`,
+`--remote`) through the integrations allowlist policy with secret
+redaction. After apply, check out the generated branch (or merge the
+PR) so the files are in the working tree, then
+`asta plan --from-cases` maps each case to its `file::test_name` node
+(bound into the plan approval hash) and `asta run` executes them and
+summarizes per-case pass/fail/error/manual/pending.
+
+Options: `--list`, `--show`, `--diff`, `--approve/--reject/
+--approve-all`, `--export patch`, `--apply`, `--pr` (+ PR options
+above), `--run`, `--run-timeout`, `--ai/--no-ai`, `--model`, `--yes`,
+`--json`. The Web UI **Generated Tests** page mirrors review (labels,
+diff, approve/reject) and applies only after an explicit confirm
+checkbox; the API apply endpoint likewise requires
+`{"confirm": true, "content_hash": "<reviewed hash>"}`. MCP exposes
+`asta_list_generated` / `asta_generate_code` only — apply is never
+done via MCP.
+
+---
+
 ### `asta ai`
 
 **Purpose:** Configure, inspect, or disable workspace `.asta/ai.toml` single-API AI integration (`setup`, `status`, `disable`). Never writes literal API key values to disk.

@@ -187,6 +187,17 @@ def sta_rerun(
             f"  Counts: passed={summary.passed_count}, failed={summary.failed_count}, "
             f"flaky={summary.flaky_count}, error={summary.error_count}"
         )
+        case_results = getattr(summary, "case_results", None)
+        if case_results:
+            counts = case_results.get("counts") or {}
+            click.echo(
+                "  Test Cases: "
+                + ", ".join(f"{k}={v}" for k, v in sorted(counts.items()) if v)
+            )
+            for case_id in sorted(case_results.get("results") or {}):
+                entry = case_results["results"][case_id]
+                node = f" ({entry['node_id']})" if entry.get("node_id") else ""
+                click.echo(f"    {case_id}: {entry['status']}{node}")
         run_ref = summary.run_name or summary.run_id
         click.echo(f"  Inspect/Diff: asta report --run-id {run_ref} | asta diff {prior_run_id} {run_ref}")
 

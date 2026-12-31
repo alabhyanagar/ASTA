@@ -1282,6 +1282,55 @@ class AstaMCPService:
         return {"ok": True, "status": "ok", "project_name": project.name, **bundle.to_dict()}
 
 
+    def list_generated(self, path_or_url: str) -> dict[str, Any]:
+        """List generated tests awaiting review for a registered project (G3).
+
+        Read-only: refreshes staleness against current cases, never
+        regenerates, never writes into the target repo.
+        """
+        from asta.codegen.service import bundle_diff, load_review_bundle
+        from asta.codegen.storage import load_codegen
+
+        project = Project.load(path_or_url, self.workspace_path)
+        if project is None:
+            return {"ok": False, "status": "not_found", "error": "Project not found."}
+        if load_codegen(self.workspace_path, project.id) is None:
+            return {
+                "ok": True, "status": "ok", "project_id": project.id,
+                "project_name": project.name, "count": 0, "tests": [],
+                "declined": [], "diff": "",
+                "notice": "No generated tests yet. Approve test cases first, "
+                          "then generate code from them.",
+            }
+        bundle = load_review_bundle(self.workspace_path, project.id)
+        diff, _files, label = bundle_diff(bundle, Path(project.source_path))
+        return {
+            "ok": True, "status": "ok", "project_name": project.name,
+            **bundle.to_dict(), "diff": diff, "diff_label": label,
+        }
+
+    def generate_code(self, path_or_url: str) -> dict[str, Any]:
+        """Generate deterministic test code from approved cases (G3).
+
+        Deterministic only: AI generation consent is a CLI interaction
+        (`asta codegen --ai`). Generation writes only under `.asta/`;
+        applying generated tests into the target repo is never done via
+        MCP — it requires explicit human approval in the CLI
+        (`asta codegen --apply`) or the Web UI Generated Tests page.
+        """
+        from asta.codegen.service import generate_codegen_bundle
+
+        project = Project.load(path_or_url, self.workspace_path)
+        if project is None:
+            return {"ok": False, "status": "not_found", "error": "Project not found. Run project add first."}
+        if project.status == "archived":
+            return {"ok": False, "status": "blocked", "error": "Project is archived and read-only."}
+        try:
+            bundle = generate_codegen_bundle(self.workspace_path, project)
+        except ValueError as exc:
+            return {"ok": False, "status": "invalid_usage", "error": str(exc)}
+        return {"ok": True, "status": "ok", "project_name": project.name, **bundle.to_dict()}
+
 def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
     """Construct an official MCP v2 server exposing shared ASTA operations."""
     service = AstaMCPService(workspace_path=workspace_path)
@@ -2511,5 +2560,19 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
         return service.generate_cases(
             path_or_url, types=types, level=level, techniques=techniques
         )
+
+    @mcp.tool()
+    def asta_list_generated(path_or_url: str) -> dict[str, Any]:
+        """List generated tests awaiting review, with diff (G3). Read-only."""
+        return service.list_generated(path_or_url)
+
+    @mcp.tool()
+    def asta_generate_code(path_or_url: str) -> dict[str, Any]:
+        """Generate deterministic test code from approved cases (G3).
+
+        Writes only under .asta/. Applying into the target repo is never
+        done via MCP; it needs explicit human approval via CLI/Web UI.
+        """
+        return service.generate_code(path_or_url)
 
     return mcp

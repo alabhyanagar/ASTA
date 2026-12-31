@@ -4,6 +4,7 @@ import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { Layout } from './components/Layout';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { DiffPage } from './pages/DiffPage';
+import { GeneratedTestsPage } from './pages/GeneratedTestsPage';
 import { LoginPage } from './pages/LoginPage';
 import { PlansPage } from './pages/PlansPage';
 import { ProjectDetailPage } from './pages/ProjectDetailPage';
@@ -44,6 +45,7 @@ export function App() {
             <Route path="/diff" element={<DiffPage />} />
             <Route path="/usecases" element={<UseCasesPage />} />
             <Route path="/cases" element={<TestCasesPage />} />
+            <Route path="/codegen" element={<GeneratedTestsPage />} />
           </Route>
           <Route
             path="*"

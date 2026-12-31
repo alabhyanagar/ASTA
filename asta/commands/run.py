@@ -227,6 +227,17 @@ def sta_run(
                     click.echo(f"  Warning ({_detail.get('gate', 'gate')}): {_detail['warning']}")
         for chk in summary.checks:
             click.echo(f"  - {chk['capability_id']}: {chk['status']} ({chk['reason']})")
+        case_results = getattr(summary, "case_results", None)
+        if case_results:
+            counts = case_results.get("counts") or {}
+            click.echo(
+                "  Test Cases: "
+                + ", ".join(f"{k}={v}" for k, v in sorted(counts.items()) if v)
+            )
+            for case_id in sorted(case_results.get("results") or {}):
+                entry = case_results["results"][case_id]
+                node = f" ({entry['node_id']})" if entry.get("node_id") else ""
+                click.echo(f"    {case_id}: {entry['status']}{node}")
         run_ref = summary.run_name or summary.run_id
         click.echo(f"  Inspect/Diff: asta report --run-id {run_ref} | asta diff <baseline> {run_ref}")
 

@@ -341,3 +341,51 @@ export interface TestCaseBundle {
   };
   cases: TestCaseItem[];
 }
+
+export interface GeneratedTestItem {
+  case_id: string;
+  use_case_id: string;
+  title: string;
+  type: string;
+  target_file: string;
+  test_name: string;
+  node_id: string;
+  generator: string;
+  assertion_strength: string;
+  expected_source: string;
+  concrete_inputs: Record<string, unknown>;
+  assertions: { kind: string; field: string | null; value: unknown }[];
+  status: string;
+  code: string;
+}
+
+export interface CodegenBundle {
+  project_id: string;
+  project_name: string;
+  mode: string;
+  notice: string | null;
+  notices: string[];
+  count: number;
+  approved_count: number;
+  concrete_count: number;
+  weak_count: number;
+  user_confirmed_count: number;
+  content_hash: string | null;
+  approved_hash: string | null;
+  applied_branch: string | null;
+  applied_commit: string | null;
+  applied_base_branch: string | null;
+  pr_url: string | null;
+  declined: { case_id: string; reason: string }[];
+  files: { path: string; hash: string; case_ids: string[] }[];
+  tests: GeneratedTestItem[];
+  diff: string;
+  diff_label: string;
+  apply?: {
+    branch: string;
+    commit: string;
+    already_applied: boolean;
+    pr_url: string | null;
+    message: string;
+  };
+}
