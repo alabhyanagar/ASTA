@@ -17,7 +17,7 @@ from asta.api.config import (
     load_or_create_jwt_secret,
 )
 from asta.api.errors import ApiError, register_exception_handlers
-from asta.api.routers import artifacts, auth, plans, projects, reports, runs, usecases
+from asta.api.routers import artifacts, auth, cases, plans, projects, reports, runs, usecases
 from asta.api.run_manager import ApiRunManager
 
 
@@ -86,6 +86,7 @@ def create_app(
     app.include_router(reports.router)
     app.include_router(artifacts.router)
     app.include_router(usecases.router)
+    app.include_router(cases.router)
 
     if cfg.serve_static_dir is not None and cfg.serve_static_dir.is_dir():
         static_root = cfg.serve_static_dir.resolve()

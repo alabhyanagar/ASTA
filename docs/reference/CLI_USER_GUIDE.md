@@ -502,6 +502,37 @@ evidence files change are flagged stale for re-review on the next run.
 
 ---
 
+### `asta cases` (G2) and `asta plan --from-cases`
+
+**Purpose:** Design structured test cases from **approved** use cases only.
+Each case carries type, level, design technique, steps/input, expected
+result, manual vs automated execution, and evidence citations. You select
+type/level/technique, or accept ASTA's proposed selection (with reasons);
+invalid combinations are rejected with the rule named. Expected results
+trace to evidence/spec or are flagged `inferred`. Manual cases
+(exploratory/usability/acceptance) are a checklist, never fake-automated.
+State lives in `.asta/projects/<id>/cases/`; nothing writes into the repo.
+
+```powershell
+asta cases D:\repos\my-app --no-ai
+asta cases D:\repos\my-app --types "unit,api" --techniques "boundary,equivalence" --no-ai
+asta cases D:\repos\my-app --show TC-001
+asta cases D:\repos\my-app --reject TC-001
+asta cases D:\repos\my-app --approve-all
+asta cases D:\repos\my-app --export csv
+asta plan D:\repos\my-app --from-cases --name case-plan --no-ai
+```
+
+Options: `--types`, `--level`, `--techniques` (quote comma lists in
+PowerShell), `--list`, `--show/--approve/--reject/--edit/--approve-all`,
+`--status/--type/--technique/--execution` filters, `--export csv|md`,
+`--ai/--no-ai`, `--model`, `--yes`, `--json`. `plan --from-cases` composes
+the plan from approved cases (rejected cases absent; manual/pending listed,
+never dropped) and binds the case payload into the approval content hash.
+Plain `asta plan --types ...` is unchanged.
+
+---
+
 ### `asta ai`
 
 **Purpose:** Configure, inspect, or disable workspace `.asta/ai.toml` single-API AI integration (`setup`, `status`, `disable`). Never writes literal API key values to disk.

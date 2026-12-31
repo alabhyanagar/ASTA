@@ -1225,6 +1225,62 @@ class AstaMCPService:
             }
         return {"ok": True, "status": "ok", "project_name": project.name, **bundle.to_dict()}
 
+    def list_cases(self, path_or_url: str) -> dict[str, Any]:
+        """List structured test cases for a registered project (G2)."""
+        from asta.cases.storage import load_cases
+
+        project = Project.load(path_or_url, self.workspace_path)
+        if project is None:
+            return {"ok": False, "status": "not_found", "error": "Project not found."}
+        bundle = load_cases(self.workspace_path, project.id)
+        if bundle is None:
+            return {
+                "ok": True, "status": "ok", "project_id": project.id,
+                "project_name": project.name, "count": 0, "cases": [],
+                "notice": "No test cases yet. Generate from approved use cases first.",
+            }
+        return {"ok": True, "status": "ok", "project_name": project.name, **bundle.to_dict()}
+
+    def generate_cases(
+        self,
+        path_or_url: str,
+        *,
+        types: list[str] | None = None,
+        level: str | None = None,
+        techniques: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Generate deterministic test cases from approved use cases (G2).
+
+        Deterministic only: AI enrichment consent is a CLI interaction
+        (`asta cases`); manual cases are never fake-automated.
+        """
+        from asta.cases.models import Selection
+        from asta.cases.selection import parse_csv
+        from asta.cases.service import generate_case_bundle
+
+        project = Project.load(path_or_url, self.workspace_path)
+        if project is None:
+            return {"ok": False, "status": "not_found", "error": "Project not found. Run project add first."}
+        if project.status == "archived":
+            return {"ok": False, "status": "blocked", "error": "Project is archived and read-only."}
+        selection = None
+        if types or techniques or level:
+            selection = Selection(
+                types=parse_csv(types or []), level=level,
+                techniques=parse_csv(techniques or []),
+            )
+            if selection.types and not selection.techniques:
+                selection.techniques = ["use_case_scenario"]
+            if selection.techniques and not selection.types:
+                selection.types = ["system"]
+        try:
+            bundle = generate_case_bundle(
+                self.workspace_path, project, selection=selection
+            )
+        except ValueError as exc:
+            return {"ok": False, "status": "invalid_usage", "error": str(exc)}
+        return {"ok": True, "status": "ok", "project_name": project.name, **bundle.to_dict()}
+
 
 def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
     """Construct an official MCP v2 server exposing shared ASTA operations."""
@@ -2438,5 +2494,22 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
     def asta_list_use_cases(path_or_url: str) -> dict[str, Any]:
         """List extracted use cases awaiting review (G1)."""
         return service.list_use_cases(path_or_url)
+
+    @mcp.tool()
+    def asta_list_cases(path_or_url: str) -> dict[str, Any]:
+        """List structured test cases awaiting review (G2)."""
+        return service.list_cases(path_or_url)
+
+    @mcp.tool()
+    def asta_generate_cases(
+        path_or_url: str,
+        types: list[str] | None = None,
+        level: str | None = None,
+        techniques: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Generate deterministic test cases from approved use cases (G2)."""
+        return service.generate_cases(
+            path_or_url, types=types, level=level, techniques=techniques
+        )
 
     return mcp

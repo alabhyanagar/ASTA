@@ -59,6 +59,11 @@ export function Layout() {
                 Use Cases
               </NavLink>
             </li>
+            <li>
+              <NavLink to="/cases" className="nav-link">
+                Test Cases
+              </NavLink>
+            </li>
           </ul>
         </nav>
         <div className="sidebar-footer">
