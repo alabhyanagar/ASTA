@@ -33,6 +33,8 @@ from asta.commands import (
     sta_status,
     sta_suggest,
     sta_test,
+    sta_understand,
+    sta_usecases,
 )
 from asta.commands.common import AstaGroup
 
@@ -103,6 +105,8 @@ cli.add_command(sta_baseline)
 cli.add_command(sta_mcp)
 cli.add_command(sta_serve)
 cli.add_command(sta_publish)
+cli.add_command(sta_understand)
+cli.add_command(sta_usecases)
 
 
 def main() -> None:

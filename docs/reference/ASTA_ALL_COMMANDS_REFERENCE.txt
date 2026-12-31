@@ -434,6 +434,23 @@ Examples:
   asta suggest D:\repos\my-app --no-ai --json
 
 --------------------------------------------------------------------------------
+COMMAND: asta understand / asta usecases (G1)
+--------------------------------------------------------------------------------
+Purpose : Index codebase (symbols/routes/schemas/graph/existing tests) and
+          extract evidence-cited use cases; review/approve/reject/edit them.
+          Deterministic candidates first; AI enrichment citation-enforced.
+Usage   :
+  asta understand [PATH] [--spec FILE] [--rebuild] [--confirm-ownership]
+                  [--ai/--no-ai] [--model TEXT] [--yes] [--json]
+  asta usecases [PATH] [--show UC-001] [--approve UC-001] [--reject UC-002]
+                [--edit UC-003 --title TEXT --goal TEXT] [--approve-all]
+                [--status proposed|approved|rejected|edited] [--json]
+Examples:
+  asta understand D:\repos\my-app --confirm-ownership --no-ai
+  asta usecases D:\repos\my-app --show UC-001
+  asta usecases D:\repos\my-app --approve-all
+
+--------------------------------------------------------------------------------
 COMMAND: asta draft
 --------------------------------------------------------------------------------
 Purpose : Generate starter/acceptance test draft files from static gap analysis

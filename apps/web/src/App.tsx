@@ -11,6 +11,7 @@ import { ProjectsPage } from './pages/ProjectsPage';
 import { ReportPage } from './pages/ReportPage';
 import { RunDetailPage } from './pages/RunDetailPage';
 import { RunsPage } from './pages/RunsPage';
+import { UseCasesPage } from './pages/UseCasesPage';
 
 function RequireAuth({ children }: { children: React.ReactElement }) {
   const { user, loading } = useAuth();
@@ -40,6 +41,7 @@ export function App() {
             <Route path="/runs/:runId" element={<RunDetailPage />} />
             <Route path="/runs/:runId/report" element={<ReportPage />} />
             <Route path="/diff" element={<DiffPage />} />
+            <Route path="/usecases" element={<UseCasesPage />} />
           </Route>
           <Route
             path="*"

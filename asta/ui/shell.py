@@ -53,6 +53,8 @@ SLASH_COMMANDS: tuple[tuple[str, str, str], ...] = (
     ("/report", "[opts]", "Generate/replay run reports (--run-id, --format bug-cards)"),
     ("/cancel", "[path]", "Cancel active run and clean up sandbox containers"),
     ("/suggest", "[path]", "Suggest uncovered test capabilities"),
+    ("/understand", "[path] [opts]", "Index codebase and extract use cases"),
+    ("/usecases", "[path] [opts]", "List/review extracted use cases"),
     ("/draft", "[path]", "Draft test scaffolding safely inside .asta/"),
     ("/explore", "[path|url] [opts]", "Run bounded exploratory Playwright agent in Docker"),
     ("/fix", "[path] --allow-source-fix", "Draft & Docker-verify isolated APP_BUG patch (opt-in)"),
@@ -125,6 +127,8 @@ _VALUE_OPTIONS: dict[str, frozenset[str]] = {
     "report": frozenset({"--run-id", "--format", "--output-dir", "--model"}),
     "diff": frozenset({"--project"}),
     "suggest": frozenset({"--model"}),
+    "understand": frozenset({"--spec", "--model"}),
+    "usecases": frozenset({"--show", "--approve", "--reject", "--edit", "--title", "--goal", "--status"}),
     "draft": frozenset(
         {
             "--output-dir",
@@ -552,7 +556,7 @@ class AstaInteractiveShell:
     def _inject_project_if_missing(self, cmd: str, args: list[str]) -> list[str]:
         if cmd == "approve":
             args = self._normalize_approve_args(args)
-        if cmd in {"inspect", "plan", "approve", "run", "rerun", "suggest", "draft", "explore", "fix", "heal", "test"}:
+        if cmd in {"inspect", "plan", "approve", "run", "rerun", "suggest", "draft", "explore", "fix", "heal", "test", "understand", "usecases"}:
             if not _args_have_positional(cmd, args):
                 target = self._target_for_active_project()
                 if target is not None:

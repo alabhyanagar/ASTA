@@ -898,12 +898,29 @@ def _ai_enhance_gaps(
     additional_suggestions: list[dict] = []
 
     try:
-        # Reuse persisted ContextBundle when available; otherwise extract bounded context
-        bundle = context_bundle
-        if bundle is None:
-            extractor = SymbolContextExtractor(project_root, char_budget=16_000)
-            bundle = extractor.extract_bundle(project_id=None)
-        context_text = bundle.model_dump_json(indent=2)
+        # G1: prefer a focus-based retrieval slice from the code index;
+        # fall back to the persisted/bounded ContextBundle dump.
+        if context_bundle is not None:
+            # Persisted bundle takes precedence (existing contract).
+            context_text = context_bundle.model_dump_json(indent=2)
+        else:
+            context_text = ""
+            try:
+                from asta.understand.index import build_index
+                from asta.understand.retrieval import retrieve_context
+
+                focus = " ".join(
+                    str(g.get("type", "")) for g in existing_gaps if isinstance(g, dict)
+                )
+                context_text = retrieve_context(
+                    build_index(project_root), focus, char_budget=12_000
+                )
+            except Exception:
+                context_text = ""
+            if not context_text:
+                extractor = SymbolContextExtractor(project_root, char_budget=16_000)
+                bundle = extractor.extract_bundle(project_id=None)
+                context_text = bundle.model_dump_json(indent=2)
 
         # Prepare prompt for AI (keep raw context bundle strictly inside untrusted_context).
         prompt = (
