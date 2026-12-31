@@ -18,6 +18,7 @@ from asta.commands import (
     sta_cancel,
     sta_cases,
     sta_codegen,
+    sta_defects,
     sta_diff,
     sta_draft,
     sta_explore,
@@ -30,6 +31,7 @@ from asta.commands import (
     sta_publish,
     sta_report,
     sta_rerun,
+    sta_retest,
     sta_run,
     sta_serve,
     sta_status,
@@ -111,6 +113,8 @@ cli.add_command(sta_understand)
 cli.add_command(sta_usecases)
 cli.add_command(sta_cases)
 cli.add_command(sta_codegen)
+cli.add_command(sta_defects)
+cli.add_command(sta_retest)
 
 
 def main() -> None:

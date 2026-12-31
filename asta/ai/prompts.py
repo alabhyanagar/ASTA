@@ -188,6 +188,17 @@ class TriageExplanationPayload(BaseModel):
     advisory_only: bool = True
 
 
+class CaseNarrativePayload(BaseModel):
+    """Advisory per-case summary narrative (G4 §3.3, REPORT_DIAGNOSE)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    narrative: str = ""
+    cited_case_ids: list[str] = Field(default_factory=list)
+    model: str = ""
+    advisory_only: bool = True
+
+
 class HealedFilePatch(BaseModel):
     """Single repaired Python test file proposed by ``AITask.HEAL_ERROR``."""
 
@@ -582,6 +593,55 @@ def build_source_fix_prompts(
     )
 
 
+
+def build_case_narrative_prompts(
+    *, test_cases: dict[str, Any]
+) -> PromptSpec:
+    """Build prompts for the G4 advisory per-case narrative.
+
+    Grounded only in the deterministic counts/rows: the model may use
+    no number other than the supplied verdict counts (no percentages
+    or durations) and may cite only supplied case ids. The caller
+    re-validates both and drops the narrative on any mismatch.
+    """
+    system_prompt = (
+        "You write a short advisory summary of per-test-case results using ONLY "
+        "the deterministic counts and rows in <untrusted_context>. Every number "
+        "you write MUST be one of the supplied count values; never write "
+        "percentages, durations, or any other number. Cite only case ids that "
+        "appear in the rows. Never change or imply a different pass/fail "
+        "verdict, and set advisory_only=true. Return ONLY CaseNarrativePayload JSON."
+    )
+    counts = test_cases.get("counts") or {}
+    user_prompt = (
+        "Deterministic case counts: "
+        + ", ".join(f"{k}={v}" for k, v in counts.items())
+        + ". Summarise what passed, failed/errored, and was not executed, "
+        "flagging weak/inferred expectations where present."
+    )
+    rows = [
+        {
+            "case_id": r.get("case_id"),
+            "use_case_id": r.get("use_case_id"),
+            "title": str(r.get("title") or "")[:160],
+            "verdict": r.get("verdict"),
+            "weak_assertions": bool(r.get("weak_assertions")),
+            "expected_source": r.get("expected_source"),
+            "expected_confirmed": bool(r.get("expected_confirmed")),
+            "reason": str(r.get("reason") or "")[:300],
+            "defect_id": r.get("defect_id"),
+        }
+        for r in (test_cases.get("cases") or [])
+        if isinstance(r, dict)
+    ]
+    return PromptSpec(
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        untrusted_context=_dump_bounded(
+            {"counts": counts, "cases": rows[:100]}, 12000),
+    )
+
+
 __all__ = [
     "PromptSpec",
     "ScenarioItem",
@@ -598,6 +658,7 @@ __all__ = [
     "ReportDiagnosisPayload",
     "TriageClusterExplanationItem",
     "TriageExplanationPayload",
+    "CaseNarrativePayload",
     "HealedFilePatch",
     "HealPatchPayload",
     "SourcePatchFile",
@@ -611,5 +672,6 @@ __all__ = [
     "build_explore_draft_prompts",
     "build_followup_plan_prompts",
     "build_triage_explain_prompts",
+    "build_case_narrative_prompts",
     "build_source_fix_prompts",
 ]

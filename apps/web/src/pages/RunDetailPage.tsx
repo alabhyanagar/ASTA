@@ -1,9 +1,9 @@
-import { useEffect, useState } from 'react';
+import { Fragment, useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 
 import { apiRequest } from '../api/client';
 import { streamSse } from '../api/sse';
-import type { LeaseRow, RunCheckRow, RunDetail } from '../api/types';
+import type { LeaseRow, RunCaseReport, RunCaseRow, RunCheckRow, RunDetail } from '../api/types';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { StatusBadge } from '../components/StatusBadge';
 
@@ -13,13 +13,34 @@ export function RunDetailPage() {
   const { runId = '' } = useParams();
   const navigate = useNavigate();
   const [run, setRun] = useState<RunDetail | null>(null);
+  const [caseReport, setCaseReport] = useState<RunCaseReport | null>(null);
+  const [expandedCase, setExpandedCase] = useState<string | null>(null);
   const [announcement, setAnnouncement] = useState('');
   const [error, setError] = useState<unknown>(null);
+
+  const loadCases = async (projectId: string) => {
+    if (!projectId) return;
+    try {
+      const data = await apiRequest<RunCaseReport>(
+        `/api/v1/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/cases`,
+      );
+      // Tolerate unexpected payloads: an absent case list is "no cases",
+      // never a crash of the run view.
+      setCaseReport(Array.isArray(data?.cases) ? data : null);
+    } catch {
+      setCaseReport(null);
+    }
+  };
 
   const loadSnapshot = async () => {
     try {
       const data = await apiRequest<RunDetail>(`/api/v1/runs/${encodeURIComponent(runId)}`);
       setRun(data);
+      // Per-case results exist once the run finishes; don't refetch
+      // (and re-sync defects server-side) on every live poll.
+      if (!data.state || TERMINAL_STATES.has(data.state)) {
+        void loadCases(data.project_id);
+      }
       return data;
     } catch (err) {
       setError(err);
@@ -29,6 +50,8 @@ export function RunDetailPage() {
 
   useEffect(() => {
     setRun(null);
+    setCaseReport(null);
+    setExpandedCase(null);
     setError(null);
     setAnnouncement('');
     const controller = new AbortController();
@@ -242,6 +265,136 @@ export function RunDetailPage() {
             </tbody>
           </table>
         </div>
+      </div>
+
+      <div className="card">
+        <h2>Test Cases ({caseReport?.cases.length ?? 0})</h2>
+        {caseReport?.detail_note ? <p>{caseReport.detail_note}</p> : null}
+        {caseReport && caseReport.cases.length > 0 ? (
+          <p>
+            {Object.entries(caseReport.counts)
+              .filter(([k, v]) => k !== 'total' && v > 0)
+              .map(([k, v]) => `${k}: ${v}`)
+              .join(' · ')}
+          </p>
+        ) : (
+          <p>
+            {caseReport?.notice ||
+              'No per-test-case results for this run yet. Case results are recorded for runs of a plan created with --from-cases.'}
+          </p>
+        )}
+        {caseReport && caseReport.cases.length > 0 ? (
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Case</th>
+                  <th>Title</th>
+                  <th>Use Case</th>
+                  <th>Type / Level / Technique</th>
+                  <th>Verdict</th>
+                  <th>Expected</th>
+                  <th>Actual</th>
+                  <th>Duration</th>
+                  <th>Defect</th>
+                  <th>Detail</th>
+                </tr>
+              </thead>
+              <tbody>
+                {caseReport.cases.map((c: RunCaseRow) => (
+                  <Fragment key={c.case_id}>
+                    <tr>
+                      <td className="mono">{c.case_id}</td>
+                      <td>
+                        {c.title || '—'}
+                        {c.weak_assertions ? ' (weak — expected inferred)' : ''}
+                        {c.expected_confirmed ? ' (expected user-confirmed)' : ''}
+                      </td>
+                      <td className="mono">{c.use_case_id || '—'}</td>
+                      <td>
+                        {[c.type, c.level, c.technique].filter(Boolean).join(' / ') || '—'}
+                      </td>
+                      <td>
+                        <StatusBadge status={c.verdict} />
+                      </td>
+                      <td>{c.expected_result || '—'}</td>
+                      <td>{c.actual || c.reason || '—'}</td>
+                      <td>
+                        {c.duration_seconds != null
+                          ? `${c.duration_seconds.toFixed(2)}s`
+                          : '—'}
+                      </td>
+                      <td>
+                        {c.defect_id ? (
+                          <Link
+                            to={`/defects?project=${encodeURIComponent(caseReport.project_id)}&defect=${encodeURIComponent(c.defect_id)}`}
+                          >
+                            {c.defect_id}
+                          </Link>
+                        ) : (
+                          '—'
+                        )}
+                      </td>
+                      <td>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          aria-expanded={expandedCase === c.case_id}
+                          onClick={() =>
+                            setExpandedCase(expandedCase === c.case_id ? null : c.case_id)
+                          }
+                        >
+                          {expandedCase === c.case_id ? 'Hide' : 'Detail'}
+                        </button>
+                      </td>
+                    </tr>
+                    {expandedCase === c.case_id ? (
+                      <tr>
+                        <td colSpan={10}>
+                          {c.preconditions.map((pre) => (
+                            <p key={pre}>Precondition: {pre}</p>
+                          ))}
+                          <ol>
+                            {c.steps.map((step, i) => (
+                              <li key={i}>
+                                {step.action}
+                                {step.input ? ` — input: ${step.input}` : ''}
+                              </li>
+                            ))}
+                          </ol>
+                          <p>
+                            Expected: {c.expected_result || 'not recorded'} (
+                            {c.expected_source || 'unknown'}
+                            {c.expected_confirmed ? ', user-confirmed' : ''})
+                          </p>
+                          <p>Actual: {c.actual || 'not recorded'}</p>
+                          {c.reason ? <p>Reason: {c.reason}</p> : null}
+                          {c.weak_reason ? <p>{c.weak_reason}</p> : null}
+                          {c.failure_detail ? <pre>{c.failure_detail}</pre> : null}
+                          {c.selection_reasons.length > 0 ? (
+                            <p>Selected: {c.selection_reasons.join('; ')}</p>
+                          ) : null}
+                          <p className="mono">
+                            Node: {c.node_id || '—'} · Check: {c.check_id || '—'}
+                          </p>
+                          {c.evidence.length > 0 ? (
+                            <ul>
+                              {c.evidence.map((ev, i) => (
+                                <li key={i} className="mono">
+                                  {ev.citation}
+                                </li>
+                              ))}
+                            </ul>
+                          ) : null}
+                        </td>
+                      </tr>
+                    ) : null}
+                  </Fragment>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : null}
       </div>
     </div>
   );

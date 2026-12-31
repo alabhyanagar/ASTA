@@ -43,6 +43,8 @@ TABLE OF CONTENTS
    - asta cancel
 8. Reporting, Comparison & MCP Server Commands
    - asta report
+   - asta defects (G4)
+   - asta retest (G4)
    - asta diff
    - asta mcp serve
    - asta serve
@@ -663,6 +665,14 @@ Options :
   --changed-since REF    Scope selectors to impacted tests since <git-ref>
                          (e.g. HEAD~1, main), falling back safely when uncertain.
   --full-suite           [FLAG, default: False] Override --changed-since narrowing.
+  --from-cases           [FLAG, G2] Compose plan from approved test cases;
+                         case payload (G4 rich snapshot) hash-bound.
+  --regression           [FLAG, G4] With --from-cases AND --changed-since
+                         <ref> (both required, base never guessed): select
+                         changed-file-impacted + previously failed/error +
+                         open-defect cases with per-case reasons; unselected
+                         listed not_selected with reasons; uncertain mapping
+                         falls back to full approved set, reason stated.
   --shard TEXT           Playwright shard slice in form current/total (e.g. 1/4).
   --browsers TEXT        [MULTI] Playwright engine(s): chromium, firefox, webkit.
   --viewports TEXT       [MULTI] Viewport preset(s) or WxH (mobile, tablet, desktop).
@@ -694,6 +704,7 @@ Examples:
   asta plan http://localhost:8000 --types api --openapi-spec auto --name polycalc-api
   asta plan http://localhost:3000 --types "ui,accessibility" --import-spec .\calculator.spec.ts --name manual-ui
   asta plan D:\repos\my-app --types unit --changed-since main
+  asta plan D:\repos\my-app --from-cases --regression --changed-since HEAD~1 --name regression --no-ai
 
 --------------------------------------------------------------------------------
 COMMAND: asta approve
@@ -887,6 +898,12 @@ COMMAND: asta report
 --------------------------------------------------------------------------------
 Purpose : Generate deterministic multi-format reports from a saved run without
           rerunning code, or verify stored artifact SHA-256 hashes (`--replay`).
+          G4: --from-cases plan runs gain a per-test-case section in HTML /
+          Markdown / JSON (every approved case once: steps/inputs, expected
+          [weak/inferred or user-confirmed flagged] vs actual, verdict,
+          duration, failure detail, evidence, defect link; pending/manual/
+          not_selected with reasons). Generating (not --replay) also syncs
+          case-linked defects idempotently. CSV/JUnit/SARIF/PDF unchanged.
           Run selectors resolve in order: exact run_id -> exact run_name ->
           unique run_id prefix (fails with exit code 2 if ambiguous across
           projects without PATH).
@@ -904,13 +921,84 @@ Options :
                          every stored artifact integrity hash; forces AI OFF.
   --ai / --no-ai         [FLAG, default: auto] Enable/disable AI failure diagnosis when
                          non-passing checks exist (disabled when --replay is set).
+                         Explicit --ai also enables the advisory per-case
+                         narrative (labelled inferred, dropped on number
+                         mismatch); verdicts/severity never come from AI.
   --model TEXT           Override configured AI model for this command.
   --json                 [FLAG] Emit structured JSON (command="report").
   -h, --help             Show help.
 Examples:
   asta report D:\repos\my-app --format all
-  asta report D:\repos\my-app --run-id baseline --format sarif,junit
+  asta report D:\repos\my-app --run-id case-run-1 --format "html,markdown" --no-ai
+  asta report D:\repos\my-app --run-id baseline --format "sarif,junit"
   asta report --run-id run_abc123 --replay --json
+
+--------------------------------------------------------------------------------
+COMMAND: asta defects (G4)
+--------------------------------------------------------------------------------
+Purpose : List/show/export deterministic case-linked defect reports (DEF-###,
+          per project) created from failed/error per-case results; confirm
+          severity or close (user actions only). Syncs idempotently from the
+          selected/latest run before every action; same failure in a later
+          run updates the existing defect (history appended), never
+          duplicates. Severity is a labelled suggestion until user-confirmed;
+          status open|retest_passed|still_failing|closed; a later pass never
+          auto-closes. Export is Markdown only (no tracker filing).
+Usage   :
+  asta defects [PATH] [--list] [--show DEF-001] [--export md]
+               [--output-dir DIR] [--close DEF-001]
+               [--severity DEF-001 high] [--status STATUS]
+               [--run-id TEXT] [--json]
+Options :
+  --list                 [FLAG] List defects (default action).
+  --show TEXT            Show one defect report, e.g. --show DEF-001.
+  --export TEXT          Export defects: md (DEF-###.md + index.md).
+  --output-dir DIR       Export directory (default: reports/defects/<project>).
+  --close TEXT           Close a defect (user action), e.g. --close DEF-001.
+  --severity DEF_ID LEVEL Confirm severity (user action): critical|high|medium|low.
+  --status TEXT          Filter: open|retest_passed|still_failing|closed.
+  --run-id TEXT          Sync defects from this run instead of the latest.
+  --json                 [FLAG] Emit structured JSON (command="defects").
+Examples:
+  asta defects D:\repos\my-app
+  asta defects D:\repos\my-app --show DEF-001
+  asta defects D:\repos\my-app --export md --output-dir D:\exports\defects
+  asta defects D:\repos\my-app --severity DEF-001 high
+  asta defects D:\repos\my-app --status open
+  asta defects D:\repos\my-app --close DEF-001
+Notes   : One action per invocation. State: .asta/projects/<id>/defects/;
+          nothing written into the target repo. API GET
+          /api/v1/projects/{id}/defects[/{defect_id}], POST
+          .../defects/{defect_id}/close|severity (write scope; read-only
+          tokens never mutate). Web UI: Defects page. MCP:
+          asta_list_defects (read-only). Shell: /defects.
+
+--------------------------------------------------------------------------------
+COMMAND: asta retest (G4)
+--------------------------------------------------------------------------------
+Purpose : Rerun only the failed/error test cases of a source run (or one
+          defect's case) in the Docker sandbox under existing approval/policy
+          checks; record retest_passed/still_failing + history on linked
+          defects with a before/after table. Manual/pending/not_executed/
+          skipped cases listed with reasons, never run. App-code fixes never
+          block retest; stale generated test code refuses with a re-plan
+          notice. Never closes or re-severitises defects.
+Usage   :
+  asta retest [PATH] [--run-id TEXT] [--defect DEF-001]
+              [--name TEXT] [--json]
+Options :
+  --run-id TEXT          Source run ID or name (default: latest run, or the
+                         defect's last-seen run with --defect).
+  --defect TEXT          Retest only this defect's case, e.g. --defect DEF-001.
+  --name, --run-name TEXT Optional unique label for the retest run.
+  --json                 [FLAG] Emit structured JSON (command="retest").
+Exit    : 0 all retested passed (or nothing to retest); 1 still failing;
+          2 blocked/invalid/stale/no verdict.
+Examples:
+  asta retest D:\repos\my-app --name retest-1
+  asta retest D:\repos\my-app --defect DEF-001
+  asta retest D:\repos\my-app --run-id case-run-1
+Notes   : CLI/shell (/retest) only — deliberately not exposed via MCP/API.
 
 --------------------------------------------------------------------------------
 COMMAND: asta diff
@@ -961,6 +1049,14 @@ Exposed MCP Tools:
   - asta_explore(path_or_url, target_url, max_steps, max_wall_clock_seconds, max_files, focus, output_dir, no_ai, model)
   - asta_fix(path_or_url, allow_source_fix, run_id, bug_id, selectors, export_path, max_wall_clock_seconds, no_ai, model)
   - asta_heal(path_or_url, draft_dir, output_dir, max_attempts, max_wall_clock_seconds, max_tokens, allow_assertion_update, no_ai, model)
+  - asta_understand(path_or_url, spec_files, rebuild, no_ai, model)  [G1]
+  - asta_list_use_cases(path_or_url)  [G1, read-only review list]
+  - asta_list_cases(path_or_url)  [G2]
+  - asta_generate_cases(path_or_url, types, level, techniques)  [G2, deterministic]
+  - asta_list_generated(path_or_url)  [G3, read-only]
+  - asta_generate_code(path_or_url)  [G3, deterministic; never apply]
+  - asta_list_defects(path_or_url, status)  [G4, read-only; never close/severity]
+  - asta_case_report(path_or_url, run_id)  [G4, read-only per-case report]
 Example :
   asta mcp serve
 

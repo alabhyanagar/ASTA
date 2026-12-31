@@ -119,6 +119,9 @@ class RunExecutionSummary:
     # G3: per-case results keyed by case id via generated node mapping
     # (plan provenance test_cases.generated); None for non-case plans.
     case_results: dict[str, Any] | None = None
+    # G4 step 5: retest provenance {source_run_id, case_ids, defect_ids}
+    # when this run is a scoped retest; None for ordinary runs.
+    retest: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -440,4 +443,17 @@ def attach_case_results(summary: RunExecutionSummary, plan: Any) -> None:
         return
     from asta.cases.plan import summarize_case_results
 
-    summary.case_results = summarize_case_results(payload, summary.checks)
+    retest = getattr(summary, "retest", None) or {}
+    if retest.get("case_ids") is not None:
+        summary.case_results = summarize_case_results(
+            payload,
+            summary.checks,
+            selected_case_ids=list(retest["case_ids"]),
+            not_selected_reason=(
+                "not selected for retest (only failed/error cases of "
+                f"run {retest.get('source_run_id') or 'the source run'} "
+                "were rerun)"
+            ),
+        )
+    else:
+        summary.case_results = summarize_case_results(payload, summary.checks)

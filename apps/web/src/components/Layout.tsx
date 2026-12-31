@@ -69,6 +69,11 @@ export function Layout() {
                 Generated Tests
               </NavLink>
             </li>
+            <li>
+              <NavLink to="/defects" className="nav-link">
+                Defects
+              </NavLink>
+            </li>
           </ul>
         </nav>
         <div className="sidebar-footer">

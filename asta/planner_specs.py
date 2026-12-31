@@ -418,7 +418,78 @@ def bind_execution_specs(
                 continue
 
             pytest_scoping_spec = None
-            if scoping_active:
+            # G4 step 6: regression selection binds exact selected
+            # generated nodes into pytest_unit (changed-since scoping
+            # alone would skip generated binding and could run
+            # unselected cases via directory/file selectors).
+            _tc_payload = authorization_manifest.get("test_cases") or {}
+            _regression = _tc_payload.get("regression")
+            regression_bound = False
+            regression_nodes: list[str] = []
+            regression_files: list[str] = []
+            if (
+                isinstance(_regression, dict)
+                and check.capability_id == "pytest_unit"
+                and not _regression.get("uncertain")
+            ):
+                _gen_map = _tc_payload.get("generated") or {}
+                _selected = {
+                    str(cid)
+                    for cid in _regression.get("selected_case_ids") or []
+                }
+                _all_gen_files = {
+                    str(g.get("file") or "")
+                    for g in _gen_map.values() if isinstance(g, dict)
+                }
+                for _cid in sorted(_gen_map):
+                    _g = _gen_map[_cid]
+                    if (
+                        _cid not in _selected
+                        or not isinstance(_g, dict)
+                        or _g.get("status") != "applied"
+                    ):
+                        continue
+                    _file = str(_g.get("file") or "")
+                    if not _file or not (
+                        source_path / Path(*_file.split("/"))
+                    ).is_file():
+                        continue
+                    regression_nodes.append(str(_g.get("node_id") or _file))
+                    if _file not in regression_files:
+                        regression_files.append(_file)
+                _impacted_existing = sorted(
+                    f for f in (
+                        getattr(changed_mapping, "impacted_files", None)
+                        or _regression.get("impacted_files") or []
+                    )
+                    if f.endswith(".py") and f not in _all_gen_files
+                    and (source_path / Path(*f.split("/"))).is_file()
+                )
+                selectors = list(dict.fromkeys(
+                    [*regression_nodes, *_impacted_existing]))
+                ignore_paths = []
+                pytest_scoping_spec = _changed_since_spec(
+                    "regression", _impacted_existing)
+                regression_bound = True
+                if not selectors and not draft_py_paths:
+                    check.state = "excluded"
+                    check.reason = (
+                        "Regression selection: no selected generated "
+                        "cases or impacted tests to execute for changes "
+                        f"since {_regression.get('changed_since')}."
+                    )
+                    check.execution_spec = {
+                        **(
+                            {"changed_since": pytest_scoping_spec}
+                            if pytest_scoping_spec else {}
+                        ),
+                        "regression": {
+                            "selected_case_ids": sorted(_selected),
+                            "generated_case_nodes": [],
+                        },
+                    }
+                    continue
+            if scoping_active and not regression_bound:
                 if scoping_uncertain:
                     pytest_scoping_spec = _changed_since_spec(
                         "uncertain_fallback", list(changed_mapping.impacted_files)
@@ -444,9 +515,19 @@ def bind_execution_specs(
             # G3: bind applied generated files into the pytest unit
             # check selectors (exact files, deduped, hash-bound via
             # plan provenance test_cases.generated).
-            generated_nodes: list[str] = []
-            generated_files: list[str] = []
-            if check.capability_id == "pytest_unit" and not scoping_active:
+            generated_nodes: list[str] = list(regression_nodes)
+            generated_files: list[str] = list(regression_files)
+            if (
+                check.capability_id == "pytest_unit"
+                and not regression_bound
+                and (
+                    not scoping_active
+                    or (
+                        isinstance(_regression, dict)
+                        and _regression.get("uncertain")
+                    )
+                )
+            ):
                 _gen_map = (
                     (authorization_manifest.get("test_cases") or {})
                     .get("generated") or {}
@@ -554,6 +635,16 @@ def bind_execution_specs(
                 spec_payload["sidecar"] = sidecar_cfg
             if pytest_scoping_spec is not None:
                 spec_payload["changed_since"] = pytest_scoping_spec
+            if isinstance(_regression, dict) and (
+                check.capability_id == "pytest_unit"
+            ):
+                spec_payload["regression"] = {
+                    "changed_since": _regression.get("changed_since"),
+                    "uncertain": bool(_regression.get("uncertain")),
+                    "selected_case_ids": list(
+                        _regression.get("selected_case_ids") or []),
+                    "generated_case_nodes": list(generated_nodes),
+                }
             check.execution_spec = spec_payload
             continue
 
