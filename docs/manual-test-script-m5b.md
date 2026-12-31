@@ -41,7 +41,10 @@ uv sync --extra dev --extra api
 
 Rebuild the worker images first — the mutation tools (mutmut/Stryker)
 and the built-in mock stub server live in the worker images, and ASTA
-never pulls images at run time:
+never pulls images at run time. mutmut is baked into
+`asta-worker:1.0` — it is not pip-installed per run; if Docker
+reports `No space left on device`, free space (`docker builder
+prune`, `docker image prune -a`) and rerun:
 
 ```powershell
 docker build -t asta-worker:1.0 -f asta/worker/Dockerfile .

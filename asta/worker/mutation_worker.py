@@ -243,8 +243,9 @@ def _generate_mutants(work: Path) -> int:
         check=False,
     )
     if proc.returncode != 0:
-        sys.stderr.write((proc.stdout or "")[-2000:])
-        sys.stderr.write((proc.stderr or "")[-2000:])
+        tail = ((proc.stdout or "") + (proc.stderr or ""))[-2000:].strip()
+        sys.stderr.write(tail)
+        return (proc.returncode, tail)
     return proc.returncode
 
 
@@ -319,10 +320,18 @@ def run_mutmut(
             marker=marker,
         )
         generate_fn = generate or _generate_mutants
-        if generate_fn(work) != 0:
+        gen = generate_fn(work)
+        gen_code, gen_tail = gen if isinstance(gen, tuple) else (gen, "")
+        if gen_code != 0:
+            hint = ""
+            if "No space left" in gen_tail:
+                hint = " (Docker disk full: free space and rerun)"
+            elif "mutmut" in gen_tail and ("No module" in gen_tail or "not found" in gen_tail):
+                hint = " (mutmut missing from worker image: rebuild asta-worker:1.0)"
             result.error = (
-                "mutmut mutant generation failed; mutation score not measured"
-            )
+                f"mutmut environment/generation error (exit={gen_code}){hint}: "
+                f"{gen_tail[-500:]}; mutation score not measured"
+            ).strip()
             return result
         meta_by_file = collect_meta(work)
         all_names: list[str] = []

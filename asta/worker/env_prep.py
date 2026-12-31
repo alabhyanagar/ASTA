@@ -25,9 +25,9 @@ IGNORED_HASH_DIRS = frozenset(
     {".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".ruff_cache", ".asta"}
 )
 
-# Pinned mutation tooling for the sandbox env cache (M5b). The worker
-# image also pins mutmut; env-prep installs the same pin into the
-# project env cache so an older image cannot silently change semantics.
+# mutmut is baked into the worker image (Dockerfile pin) and must NOT
+# be pip-installed per run. Env-prep only prepares project deps;
+# mutmut_adapter reuses the pytest env cache when available.
 # The host ASTA install never requires mutmut.
 MUTMUT_PIN = f"mutmut=={MUTMUT_VERSION}"
 STRYKER_PINS = (
@@ -122,7 +122,16 @@ def prepare_adapter_environments(
                             bucket.append(rel)
 
     prepared_caches: dict[str, tuple[Path, dict[str, str]]] = {}
-    for adapter_id, lockfiles in adapter_lockfiles.items():
+    # pytest first so mutmut can reuse its cache (same project deps).
+    ordered = sorted(adapter_lockfiles.items(), key=lambda kv: kv[0] != "pytest_adapter")
+    for adapter_id, lockfiles in ordered:
+        if adapter_id == "mutmut_adapter" and "pytest_adapter" in prepared_caches:
+            cache_dir = prepared_caches["pytest_adapter"][0]
+            prepared_caches[adapter_id] = (cache_dir, {
+                "PYTHONPATH": "/workspace/env_cache/py:/opt/asta",
+                "PATH": "/usr/local/bin:/workspace/env_cache/py/bin:/usr/bin:/bin",
+            })
+            continue
         if not lockfiles:
             continue
 
@@ -186,7 +195,7 @@ def prepare_adapter_environments(
                 elif adapter_id == "mutmut_adapter":
                     # No /workspace/source: mutated copy must win imports.
                     env_overrides["PYTHONPATH"] = "/workspace/env_cache/py:/opt/asta"
-                    env_overrides["PATH"] = "/workspace/env_cache/py/bin:/usr/local/bin:/usr/bin:/bin"
+                    env_overrides["PATH"] = "/usr/local/bin:/workspace/env_cache/py/bin:/usr/bin:/bin"
                 elif adapter_id in {"jest_adapter", "playwright_adapter", "stryker_adapter"}:
                     env_overrides["NODE_PATH"] = "/workspace/env_cache/node/node_modules"
                     env_overrides["PATH"] = "/workspace/env_cache/node/node_modules/.bin:/usr/local/bin:/usr/bin:/bin"
@@ -202,7 +211,12 @@ def prepare_adapter_environments(
                     env_overrides["NUGET_PACKAGES"] = "/workspace/env_cache/nuget"
                 prepared_caches[adapter_id] = (cache_dir, env_overrides)
         except Exception as exc:
-            logger.warning("Dependency installation for %s failed: %s", adapter_id, exc)
+            msg = f"Dependency installation for {adapter_id} failed: {exc}"
+            if "No space left" in str(exc):
+                msg += " (Docker disk full: free space, e.g. docker builder prune / docker image prune -a, then rerun)"
+            logger.warning(msg)
+            if progress_cb:
+                progress_cb(msg)
         finally:
             sandbox.cleanup()
 

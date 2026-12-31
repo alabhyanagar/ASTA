@@ -37,7 +37,7 @@ import docker
 from docker.errors import APIError, DockerException, ImageNotFound, NotFound
 
 from asta.audit import SecretRedactor
-from asta.mutation.models import MUTMUT_VERSION, STRYKER_VERSION
+from asta.mutation.models import STRYKER_VERSION
 from asta.worker.sandbox import (
     BaseSandbox,
     ExecutionRequest,
@@ -598,10 +598,9 @@ class DockerSandbox(BaseSandbox):
         if adapter_id in {"pytest_adapter", "mutmut_adapter"} or any("requirements" in f or "pyproject.toml" in f for f in lockfiles):
             req_candidates = [f for f in lockfiles if "requirements" in Path(f).name]
             target_arg = "--target=/workspace/env_cache/py" if has_env_cache else "--user"
-            # M5b: pinned mutmut into the sandbox env cache (never host).
-            extra_deps = (
-                [f"mutmut=={MUTMUT_VERSION}"] if adapter_id == "mutmut_adapter" else []
-            )
+            # mutmut is baked into the worker image (Dockerfile pin);
+            # never pip-install it per run (disk/time, semantics drift).
+            extra_deps: list[str] = []
             if req_candidates:
                 req_path = f"/workspace/source/{req_candidates[0]}"
                 return ["python", "-m", "pip", "install", "--no-cache-dir", target_arg, "-r", req_path, *extra_deps]
