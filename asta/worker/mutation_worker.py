@@ -274,6 +274,19 @@ def write_mutmut_config(
         + f"timeout_constant={constant}\n"
         + "use_git_change_detection=false\n"
         + "track_dependencies=false\n"
+        # Sandbox hardening (user Docker run: 80/80 mutants errored
+        # while the same run measured 75% in a plain venv): the fork
+        # server must not pre-import test modules — collection imports
+        # module-level clients (e.g. FastAPI TestClient/anyio portals)
+        # whose thread/lock state does not survive fork into mutant
+        # children under container constraints.  Each child imports
+        # fresh instead.  setproctitle (prctl) is likewise disabled
+        # under cap_drop/no-new-privileges, and debug logging to a
+        # file makes all-error runs diagnosable from the result.
+        + "forkserver_warmup=none\n"
+        + "use_setproctitle=false\n"
+        + "debug=true\n"
+        + "log_to_file=true\n"
     )
     setup_cfg.write_text(
         (existing.rstrip() + "\n\n" if existing.strip() else "") + section,
@@ -495,10 +508,14 @@ def run_mutmut(
         if remaining <= 0:
             result.error = "mutation timeout before run phase; score not measured"
             return result
+        # One child at a time: bounded pids/memory/bind-mount
+        # contention in the hardened sandbox; the approved total
+        # wall-clock cap still bounds the run exactly.
         proc = runner(
-            _mutmut_argv("run", "--max-children", "2", *selected),
+            _mutmut_argv("run", "--max-children", "1", *selected),
             cwd=mutmut_root, timeout=remaining, env=env,
         )
+        run_tail = ((proc.stdout or "") + (proc.stderr or ""))[-2000:].strip()
         if proc.returncode not in (0, 1):
             tail = ((proc.stdout or "") + (proc.stderr or ""))[-1000:]
             result.error = (
@@ -549,6 +566,42 @@ def run_mutmut(
                     )
         result.mutants = [records_by_name[name] for name in selected
                           if name in records_by_name]
+        scored = [m for m in result.mutants
+                  if m.status in {"killed", "survived"}]
+        errors = [m for m in result.mutants if m.status == "error"]
+        if not scored and errors:
+            # Diagnosability: an all-error run must say why — first
+            # error sample, exit-code distribution, and mutmut's own
+            # output/debug-log tails (e.g. clean-test failure leaves
+            # every mutant unchecked with exit code None).
+            exit_codes: dict[str, int] = {}
+            for meta in meta_by_file.values():
+                for name, code in (meta.get("exit_code_by_key") or {}).items():
+                    if name in selected:
+                        exit_codes[str(code)] = exit_codes.get(str(code), 0) + 1
+            sample = errors[0]
+            debug_tail = ""
+            for log_name in ("mutmut-debug.log", ".forkserver-crash.log"):
+                log_path = mutmut_root / "mutants" / log_name
+                try:
+                    if log_path.is_file():
+                        debug_tail = log_path.read_text(
+                            encoding="utf-8", errors="replace"
+                        )[-1000:].strip()
+                except OSError:
+                    pass
+                if debug_tail:
+                    break
+            result.error = (
+                f"mutmut produced no killed/survived mutants "
+                f"({len(errors)} error of {len(selected)} selected; "
+                f"exit codes {exit_codes}); mutation score not "
+                f"measured. First error: {sample.id} "
+                f"({sample.reason or 'no reason recorded'}). "
+                f"mutmut run output tail: {run_tail[-800:] or '(empty)'}"
+                + (f" mutmut debug log tail: {debug_tail[-800:]}"
+                   if debug_tail else "")
+            )
         # Re-derive counts/score through model validation.
         return MutationResult.model_validate(result.model_dump())
     except subprocess.TimeoutExpired:
