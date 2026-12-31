@@ -867,6 +867,11 @@ def check_target_prerequisites(
                         f"Configured package directory '{pkg_dir}' does not exist in target project"
                     )
                 continue
-            if not (check_root / sel_path).exists():
+            # Accept package-relative or project-relative selectors
+            # (older plans stored Stryker selectors project-relative
+            # alongside package_dir, double-prefixing the path).
+            if not (check_root / sel_path).exists() and not (
+                source_root / sel_path
+            ).exists():
                 return f"Configured test selector '{sel}' does not exist in target project"
     return None

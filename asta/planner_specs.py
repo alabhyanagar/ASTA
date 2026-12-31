@@ -840,7 +840,7 @@ def bind_execution_specs(
                     "node": STRYKER_ADAPTER_MANIFEST.supported_runtime,
                 },
                 "command_argv": list(MUTATION_WORKER_ARGV),
-                "selectors": list(test_paths),
+                "selectors": sorted(js_selectors),
                 "target_paths": list(target_paths),
                 "test_paths": list(test_paths),
                 "test_runner": js_runner,
@@ -1450,5 +1450,35 @@ def bind_execution_specs(
                 spec_payload["service_sidecars"] = service_sidecars
             check.execution_spec = spec_payload
             continue
+
+        # Plan-time selector guard: an included check whose selectors do not
+    # exist (respecting package_dir) is downgraded with a reason here,
+    # never left to block the whole run at preflight.
+    for check in checks:
+        if check.state != "included" or not source_path.is_dir():
+            continue
+        spec = check.execution_spec or {}
+        if spec.get("execution_mode") == "black_box_web":
+            continue
+        pkg_dir = str(spec.get("package_dir") or ".").strip("/") or "."
+        check_root = source_path if pkg_dir == "." else source_path / pkg_dir
+        missing = []
+        for sel in spec.get("selectors") or []:
+            sel_path = str(sel).split("::", 1)[0]
+            if (
+                not sel_path or sel_path in {".", "./..."}
+                or sel_path.startswith(("/workspace/", "http://", "https://"))
+            ):
+                continue
+            if not (check_root / sel_path).exists() and not (
+                source_path / sel_path
+            ).exists():
+                missing.append(str(sel))
+        if missing:
+            check.state = "unsupported"
+            check.reason = (
+                "Unsupported: configured test selector(s) do not exist in "
+                f"target project: {', '.join(missing)}"
+            )
 
     return checks

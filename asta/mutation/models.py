@@ -164,10 +164,18 @@ class MutationConfig(BaseModel):
         return self
 
     def targets_for(self, tool: str) -> list[str]:
+        # Scope by language: an explicit Python-only scope must not pull
+        # in Stryker (and vice versa).  Empty per-tool list means "none
+        # for this tool", never "fall back to every target".
         if tool == "mutmut":
-            return list(self.python_target_paths or self.target_paths)
+            pool = self.python_target_paths or self.target_paths
+            return [p for p in pool if p.endswith(".py")]
         if tool == "stryker":
-            return list(self.js_target_paths or self.target_paths)
+            pool = self.js_target_paths or self.target_paths
+            return [
+                p for p in pool
+                if p.endswith((".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"))
+            ]
         return list(self.target_paths)
 
 
