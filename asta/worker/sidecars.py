@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 import uuid
 from dataclasses import dataclass, field
@@ -342,8 +343,19 @@ class SidecarManager:
         if self._run_id:
             labels["asta.run_id"] = self._run_id
 
+        # Register DNS aliases at container-create time via
+        # networking_config.  Creating with network_mode=<net> and then
+        # calling network.connect(aliases=...) afterwards fails with
+        # "already exists in network" (swallowed), so aliases such as
+        # mock-default never resolved and journal stayed empty
+        # (manual M5b finding).  Only valid DNS labels are used as
+        # aliases (e.g. "http_mock:default" is not one).
+        aliases: list[str] = []
+        for candidate in [name, *(spec.aliases or [])]:
+            if re.fullmatch(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?", candidate or ""):
+                if candidate not in aliases:
+                    aliases.append(candidate)
         host_config = self._client.api.create_host_config(
-            network_mode=self._network_name,
             mounts=[
                 {"Source": m.source, "Target": m.target, "ReadOnly": m.read_only, "Type": m.mount_type}
                 for m in mounts
@@ -376,6 +388,11 @@ class SidecarManager:
             "host_config": host_config,
             "stdin_open": False,
             "labels": labels,
+            "networking_config": {
+                "EndpointsConfig": {
+                    self._network_name: {"Aliases": aliases},
+                }
+            },
         }
         if healthcheck is not None:
             create_kwargs["healthcheck"] = healthcheck
@@ -389,13 +406,6 @@ class SidecarManager:
             container = self._client.containers.get(created["Id"])
         except (APIError, DockerException) as exc:
             raise RuntimeError(f"Failed to create sidecar container for {name}: {exc}") from exc
-
-        if self._network is not None:
-            try:
-                self._network.connect(
-                    container, aliases=[name, *(spec.aliases or [])])
-            except APIError:
-                pass
 
         with self._lock:
             self._containers[name] = container

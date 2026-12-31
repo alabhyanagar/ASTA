@@ -206,7 +206,9 @@ def test_sidecar_specs_and_fake_docker_lifecycle(tmp_path: Path) -> None:
         assert journal[0]["path"] == "/health"
     finally:
         manager.cleanup_all()
-    assert "connect:http_mock:default,mock-default" in calls
+    # Aliases ride networking_config at create time (post-create
+    # connect is rejected by Docker); see test_m5b_mock_manual_fixes.
+    assert not any(c.startswith("connect:") for c in calls)
     assert calls[-4:] == ["kill", "remove", "network-remove", "close"]
 
 

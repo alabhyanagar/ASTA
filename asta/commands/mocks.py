@@ -165,7 +165,7 @@ def mocks_reject(path: str | None, stub_id: str, json_mode: bool) -> None:
 @click.option("--method", default=None)
 @click.option("--path-pattern", default=None)
 @click.option("--status-code", "response_status", type=int, default=None)
-@click.option("--body-json", default=None, help="Response body as JSON.")
+@click.option("--body-json", default=None, help='Response body as JSON (PowerShell: escape inner quotes, e.g. \'{\"ok\": true}\').')
 @click.option("--delay-ms", type=int, default=None)
 @click.option("--fault", "fault_mode", default=None,
               type=click.Choice(["none", "timeout", "error_500", "malformed"]))

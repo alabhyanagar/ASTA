@@ -123,6 +123,25 @@ def _redact_and_bound(text: str, extra_canaries: tuple[str, ...] = ()) -> str:
     return redacted
 
 
+def _first_failure_sample(cases) -> str:  # type: ignore[no-untyped-def]
+    """First failed/error case as 'name: message' (bounded, redacted upstream)."""
+    for case in cases or ():
+        if getattr(case, "outcome", "") in ("failed", "error"):
+            msg = " ".join(str(getattr(case, "message", "") or "").split())
+            name = str(getattr(case, "name", "") or "test")
+            return f" First failure: {name}: {msg[:300]}" if msg else f" First failure: {name}"
+    return ""
+
+
+def _output_tail(stdout: str, stderr: str, extra_canaries: tuple = ()) -> str:
+    """Bounded redacted tail of tool output for missing-evidence errors."""
+    text = "\n".join(part for part in (stdout or "", stderr or "") if part.strip())
+    if not text.strip():
+        return ""
+    tail = _redact_and_bound(text.strip()[-600:], extra_canaries)
+    return f" Tool output tail: {tail}"
+
+
 def parse_junit_xml(
     xml_bytes: bytes,
     max_bytes: int = 5 * 1024 * 1024,
@@ -466,7 +485,8 @@ class PytestAdapter(BaseAdapter):
                 error_count=0,
                 skipped_count=0,
                 junit_valid=False,
-                failure_reason=f"Required JUnit XML evidence is missing (exit_code={exit_code})",
+                failure_reason=(f"Required JUnit XML evidence is missing (exit_code={exit_code})"
+                                + _output_tail(stdout, stderr, extra_canaries)),
                 cases=[],
                 artifact_refs=refs,
             )
@@ -520,10 +540,12 @@ class PytestAdapter(BaseAdapter):
         elif exit_code == 1:
             if summary.failures_count > 0:
                 raw_outcome = "failed"
-                failure_reason = f"{summary.failures_count} test failure(s) reported"
+                failure_reason = (f"{summary.failures_count} test failure(s) reported"
+                                  + _first_failure_sample(summary.cases))
             elif summary.errors_count > 0:
                 raw_outcome = "error"
-                failure_reason = f"{summary.errors_count} test error(s) reported"
+                failure_reason = (f"{summary.errors_count} test error(s) reported"
+                                  + _first_failure_sample(summary.cases))
             elif summary.tests_total == 0:
                 raw_outcome = "error"
                 failure_reason = "Pytest exited with code 1 and recorded 0 tests in JUnit XML"

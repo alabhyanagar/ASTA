@@ -178,8 +178,12 @@ Expected: the stub JSON (method, path pattern, response status/body,
 inferred flag, evidence). If a body looks wrong, edit it, for example:
 
 ```powershell
-asta mocks edit D:\Alabhya\ASTA-manual-test\polycalc-copy MOCK-001 --body-json '{"ok": true}'
+asta mocks edit D:\Alabhya\ASTA-manual-test\polycalc-copy MOCK-001 --body-json '{\"ok\": true}'
 ```
+
+Keep the backslashes: PowerShell strips bare double quotes when passing
+arguments to a native executable, so `'{"ok": true}'` arrives as invalid
+JSON (`{ok: true}`); the escaped form arrives as `{"ok": true}`.
 
 Expected: the stub becomes `edited` and must be re-approved — approval
 never silently covers changed stub content. Secret-shaped values in a
