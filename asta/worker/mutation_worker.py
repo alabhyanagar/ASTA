@@ -268,8 +268,17 @@ def write_mutmut_config(
         )
         + _list_block("also_copy", also_copy_for(work, target_paths, test_paths))
         + _list_block("pytest_add_cli_args_test_selection", selections)
+        # No marker filter: test selection is the exact approved
+        # files, and a marker expression only risks deselecting
+        # everything in mutmut's stats phase (user Docker run:
+        # marker mis-extracted as "pytest" from `python -m pytest`,
+        # 30 deselected, exit code 5, all 80 mutants unchecked;
+        # unmarked generated tests would be dropped the same way).
+        # `-o addopts=` likewise neutralizes a project addopts
+        # marker filter in the copy.  `marker` is accepted for
+        # payload compatibility and intentionally unused.
         + "pytest_add_cli_args=\n    -p\n    no:cacheprovider\n"
-        + (f"    -m\n    {marker}\n" if marker else "")
+        + "    -o\n    addopts=\n"
         + "timeout_multiplier=1.0\n"
         + f"timeout_constant={constant}\n"
         + "use_git_change_detection=false\n"

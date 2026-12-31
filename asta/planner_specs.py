@@ -42,6 +42,22 @@ def _flatten_csv_tokens(raw: list[str] | str) -> list[str] | str:
     return tokens
 
 
+def pytest_marker_from_argv(argv: list[str]) -> str | None:
+    """Marker expression from a pytest command argv, or None.
+
+    The argv starts ``python -m pytest ... -m <marker>``: the first
+    ``-m`` is the interpreter's module flag, so only search for ``-m``
+    after the ``pytest`` token.  Taking the first ``-m`` yielded the
+    marker ``"pytest"``, which deselected every test in mutmut's
+    stats phase (exit code 5, all mutants unchecked).
+    """
+    start = argv.index("pytest") + 1 if "pytest" in argv else 0
+    for idx in range(start, len(argv) - 1):
+        if argv[idx] == "-m":
+            return str(argv[idx + 1])
+    return None
+
+
 def extract_browser_from_check_key(check_key: str) -> str | None:
     """Return the browser engine suffix from a matrix check key, if present."""
     match = _CHECK_BROWSER_RE.search(check_key)
@@ -692,10 +708,8 @@ def bind_execution_specs(
                         ):
                             test_paths.append(clean)
                     argv = list(spec.get("command_argv") or [])
-                    if marker is None and "-m" in argv:
-                        idx = argv.index("-m")
-                        if idx + 1 < len(argv):
-                            marker = str(argv[idx + 1])
+                    if marker is None:
+                        marker = pytest_marker_from_argv(argv)
             if not test_paths:
                 for info in selector_plan.values():
                     for selector in info.get("selectors") or []:
