@@ -74,6 +74,11 @@ export function Layout() {
                 Defects
               </NavLink>
             </li>
+            <li>
+              <NavLink to="/mocks" className="nav-link">
+                Mocks
+              </NavLink>
+            </li>
           </ul>
         </nav>
         <div className="sidebar-footer">

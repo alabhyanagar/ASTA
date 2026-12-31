@@ -648,6 +648,221 @@ def bind_execution_specs(
             check.execution_spec = spec_payload
             continue
 
+        if check.adapter_id == "mutmut_adapter":
+            if check.state != "included":
+                continue
+            from asta.adapters.mutation_adapter import (
+                MUTATION_OUTPUT_PATH,
+                MUTATION_WORKER_ARGV,
+            )
+            from asta.adapters.mutmut_adapter import MUTMUT_ADAPTER_MANIFEST
+            from asta.mutation.models import MutationConfig
+
+            raw_mutation = authorization_manifest.get("mutation") or {}
+            try:
+                mutation_config = MutationConfig.model_validate(raw_mutation)
+            except Exception as exc:
+                check.state = "blocked"
+                check.reason = f"Blocked: invalid mutation config in plan: {exc}"
+                continue
+            target_paths = mutation_config.targets_for("mutmut")
+            if not target_paths:
+                check.state = "not_applicable"
+                check.reason = (
+                    "Not applicable: no Python source files in mutation scope "
+                    "(see --mutation-paths)"
+                )
+                continue
+            # Killing suite = the approved pytest selectors (unit first,
+            # then integration), stripped to files/dirs for mutmut.
+            test_paths: list[str] = []
+            marker: str | None = None
+            for cap_id in ("pytest_unit", "pytest_integration"):
+                for other in checks:
+                    if other.capability_id != cap_id:
+                        continue
+                    spec = other.execution_spec or {}
+                    for selector in spec.get("selectors") or []:
+                        clean = str(selector).split("::", 1)[0]
+                        if (
+                            clean and clean != "."
+                            and not clean.startswith("/workspace/")
+                            and clean not in test_paths
+                            and (source_path / Path(*clean.split("/"))).exists()
+                        ):
+                            test_paths.append(clean)
+                    argv = list(spec.get("command_argv") or [])
+                    if marker is None and "-m" in argv:
+                        idx = argv.index("-m")
+                        if idx + 1 < len(argv):
+                            marker = str(argv[idx + 1])
+            if not test_paths:
+                for info in selector_plan.values():
+                    for selector in info.get("selectors") or []:
+                        clean = str(selector).split("::", 1)[0]
+                        if (
+                            clean and clean != "."
+                            and clean not in test_paths
+                            and (source_path / Path(*clean.split("/"))).exists()
+                        ):
+                            test_paths.append(clean)
+            if not test_paths:
+                from asta.fs_utils import iter_pruned_files
+
+                parents = sorted({
+                    p.parent.relative_to(source_path).as_posix()
+                    for p in iter_pruned_files(
+                        source_path, ("test_*.py", "*_test.py")
+                    )
+                })
+                test_paths = [p for p in parents if p != "."][:10] or ["."]
+            limits_dict = _limits_from_manifest(
+                MUTMUT_ADAPTER_MANIFEST,
+                timeout_override=mutation_config.timeout_seconds,
+            )
+            check.limits = dict(limits_dict)
+            check.tool_versions = {
+                "mutmut": MUTMUT_ADAPTER_MANIFEST.tool_version
+            }
+            mutation_input = {
+                "tool": "mutmut",
+                "config": mutation_config.model_dump(),
+                "target_paths": target_paths,
+                "test_paths": test_paths,
+                "marker": marker,
+                "max_mutants": mutation_config.max_mutants,
+                "timeout_seconds": mutation_config.timeout_seconds,
+                "per_mutant_timeout_seconds": (
+                    mutation_config.per_mutant_timeout_seconds
+                ),
+            }
+            check.execution_spec = {
+                "schema_version": "1.0",
+                "adapter_id": MUTMUT_ADAPTER_MANIFEST.adapter_id,
+                "adapter_version": MUTMUT_ADAPTER_MANIFEST.adapter_version,
+                "tool_name": "mutmut",
+                "tool": "mutmut",
+                "tool_versions": {
+                    "mutmut": MUTMUT_ADAPTER_MANIFEST.tool_version,
+                    "python": MUTMUT_ADAPTER_MANIFEST.supported_runtime,
+                },
+                "command_argv": list(MUTATION_WORKER_ARGV),
+                "selectors": list(test_paths),
+                "target_paths": list(target_paths),
+                "test_paths": list(test_paths),
+                "mutation": mutation_config.model_dump(),
+                "mutation_input": mutation_input,
+                "source_path": resolved_source,
+                "target": "local",
+                "output_path": MUTATION_OUTPUT_PATH,
+                "network_policy": {
+                    "enabled": False, "allowed_hosts": [], "allow_dns": False,
+                },
+                "limits": limits_dict,
+                "expectation_source": "defined_universal_check",
+                "evidence_requirements": [
+                    "exit_code", "stdout", "stderr", "mutation_report",
+                ],
+            }
+            continue
+
+        if check.adapter_id == "stryker_adapter":
+            if check.state != "included":
+                continue
+            from asta.adapters.mutation_adapter import (
+                MUTATION_OUTPUT_PATH,
+                MUTATION_WORKER_ARGV,
+            )
+            from asta.adapters.stryker_adapter import STRYKER_ADAPTER_MANIFEST
+            from asta.mutation.models import MutationConfig
+            from asta.worker.stryker_worker import NOT_VERIFIED_LABEL
+
+            raw_mutation = authorization_manifest.get("mutation") or {}
+            try:
+                mutation_config = MutationConfig.model_validate(raw_mutation)
+            except Exception as exc:
+                check.state = "blocked"
+                check.reason = f"Blocked: invalid mutation config in plan: {exc}"
+                continue
+            target_paths = mutation_config.targets_for("stryker")
+            if not target_paths:
+                check.state = "not_applicable"
+                check.reason = (
+                    "Not applicable: no JS/TS source files in mutation scope "
+                    "(see --mutation-paths)"
+                )
+                continue
+            pkg_rel, js_runner, js_selectors, _js_ignores = resolve_js_selectors(
+                source_path,
+                integration=(check.test_type == "integration"),
+            )
+            package_dir = pkg_rel or "."
+            # Killing suite selectors are package-relative from
+            # resolve_js_selectors; store project-relative test paths.
+            prefix = "" if package_dir == "." else package_dir + "/"
+            test_paths = sorted({prefix + sel for sel in js_selectors})
+            if not test_paths:
+                check.state = "unsupported"
+                check.reason = (
+                    "No Jest/Vitest test files found for Stryker mutation; "
+                    "mutation score not measured"
+                )
+                continue
+            limits_dict = _limits_from_manifest(
+                STRYKER_ADAPTER_MANIFEST,
+                timeout_override=mutation_config.timeout_seconds,
+            )
+            check.limits = dict(limits_dict)
+            check.tool_versions = {
+                "stryker": STRYKER_ADAPTER_MANIFEST.tool_version
+            }
+            mutation_input = {
+                "tool": "stryker",
+                "config": mutation_config.model_dump(),
+                "target_paths": target_paths,
+                "test_paths": test_paths,
+                "test_runner": js_runner,
+                "package_dir": package_dir,
+                "max_mutants": mutation_config.max_mutants,
+                "timeout_seconds": mutation_config.timeout_seconds,
+                "per_mutant_timeout_seconds": (
+                    mutation_config.per_mutant_timeout_seconds
+                ),
+            }
+            check.execution_spec = {
+                "schema_version": "1.0",
+                "adapter_id": STRYKER_ADAPTER_MANIFEST.adapter_id,
+                "adapter_version": STRYKER_ADAPTER_MANIFEST.adapter_version,
+                "tool_name": "stryker",
+                "tool": "stryker",
+                "tool_versions": {
+                    "stryker": STRYKER_ADAPTER_MANIFEST.tool_version,
+                    "node": STRYKER_ADAPTER_MANIFEST.supported_runtime,
+                },
+                "command_argv": list(MUTATION_WORKER_ARGV),
+                "selectors": list(test_paths),
+                "target_paths": list(target_paths),
+                "test_paths": list(test_paths),
+                "test_runner": js_runner,
+                "package_dir": package_dir,
+                "verified_live": False,
+                "verification_label": NOT_VERIFIED_LABEL,
+                "mutation": mutation_config.model_dump(),
+                "mutation_input": mutation_input,
+                "source_path": resolved_source,
+                "target": "local",
+                "output_path": MUTATION_OUTPUT_PATH,
+                "network_policy": {
+                    "enabled": False, "allowed_hosts": [], "allow_dns": False,
+                },
+                "limits": limits_dict,
+                "expectation_source": "defined_universal_check",
+                "evidence_requirements": [
+                    "exit_code", "stdout", "stderr", "mutation_report",
+                ],
+            }
+            continue
+
         if check.adapter_id == "security_adapter":
             if check.state != "included":
                 continue

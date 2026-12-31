@@ -92,6 +92,15 @@ class PlanCreateRequest(_StrictModel):
     viewports: list[str] | None = Field(default=None, max_length=12)
     themes: list[str] | None = Field(default=None, max_length=2)
     responsive: bool | None = None
+    # M5b plan options (hash-bound like the CLI flags)
+    techniques: list[str] | None = None
+    mutation_paths: list[str] | None = None
+    mutation_max_mutants: int = Field(default=200, ge=1, le=5000)
+    mutation_timeout_seconds: int = Field(default=600, ge=10, le=3600)
+    mutation_per_mutant_timeout_seconds: int = Field(default=60, ge=1, le=600)
+    requires_mocks: list[str] | None = None
+    mock_expect: list[str] | None = None
+    mock_runtime: Literal["builtin", "wiremock"] = "builtin"
     visual: bool | None = None
     visual_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
 

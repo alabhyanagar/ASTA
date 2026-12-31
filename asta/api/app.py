@@ -23,6 +23,7 @@ from asta.api.routers import (
     cases,
     codegen,
     defects,
+    mocks,
     plans,
     projects,
     reports,
@@ -100,6 +101,7 @@ def create_app(
     app.include_router(cases.router)
     app.include_router(codegen.router)
     app.include_router(defects.router)
+    app.include_router(mocks.router)
 
     if cfg.serve_static_dir is not None and cfg.serve_static_dir.is_dir():
         static_root = cfg.serve_static_dir.resolve()

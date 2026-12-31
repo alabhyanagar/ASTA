@@ -141,6 +141,10 @@ class PlanProvenance:
     ai_advisory_used: bool = False
     # G2: approved test-case plan payload (hash-bound when present)
     test_cases: dict | None = None
+    # M5b: mutation scope/caps payload (hash-bound when opted in)
+    mutation: dict | None = None
+    # M5b: approved mock stubs + expectations (hash-bound when opted in)
+    mocks: dict | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -186,6 +190,8 @@ def compute_plan_content_hash(checks: list[PlanCheck], provenance: Any) -> str:
         **({"draft_dir": _prov("draft_dir")} if _prov("draft_dir") is not None else {}),
         **({"draft_bundle_sha256": _prov("draft_bundle_sha256")} if _prov("draft_bundle_sha256") is not None else {}),
         **({"test_cases": _prov("test_cases")} if _prov("test_cases") is not None else {}),
+        **({"mutation": _prov("mutation")} if _prov("mutation") is not None else {}),
+        **({"mocks": _prov("mocks")} if _prov("mocks") is not None else {}),
         "checks": [
             {
                 "key": c.key,
@@ -369,6 +375,33 @@ class DeterministicPlanner:
         # Create plan checks from applicability results
         checks = self._create_plan_checks(applicability_results, project_scope)
 
+        # M5b: mutation is opt-in. Resolve scope/caps now (approval-bound
+        # via provenance + execution specs) and gate the checks before the
+        # scope filter so integration-only plans keep the mutation check.
+        from asta.mutation.scope import resolve_mutation_config
+
+        mutation_config = resolve_mutation_config(
+            source_path=Path(project.source_path),
+            authorization_manifest=authorization_manifest,
+            changed_files=(
+                list(changed_result.changed_files) if changed_result else None
+            ),
+            changed_since=(
+                changed_result.base_ref if changed_result else None
+            ),
+            full_suite=full_suite,
+        )
+        checks = self._apply_mutation_opt_in(
+            checks, project_scope, mutation_config
+        )
+        if mutation_config is not None:
+            # Bind the resolved config for spec binding/provenance without
+            # mutating the caller's manifest.
+            authorization_manifest = {
+                **authorization_manifest,
+                "mutation": mutation_config.model_dump(),
+            }
+
         # Handle AI draft integration (M2d)
         draft_binding = None
         draft_by_cap: dict[str, list[DraftFileEntry]] = {}
@@ -443,6 +476,40 @@ class DeterministicPlanner:
             changed_result=changed_result,
             full_suite=full_suite,
         )
+        # M5b mocks: bind approved stubs to integration/API checks only.
+        mocks_manifest = authorization_manifest.get("mocks")
+        if mocks_manifest:
+            from asta.mocks.config import (
+                MOCK_ELIGIBLE_CAPABILITIES,
+                MockPlanConfig,
+            )
+
+            mock_config = MockPlanConfig.model_validate(mocks_manifest)
+            bound = 0
+            for check in checks:
+                if (
+                    check.state == "included"
+                    and check.capability_id in MOCK_ELIGIBLE_CAPABILITIES
+                ):
+                    spec = dict(check.execution_spec or {})
+                    spec["requires_mocks"] = list(mock_config.requires_mocks)
+                    spec["mocks"] = mock_config.model_dump()
+                    # Egress disabled: checks reach mocks only on the
+                    # internal sandbox network (shared network wins in
+                    # the Docker sandbox; no external route exists).
+                    network = dict(spec.get("network_policy") or {})
+                    network["egress_disabled"] = True
+                    spec["network_policy"] = network
+                    check.execution_spec = spec
+                    bound += 1
+            if not bound:
+                raise ValueError(
+                    "--requires-mocks needs an included integration/API "
+                    "check (pytest_integration, pytest_system, "
+                    "jest_integration, httpx_api_assert, schemathesis_api); "
+                    "none is included in this plan scope. Add "
+                    "--types integration or --types api."
+                )
 
         cfg_digest = authorization_manifest.get("config_digest")
         if cfg_digest is None:
@@ -486,6 +553,10 @@ class DeterministicPlanner:
             draft_bundle_sha256=draft_binding.get("draft_bundle_sha256") if draft_binding else None,
             ai_advisory_used=ai_advisory_used,
             test_cases=authorization_manifest.get("test_cases"),
+            mutation=(
+                mutation_config.model_dump() if mutation_config is not None else None
+            ),
+            mocks=authorization_manifest.get("mocks"),
         )
 
         # Compute content hash
@@ -641,6 +712,75 @@ class DeterministicPlanner:
                 return "playwright_accessibility"
         return None
 
+    @staticmethod
+    def _apply_mutation_opt_in(
+        checks: list[PlanCheck],
+        project_scope: ProjectScope,
+        mutation_config: Any,
+    ) -> list[PlanCheck]:
+        """Gate mutation checks on explicit opt-in (M5b).
+
+        Without ``--techniques mutation`` (or an approved mutation case)
+        the checks are excluded with the opt-in named — never silently
+        run, never silently absent.  With opt-in, the check adopts a
+        selected unit/integration type and keeps its capability state so
+        unsupported stacks stay reasoned.
+        """
+        from asta.mutation.models import MUTATION_CAPABILITY_IDS
+
+        selected = [t for t in ("unit", "integration") if t in project_scope.types]
+        for check in checks:
+            if check.capability_id not in MUTATION_CAPABILITY_IDS:
+                continue
+            check.technique = "mutation"
+            if mutation_config is None:
+                check.state = "excluded"
+                check.reason = (
+                    "Mutation testing is opt-in: re-plan with "
+                    "--techniques mutation to measure test strength "
+                    "(mutation score stays not measured until then)"
+                )
+                continue
+            if not selected:
+                if project_scope.types:
+                    check.test_type = project_scope.types[0]
+                check.state = "excluded"
+                check.reason = (
+                    "Mutation technique is valid for unit/integration only; "
+                    f"selected types: {', '.join(project_scope.types) or 'none'}"
+                )
+                continue
+            check.test_type = selected[0]
+            tool = "mutmut" if check.capability_id == "mutmut_mutation" else "stryker"
+            targets = mutation_config.targets_for(tool)
+            if check.state == "included" and not targets:
+                check.state = "not_applicable"
+                if mutation_config.changed_files_only:
+                    check.reason = (
+                        "Not applicable: no changed "
+                        f"{'Python' if tool == 'mutmut' else 'JS/TS'} source "
+                        "files in mutation scope for --changed-since"
+                    )
+                else:
+                    check.reason = (
+                        "Not applicable: no "
+                        f"{'Python' if tool == 'mutmut' else 'JS/TS'} source "
+                        "files in mutation scope (see --mutation-paths)"
+                    )
+            elif check.state == "included":
+                check.reason = (
+                    "Included via --techniques mutation; scope/caps bound "
+                    "in plan provenance (max "
+                    f"{mutation_config.max_mutants} mutants, "
+                    f"{mutation_config.timeout_seconds}s)"
+                )
+                check.limits = {
+                    **check.limits,
+                    "timeout_seconds": mutation_config.timeout_seconds,
+                    "max_mutants": mutation_config.max_mutants,
+                }
+        return checks
+
     def _apply_scope_filter(
         self, checks: list[PlanCheck], project_scope: ProjectScope
     ) -> list[PlanCheck]:
@@ -677,6 +817,8 @@ class DeterministicPlanner:
         draft_bundle_sha256: str | None = None,
         ai_advisory_used: bool = False,
         test_cases: dict | None = None,
+        mutation: dict | None = None,
+        mocks: dict | None = None,
     ) -> PlanProvenance:
         """Generate provenance information."""
         evidence_sources = ["inspection", "capability_registry"]
@@ -721,6 +863,8 @@ class DeterministicPlanner:
             draft_bundle_sha256=draft_bundle_sha256,
             ai_advisory_used=ai_advisory_used,
             test_cases=test_cases,
+            mutation=mutation,
+            mocks=mocks,
         )
 
     @staticmethod

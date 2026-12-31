@@ -18,6 +18,8 @@ TECHNIQUE_TYPES: dict[str, frozenset[str]] = {
     "error_guessing": frozenset(CASE_TYPES),
     "use_case_scenario": frozenset(CASE_TYPES),
     "checklist": MANUAL_TYPES,
+    # M5b: mutation measures unit/integration test strength only.
+    "mutation": frozenset({"unit", "integration"}),
 }
 
 # Type -> levels at which it can be designed.

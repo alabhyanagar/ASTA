@@ -926,7 +926,11 @@ def _resource_group_for_check(plan_check: PlanCheck) -> str | None:
     """Return exclusive resource group name for checks sharing mutable sidecar state."""
     spec = plan_check.execution_spec or {}
     sidecar_block = spec.get("sidecar") or spec.get("api_execution", {}).get("sidecar") or {}
-    if sidecar_block.get("enabled") or spec.get("service_sidecars"):
+    if (
+        sidecar_block.get("enabled")
+        or spec.get("service_sidecars")
+        or spec.get("requires_mocks")
+    ):
         return "sidecar"
     return None
 
@@ -947,6 +951,8 @@ class _RunExecutionContext:
     sidecar_started: bool = False
     service_sidecar_manager: Any = None
     service_connection_env: dict[str, str] = field(default_factory=dict)
+    mock_config: dict[str, Any] | None = None
+    mock_runtime_files: list[Path] = field(default_factory=list)
     cancel_event: threading.Event = field(default_factory=threading.Event)
     fail_fast_event: threading.Event = field(default_factory=threading.Event)
     run_canaries: list[str] = field(default_factory=list)
@@ -1014,11 +1020,16 @@ class WorkerRunner:
         "junit_adapter": "asta-worker-java:1.1",
         "dotnet_test_adapter": "asta-worker-dotnet:1.1",
         "security_adapter": "asta-worker-security:1.1",
+        "mutmut_adapter": DockerSandbox.DEFAULT_IMAGE,
+        "stryker_adapter": "asta-worker-node:1.1",
     }
 
     def _image_for_adapter(self, adapter_id: str) -> str:
         """Resolve hardened Docker worker image for an execution adapter."""
-        if adapter_id in {"pytest_adapter", "httpx_adapter", "schemathesis_adapter"}:
+        if adapter_id in {
+            "pytest_adapter", "httpx_adapter", "schemathesis_adapter",
+            "mutmut_adapter",
+        }:
             return self.worker_image
         return self.ADAPTER_WORKER_IMAGES.get(adapter_id, self.worker_image)
 
@@ -1526,6 +1537,7 @@ class WorkerRunner:
         """Start infra service sidecars FIRST, then optional app sidecar on one shared run network."""
         requested_services: list[str] = []
         run_ctx.sidecar_config = None
+        run_ctx.mock_config = None
         for check in included_checks:
             spec = check.execution_spec or {}
             sidecar_block = spec.get("sidecar") or spec.get("api_execution", {}).get("sidecar") or {}
@@ -1535,11 +1547,13 @@ class WorkerRunner:
                 svc_name = str(svc).strip().lower()
                 if svc_name and svc_name not in requested_services:
                     requested_services.append(svc_name)
+            if spec.get("mocks") and run_ctx.mock_config is None:
+                run_ctx.mock_config = dict(spec["mocks"])
         if "kafka" in requested_services and "zookeeper" not in requested_services:
             requested_services.insert(0, "zookeeper")
 
         try:
-            if requested_services:
+            if requested_services or run_ctx.mock_config:
                 from asta.worker.sidecars import SidecarManager
 
                 svc_mgr = SidecarManager(network_name=run_ctx.sidecar_network, run_id=run_ctx.run_id)
@@ -1553,6 +1567,10 @@ class WorkerRunner:
                     except Exception:
                         pass
                 run_ctx.service_sidecar_manager = svc_mgr
+                # M5b mocks first: approved stubs from the hash-bound
+                # plan spec, internal network only, no host ports.
+                if run_ctx.mock_config:
+                    self._start_mock_sidecars(run_ctx, svc_mgr, progress_cb)
                 for svc_name in requested_services:
                     if progress_cb:
                         progress_cb(f"Starting service sidecar '{svc_name}'...")
@@ -1562,7 +1580,11 @@ class WorkerRunner:
                             f"Service sidecar '{svc_name}' failed to become healthy within 60s"
                         )
                     svc_mgr.run_init_script(svc_name)
-                run_ctx.service_connection_env = svc_mgr.build_connection_env()
+                build_mock_env = getattr(svc_mgr, "build_mock_env", None)
+                run_ctx.service_connection_env = {
+                    **svc_mgr.build_connection_env(),
+                    **(build_mock_env() if callable(build_mock_env) else {}),
+                }
 
             if run_ctx.sidecar_config:
                 if progress_cb:
@@ -1595,6 +1617,81 @@ class WorkerRunner:
             self._cleanup_run_sidecars(run_ctx, progress_cb=progress_cb)
             raise
 
+    def _start_mock_sidecars(
+        self, run_ctx: _RunExecutionContext, svc_mgr: Any,
+        progress_cb: Callable[[str], None] | None = None,
+    ) -> None:
+        from asta.mocks.config import MockPlanConfig, wiremock_mappings
+        from asta.worker.sidecars import http_mock_spec, wiremock_spec
+
+        config = MockPlanConfig.model_validate(run_ctx.mock_config)
+        runtime_dir = (
+            self.workspace_path / ".asta" / "mock_runtime" / run_ctx.run_id
+        )
+        runtime_dir.mkdir(parents=True, exist_ok=True)
+        for service in config.requires_mocks:
+            stubs = config.stubs_for(service)
+            if progress_cb:
+                label = (
+                    "WireMock (opt-in)" if config.runtime == "wiremock"
+                    else "http_mock"
+                )
+                progress_cb(f"Starting mock sidecar '{service}' ({label})...")
+            if config.runtime == "wiremock":
+                mappings_dir = runtime_dir / f"wiremock-{service}"
+                mappings_dir.mkdir(parents=True, exist_ok=True)
+                for idx, mapping in enumerate(wiremock_mappings(stubs)):
+                    target = mappings_dir / f"mapping-{idx:03d}.json"
+                    target.write_text(json.dumps(mapping, indent=2),
+                                      encoding="utf-8")
+                    run_ctx.mock_runtime_files.append(target)
+                spec = wiremock_spec(service, str(mappings_dir.resolve()))
+                name = f"wiremock:{service}"
+            else:
+                stubs_file = runtime_dir / f"stubs-{service}.json"
+                stubs_file.write_text(json.dumps({
+                    "service": service,
+                    "stubs": [s.model_dump() for s in stubs],
+                }, indent=2), encoding="utf-8")
+                run_ctx.mock_runtime_files.append(stubs_file)
+                spec = http_mock_spec(service, str(stubs_file.resolve()))
+                name = f"http_mock:{service}"
+            svc_mgr.start_sidecar(name, spec=spec)
+            if not svc_mgr.wait_for_healthy(name, timeout=60):
+                raise RuntimeError(
+                    f"Mock sidecar '{service}' failed to become healthy "
+                    "within 60s (is the worker image rebuilt / WireMock "
+                    "image pre-pulled?)"
+                )
+
+    def _fetch_mock_verification(
+        self, run_ctx: _RunExecutionContext | None
+    ) -> dict[str, Any] | None:
+        if run_ctx is None or not run_ctx.mock_config:
+            return None
+        from asta.mocks.config import MockPlanConfig
+        from asta.mocks.verification import verify_journal
+
+        config = MockPlanConfig.model_validate(run_ctx.mock_config)
+        journals: dict[str, list[dict]] = {}
+        fetch_errors: dict[str, str] = {}
+        mgr = run_ctx.service_sidecar_manager
+        for service in config.requires_mocks:
+            try:
+                if mgr is None:
+                    raise RuntimeError("mock sidecar manager unavailable")
+                journals[service] = mgr.fetch_mock_journal(
+                    service, runtime=config.runtime)
+            except Exception as exc:
+                fetch_errors[service] = str(exc)
+        return verify_journal(
+            requires_mocks=list(config.requires_mocks),
+            expected_calls=list(config.expected_calls),
+            journals=journals,
+            runtime=config.runtime,
+            fetch_errors=fetch_errors,
+        )
+
     def _cleanup_run_sidecars(
         self,
         run_ctx: _RunExecutionContext,
@@ -1620,6 +1717,12 @@ class WorkerRunner:
             if progress_cb:
                 progress_cb("Cleaning up service sidecars...")
             svc_mgr.cleanup_all()
+        for runtime_file in list(run_ctx.mock_runtime_files):
+            try:
+                runtime_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+        run_ctx.mock_runtime_files = []
 
     def _build_check_detail_record(
         self,
@@ -2699,12 +2802,75 @@ class WorkerRunner:
                         enriched = dict(finding)
                         enriched.setdefault("capability_id", detail.get("capability_id"))
                         security_findings.append(enriched)
+        # Mutation results (M5b) ride attempt records; latest attempt per
+        # check wins.  Survivors become proposed test cases (never
+        # defects) before reports are generated so reports can list them.
+        mutation_results: list[Any] = []
+        mutation_test_type = "unit"
+        for detail in check_details:
+            if not isinstance(detail, dict):
+                continue
+            latest_mutation = None
+            for attempt in detail.get("attempts", []) or []:
+                if isinstance(attempt, dict) and isinstance(
+                    attempt.get("mutation"), dict
+                ):
+                    latest_mutation = attempt["mutation"]
+            if latest_mutation is None:
+                continue
+            try:
+                from asta.mutation.models import MutationResult
+
+                parsed = MutationResult.model_validate(latest_mutation)
+            except Exception:
+                continue
+            parsed.run_id = run_id
+            parsed.project_id = project.id
+            parsed.capability_id = (
+                parsed.capability_id or str(detail.get("capability_id") or "")
+            )
+            parsed.check_key = str(detail.get("key") or detail.get("check_key") or "")
+            if detail.get("test_type") in {"unit", "integration"}:
+                mutation_test_type = str(detail["test_type"])
+            mutation_results.append(parsed)
+        run_mutation: dict[str, Any] | None = None
+        if mutation_results and not cancelled:
+            try:
+                from asta.mutation.service import suggest_cases_for_survivors
+                from asta.mutation.storage import record_mutation_result
+
+                suggest_cases_for_survivors(
+                    self.workspace_path, project.id, mutation_results,
+                    test_type=mutation_test_type,
+                )
+                for parsed in mutation_results:
+                    record_mutation_result(
+                        self.workspace_path, project.id, parsed
+                    )
+            except Exception:
+                logger.warning(
+                    "Mutation survivor suggestion/storage failed for run %s",
+                    run_id, exc_info=True,
+                )
+        if mutation_results:
+            from asta.mutation.models import aggregate_results
+
+            aggregate = aggregate_results(mutation_results)
+            # Only a measured aggregate enters the summary/evaluator;
+            # otherwise mutation_score stays "not measured".
+            if aggregate is not None and aggregate.get("measured"):
+                run_mutation = aggregate
+        # Journal fetched while mock sidecars are still up; cleanup
+        # happens in the finally paths below / execute_run finally.
+        run_mocks = self._fetch_mock_verification(run_ctx)
         run_eval: RunEvaluation = self.evaluator.evaluate_run(
             check_evaluations,
             tested_scope=selected_types,
             assertion_analysis=assertion_analysis,
             coverage=run_coverage,
             quality_gates=gates_config or None,
+            mutation=run_mutation,
+            mocks=run_mocks,
         )
         cleanup_summary = {
             "cleanup_ok": all(r.get("cleanup_ok", False) for r in cleanup_reports),
@@ -2761,6 +2927,8 @@ class WorkerRunner:
                     coverage=run_eval.coverage.to_dict() if run_eval.coverage else None,
                     quality_gates=run_eval.quality_gates,
                     security_findings=security_findings,
+                    mutation=run_eval.mutation,
+                    mocks=run_eval.mocks,
                     run_name=run_name,
                     prior_run_id=prior_run_id,
                     flake_check=flake_check,
@@ -2836,6 +3004,8 @@ class WorkerRunner:
             coverage=run_eval.coverage.to_dict() if run_eval.coverage else None,
             quality_gates=run_eval.quality_gates,
             security_findings=security_findings,
+            mutation=run_eval.mutation,
+            mocks=run_eval.mocks,
             run_name=run_name,
             prior_run_id=prior_run_id,
             flake_check=flake_check,
@@ -3374,6 +3544,7 @@ class WorkerRunner:
         axe_json_bytes: bytes | None = None,
         scan_json_bytes: bytes | None = None,
         jest_json_bytes: bytes | None = None,
+        mutation_json_bytes: bytes | None = None,
     ) -> Any:
         """Dispatch raw execution evidence to the approved non-API language adapter."""
         return _parse_non_api_adapter_output_fn(
@@ -3392,6 +3563,7 @@ class WorkerRunner:
             axe_json_bytes=axe_json_bytes,
             scan_json_bytes=scan_json_bytes,
             jest_json_bytes=jest_json_bytes,
+            mutation_json_bytes=mutation_json_bytes,
         )
 
     def _start_playwright_egress_proxy(
@@ -3640,6 +3812,27 @@ class WorkerRunner:
                     if seg not in raw_py:
                         raw_py.append(seg)
                 req_env["PYTHONPATH"] = ":".join(raw_py)
+        if plan_check.adapter_id == "mutmut_adapter":
+            # Mutated code must be imported from the sandbox copy, never
+            # from the read-only original mount.
+            raw_py = [
+                seg for seg in req_env.get("PYTHONPATH", "").split(":")
+                if seg and seg != "/workspace/source"
+            ]
+            for seg in ("/workspace/env_cache/py", "/opt/asta"):
+                if seg not in raw_py:
+                    raw_py.append(seg)
+            req_env["PYTHONPATH"] = ":".join(raw_py)
+        if plan_check.adapter_id == "stryker_adapter":
+            # Mutation worker imports ASTA from /opt/asta in the Node
+            # image; original source must not shadow the mutated copy.
+            raw_py = [
+                seg for seg in req_env.get("PYTHONPATH", "").split(":")
+                if seg and seg != "/workspace/source"
+            ]
+            if "/opt/asta" not in raw_py:
+                raw_py.append("/opt/asta")
+            req_env["PYTHONPATH"] = ":".join(raw_py)
         if plan_check.adapter_id == "go_test_adapter":
             # /tmp tmpfs may be mounted noexec in hardened Docker engines; keep
             # compiled Go test binaries and build cache inside writable outputs.
@@ -3753,6 +3946,7 @@ class WorkerRunner:
         visual_eval = VisualLayoutEvaluation()
         axe_bytes: bytes | None = None
         scan_bytes: bytes | None = None
+        mutation_bytes: bytes | None = None
         storage_state_scratch: Path | None = None
         auth_headers_scratch: Path | None = None
         attempt_canaries: tuple[str, ...] = tuple(
@@ -3846,6 +4040,22 @@ class WorkerRunner:
                     ),
                     auth_headers_container_path=auth_headers_path_arg,
                 )
+            elif plan_check.adapter_id in {"mutmut_adapter", "stryker_adapter"}:
+                scratch_dir = sandbox.scratch_dir
+                if scratch_dir is None:
+                    raise RuntimeError("Mutation worker has no isolated output workspace")
+                mutation_input = Path(scratch_dir) / "mutation_input.json"
+                mutation_input.write_text(
+                    json.dumps(
+                        spec.get("mutation_input") or {},
+                        sort_keys=True, separators=(",", ":"),
+                    ),
+                    encoding="utf-8",
+                )
+                try:
+                    os.chmod(mutation_input, 0o600)
+                except OSError:
+                    pass
             elif plan_check.adapter_id == "go_test_adapter" and getattr(sandbox, "scratch_dir", None):
                 (Path(sandbox.scratch_dir) / ".gotmp").mkdir(parents=True, exist_ok=True)
                 (Path(sandbox.scratch_dir) / ".gocache").mkdir(parents=True, exist_ok=True)
@@ -3867,6 +4077,8 @@ class WorkerRunner:
             if not is_api_check and plan_check.adapter_id not in {
                 "go_test_adapter",
                 "security_adapter",
+                "mutmut_adapter",
+                "stryker_adapter",
             }:
                 if plan_check.adapter_id == "dotnet_test_adapter":
                     try:
@@ -4023,6 +4235,13 @@ class WorkerRunner:
                         )
                     except ValueError:
                         scan_bytes = None
+            if plan_check.adapter_id in {"mutmut_adapter", "stryker_adapter"} and not is_api_check:
+                try:
+                    mutation_bytes = sandbox.read_output_file(
+                        "mutation.json", max_bytes=10 * 1024 * 1024
+                    )
+                except ValueError:
+                    mutation_bytes = None
         except Exception as exc:
             sandbox_error = str(exc)
         finally:
@@ -4330,6 +4549,30 @@ class WorkerRunner:
                     scan_art["size_bytes"],
                 )
 
+            if mutation_bytes is not None:
+                try:
+                    mutation_text = mutation_bytes.decode("utf-8")
+                    redacted_mutation_text, _ = SecretRedactor.redact_json_text(
+                        mutation_text, extra_canaries=secret_canaries
+                    )
+                    mutation_bytes = redacted_mutation_text.encode("utf-8")
+                except (UnicodeDecodeError, ValueError):
+                    mutation_bytes, _ = SecretRedactor.redact_bytes(
+                        mutation_bytes, extra_canaries=secret_canaries
+                    )
+                mutation_art = self.persistence.artifact_manager.store_artifact(
+                    attempt_id, "mutation_report", mutation_bytes,
+                    redaction_state="redacted",
+                )
+                artifact_refs["mutation_report"] = mutation_art
+                self.audit.artifact_created(
+                    mutation_art["artifact_id"],
+                    attempt_id,
+                    "mutation_report",
+                    mutation_art["content_hash"],
+                    mutation_art["size_bytes"],
+                )
+
             for ref in artifact_refs.values():
                 if not self.persistence.artifact_manager.verify_artifact_integrity(
                     ref["artifact_id"]
@@ -4385,6 +4628,7 @@ class WorkerRunner:
                     axe_json_bytes=axe_bytes,
                     scan_json_bytes=scan_bytes,
                     jest_json_bytes=redacted_jest_json,
+                    mutation_json_bytes=mutation_bytes,
                 )
                 if is_playwright and hasattr(adapter_output, "layout_defects"):
                     updates: dict[str, Any] = {}
@@ -4521,6 +4765,8 @@ class WorkerRunner:
         serialized = record.get("adapter_output") or {}
         if isinstance(serialized, dict) and serialized.get("findings"):
             record["security_findings"] = serialized["findings"]
+        if isinstance(serialized, dict) and serialized.get("mutation"):
+            record["mutation"] = serialized["mutation"]
         return attempt_eval, record, cleanup_report
 
     def _parse_api_adapter_output(

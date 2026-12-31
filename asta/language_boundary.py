@@ -129,21 +129,21 @@ LANGUAGE_COMPATIBILITY_MATRIX: dict[TestLanguage, LanguageCompatibility] = {
     TestLanguage.PYTHON: LanguageCompatibility(
         test_language=TestLanguage.PYTHON,
         compatible_target_languages=[TestLanguage.PYTHON],
-        compatible_runtimes=["pytest", "unittest", "tox"],
+        compatible_runtimes=["pytest", "unittest", "tox", "mutmut"],
         white_box_supported=True,
         black_box_supported=True,  # Can test APIs via HTTPX/Schemathesis
     ),
     TestLanguage.JAVASCRIPT: LanguageCompatibility(
         test_language=TestLanguage.JAVASCRIPT,
         compatible_target_languages=[TestLanguage.JAVASCRIPT, TestLanguage.TYPESCRIPT],
-        compatible_runtimes=["jest", "mocha", "vitest", "playwright"],
+        compatible_runtimes=["jest", "mocha", "vitest", "playwright", "stryker"],
         white_box_supported=True,
         black_box_supported=True,
     ),
     TestLanguage.TYPESCRIPT: LanguageCompatibility(
         test_language=TestLanguage.TYPESCRIPT,
         compatible_target_languages=[TestLanguage.TYPESCRIPT, TestLanguage.JAVASCRIPT],
-        compatible_runtimes=["jest", "vitest", "playwright"],
+        compatible_runtimes=["jest", "vitest", "playwright", "stryker"],
         white_box_supported=True,
         black_box_supported=True,
     ),
@@ -298,7 +298,7 @@ class LanguageBoundaryEngine:
         """Determine the test runner language for a capability adapter."""
         languages = [str(lang).lower() for lang in (project_profile.get("languages") or [])]
         primary = str(project_profile.get("language", "")).lower()
-        if adapter_id in {"jest_adapter", "playwright_adapter"}:
+        if adapter_id in {"jest_adapter", "playwright_adapter", "stryker_adapter"}:
             if primary == "typescript" or "typescript" in languages:
                 return TestLanguage.TYPESCRIPT
             return TestLanguage.JAVASCRIPT
@@ -339,6 +339,8 @@ class LanguageBoundaryEngine:
             "go_test_adapter",
             "junit_adapter",
             "dotnet_test_adapter",
+            "mutmut_adapter",
+            "stryker_adapter",
         }:
             return LanguageBoundary.WHITE_BOX
         elif adapter_id in {"schemathesis_adapter", "httpx_adapter", "playwright_adapter"}:
@@ -397,6 +399,10 @@ class LanguageBoundaryEngine:
             return getattr(obj, key, default)
 
         adapter_id = _get(capability, "adapter_id")
+        if adapter_id == "mutmut_adapter":
+            return "mutmut"
+        if adapter_id == "stryker_adapter":
+            return "stryker"
         if adapter_id == "pytest_adapter":
             return "pytest"
         if adapter_id == "jest_adapter":

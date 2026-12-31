@@ -177,6 +177,8 @@ class RunEvaluation:
     quality_reason: str | None = None
     coverage: CoverageReport | None = None
     quality_gates: dict[str, Any] | None = None
+    mutation: dict[str, Any] | None = None
+    mocks: dict[str, Any] | None = None
     scope_limitation_note: str = (
         "Result applies strictly to the tested scope and executed checks; "
         "it does not certify overall system correctness or security."
@@ -198,6 +200,10 @@ class RunEvaluation:
             data["coverage"] = self.coverage.to_dict()
         if self.quality_gates is not None:
             data["quality_gates"] = dict(self.quality_gates)
+        if self.mutation is not None:
+            data["mutation"] = dict(self.mutation)
+        if self.mocks is not None:
+            data["mocks"] = dict(self.mocks)
         return data
 
 
@@ -786,6 +792,39 @@ class DeterministicEvaluator:
                 authoritative_oracle=True,
             )
 
+        if raw_outcome == "mutation_measured":
+            # Survivors are weak-assertion findings, not product failures;
+            # the quality gate enforces any mutation threshold separately.
+            mutation = raw.get("mutation") or {}
+            counts = mutation.get("counts") or {}
+            score = mutation.get("mutation_score")
+            score_text = (
+                f"{float(score) * 100:.1f}%" if isinstance(score, (int, float))
+                else "measured"
+            )
+            return AttemptEvaluation(
+                status=AttemptStatus.PASSED,
+                expectation_source=norm_source,
+                reason=(
+                    f"Mutation score {score_text} "
+                    f"(killed={counts.get('killed', 0)}, "
+                    f"survived={counts.get('survived', 0)}, "
+                    f"timeout={counts.get('timeout', 0)}, "
+                    f"no_coverage={counts.get('no_coverage', 0)})"
+                ),
+                evidence_verified=True,
+                authoritative_oracle=True,
+            )
+
+        if raw_outcome == "mutation_not_measured":
+            return AttemptEvaluation(
+                status=AttemptStatus.INCONCLUSIVE,
+                expectation_source=norm_source,
+                reason=failure_reason or "Mutation score not measured",
+                evidence_verified=True,
+                authoritative_oracle=True,
+            )
+
         if raw_outcome == "passed":
             if not raw.get("junit_valid") or int(raw.get("tests_executed", 0)) <= 0:
                 return AttemptEvaluation(
@@ -884,6 +923,8 @@ class DeterministicEvaluator:
         assertion_analysis: AssertionAnalysisResult | None = None,
         coverage: CoverageReport | None = None,
         quality_gates: Mapping[str, Any] | None = None,
+        mutation: Mapping[str, Any] | None = None,
+        mocks: Mapping[str, Any] | None = None,
     ) -> RunEvaluation:
         """Compute canonical overall verdict and separate quality disposition."""
         counts: dict[str, int] = {status.value: 0 for status in AttemptStatus}
@@ -920,6 +961,14 @@ class DeterministicEvaluator:
             if assertion_analysis is not None and assertion_analysis.needs_review:
                 quality_reason = assertion_analysis.reason
 
+        # Mutation score exists only from a validated real run summary
+        # (recomputed from mutant records); anything else stays
+        # "not measured" and the gate is skipped, never estimated.
+        from asta.mutation.models import validate_mutation_summary
+
+        measured_mutation = validate_mutation_summary(
+            dict(mutation) if mutation is not None else None
+        )
         safe_unmeasured = dict(
             unmeasured
             or {
@@ -933,10 +982,26 @@ class DeterministicEvaluator:
         if coverage is not None:
             # Measured coverage (ADR-038): never list it as unmeasured.
             safe_unmeasured.pop("coverage", None)
+        if measured_mutation is not None:
+            safe_unmeasured.pop("mutation_score", None)
+
+        # Mock journal verification (M5b): unstubbed/unexpected calls
+        # are deterministic findings; a run with them never passes.
+        mocks_result = dict(mocks) if mocks is not None else None
+        if mocks_result is not None and not mocks_result.get("verified"):
+            verdict = OverallVerdict.FAILURES_FOUND
+            disposition = QualityDisposition.REJECTED
+            findings = list(mocks_result.get("findings") or [])
+            quality_reason = "Mock journal verification failed: " + (
+                "; ".join(str(f) for f in findings[:3])
+                or "unverified mock journal"
+            )
 
         gates_result: dict[str, Any] | None = None
         if quality_gates:
-            gates_result = self._evaluate_coverage_gates(coverage, dict(quality_gates))
+            gates_result = self._evaluate_coverage_gates(
+                coverage, dict(quality_gates), mutation=measured_mutation
+            )
             if gates_result is not None and not gates_result["passed"]:
                 fail_on_breach = bool(quality_gates.get("fail_on_gate_breach", True))
                 if not fail_on_breach:
@@ -960,11 +1025,15 @@ class DeterministicEvaluator:
             quality_reason=quality_reason,
             coverage=coverage,
             quality_gates=gates_result,
+            mutation=measured_mutation,
+            mocks=mocks_result,
         )
 
     @staticmethod
     def _evaluate_coverage_gates(
-        coverage: CoverageReport | None, gates: dict[str, Any]
+        coverage: CoverageReport | None,
+        gates: dict[str, Any],
+        mutation: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """Evaluate configured coverage thresholds against measured coverage.
 
@@ -1064,32 +1133,52 @@ class DeterministicEvaluator:
                 if not ok:
                     exit_code = 1
         mutation_threshold = gates.get("mutation_threshold")
+        mutation_actual = (
+            round(float(mutation["mutation_score"]) * 100.0, 4)
+            if mutation is not None
+            and isinstance(mutation.get("mutation_score"), (int, float))
+            else None
+        )
         if mutation_threshold is not None and float(mutation_threshold) == 0.0:
             details.append(
                 {
                     "gate": "mutation",
                     "threshold": 0.0,
-                    "actual": None,
+                    "actual": mutation_actual,
                     "status": "passed",
                     "passed": True,
                 }
             )
             mutation_threshold = None
         if mutation_threshold is not None:
-            # Mutation scoring is not measured until M5b; a configured
-            # nonzero threshold is skipped with a warning, not failed.
-            details.append(
-                {
-                    "gate": "mutation",
-                    "threshold": float(mutation_threshold),
-                    "actual": None,
-                    "status": "not measured",
-                    "passed": True,
-                    "skipped": True,
-                    "warning": "Mutation score not measured; gate skipped",
-                }
-            )
-            # Do NOT set passed = False or exit_code = 1 for unmeasured gates
+            if mutation_actual is None:
+                # No real mutation run: skipped with a warning, not failed
+                # and never treated as 0%.
+                details.append(
+                    {
+                        "gate": "mutation",
+                        "threshold": float(mutation_threshold),
+                        "actual": None,
+                        "status": "not measured",
+                        "passed": True,
+                        "skipped": True,
+                        "warning": "Mutation score not measured; gate skipped",
+                    }
+                )
+            else:
+                ok = mutation_actual >= float(mutation_threshold)
+                details.append(
+                    {
+                        "gate": "mutation",
+                        "threshold": float(mutation_threshold),
+                        "actual": mutation_actual,
+                        "status": "passed" if ok else "failed",
+                        "passed": ok,
+                    }
+                )
+                passed = passed and ok
+                if not ok:
+                    exit_code = 1
         if not details:
             return None
         return {"passed": passed, "details": details, "exit_code": exit_code}

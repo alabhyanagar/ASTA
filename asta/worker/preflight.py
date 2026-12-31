@@ -452,6 +452,93 @@ def validate_approval_and_execution_bindings(
                 raise PreflightError(
                     f"Security check '{check.capability_id}' scan report path is not confined to /workspace/outputs."
                 )
+        elif check.adapter_id in {"mutmut_adapter", "stryker_adapter"}:
+            if net_policy.get("enabled", False):
+                raise PreflightError(
+                    f"Mutation check '{check.capability_id}' must enforce "
+                    "network disabled (mutation runs offline on a sandbox copy)."
+                )
+            from asta.adapters.mutation_adapter import (
+                MUTATION_OUTPUT_PATH,
+                MUTATION_WORKER_ARGV,
+            )
+            from asta.mutation.models import (
+                MUTMUT_VERSION,
+                STRYKER_VERSION,
+                MutationConfig,
+            )
+
+            expected_tool = (
+                "mutmut" if check.adapter_id == "mutmut_adapter" else "stryker"
+            )
+            expected_capability = f"{expected_tool}_mutation"
+            if check.capability_id != expected_capability:
+                raise PreflightError(
+                    f"Mutation check '{check.capability_id}' does not match "
+                    f"adapter '{check.adapter_id}'."
+                )
+            if list(spec.get("command_argv", [])) != MUTATION_WORKER_ARGV:
+                raise PreflightError(
+                    f"Mutation check '{check.capability_id}' uses an "
+                    "unapproved worker command."
+                )
+            validate_command_args(manifest, list(spec.get("command_argv", [])))
+            if spec.get("output_path") != MUTATION_OUTPUT_PATH:
+                raise PreflightError(
+                    f"Mutation check '{check.capability_id}' report path is "
+                    "not confined to /workspace/outputs."
+                )
+            if spec.get("tool") != expected_tool:
+                raise PreflightError(
+                    f"Mutation check '{check.capability_id}' has no bound tool."
+                )
+            expected_version = (
+                MUTMUT_VERSION if expected_tool == "mutmut" else STRYKER_VERSION
+            )
+            if (spec.get("tool_versions") or {}).get(expected_tool) != expected_version:
+                raise PreflightError(
+                    f"Mutation check '{check.capability_id}' tool version is "
+                    f"not the pinned {expected_tool}=={expected_version}."
+                )
+            try:
+                mutation_config = MutationConfig.model_validate(
+                    spec.get("mutation") or {}
+                )
+            except Exception as exc:
+                raise PreflightError(
+                    f"Mutation check '{check.capability_id}' has an invalid "
+                    f"approval-bound mutation config: {exc}"
+                ) from exc
+            mutation_input = spec.get("mutation_input") or {}
+            if mutation_input.get("tool") != expected_tool:
+                raise PreflightError(
+                    f"Mutation check '{check.capability_id}' input tool mismatch."
+                )
+            if mutation_input.get("config") != mutation_config.model_dump():
+                raise PreflightError(
+                    f"Mutation check '{check.capability_id}' input config does "
+                    "not match the approval-bound mutation config."
+                )
+            target_paths = [str(t) for t in spec.get("target_paths") or []]
+            if not target_paths or target_paths != [
+                str(t) for t in mutation_input.get("target_paths") or []
+            ]:
+                raise PreflightError(
+                    f"Mutation check '{check.capability_id}' target paths are "
+                    "not approval-bound."
+                )
+            approved_targets = set(mutation_config.targets_for(expected_tool))
+            if not set(target_paths) <= approved_targets:
+                raise PreflightError(
+                    f"Mutation check '{check.capability_id}' targets exceed "
+                    "the approved mutation scope."
+                )
+            limits = spec.get("limits") or {}
+            if int(limits.get("timeout_seconds") or 0) != mutation_config.timeout_seconds:
+                raise PreflightError(
+                    f"Mutation check '{check.capability_id}' timeout does not "
+                    "match the approved mutation cap."
+                )
         elif check.adapter_id == "playwright_adapter":
             if net_policy.get("enabled") is not True or not net_policy.get("allowed_targets"):
                 raise PreflightError(

@@ -200,6 +200,7 @@ REPORT_JSON_SCHEMA: dict[str, Any] = {
         },
         "unmeasured_metrics": {"type": "object", "additionalProperties": {"const": "not measured"}},
         "coverage": {"$ref": "#/$defs/coverage"},
+        "mutation": {"$ref": "#/$defs/mutation"},
         "quality_gates": {"$ref": "#/$defs/quality_gates_result"},
         "ai_diagnosis": {"$ref": "#/$defs/ai_diagnosis"},
         "triage": {"$ref": "#/$defs/triage_summary"},
@@ -433,6 +434,56 @@ REPORT_JSON_SCHEMA: dict[str, Any] = {
                         },
                     },
                 },
+            },
+        },
+        "mutation": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": [
+                "schema_version", "measured", "mutation_score", "counts",
+                "per_file", "results", "survivors", "suggested_case_ids",
+                "tools", "verified_live", "verification_labels",
+            ],
+            "properties": {
+                "schema_version": {"type": "string"},
+                "measured": {"const": True},
+                "mutation_score": {"type": "number", "minimum": 0, "maximum": 1},
+                "counts": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["killed", "survived", "timeout", "no_coverage", "error", "total"],
+                    "properties": {
+                        name: {"type": "integer", "minimum": 0}
+                        for name in ("killed", "survived", "timeout", "no_coverage", "error", "total")
+                    },
+                },
+                "per_file": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["file", "killed", "survived", "timeout", "no_coverage", "error", "total", "mutation_score"],
+                        "properties": {
+                            "file": {"type": "string"},
+                            "killed": {"type": "integer", "minimum": 0},
+                            "survived": {"type": "integer", "minimum": 0},
+                            "timeout": {"type": "integer", "minimum": 0},
+                            "no_coverage": {"type": "integer", "minimum": 0},
+                            "error": {"type": "integer", "minimum": 0},
+                            "total": {"type": "integer", "minimum": 0},
+                            "mutation_score": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+                        },
+                    },
+                },
+                # Full normalized per-check results are revalidated by
+                # MutationResult before inclusion; keep schema permissive
+                # for their versioned fields.
+                "results": {"type": "array", "items": {"type": "object"}},
+                "survivors": {"type": "array", "items": {"type": "object"}},
+                "suggested_case_ids": {"type": "array", "items": {"type": "string"}},
+                "tools": {"type": "array", "items": {"type": "string"}},
+                "verified_live": {"type": "boolean"},
+                "verification_labels": {"type": "array", "items": {"type": "string"}},
             },
         },
         "evidence": {
@@ -2287,9 +2338,21 @@ class ReportComposer:
             integrity_issues.append(
                 "Stored coverage metric was not included because it failed validation; coverage reported as not measured."
             )
-        if str(unmeasured.get("mutation_score", "not measured")).casefold() != "not measured":
+        # Measured mutation (M5b): only a summary whose score recomputes
+        # from stored mutant records is reported; a bare stored number
+        # or malformed aggregate stays "not measured".
+        from asta.mutation.models import validate_mutation_summary
+
+        measured_mutation = validate_mutation_summary(summary.get("mutation"))
+        if measured_mutation is not None:
+            unmeasured_metrics.pop("mutation_score")
+        elif summary.get("mutation") is not None:
             integrity_issues.append(
-                "Stored mutation_score metric was not included because report v1.0.0 has no verified metric contract."
+                "Stored mutation metric was not included because it failed validation; mutation score reported as not measured."
+            )
+        elif str(unmeasured.get("mutation_score", "not measured")).casefold() != "not measured":
+            integrity_issues.append(
+                "Stored mutation_score metric was not included because it was not backed by validated mutant records; mutation score reported as not measured."
             )
         # Bound quality-gate outcome (ASTA-210): sanitized passthrough so an
         # advisory breach (fail_on_gate_breach=false) is visible in reports.
@@ -2385,8 +2448,23 @@ class ReportComposer:
             limitations.append(
                 "Expected versus actual behavior and reproduction commands were not fully recorded for every finding."
             )
+        if measured_mutation is not None:
+            labels = ", ".join(measured_mutation.get("verification_labels") or [])
+            if labels:
+                limitations.append(f"Mutation verification: {labels}.")
+            if not measured_mutation.get("verified_live"):
+                limitations.append(
+                    "Mutation tooling was not verified live in the sandbox for this run."
+                )
         limitations.extend(integrity_issues)
         recommendations = []
+        if measured_mutation is not None and measured_mutation.get("survivors"):
+            suggested = ", ".join(measured_mutation.get("suggested_case_ids") or [])
+            recommendations.append(
+                "Review surviving mutants and strengthen assertions"
+                + (f"; suggested proposed test case(s): {suggested}." if suggested else ".")
+                + " Survivors are test-strength findings, not automatically product defects."
+            )
         if any(check["status"] == "Failed" for check in checks):
             recommendations.append(
                 "Review failed check evidence and confirm the expected behavior against an authoritative requirement or existing test."
@@ -2463,6 +2541,7 @@ class ReportComposer:
             "dispositions": dispositions,
             "unmeasured_metrics": unmeasured_metrics,
             **({"coverage": measured_coverage} if measured_coverage is not None else {}),
+            **({"mutation": measured_mutation} if measured_mutation is not None else {}),
             **(
                 {"quality_gates": measured_quality_gates}
                 if measured_quality_gates is not None
@@ -3111,16 +3190,65 @@ class ReportComposer:
                 coverage_line += f", {float(coverage_obj['branch_rate']) * 100:.1f}% branch"
         else:
             coverage_line = "- Coverage: not measured"
+        mutation_obj = report.get("mutation")
+        if isinstance(mutation_obj, dict) and mutation_obj.get("measured"):
+            counts_m = mutation_obj.get("counts") or {}
+            mutation_line = (
+                f"- Mutation score: {float(mutation_obj['mutation_score']) * 100:.1f}% "
+                f"(killed={counts_m.get('killed', 0)}, survived={counts_m.get('survived', 0)}, "
+                f"timeout={counts_m.get('timeout', 0)}, no_coverage={counts_m.get('no_coverage', 0)}, "
+                f"error={counts_m.get('error', 0)}; tools={md(', '.join(mutation_obj.get('tools') or []))})"
+            )
+        else:
+            mutation_line = "- Mutation score: not measured"
         lines.extend(
             [
                 "",
                 "## Measurements",
                 "",
                 coverage_line,
-                "- Mutation score: not measured",
+                mutation_line,
                 "",
             ]
         )
+        if isinstance(mutation_obj, dict) and mutation_obj.get("measured"):
+            lines.extend(["## Mutation", ""])
+            labels = ", ".join(mutation_obj.get("verification_labels") or [])
+            if labels:
+                lines.append(f"- Verification: {md(labels)}")
+            if mutation_obj.get("suggested_case_ids"):
+                lines.append(
+                    "- Suggested proposed test cases: "
+                    + ", ".join(f"`{md(cid)}`" for cid in mutation_obj["suggested_case_ids"])
+                )
+            lines.extend([
+                "",
+                "| File | Killed | Survived | Timeout | No coverage | Error | Score |",
+                "|---|---:|---:|---:|---:|---:|---:|",
+            ])
+            for row in mutation_obj.get("per_file") or []:
+                score = row.get("mutation_score")
+                lines.append(
+                    f"| {md(row.get('file'))} | {row.get('killed', 0)} | {row.get('survived', 0)} "
+                    f"| {row.get('timeout', 0)} | {row.get('no_coverage', 0)} | {row.get('error', 0)} "
+                    f"| {f'{float(score) * 100:.1f}%' if isinstance(score, (int, float)) else 'not measured'} |"
+                )
+            survivors = mutation_obj.get("survivors") or []
+            lines.extend(["", "### Surviving mutants", ""])
+            if not survivors:
+                lines.append("No surviving mutants.")
+            for mutant in survivors:
+                location = f"{mutant.get('file')}:{mutant.get('line')}"
+                lines.append(
+                    f"- `{md(mutant.get('id'))}` at {md(location)} "
+                    f"({md(mutant.get('operator') or 'mutation')}): "
+                    f"`{md(mutant.get('original') or '')}` -> `{md(mutant.get('mutated') or '')}`"
+                    + (f"; suggested case `{md(mutant['suggested_case_id'])}`" if mutant.get("suggested_case_id") else "")
+                )
+                if mutant.get("diff"):
+                    diff_text = html.escape(str(mutant["diff"]), quote=False).replace("```", "` ` `")
+                    lines.extend(["", "```diff", diff_text, "```", ""])
+            lines.append("")
         gates_obj = report.get("quality_gates")
         if isinstance(gates_obj, dict):
             if gates_obj.get("passed"):
@@ -3335,6 +3463,72 @@ class ReportComposer:
             coverage_card = ""
             coverage_section = '<p>Coverage: not measured</p>'
 
+        _mutation = report.get("mutation") if isinstance(report, dict) else None
+        if isinstance(_mutation, dict) and _mutation.get("measured"):
+            _counts = _mutation.get("counts") or {}
+            mutation_card = (
+                '<div class="stat-card"><h3>Mutation score</h3>'
+                f'<div class="count">{float(_mutation["mutation_score"]) * 100:.1f}%</div>'
+                f'<div>killed={int(_counts.get("killed", 0))}, '
+                f'survived={int(_counts.get("survived", 0))}</div></div>'
+            )
+            _rows = "".join(
+                "<tr>"
+                f"<td>{html.escape(str(row.get('file') or ''))}</td>"
+                f"<td>{int(row.get('killed', 0))}</td>"
+                f"<td>{int(row.get('survived', 0))}</td>"
+                f"<td>{int(row.get('timeout', 0))}</td>"
+                f"<td>{int(row.get('no_coverage', 0))}</td>"
+                f"<td>{int(row.get('error', 0))}</td>"
+                f"<td>{(f'{float(row['mutation_score']) * 100:.1f}%' if isinstance(row.get('mutation_score'), (int, float)) else 'not measured')}</td>"
+                "</tr>"
+                for row in (_mutation.get("per_file") or [])
+                if isinstance(row, dict)
+            )
+            _survivors = "".join(
+                "<li>"
+                f"<code>{html.escape(str(m.get('id') or ''))}</code> at "
+                f"{html.escape(str(m.get('file') or ''))}:{int(m.get('line') or 0)} "
+                f"({html.escape(str(m.get('operator') or 'mutation'))}): "
+                f"<code>{html.escape(str(m.get('original') or ''))}</code> -&gt; "
+                f"<code>{html.escape(str(m.get('mutated') or ''))}</code>"
+                + (
+                    f"; suggested case <code>{html.escape(str(m['suggested_case_id']))}</code>"
+                    if m.get("suggested_case_id") else ""
+                )
+                + (
+                    f"<pre>{html.escape(str(m['diff']))}</pre>"
+                    if m.get("diff") else ""
+                )
+                + "</li>"
+                for m in (_mutation.get("survivors") or [])
+                if isinstance(m, dict)
+            ) or "<li>No surviving mutants.</li>"
+            _labels = ", ".join(_mutation.get("verification_labels") or [])
+            _suggested = ", ".join(
+                f"<code>{html.escape(str(cid))}</code>"
+                for cid in (_mutation.get("suggested_case_ids") or [])
+            )
+            mutation_section = (
+                '<section class="mutation-panel" aria-label="Mutation testing">'
+                "<h2>Mutation</h2>"
+                f"<p>Mutation score: <strong>{float(_mutation['mutation_score']) * 100:.1f}%</strong> "
+                f"(killed={int(_counts.get('killed', 0))}, survived={int(_counts.get('survived', 0))}, "
+                f"timeout={int(_counts.get('timeout', 0))}, "
+                f"no_coverage={int(_counts.get('no_coverage', 0))}, "
+                f"error={int(_counts.get('error', 0))}; "
+                f"tools={html.escape(', '.join(_mutation.get('tools') or []))})</p>"
+                + (f"<p>Verification: {html.escape(_labels)}</p>" if _labels else "")
+                + (f"<p>Suggested proposed test cases: {_suggested}</p>" if _suggested else "")
+                + "<table><thead><tr><th>File</th><th>Killed</th><th>Survived</th>"
+                "<th>Timeout</th><th>No coverage</th><th>Error</th><th>Score</th></tr></thead>"
+                f"<tbody>{_rows}</tbody></table>"
+                f"<h3>Surviving mutants</h3><ul>{_survivors}</ul></section>"
+            )
+        else:
+            mutation_card = ""
+            mutation_section = "<p>Mutation score: not measured</p>"
+
         ai_diag = report.get("ai_diagnosis")
         ai_diagnosis_panel = ""
         if isinstance(ai_diag, dict):
@@ -3460,6 +3654,8 @@ class ReportComposer:
         .status-pending {{ background: #fff3cd; color: #856404; }}
         .status-not_executed {{ background: #ffe0b2; color: #7a3b00; }}
         .status-not_selected {{ background: #e2e3e5; color: #383d41; }}
+        .mutation-panel {{ margin: 18px 0; }}
+        .mutation-panel pre {{ white-space: pre-wrap; word-break: break-word; background: #f8f9fa; padding: 8px; border-radius: 4px; font-size: 0.8rem; }}
         .test-cases-panel {{ margin: 18px 0; }}
         .test-cases-panel h2 {{ margin: 0 0 8px; font-size: 1.2rem; }}
         .tc-counts {{ font-weight: 600; }}
@@ -3527,9 +3723,11 @@ class ReportComposer:
             <div class="stat-card stat-unsupported"><h3>Unsupported</h3><div class="count">{counts.get('Unsupported', 0)}</div></div>
             <div class="stat-card stat-error"><h3>Error</h3><div class="count">{counts.get('Error', 0)}</div></div>
             {coverage_card}
+            {mutation_card}
         </div>
         <main>
             {coverage_section}
+            {mutation_section}
             {test_cases_panel}
             {triage_panel}
             {ai_diagnosis_panel}

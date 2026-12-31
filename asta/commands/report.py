@@ -311,6 +311,18 @@ def sta_report(
     else:
         unmeasured.setdefault("coverage", "not measured")
         coverage_label = "not measured"
+    from asta.mutation.models import validate_mutation_summary
+
+    measured_mutation = validate_mutation_summary(summary.get("mutation"))
+    if measured_mutation is not None:
+        unmeasured.pop("mutation_score", None)
+        counts = measured_mutation.get("counts") or {}
+        mutation_label = (
+            f"{float(measured_mutation['mutation_score']) * 100:.1f}% "
+            f"(killed={counts.get('killed', 0)}, survived={counts.get('survived', 0)})"
+        )
+    else:
+        mutation_label = "not measured"
     data = {
         "run_id": summary.get("run_id"),
         "run_status": summary.get("status"),
@@ -322,6 +334,7 @@ def sta_report(
         "replay": replay,
         "unmeasured": unmeasured,
         **({"coverage": measured_coverage} if measured_coverage is not None else {}),
+        **({"mutation": measured_mutation} if measured_mutation is not None else {}),
         **(
             {
                 "triage": {
@@ -362,7 +375,7 @@ def sta_report(
             click.echo(f"Excluded checks: {', '.join(summary['excluded_checks'])}")
         click.echo(
             f"Measurements: coverage={coverage_label}; "
-            f"mutation_score={unmeasured.get('mutation_score', 'not measured')}"
+            f"mutation_score={mutation_label}"
         )
         click.echo("Generated reports:")
         for item in generated:

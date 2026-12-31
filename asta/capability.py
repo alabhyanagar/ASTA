@@ -15,6 +15,8 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
+from asta.mutation.models import MUTMUT_VERSION, STRYKER_VERSION
+
 # ==============================================================================
 # Capability State Enum
 # ==============================================================================
@@ -636,6 +638,130 @@ class CapabilityRegistry:
             )
 
         # ================================================================
+        # M5b: Mutation testing (opt-in --techniques mutation)
+        # ================================================================
+        # Mutation measures test strength; it is never run by default.
+        # The planner excludes these checks unless the user opts in, and
+        # unsupported stacks keep an explicit reason instead of a silent skip.
+        self.register(
+            Capability(
+                capability_id="mutmut_mutation",
+                name="Python Mutation Testing (mutmut)",
+                description=(
+                    "Mutate Python source on a Docker-sandbox copy and run the "
+                    "pytest suite against each mutant to measure test strength"
+                ),
+                adapter_id="mutmut_adapter",
+                test_types=["unit", "integration"],
+                risk_level="low",
+                signals=[
+                    CapabilitySignal(
+                        name="python_manifest",
+                        category="manifest",
+                        required=True,
+                        description="Python project manifest (pyproject.toml, setup.py, requirements.txt)",
+                    ),
+                    CapabilitySignal(
+                        name="pytest_config",
+                        category="tool",
+                        required=True,
+                        description="pytest configuration (pytest.ini, pyproject.toml [tool.pytest])",
+                    ),
+                    CapabilitySignal(
+                        name="test_files",
+                        category="test_file",
+                        required=True,
+                        description="Test files detected (test_*.py, *_test.py)",
+                    ),
+                ],
+                prerequisites=[f"mutmut=={MUTMUT_VERSION} (sandbox image)", "Docker worker"],
+                supported_os=["linux"],
+                supported_python=">=3.12",
+                version="1.0.0",
+                license="MIT",
+                tool_versions={"mutmut": MUTMUT_VERSION},
+                evidence_mapping={
+                    "mutation_measured": "Passed",
+                    "mutation_not_measured": "Inconclusive",
+                    "tool_error": "Error",
+                },
+                limits={
+                    "timeout_seconds": 600,
+                    "memory_mb": 4096,
+                    "cpu_cores": 2.0,
+                    "process_limit": 192,
+                    "output_mb": 10,
+                    "max_mutants": 200,
+                },
+                unsupported_conditions=[
+                    "No Python project manifest found",
+                    "No pytest configuration found",
+                    "No test files found",
+                ],
+            )
+        )
+        self.register(
+            Capability(
+                capability_id="stryker_mutation",
+                name="JavaScript/TypeScript Mutation Testing (StrykerJS)",
+                description=(
+                    "Mutate JS/TS source on a Docker-sandbox copy and run the "
+                    "Jest/Vitest suite against each mutant to measure test strength"
+                ),
+                adapter_id="stryker_adapter",
+                test_types=["unit", "integration"],
+                risk_level="low",
+                signals=[
+                    CapabilitySignal(
+                        name="js_manifest",
+                        category="manifest",
+                        required=True,
+                        description="Node.js manifest (package.json)",
+                    ),
+                    CapabilitySignal(
+                        name="jest_config",
+                        category="tool",
+                        required=True,
+                        description="Jest or Vitest configuration file",
+                    ),
+                    CapabilitySignal(
+                        name="js_test_files",
+                        category="test_file",
+                        required=True,
+                        description="JS/TS test files detected (*.test.*, *.spec.*)",
+                    ),
+                ],
+                prerequisites=[
+                    f"@stryker-mutator/core@{STRYKER_VERSION} (sandbox image)",
+                    "Docker worker",
+                ],
+                supported_os=["linux"],
+                supported_python=">=3.12",
+                version="1.0.0",
+                license="MIT",
+                tool_versions={"@stryker-mutator/core": STRYKER_VERSION},
+                evidence_mapping={
+                    "mutation_measured": "Passed",
+                    "mutation_not_measured": "Inconclusive",
+                    "tool_error": "Error",
+                },
+                limits={
+                    "timeout_seconds": 600,
+                    "memory_mb": 4096,
+                    "cpu_cores": 2.0,
+                    "process_limit": 192,
+                    "output_mb": 10,
+                    "max_mutants": 200,
+                },
+                unsupported_conditions=[
+                    "No JS/TS project manifest found",
+                    "No Jest/Vitest configuration found",
+                    "No JavaScript/TypeScript test files found",
+                ],
+            )
+        )
+
+        # ================================================================
         # Security capabilities (ASTA-213) — offline worker, opt-in --types security
         # ================================================================
         def _sec_cap(cap_id: str, name: str, description: str, tool: str, signals: list) -> Capability:
@@ -1103,6 +1229,12 @@ class ApplicabilityEvaluator:
                     if ".spec." in evidence_blob or "e2e" in evidence_blob or "playwright" in evidence_blob:
                         return False
             return True
+
+        if "no javascript/typescript test files" in condition_lower:
+            return not any(
+                str(f.get("name", "")).lower() == "javascript test files"
+                for f in facts_by_category.get("test_file", [])
+            )
 
         if "no test files" in condition_lower:
             test_files = facts_by_category.get("test_file", [])

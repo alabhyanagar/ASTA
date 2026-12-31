@@ -277,6 +277,38 @@ def _flow_cases(uc: UseCase, case_type: str, technique: str,
     return cases
 
 
+def _mutation_cases(uc: UseCase, case_type: str, technique: str,
+                    selection: Selection) -> list[TestCase]:
+    """One strength-design case per use case.
+
+    This designs the intent; the actual mutants/score come from a plan run
+    with ``--techniques mutation``.  Expected result is inferred until the
+    user confirms the oracle, so codegen cannot assert invented values.
+    """
+    files = sorted({e.file for e in uc.evidence if e.file})
+    scope = ", ".join(files) if files else "the modules behind this use case"
+    return [TestCase(
+        **_base(uc, case_type, technique, selection),
+        title=f"{uc.title}: mutation strength",
+        steps=[
+            CaseStep(
+                action="Run mutation testing over " + scope,
+                input="approved unit/integration tests as the killing suite",
+            ),
+            CaseStep(
+                action="For each surviving mutant, add or strengthen an "
+                       "assertion that distinguishes original from mutated behaviour",
+            ),
+        ],
+        expected_result=(
+            "Mutants in the scoped code are killed by the test suite; any "
+            "survivor is reviewed as a weak-assertion finding, not assumed "
+            "to be a product defect"
+        ),
+        expected_source="inferred", confidence="medium",
+    )]
+
+
 def _manual_cases(uc: UseCase, case_type: str, technique: str,
                   selection: Selection) -> list[TestCase]:
     prompts = {
@@ -332,6 +364,8 @@ def generate_cases(
                     if technique in {"equivalence", "boundary"}:
                         produced += _numeric_cases(uc, index, case_type, technique, selection)
                         produced += _route_cases(uc, index, case_type, technique, selection)
+                    elif technique == "mutation":
+                        produced += _mutation_cases(uc, case_type, technique, selection)
                     elif technique == "error_guessing":
                         produced += _route_cases(uc, index, case_type, technique, selection)
                         produced += _flow_cases(uc, case_type, technique, selection)

@@ -108,6 +108,15 @@ async def create_plan(
         responsive=payload.responsive,
         visual=payload.visual,
         visual_threshold=payload.visual_threshold,
+        techniques=payload.techniques,
+        mutation_paths=payload.mutation_paths,
+        mutation_max_mutants=payload.mutation_max_mutants,
+        mutation_timeout_seconds=payload.mutation_timeout_seconds,
+        mutation_per_mutant_timeout_seconds=(
+            payload.mutation_per_mutant_timeout_seconds),
+        requires_mocks=payload.requires_mocks,
+        mock_expect=payload.mock_expect,
+        mock_runtime=payload.mock_runtime,
     )
     if not res.get("ok"):
         status_map = {

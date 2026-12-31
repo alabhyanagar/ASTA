@@ -3,7 +3,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 
 import { apiRequest } from '../api/client';
 import { streamSse } from '../api/sse';
-import type { LeaseRow, RunCaseReport, RunCaseRow, RunCheckRow, RunDetail } from '../api/types';
+import type { LeaseRow, MutationResults, RunCaseReport, RunCaseRow, RunCheckRow, RunDetail, RunMocks } from '../api/types';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { StatusBadge } from '../components/StatusBadge';
 
@@ -14,6 +14,8 @@ export function RunDetailPage() {
   const navigate = useNavigate();
   const [run, setRun] = useState<RunDetail | null>(null);
   const [caseReport, setCaseReport] = useState<RunCaseReport | null>(null);
+  const [mutation, setMutation] = useState<MutationResults | null>(null);
+  const [runMocks, setRunMocks] = useState<RunMocks | null>(null);
   const [expandedCase, setExpandedCase] = useState<string | null>(null);
   const [announcement, setAnnouncement] = useState('');
   const [error, setError] = useState<unknown>(null);
@@ -40,6 +42,12 @@ export function RunDetailPage() {
       // (and re-sync defects server-side) on every live poll.
       if (!data.state || TERMINAL_STATES.has(data.state)) {
         void loadCases(data.project_id);
+        void apiRequest<MutationResults>(
+          `/api/v1/runs/${encodeURIComponent(runId)}/mutation`,
+        ).then(setMutation).catch(() => setMutation(null));
+        void apiRequest<RunMocks>(
+          `/api/v1/runs/${encodeURIComponent(runId)}/mocks`,
+        ).then(setRunMocks).catch(() => setRunMocks(null));
       }
       return data;
     } catch (err) {
@@ -395,6 +403,69 @@ export function RunDetailPage() {
             </table>
           </div>
         ) : null}
+      </div>
+
+      <div className="card">
+        <h2>Mutation</h2>
+        {mutation?.measured ? (
+          <>
+            <p>
+              Mutation score: <strong>{mutation.mutation_score_label}</strong>{' '}
+              (killed={mutation.counts?.killed ?? 0}, survived=
+              {mutation.counts?.survived ?? 0}, timeout=
+              {mutation.counts?.timeout ?? 0}, no_coverage=
+              {mutation.counts?.no_coverage ?? 0})
+            </p>
+            {(mutation.per_file || []).map((row) => (
+              <p key={row.file} className="mono">
+                {row.file}: killed={row.killed} survived={row.survived} score=
+                {row.mutation_score == null
+                  ? 'not measured'
+                  : `${(row.mutation_score * 100).toFixed(1)}%`}
+              </p>
+            ))}
+            <h3>Survivors ({mutation.survivors?.length ?? 0})</h3>
+            {(mutation.survivors || []).map((m) => (
+              <p key={m.id} className="mono">
+                {m.file}:{m.line} {m.operator} {m.original} {'->'} {m.mutated}
+                {m.suggested_case_id ? ` suggested case ${m.suggested_case_id}` : ''}
+              </p>
+            ))}
+          </>
+        ) : (
+          <p>
+            Mutation score: not measured. Plan with technique{' '}
+            <span className="mono">mutation</span> (unit/integration), approve,
+            and run to measure test strength.
+          </p>
+        )}
+      </div>
+
+      <div className="card">
+        <h2>Mocks</h2>
+        {runMocks?.mocks ? (
+          <>
+            <p>
+              {runMocks.mocks.runtime_label || 'Mock sidecars'} — journal{' '}
+              {runMocks.mocks.journal.length} call(s), unstubbed{' '}
+              {runMocks.mocks.unstubbed.length}, verified{' '}
+              {String(runMocks.mocks.verified)}
+            </p>
+            {runMocks.mocks.findings.map((finding) => (
+              <p key={finding} role="alert">
+                {finding}
+              </p>
+            ))}
+            {runMocks.mocks.journal.map((entry, i) => (
+              <p key={i} className="mono">
+                {entry.service} {entry.method} {entry.path} {'->'} {entry.status}
+                {entry.unstubbed ? ' (unstubbed)' : ''}
+              </p>
+            ))}
+          </>
+        ) : (
+          <p>{runMocks?.notice || 'This run did not use mock sidecars.'}</p>
+        )}
       </div>
     </div>
   );

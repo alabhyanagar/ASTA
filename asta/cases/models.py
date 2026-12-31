@@ -26,7 +26,7 @@ CaseType = Literal[
 CaseLevel = Literal["unit", "integration", "system", "acceptance"]
 Technique = Literal[
     "equivalence", "boundary", "decision_table", "state_transition",
-    "error_guessing", "use_case_scenario", "checklist",
+    "error_guessing", "use_case_scenario", "checklist", "mutation",
 ]
 CaseStatus = Literal["proposed", "approved", "rejected", "edited"]
 Execution = Literal["automated", "manual"]
@@ -40,7 +40,7 @@ CASE_TYPES: tuple[str, ...] = (
 CASE_LEVELS: tuple[str, ...] = ("unit", "integration", "system", "acceptance")
 TECHNIQUES: tuple[str, ...] = (
     "equivalence", "boundary", "decision_table", "state_transition",
-    "error_guessing", "use_case_scenario", "checklist",
+    "error_guessing", "use_case_scenario", "checklist", "mutation",
 )
 MANUAL_TYPES: frozenset[str] = frozenset({"exploratory", "usability", "acceptance"})
 

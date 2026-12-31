@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from asta.models import Project
+from asta.mutation.models import MUTMUT_VERSION, STRYKER_VERSION
 from asta.planner import PlanCheck
 from asta.worker.docker_sandbox import DockerSandbox
 from asta.worker.sandbox import ExecutionRequest, MountSpec, NetworkPolicy, ResourceLimits
@@ -24,10 +25,23 @@ IGNORED_HASH_DIRS = frozenset(
     {".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".ruff_cache", ".asta"}
 )
 
+# Pinned mutation tooling for the sandbox env cache (M5b). The worker
+# image also pins mutmut; env-prep installs the same pin into the
+# project env cache so an older image cannot silently change semantics.
+# The host ASTA install never requires mutmut.
+MUTMUT_PIN = f"mutmut=={MUTMUT_VERSION}"
+STRYKER_PINS = (
+    f"@stryker-mutator/core@{STRYKER_VERSION}",
+    f"@stryker-mutator/jest-runner@{STRYKER_VERSION}",
+    f"@stryker-mutator/vitest-runner@{STRYKER_VERSION}",
+)
+
 LOCKFILE_PATTERNS: dict[str, list[str]] = {
+    "mutmut_adapter": ["requirements.txt", "requirements-dev.txt", "pyproject.toml", "Pipfile", "poetry.lock"],
     "pytest_adapter": ["requirements.txt", "requirements-dev.txt", "pyproject.toml", "Pipfile", "poetry.lock"],
     "junit_adapter": ["pom.xml", "build.gradle", "build.gradle.kts"],
     "jest_adapter": ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "package.json"],
+    "stryker_adapter": ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "package.json"],
     "go_test_adapter": ["go.mod", "go.sum"],
     "dotnet_test_adapter": ["*.csproj", "*.sln"],
     "playwright_adapter": ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "package.json"],
@@ -169,7 +183,11 @@ def prepare_adapter_environments(
                 if adapter_id == "pytest_adapter":
                     env_overrides["PYTHONPATH"] = "/workspace/env_cache/py:/workspace/source"
                     env_overrides["PATH"] = "/workspace/env_cache/py/bin:/usr/local/bin:/usr/bin:/bin"
-                elif adapter_id in {"jest_adapter", "playwright_adapter"}:
+                elif adapter_id == "mutmut_adapter":
+                    # No /workspace/source: mutated copy must win imports.
+                    env_overrides["PYTHONPATH"] = "/workspace/env_cache/py:/opt/asta"
+                    env_overrides["PATH"] = "/workspace/env_cache/py/bin:/usr/local/bin:/usr/bin:/bin"
+                elif adapter_id in {"jest_adapter", "playwright_adapter", "stryker_adapter"}:
                     env_overrides["NODE_PATH"] = "/workspace/env_cache/node/node_modules"
                     env_overrides["PATH"] = "/workspace/env_cache/node/node_modules/.bin:/usr/local/bin:/usr/bin:/bin"
                 elif adapter_id == "go_test_adapter":

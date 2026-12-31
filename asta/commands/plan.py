@@ -609,6 +609,61 @@ def _render_plan_list(project: Any, rows: list[dict[str, Any]]) -> None:
          "cases, with per-case reasons; unselected cases are listed "
          "not_selected. --changed-since is required (no silent base ref).",
 )
+@click.option(
+    "--techniques",
+    "techniques",
+    multiple=True,
+    help="Design/execution technique(s), repeatable or comma-separated. "
+         "Currently: mutation (unit/integration test-strength measurement, opt-in).",
+)
+@click.option(
+    "--mutation-paths",
+    "mutation_paths",
+    multiple=True,
+    help="Mutation target file/dir inside the project (repeatable or comma-separated). "
+         "Default: discovered non-test Python/JS/TS source files.",
+)
+@click.option(
+    "--mutation-max-mutants",
+    "mutation_max_mutants",
+    type=int,
+    default=200,
+    show_default=True,
+    help="Maximum mutants selected per mutation check (approval-bound cap).",
+)
+@click.option(
+    "--mutation-timeout-seconds",
+    "mutation_timeout_seconds",
+    type=int,
+    default=600,
+    show_default=True,
+    help="Total wall-clock cap per mutation check in seconds (approval-bound).",
+)
+@click.option(
+    "--mutation-per-mutant-timeout-seconds",
+    "mutation_per_mutant_timeout_seconds",
+    type=int,
+    default=60,
+    show_default=True,
+    help="Per-mutant timeout budget in seconds (approval-bound).",
+)
+@click.option(
+    "--requires-mocks", "requires_mocks", multiple=True,
+    help="Approved mock service(s) for integration/API checks, repeatable "
+         "or comma-separated (sandbox-only, egress disabled, hash-bound).",
+)
+@click.option(
+    "--mock-expect", "mock_expect", multiple=True,
+    help='Expected mock call, repeatable: "[service] METHOD /path [xN]", '
+         'e.g. --mock-expect "GET /health". Journal-verified after run.',
+)
+@click.option(
+    "--mock-runtime", "mock_runtime",
+    type=click.Choice(["builtin", "wiremock"]), default="builtin",
+    show_default=True,
+    help="Mock runtime: builtin stub server, or wiremock (opt-in, "
+         "pre-pull wiremock/wiremock:3.9.1, not verified live by ASTA).",
+)
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON.")
 def sta_plan(
     path: str | None,
@@ -644,6 +699,14 @@ def sta_plan(
     visual_threshold: float | None = None,
     from_cases: bool = False,
     regression: bool = False,
+    techniques: tuple[str, ...] = (),
+    mutation_paths: tuple[str, ...] = (),
+    mutation_max_mutants: int = 200,
+    mutation_timeout_seconds: int = 600,
+    mutation_per_mutant_timeout_seconds: int = 60,
+    requires_mocks: tuple[str, ...] = (),
+    mock_expect: tuple[str, ...] = (),
+    mock_runtime: str = "builtin",
 ) -> None:
     """Create and persist a versioned plan from the explicit project scope."""
     workspace_path = resolve_workspace_path()
@@ -1152,6 +1215,132 @@ def sta_plan(
     previous_plan = project.get_current_plan(workspace_path)
     max_existing_rev = max((p.plan_revision for p in existing_plans), default=0)
     plan_revision = max_existing_rev + 1
+    # M5b: mutation opt-in validation (technique + caps + paths).
+    from asta.cases.selection import parse_csv as _parse_techniques
+
+    selected_techniques = _parse_techniques(list(techniques))
+    mutation_manifest: dict | None = None
+    if selected_techniques:
+        unknown = [t for t in selected_techniques if t != "mutation"]
+        if unknown:
+            raise AstaCliError(
+                f"Unknown plan technique(s): {', '.join(unknown)}. "
+                "Valid plan techniques: mutation.",
+                exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="invalid_usage",
+                error_code="unknown_technique",
+                command="plan",
+            )
+    if "mutation" in selected_techniques or mutation_paths:
+        if "mutation" not in selected_techniques:
+            raise AstaCliError(
+                "--mutation-paths requires --techniques mutation.",
+                exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="invalid_usage",
+                error_code="missing_technique",
+                command="plan",
+            )
+        if not ({"unit", "integration"} & set(project.scope.types)):
+            raise AstaCliError(
+                "Technique 'mutation' is valid for unit/integration only; "
+                f"selected types: {', '.join(project.scope.types)}. "
+                "Add --types unit or --types integration.",
+                exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="invalid_usage",
+                error_code="invalid_technique_combination",
+                command="plan",
+            )
+        parsed_paths: list[str] = []
+        for raw in mutation_paths:
+            for part in str(raw).split(","):
+                part = part.strip()
+                if part and part not in parsed_paths:
+                    parsed_paths.append(part)
+        from asta.mutation.models import MutationConfig
+
+        try:
+            mutation_manifest = MutationConfig(
+                enabled=True,
+                techniques=["mutation"],
+                target_paths=parsed_paths,
+                max_mutants=mutation_max_mutants,
+                timeout_seconds=mutation_timeout_seconds,
+                per_mutant_timeout_seconds=mutation_per_mutant_timeout_seconds,
+            ).model_dump()
+        except ValueError as exc:
+            raise AstaCliError(
+                str(exc),
+                exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="invalid_usage",
+                error_code="invalid_mutation_config",
+                command="plan",
+            ) from exc
+    elif (
+        mutation_max_mutants != 200
+        or mutation_timeout_seconds != 600
+        or mutation_per_mutant_timeout_seconds != 60
+    ):
+        raise AstaCliError(
+            "Mutation caps require --techniques mutation.",
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="invalid_usage",
+            error_code="missing_technique",
+            command="plan",
+        )
+
+    # M5b mocks: approved stubs only, sandbox-only, hash-bound.
+    mocks_manifest: dict | None = None
+    mock_services: list[str] = []
+    for raw in requires_mocks:
+        for part in str(raw).split(","):
+            if part.strip() and part.strip().lower() not in mock_services:
+                mock_services.append(part.strip().lower())
+    if mock_expect and not mock_services:
+        raise AstaCliError(
+            "--mock-expect requires --requires-mocks <service>.",
+            exit_code=EXIT_BLOCKED_OR_INVALID, status="invalid_usage",
+            error_code="missing_requires_mocks", command="plan",
+        )
+    if mock_runtime == "wiremock" and not mock_services:
+        raise AstaCliError(
+            "--mock-runtime wiremock requires --requires-mocks <service>.",
+            exit_code=EXIT_BLOCKED_OR_INVALID, status="invalid_usage",
+            error_code="missing_requires_mocks", command="plan",
+        )
+    if mock_services:
+        from asta.mocks.config import build_mock_plan_config, parse_expected_call
+        from asta.mocks.storage import load_mocks
+
+        try:
+            expected = [
+                parse_expected_call(text, default_service=mock_services[0])
+                for text in mock_expect
+            ]
+            mock_config = build_mock_plan_config(
+                load_mocks(workspace_path, project.id),
+                requires_mocks=mock_services,
+                runtime=mock_runtime,
+                expected_calls=expected,
+                target_url=api_execution.get("target_url"),
+                allowed_targets=list(api_execution.get("allowed_targets") or []),
+            )
+        except ValueError as exc:
+            raise AstaCliError(
+                str(exc), exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="invalid_usage", error_code="invalid_mocks_config",
+                command="plan",
+            ) from exc
+        mocks_manifest = mock_config.model_dump()
+        # API checks in mock mode target the internal mock service.
+        if not api_execution.get("target_url"):
+            from asta.mocks.models import dns_name_for_service
+
+            origin = f"http://{dns_name_for_service(mock_services[0])}:8080"
+            api_execution["target_url"] = f"{origin}/"
+            api_execution["allowed_targets"] = [origin]
+            api_execution["allowed_hosts"] = [origin]
+            api_execution["allow_private_targets"] = True
+
     auth_manifest = {
         "allowed_targets": api_execution["allowed_targets"],
         "authorized_risks": [],
@@ -1173,6 +1362,8 @@ def sta_plan(
         **({"include_drafts": str(include_drafts.resolve())} if include_drafts is not None else {}),
         **({"ai_advisory_used": True} if advisory_payload is not None else {}),
         **({"test_cases": case_payload} if case_payload is not None else {}),
+        **({"mutation": mutation_manifest} if mutation_manifest is not None else {}),
+        **({"mocks": mocks_manifest} if mocks_manifest is not None else {}),
         **(
             {"regression": case_payload["regression"]}
             if case_payload and case_payload.get("regression") else {}
@@ -1216,6 +1407,20 @@ def sta_plan(
                 exit_code=EXIT_BLOCKED_OR_INVALID,
                 status="not_found",
                 error_code="run_not_found",
+                command="plan",
+            ) from exc
+        if "mock" in str(exc).lower():
+            raise AstaCliError(
+                str(exc), exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="invalid_usage", error_code="invalid_mocks_config",
+                command="plan",
+            ) from exc
+        if "mutation" in str(exc).lower():
+            raise AstaCliError(
+                str(exc),
+                exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="invalid_usage",
+                error_code="invalid_mutation_config",
                 command="plan",
             ) from exc
         raise AstaCliError(

@@ -236,6 +236,14 @@ class AstaMCPService:
         responsive: bool | None = None,
         visual: bool | None = None,
         visual_threshold: float | None = None,
+        techniques: list[str] | None = None,
+        mutation_paths: list[str] | None = None,
+        mutation_max_mutants: int = 200,
+        mutation_timeout_seconds: int = 600,
+        mutation_per_mutant_timeout_seconds: int = 60,
+        requires_mocks: list[str] | None = None,
+        mock_expect: list[str] | None = None,
+        mock_runtime: str = "builtin",
     ) -> dict[str, Any]:
         """Generate and persist a content-hashed test plan via DeterministicPlanner."""
         if from_run_id is not None and not propose_next:
@@ -464,6 +472,66 @@ class AstaMCPService:
             if advisory is not None:
                 advisory_payload = advisory.model_dump()
 
+        # M5b mutation + mocks plan options (same validation as CLI).
+        mutation_manifest = None
+        selected_techniques = [
+            str(x).strip().lower() for x in (techniques or []) if str(x).strip()
+        ]
+        if selected_techniques and selected_techniques != ["mutation"]:
+            return {"ok": False, "status": "invalid_usage",
+                    "error": "Valid plan techniques: mutation."}
+        if "mutation" in selected_techniques or mutation_paths:
+            if "mutation" not in selected_techniques:
+                return {"ok": False, "status": "invalid_usage",
+                        "error": "mutation_paths requires techniques=['mutation']."}
+            if not ({"unit", "integration"} & set(project.scope.types)):
+                return {"ok": False, "status": "invalid_usage",
+                        "error": "Technique 'mutation' is valid for unit/integration only."}
+            from asta.mutation.models import MutationConfig
+
+            try:
+                mutation_manifest = MutationConfig(
+                    enabled=True, techniques=["mutation"],
+                    target_paths=list(mutation_paths or []),
+                    max_mutants=mutation_max_mutants,
+                    timeout_seconds=mutation_timeout_seconds,
+                    per_mutant_timeout_seconds=mutation_per_mutant_timeout_seconds,
+                ).model_dump()
+            except ValueError as exc:
+                return {"ok": False, "status": "invalid_usage", "error": str(exc)}
+        mocks_manifest = None
+        mock_services = sorted({
+            str(s).strip().lower() for s in (requires_mocks or []) if str(s).strip()
+        })
+        if (mock_expect or mock_runtime == "wiremock") and not mock_services:
+            return {"ok": False, "status": "invalid_usage",
+                    "error": "mock_expect/mock_runtime require requires_mocks."}
+        if mock_services:
+            from asta.mocks.config import build_mock_plan_config, parse_expected_call
+            from asta.mocks.models import dns_name_for_service
+            from asta.mocks.storage import load_mocks
+
+            try:
+                mock_config = build_mock_plan_config(
+                    load_mocks(self.workspace_path, project.id),
+                    requires_mocks=mock_services, runtime=mock_runtime,
+                    expected_calls=[
+                        parse_expected_call(x, default_service=mock_services[0])
+                        for x in (mock_expect or [])
+                    ],
+                    target_url=api_execution.get("target_url"),
+                    allowed_targets=list(api_execution.get("allowed_targets") or []),
+                )
+            except ValueError as exc:
+                return {"ok": False, "status": "invalid_usage", "error": str(exc)}
+            mocks_manifest = mock_config.model_dump()
+            if not api_execution.get("target_url"):
+                origin = f"http://{dns_name_for_service(mock_services[0])}:8080"
+                api_execution["target_url"] = f"{origin}/"
+                api_execution["allowed_targets"] = [origin]
+                api_execution["allowed_hosts"] = [origin]
+                api_execution["allow_private_targets"] = True
+
         sec_cfg = config_data.get("security") or {}
         has_req_oracles = (
             registered_oracles := (
@@ -492,6 +560,8 @@ class AstaMCPService:
                 else {}
             ),
             **({"ai_advisory_used": True} if advisory_payload is not None else {}),
+            **({"mutation": mutation_manifest} if mutation_manifest else {}),
+            **({"mocks": mocks_manifest} if mocks_manifest else {}),
         }
 
         existing_plans = project.list_plans(self.workspace_path)
@@ -1388,6 +1458,43 @@ class AstaMCPService:
                 "this tool is read-only and never creates defects."),
         }
 
+    def mutation_results(
+        self, path_or_url: str, *, run_id: str | None = None
+    ) -> dict[str, Any]:
+        """Mutation results/survivors for a project or run (M5b). Read-only.
+
+        Never runs mutation; score is 'not measured' until a real
+        mutation run produced killed/survived mutants.
+        """
+        from asta.api.routers.mocks import mutation_payload
+
+        project = Project.load(path_or_url, self.workspace_path)
+        if project is None:
+            return {"ok": False, "status": "not_found", "error": "Project not found."}
+        return {"ok": True, "status": "ok",
+                **mutation_payload(self.workspace_path, project, run_id=run_id)}
+
+    def list_mocks(self, path_or_url: str) -> dict[str, Any]:
+        """List mock stubs for a project (M5b). Read-only.
+
+        Never generates/approves stubs via MCP; approval stays a user
+        action in the CLI (`asta mocks`) or Web UI Mocks page.
+        """
+        from asta.mocks.storage import load_mocks
+
+        project = Project.load(path_or_url, self.workspace_path)
+        if project is None:
+            return {"ok": False, "status": "not_found", "error": "Project not found."}
+        bundle = load_mocks(self.workspace_path, project.id)
+        if bundle is None:
+            return {"ok": True, "status": "ok", "project_id": project.id,
+                    "project_name": project.name, "count": 0,
+                    "approved_count": 0, "services": [], "stubs": [],
+                    "notice": "No mock stubs yet. Generate/approve via "
+                              "`asta mocks` CLI or the Web UI."}
+        return {"ok": True, "status": "ok",
+                "project_name": project.name, **bundle.to_dict()}
+
     def case_report(
         self, path_or_url: str, *, run_id: str | None = None
     ) -> dict[str, Any]:
@@ -1478,6 +1585,14 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
         responsive: bool | None = None,
         visual: bool | None = None,
         visual_threshold: float | None = None,
+        techniques: list[str] | None = None,
+        mutation_paths: list[str] | None = None,
+        mutation_max_mutants: int = 200,
+        mutation_timeout_seconds: int = 600,
+        mutation_per_mutant_timeout_seconds: int = 60,
+        requires_mocks: list[str] | None = None,
+        mock_expect: list[str] | None = None,
+        mock_runtime: str = "builtin",
     ) -> dict[str, Any]:
         """Create and persist a deterministic content-hashed test plan."""
         return service.plan(
@@ -1509,6 +1624,15 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
             responsive=responsive,
             visual=visual,
             visual_threshold=visual_threshold,
+            techniques=techniques,
+            mutation_paths=mutation_paths,
+            mutation_max_mutants=mutation_max_mutants,
+            mutation_timeout_seconds=mutation_timeout_seconds,
+            mutation_per_mutant_timeout_seconds=(
+                mutation_per_mutant_timeout_seconds),
+            requires_mocks=requires_mocks,
+            mock_expect=mock_expect,
+            mock_runtime=mock_runtime,
         )
 
     @mcp.tool()
@@ -2671,6 +2795,24 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
         user actions in the CLI (`asta defects`) or Web UI Defects page.
         """
         return service.list_defects(path_or_url, status=status)
+
+    @mcp.tool()
+    def asta_mutation_results(
+        path_or_url: str, run_id: str | None = None
+    ) -> dict[str, Any]:
+        """Mutation score/survivors for a project or run (M5b). Read-only.
+
+        Never runs mutation; 'not measured' until a real mutation run.
+        """
+        return service.mutation_results(path_or_url, run_id=run_id)
+
+    @mcp.tool()
+    def asta_list_mocks(path_or_url: str) -> dict[str, Any]:
+        """List mock stubs awaiting review (M5b). Read-only.
+
+        Never generates/approves stubs; approval stays a user action.
+        """
+        return service.list_mocks(path_or_url)
 
     @mcp.tool()
     def asta_case_report(
