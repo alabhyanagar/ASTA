@@ -473,6 +473,35 @@ Command group for managing project registrations and lifecycle state inside ASTA
 
 ---
 
+### `asta understand` / `asta usecases` (G1)
+
+**Purpose:** Index the codebase and extract evidence-cited use cases for
+review before test design. Deterministic candidates (routes, CLI commands,
+black-box pages/forms, public modules, spec oracles) come first; AI
+enrichment (auto when `.asta/ai.toml` is enabled, `--no-ai` to force off)
+may merge/rename them but every use case must cite candidate evidence —
+uncited claims are dropped. Indexing never imports/executes target code and
+never writes into the target repo; state lives in
+`.asta/projects/<id>/understand/`.
+
+```powershell
+asta understand D:\repos\my-app --confirm-ownership --no-ai
+asta understand D:\repos\my-app --spec PRD.md --yes
+asta usecases D:\repos\my-app
+asta usecases D:\repos\my-app --show UC-001
+asta usecases D:\repos\my-app --approve UC-001
+asta usecases D:\repos\my-app --reject UC-002
+asta usecases D:\repos\my-app --edit UC-003 --title "Renamed"
+asta usecases D:\repos\my-app --approve-all --json
+```
+
+Options: `--spec FILE` (repeatable), `--rebuild`, `--confirm-ownership`
+(register local project first), `--ai/--no-ai`, `--model`, `--yes`
+(confirm remote AI payload preview), `--json`. Approved use cases whose
+evidence files change are flagged stale for re-review on the next run.
+
+---
+
 ### `asta ai`
 
 **Purpose:** Configure, inspect, or disable workspace `.asta/ai.toml` single-API AI integration (`setup`, `status`, `disable`). Never writes literal API key values to disk.

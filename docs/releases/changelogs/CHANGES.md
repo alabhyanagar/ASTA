@@ -1,6 +1,15 @@
 # ASTA Project - Recent Changes Log
 
-## Last Updated: 2026-12-24
+## Last Updated: 2026-12-31
+
+---
+
+## Unreleased - G1 codebase understanding + use-case extraction
+
+- `asta understand` / `asta usecases`: incremental codebase index (symbols, routes, schemas, import/call graph, existing-test mapping), deterministic evidence-cited use-case candidates, citation-enforced AI enrichment with deterministic fallback, approve/reject/edit review with stale flagging.
+- Retrieval slices replace the 16k context dump in gap analysis (persisted bundle still takes precedence).
+- API `GET/POST /api/v1/projects/{id}/usecases|understand`, Web UI Use Cases page, MCP `asta_understand`/`asta_list_use_cases`, shell `/understand` `/usecases`.
+- Manual test script: `docs/manual-test-script-g1.md`. Not merged/released until user manual verification.
 
 ---
 

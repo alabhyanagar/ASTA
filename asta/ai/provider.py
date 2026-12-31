@@ -46,6 +46,7 @@ class AITask(StrEnum):
 
     SCOPE_PARSE = "scope_parse"
     ORACLE_EXTRACT = "oracle_extract"
+    USECASE_EXTRACT = "usecase_extract"
     DRAFT_SCENARIOS = "draft_scenarios"
     DRAFT_CODE = "draft_code"
     EXPLORE_VISION = "explore_vision"

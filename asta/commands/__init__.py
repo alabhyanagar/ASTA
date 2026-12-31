@@ -27,6 +27,7 @@ from asta.commands.serve import sta_serve
 from asta.commands.status import sta_status
 from asta.commands.suggest import sta_suggest
 from asta.commands.test import sta_init, sta_test
+from asta.commands.understand import sta_understand, sta_usecases
 
 __all__ = [
     "project_add",
@@ -55,4 +56,6 @@ __all__ = [
     "sta_ai",
     "sta_baseline",
     "sta_mcp",
+    "sta_understand",
+    "sta_usecases",
 ]

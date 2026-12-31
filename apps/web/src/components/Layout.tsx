@@ -54,6 +54,11 @@ export function Layout() {
                 Diff
               </NavLink>
             </li>
+            <li>
+              <NavLink to="/usecases" className="nav-link">
+                Use Cases
+              </NavLink>
+            </li>
           </ul>
         </nav>
         <div className="sidebar-footer">

@@ -264,3 +264,38 @@ export interface DiffResult {
     delta?: number | null;
   };
 }
+
+export interface UseCaseEvidence {
+  file: string | null;
+  line_start: number | null;
+  line_end: number | null;
+  symbol: string | null;
+  route: string | null;
+  url: string | null;
+  citation: string;
+}
+
+export interface UseCase {
+  id: string;
+  title: string;
+  actor: string;
+  goal: string;
+  flows: string[];
+  alternate_flows: string[];
+  preconditions: string[];
+  evidence: UseCaseEvidence[];
+  confidence: string;
+  source: string;
+  status: string;
+  stale: boolean;
+}
+
+export interface UseCaseBundle {
+  project_id: string;
+  project_name: string;
+  mode: string;
+  notice: string | null;
+  count: number;
+  approved_count: number;
+  use_cases: UseCase[];
+}

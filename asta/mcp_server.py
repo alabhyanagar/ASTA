@@ -1164,6 +1164,68 @@ class AstaMCPService:
         return {"ok": True, "status": "ok", **_diff_runs(data_a, data_b)}
 
 
+    def understand(
+        self,
+        path_or_url: str,
+        *,
+        spec_files: list[str] | None = None,
+        rebuild: bool = False,
+        no_ai: bool = False,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        """Index a registered project and extract evidence-cited use cases (G1)."""
+        from asta.understand.service import understand_project
+
+        project = Project.load(path_or_url, self.workspace_path)
+        if project is None:
+            return {"ok": False, "status": "not_found", "error": "Project not found. Run project add first."}
+        if project.status == "archived":
+            return {"ok": False, "status": "blocked", "error": "Project is archived and read-only."}
+        llm_client, effective_ai, confirm_cb = maybe_init_llm_client_with_consent(
+            self.workspace_path,
+            Path(project.source_path),
+            ai_enabled=(False if no_ai else None),
+            json_mode=True,
+            purpose="AI use-case enrichment",
+            model_override=model,
+        )
+        try:
+            index, bundle = understand_project(
+                self.workspace_path,
+                project,
+                spec_files=[Path(p) for p in (spec_files or [])],
+                rebuild=rebuild,
+                llm_client=llm_client if effective_ai else None,
+                confirm_remote_cb=confirm_cb,
+            )
+        except Exception as exc:
+            return {"ok": False, "status": "understand_failed", "error": str(exc)}
+        return {
+            "ok": True,
+            "status": "ok",
+            "project_id": project.id,
+            "project_name": project.name,
+            "index": {"index_hash": index.index_hash, **index.stats.model_dump()},
+            **bundle.to_dict(),
+        }
+
+    def list_use_cases(self, path_or_url: str) -> dict[str, Any]:
+        """List extracted use cases for a registered project (G1)."""
+        from asta.understand.storage import load_use_cases
+
+        project = Project.load(path_or_url, self.workspace_path)
+        if project is None:
+            return {"ok": False, "status": "not_found", "error": "Project not found."}
+        bundle = load_use_cases(self.workspace_path, project.id)
+        if bundle is None:
+            return {
+                "ok": True, "status": "ok", "project_id": project.id,
+                "project_name": project.name, "count": 0, "use_cases": [],
+                "notice": "No use cases yet. Run understand first.",
+            }
+        return {"ok": True, "status": "ok", "project_name": project.name, **bundle.to_dict()}
+
+
 def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
     """Construct an official MCP v2 server exposing shared ASTA operations."""
     service = AstaMCPService(workspace_path=workspace_path)
@@ -2357,5 +2419,24 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
             if rep_res.get("ai_diagnosis") is not None:
                 run_res["ai_diagnosis"] = rep_res["ai_diagnosis"]
         return run_res
+
+
+    @mcp.tool()
+    def asta_understand(
+        path_or_url: str,
+        spec_files: list[str] | None = None,
+        rebuild: bool = False,
+        no_ai: bool = False,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        """Index codebase and extract use cases with evidence citations (G1)."""
+        return service.understand(
+            path_or_url, spec_files=spec_files, rebuild=rebuild, no_ai=no_ai, model=model
+        )
+
+    @mcp.tool()
+    def asta_list_use_cases(path_or_url: str) -> dict[str, Any]:
+        """List extracted use cases awaiting review (G1)."""
+        return service.list_use_cases(path_or_url)
 
     return mcp
