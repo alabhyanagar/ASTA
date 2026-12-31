@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -150,3 +151,30 @@ def use_case_hash(use_case) -> str:  # type: ignore[no-untyped-def]
         "evidence": [e.citation() for e in use_case.evidence],
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def _case_id_number(case_id: str) -> int:
+    match = re.fullmatch(r"TC-(\d+)", case_id or "")
+    return int(match.group(1)) if match else 0
+
+
+def ensure_unique_case_ids(cases: list[TestCase]) -> bool:
+    """Renumber duplicate/empty case ids in place; first occurrence wins.
+
+    Returns True if any id changed. New ids continue above the highest
+    existing TC number so they cannot collide with preserved ids.
+    """
+    seen: set[str] = set()
+    next_seq = max((_case_id_number(c.id) for c in cases), default=0) + 1
+    changed = False
+    for case in cases:
+        if case.id and case.id not in seen:
+            seen.add(case.id)
+            continue
+        while f"TC-{next_seq:03d}" in seen:
+            next_seq += 1
+        case.id = f"TC-{next_seq:03d}"
+        seen.add(case.id)
+        next_seq += 1
+        changed = True
+    return changed

@@ -97,3 +97,20 @@ Cases match PolyCalc behaviour; expected results traceable or flagged
 inferred; invalid selection rejected clearly; rejected case absent from plan;
 manual cases shown as checklist, never automated; UI matches CLI;
 `git status` in `D:\Alabhya\ASTA\polycalc` clean (source untouched).
+
+## 7. Manual-testing fix checks
+
+```powershell
+asta cases D:\Alabhya\ASTA\polycalc --no-ai
+asta cases D:\Alabhya\ASTA\polycalc --types "unit,api" --techniques "boundary,equivalence" --no-ai
+asta cases D:\Alabhya\ASTA\polycalc --list
+asta cases D:\Alabhya\ASTA\polycalc --approve-all
+asta plan D:\Alabhya\ASTA\polycalc --from-cases --no-ai
+```
+
+Expected: every `TC-###` id appears exactly once across unit+api; no
+"missing required field"/"wrong field type" cases for `GET /health`;
+`--list`/`--approve-all` print no AI/enrichment notice and do not regenerate;
+unit cases map to included unit checks (pytest/jest/go — PolyCalc has
+Python, JS and Go components), api cases are pending with the reason named
+(no included api check; schemathesis/httpx signals missing).

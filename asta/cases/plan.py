@@ -71,22 +71,63 @@ def scope_types_from_cases(bundle: TestCaseBundle) -> list[str]:
 
 
 def map_cases_to_checks(
-    bundle: TestCaseBundle, included_checks: list[Any]
+    bundle: TestCaseBundle,
+    included_checks: list[Any],
+    all_checks: list[Any] | None = None,
 ) -> dict[str, Any]:
-    """Map each approved case to included checks, or manual/pending."""
+    """Map each approved case to included checks, or manual/pending.
+
+    Deterministic rule: a case maps to every *included* check whose
+    test_type matches the case type (CASE_TYPE_TO_CHECK_TYPES). Pending
+    cases carry an explicit reason so the plan never looks arbitrary.
+    """
     mapping: dict[str, list[str]] = {}
+    reasons: dict[str, str] = {}
     manual: list[str] = []
     pending: list[str] = []
+    included_types = sorted({c.test_type for c in included_checks})
     for case in approved_cases(bundle):
         if case.execution == "manual":
             manual.append(case.id)
             mapping[case.id] = []
+            reasons[case.id] = "manual checklist (never automated)"
             continue
         wanted = CASE_TYPE_TO_CHECK_TYPES.get(case.type, ())
         checks = [
             c.capability_id for c in included_checks if c.test_type in wanted
         ]
         mapping[case.id] = checks
-        if not checks:
+        if checks:
+            reasons[case.id] = (
+                f"{case.type} case -> included {case.type} check(s)"
+            )
+        else:
             pending.append(case.id)
-    return {"mapping": mapping, "manual_case_ids": manual, "pending_case_ids": pending}
+            blockers = [
+                c for c in (all_checks or [])
+                if c.test_type in wanted
+                and getattr(c, "state", "") != "included"
+            ]
+            if blockers:
+                detail = "; ".join(
+                    f"{c.capability_id}: {c.state}"
+                    + (f" ({c.reason})" if getattr(c, "reason", "") else "")
+                    for c in blockers
+                )
+                reasons[case.id] = (
+                    f"pending — no included {case.type} check in this plan; "
+                    f"{detail}. Case code arrives in G3."
+                )
+            else:
+                reasons[case.id] = (
+                    f"pending — no included {case.type} check in this plan "
+                    f"(included check types: "
+                    f"{', '.join(included_types) or 'none'}); "
+                    "case code arrives in G3."
+                )
+    return {
+        "mapping": mapping,
+        "reasons": reasons,
+        "manual_case_ids": manual,
+        "pending_case_ids": pending,
+    }

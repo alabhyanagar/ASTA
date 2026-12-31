@@ -10,6 +10,7 @@
 - `asta plan --from-cases`: plan composed from approved cases (manual/pending listed, rejected absent), case->check mapping, approval content hash covers case ids + selection + checks; plain plan flow unchanged.
 - API `GET/POST /api/v1/projects/{id}/cases|generate|approve-all|approve|reject|edit` (deterministic generation), Web UI Test Cases page, MCP `asta_list_cases`/`asta_generate_cases`, shell `/cases`.
 - Manual test script: `docs/manual-test-script-g2.md`. Not merged/released until user manual verification.
+- Manual-testing fix wave: globally unique/stable case ids across selection changes (duplicate-id bundles migrated on load), body-validation cases only for routes with a request schema/body (no missing-field cases for `GET /health`), review/list actions never regenerate or replay the generation/AI notice, plan case->check mapping explains pending cases (e.g. no included api check: schemathesis/httpx not applicable without authorized target/OpenAPI signals). PolyCalc does contain a Go component (`polycalc/calculator/go.mod`), so `go_unit` is a legitimate included check.
 
 ---
 

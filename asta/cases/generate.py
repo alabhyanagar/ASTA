@@ -111,10 +111,40 @@ def _base(uc: UseCase, case_type: str, technique: str, selection: Selection,
     }
 
 
+def _route_has_body(route: Any, index: CodeIndex | None) -> bool:
+    """True only when the route accepts a request body/schema.
+
+    GET/HEAD routes and handlers without a request schema get no
+    body-validation cases (manual-testing finding: GET /health must not
+    produce 'missing required field' cases).
+    """
+    if str(getattr(route, "method", "")).upper() in {"GET", "HEAD"}:
+        return False
+    if getattr(route, "request_schema", None):
+        return True
+    if index is None:
+        return False
+    handler = str(getattr(route, "handler", "")).rsplit(".", 1)[-1]
+    schema_names = {
+        schema.name
+        for f in index.files if not f.is_test
+        for schema in f.schemas
+        if not (schema.name.endswith("Response") or schema.name.endswith("Out"))
+    }
+    for f in index.files:
+        for sym in f.symbols:
+            if sym.name.rsplit(".", 1)[-1] == handler and any(
+                name in sym.signature for name in schema_names
+            ):
+                return True
+    return False
+
+
 def _route_cases(uc: UseCase, index, case_type: str, technique: str,
                  selection: Selection) -> list[TestCase]:
     cases: list[TestCase] = []
     for route, path in _routes_for(uc, index):
+        has_body = _route_has_body(route, index)
         ev = [Evidence(file=path, symbol=route.handler,
                        route=f"{route.method} {route.path}")]
         call = f"{route.method} {route.path}"
@@ -122,10 +152,13 @@ def _route_cases(uc: UseCase, index, case_type: str, technique: str,
             cases.append(TestCase(
                 **_base(uc, case_type, technique, selection, evidence=ev),
                 title=f"{uc.title}: valid request succeeds",
-                steps=[CaseStep(action=f"Call {call}", input="valid request body")],
+                steps=[CaseStep(action=f"Call {call}",
+                                input="valid request body" if has_body else "")],
                 expected_result="Successful response for a valid request",
                 expected_source="evidence", confidence="high",
             ))
+            if not has_body:
+                continue
             cases.append(TestCase(
                 **_base(uc, case_type, technique, selection, evidence=ev),
                 title=f"{uc.title}: missing required field rejected",
@@ -141,7 +174,7 @@ def _route_cases(uc: UseCase, index, case_type: str, technique: str,
                 expected_result="Validation error response (4xx), no success result",
                 expected_source="inferred", confidence="medium",
             ))
-        elif technique == "error_guessing":
+        elif technique == "error_guessing" and has_body:
             cases.append(TestCase(
                 **_base(uc, case_type, technique, selection, evidence=ev),
                 title=f"{uc.title}: empty/malformed payload handled",

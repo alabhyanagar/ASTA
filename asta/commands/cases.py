@@ -27,8 +27,11 @@ from asta.commands.common import (
 from asta.models import resolve_workspace_path
 
 
-def _print_bundle(bundle: TestCaseBundle) -> None:
-    if bundle.notice:
+def _print_bundle(bundle: TestCaseBundle, *, show_notice: bool = False) -> None:
+    # Generation notices (e.g. AI fallback) print only on the generating
+    # invocation; review/list actions operate on the stored bundle and
+    # must not replay them as if regeneration/AI ran again.
+    if show_notice and bundle.notice:
         click.echo(bundle.notice)
     sel = bundle.selection
     click.echo(
@@ -46,7 +49,7 @@ def _print_bundle(bundle: TestCaseBundle) -> None:
         click.echo(f"  proposal: {reason}")
     if bundle.duplicates_skipped:
         click.echo(f"Duplicates skipped: {bundle.duplicates_skipped}")
-    for case in bundle.cases:
+    for case in sorted(bundle.cases, key=lambda c: c.id):
         stale = " [stale: use case changed, re-review]" if case.stale else ""
         inferred = " [expected: inferred]" if case.expected_source == "inferred" else ""
         click.echo(
@@ -117,6 +120,7 @@ def sta_cases(
         path, workspace, json_mode=json_mode, command="cases"
     )
     review = approve_all or approve_id or reject_id or edit_id
+    generated = False
     try:
         if approve_all:
             ensure_project_mutable(project, command="cases", action="approve cases")
@@ -170,6 +174,7 @@ def sta_cases(
                 llm_client=llm_client if effective_ai else None,
                 confirm_remote_cb=confirm_cb,
             )
+            generated = True
     except ValueError as exc:
         raise AstaCliError(
             str(exc), exit_code=EXIT_BLOCKED_OR_INVALID, status="invalid_usage",
@@ -239,7 +244,7 @@ def sta_cases(
                        f"{f' ({ev.symbol})' if ev.symbol else ''}")
     else:
         view = bundle.model_copy(update={"cases": cases})
-        _print_bundle(view)
+        _print_bundle(view, show_notice=generated)
         if not review:
             click.echo(
                 "Review with: asta cases <project> --show TC-001 | --approve-all"

@@ -1153,16 +1153,22 @@ def sta_plan(
         if case_bundle is not None:
             from asta.cases.plan import map_cases_to_checks
 
-            mapping = map_cases_to_checks(case_bundle, plan.get_included_checks())
+            mapping = map_cases_to_checks(
+                case_bundle, plan.get_included_checks(), plan.checks
+            )
             click.echo("--- Test Cases (approved) ---")
-            for entry in (case_payload or {}).get("cases", []):
+            for entry in sorted(
+                (case_payload or {}).get("cases", []), key=lambda e: e["id"]
+            ):
                 checks = mapping["mapping"].get(entry["id"], [])
                 if entry["execution"] == "manual":
                     detail = "manual checklist"
                 elif checks:
                     detail = "checks: " + ", ".join(checks)
                 else:
-                    detail = "pending (no executable check yet)"
+                    detail = mapping.get("reasons", {}).get(
+                        entry["id"], "pending (no executable check yet)"
+                    )
                 click.echo(
                     f"  {entry['id']} [{entry['type']}/{entry['level']}/"
                     f"{entry['technique']}] {entry['title']} — {detail}"

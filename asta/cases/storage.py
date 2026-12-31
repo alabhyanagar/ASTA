@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from asta.cases.models import TestCaseBundle
+from asta.cases.models import TestCaseBundle, ensure_unique_case_ids
 from asta.fs_utils import atomic_write_text, validate_safe_id
 
 
@@ -24,6 +24,12 @@ def load_cases(workspace_path: Path, project_id: str) -> TestCaseBundle | None:
     if not target.is_file():
         return None
     try:
-        return TestCaseBundle.model_validate_json(target.read_text(encoding="utf-8"))
+        bundle = TestCaseBundle.model_validate_json(
+            target.read_text(encoding="utf-8")
+        )
     except Exception:
         return None
+    # Migrate pre-fix bundles with duplicate ids (manual-testing finding):
+    # renumber in memory; the next save persists unique ids.
+    ensure_unique_case_ids(bundle.cases)
+    return bundle

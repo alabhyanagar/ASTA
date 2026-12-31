@@ -8,7 +8,12 @@ from pathlib import Path
 from typing import Any
 
 from asta.cases.generate import generate_cases
-from asta.cases.models import Selection, TestCaseBundle, use_case_hash
+from asta.cases.models import (
+    Selection,
+    TestCaseBundle,
+    ensure_unique_case_ids,
+    use_case_hash,
+)
 from asta.cases.selection import propose_selection, validate_selection
 from asta.cases.storage import load_cases, save_cases
 from asta.understand.storage import load_index, load_use_cases
@@ -56,22 +61,26 @@ def generate_case_bundle(
     # Preserve review state for unchanged cases; flag stale where the
     # underlying use case changed since the case was designed.
     previous = load_cases(workspace_path, project_id)
+    preserved_ids: set[int] = set()
     if previous is not None:
-        prev_by_sig = {c.signature(): c for c in previous.cases}
+        prev_by_sig: dict[str, Any] = {}
+        for prev_case in previous.cases:
+            prev_by_sig.setdefault(prev_case.signature(), prev_case)
+        claimed: set[str] = set()
         for case in cases:
             prev = prev_by_sig.get(case.signature())
-            if prev is not None:
+            if prev is not None and prev.id not in claimed:
                 case.status = prev.status
                 case.id = prev.id
-    # Renumber only cases without a preserved id, avoiding collisions.
-    used = {c.id for c in cases if c.id}
-    seq = 1
+                claimed.add(prev.id)
+                preserved_ids.add(id(case))
+    # Unchanged cases keep their preserved ids; any newly generated case
+    # whose fresh id collides with a preserved one is renumbered above the
+    # highest existing number. Ids are globally unique within the bundle.
     for case in cases:
-        if not case.id:
-            while f"TC-{seq:03d}" in used:
-                seq += 1
-            case.id = f"TC-{seq:03d}"
-            used.add(case.id)
+        if id(case) not in preserved_ids:
+            case.id = ""
+    ensure_unique_case_ids(cases)
     uc_hashes = {uc.id: use_case_hash(uc) for uc in approved}
     for case in cases:
         if uc_hashes.get(case.use_case_id) not in (None, case.use_case_hash):
