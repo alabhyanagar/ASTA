@@ -16,6 +16,7 @@ from asta.commands import (
     sta_approve,
     sta_baseline,
     sta_cancel,
+    sta_cases,
     sta_diff,
     sta_draft,
     sta_explore,
@@ -107,6 +108,7 @@ cli.add_command(sta_serve)
 cli.add_command(sta_publish)
 cli.add_command(sta_understand)
 cli.add_command(sta_usecases)
+cli.add_command(sta_cases)
 
 
 def main() -> None:

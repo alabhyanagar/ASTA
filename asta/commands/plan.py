@@ -592,6 +592,13 @@ def _render_plan_list(project: Any, rows: list[dict[str, Any]]) -> None:
     default=None,
     help="Override configured AI model for this command.",
 )
+@click.option(
+    "--from-cases",
+    "from_cases",
+    is_flag=True,
+    default=False,
+    help="Compose plan from approved test cases (asta cases); cases lead, checks are execution detail.",
+)
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON.")
 def sta_plan(
     path: str | None,
@@ -625,6 +632,7 @@ def sta_plan(
     responsive: bool | None = None,
     visual: bool | None = None,
     visual_threshold: float | None = None,
+    from_cases: bool = False,
 ) -> None:
     """Create and persist a versioned plan from the explicit project scope."""
     workspace_path = resolve_workspace_path()
@@ -745,6 +753,32 @@ def sta_plan(
         return
 
     ensure_project_mutable(project, command="plan", action="create a new plan revision")
+
+    case_bundle = None
+    case_payload = None
+    if from_cases:
+        from asta.cases.plan import case_plan_payload, scope_types_from_cases
+        from asta.cases.storage import load_cases
+
+        case_bundle = load_cases(workspace_path, project.id)
+        if case_bundle is None:
+            raise AstaCliError(
+                "No test cases yet. Run 'asta cases <project>' and approve cases first.",
+                exit_code=EXIT_BLOCKED_OR_INVALID, status="not_found",
+                error_code="cases_not_found", command="plan",
+            )
+        try:
+            case_payload = case_plan_payload(case_bundle)
+        except ValueError as exc:
+            raise AstaCliError(
+                str(exc), exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="invalid_usage", error_code="no_approved_cases",
+                command="plan",
+            ) from exc
+        if not scope_types:
+            derived = scope_types_from_cases(case_bundle)
+            if derived:
+                scope_types = tuple(derived)
 
     old_scope_types = list(project.scope.types)
     llm_client, effective_ai, confirm_remote_cb = maybe_init_llm_client_with_consent(
@@ -1012,6 +1046,7 @@ def sta_plan(
         **({"visual_config": visual_config} if visual_config is not None else {}),
         **({"include_drafts": str(include_drafts.resolve())} if include_drafts is not None else {}),
         **({"ai_advisory_used": True} if advisory_payload is not None else {}),
+        **({"test_cases": case_payload} if case_payload is not None else {}),
     }
     proposed_recommendations: list[dict[str, Any]] = []
     follow_up_observations: dict[str, Any] | None = None
@@ -1115,6 +1150,24 @@ def sta_plan(
         )
         click.echo("")
 
+        if case_bundle is not None:
+            from asta.cases.plan import map_cases_to_checks
+
+            mapping = map_cases_to_checks(case_bundle, plan.get_included_checks())
+            click.echo("--- Test Cases (approved) ---")
+            for entry in (case_payload or {}).get("cases", []):
+                checks = mapping["mapping"].get(entry["id"], [])
+                if entry["execution"] == "manual":
+                    detail = "manual checklist"
+                elif checks:
+                    detail = "checks: " + ", ".join(checks)
+                else:
+                    detail = "pending (no executable check yet)"
+                click.echo(
+                    f"  {entry['id']} [{entry['type']}/{entry['level']}/"
+                    f"{entry['technique']}] {entry['title']} — {detail}"
+                )
+            click.echo("")
         click.echo("--- Included Checks ---")
         for check in plan.get_included_checks():
             risk_marker = " [HIGH RISK]" if check.risk_level in ["high", "critical"] else ""
@@ -1216,6 +1269,7 @@ def sta_plan(
             else {}
         ),
         **({"ai_advisory": advisory_payload} if advisory_payload is not None else {}),
+        **({"test_cases": case_payload} if case_payload is not None else {}),
         "included_checks": [c.capability_id for c in plan.get_included_checks()],
         "excluded_checks": [c.capability_id for c in plan.get_excluded_checks()],
         "blocked_checks": [c.capability_id for c in plan.get_blocked_checks()],

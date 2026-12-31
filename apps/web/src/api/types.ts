@@ -299,3 +299,45 @@ export interface UseCaseBundle {
   approved_count: number;
   use_cases: UseCase[];
 }
+
+export interface TestCaseStep {
+  action: string;
+  input: string;
+}
+
+export interface TestCaseItem {
+  id: string;
+  use_case_id: string;
+  title: string;
+  type: string;
+  level: string;
+  technique: string;
+  box: string;
+  preconditions: string[];
+  steps: TestCaseStep[];
+  expected_result: string;
+  expected_source: string;
+  execution: string;
+  evidence: UseCaseEvidence[];
+  confidence: string;
+  status: string;
+  stale: boolean;
+}
+
+export interface TestCaseBundle {
+  project_id: string;
+  project_name: string;
+  mode: string;
+  notice: string | null;
+  count: number;
+  approved_count: number;
+  manual_count: number;
+  selection: {
+    types: string[];
+    level: string | null;
+    techniques: string[];
+    proposed: boolean;
+    reasons: string[];
+  };
+  cases: TestCaseItem[];
+}

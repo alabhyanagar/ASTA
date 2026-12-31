@@ -4,6 +4,15 @@
 
 ---
 
+## Unreleased - G2 structured test cases + AI-proposed plan
+
+- `asta cases`: structured test cases from approved use cases only (type/level/technique selection with proposed defaults + validation matrix, deterministic boundary/equivalence/route/flow/manual-checklist generators, dedupe/caps, citation/inferred-enforced AI enrichment with deterministic fallback, approve/reject/edit review, CSV/Markdown export).
+- `asta plan --from-cases`: plan composed from approved cases (manual/pending listed, rejected absent), case->check mapping, approval content hash covers case ids + selection + checks; plain plan flow unchanged.
+- API `GET/POST /api/v1/projects/{id}/cases|generate|approve-all|approve|reject|edit` (deterministic generation), Web UI Test Cases page, MCP `asta_list_cases`/`asta_generate_cases`, shell `/cases`.
+- Manual test script: `docs/manual-test-script-g2.md`. Not merged/released until user manual verification.
+
+---
+
 ## Unreleased - G1 codebase understanding + use-case extraction
 
 - `asta understand` / `asta usecases`: incremental codebase index (symbols, routes, schemas, import/call graph, existing-test mapping), deterministic evidence-cited use-case candidates, citation-enforced AI enrichment with deterministic fallback, approve/reject/edit review with stale flagging.

@@ -1,6 +1,6 @@
-# Current Plan — ASTA (`v2.3.1` stability, G1 in progress, M5b after G1-G4)
+# Current Plan — ASTA (`v2.3.1` stability, G2 in progress, M5b after G1-G4)
 
-**G1 (2026-12-31, branch `feat/g1-understand`, unmerged):** codebase intelligence + use-case extraction per gap-closing roadmap (G1 understand → G2 structured test cases → G3 code generation + approved write-back → G4 per-test-case reporting → M5b). Manual verification pending.
+**G2 (2026-12-31, branch `feat/g2-cases`, unmerged):** structured test cases + AI-proposed plan per gap-closing roadmap (G1 understand → G2 structured test cases → G3 code generation + approved write-back → G4 per-test-case reporting → M5b). G1 merged @ `f6ea344` after manual verification. G2 manual verification pending.
 
 **Stability release v2.3.1 (2026-12-24):** four-wave bug/leak/UX stabilization on M5a (host-damage + Linux suite green; all M5a review findings; whole-app audit incl. duplicate shell error; docs/version). Verified on Linux: non-Docker suite `774 passed, 10 skipped, 0 warnings`; ruff clean; web build + Vitest 6 passed; fresh-user smoke (add/inspect/plan/approve, run blocked clearly without Docker, API health/auth, MCP handshake). NOT re-verified here: 24 Docker E2E, Windows, live browsers — pending user manual test on Windows. Note: snapshot-key digest/viewport canonicalization and plan-hash coverage changed; re-approve visual baselines and plans created before v2.3.1 if they show as unapproved/orphaned.
 

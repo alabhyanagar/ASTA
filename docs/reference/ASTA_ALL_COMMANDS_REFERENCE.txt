@@ -451,6 +451,27 @@ Examples:
   asta usecases D:\repos\my-app --approve-all
 
 --------------------------------------------------------------------------------
+COMMAND: asta cases (G2) / asta plan --from-cases
+--------------------------------------------------------------------------------
+Purpose : Design structured test cases (type/level/technique, steps/input,
+          expected result, manual vs automated, evidence) from approved use
+          cases only; review/approve/reject/edit/export them. Plan composed
+          from approved cases with hash-bound case payload.
+Usage   :
+  asta cases [PATH] [--types "unit,api"] [--level system]
+             [--techniques "boundary,equivalence"] [--list]
+             [--show TC-001] [--approve TC-001] [--reject TC-002]
+             [--edit TC-003 --title TEXT --expected TEXT] [--approve-all]
+             [--status S] [--type T] [--technique T] [--execution manual]
+             [--export csv|md] [--ai/--no-ai] [--model TEXT] [--yes] [--json]
+  asta plan [PATH] --from-cases [--name TEXT] [--no-ai] [--json]
+Examples:
+  asta cases D:\repos\my-app --no-ai
+  asta cases D:\repos\my-app --types "unit,api" --techniques "boundary,equivalence"
+  asta cases D:\repos\my-app --approve-all
+  asta plan D:\repos\my-app --from-cases --name case-plan --no-ai
+
+--------------------------------------------------------------------------------
 COMMAND: asta draft
 --------------------------------------------------------------------------------
 Purpose : Generate starter/acceptance test draft files from static gap analysis

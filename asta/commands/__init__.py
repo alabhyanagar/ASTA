@@ -4,6 +4,7 @@ from asta.commands.ai import sta_ai
 from asta.commands.approve import sta_approve
 from asta.commands.baseline import sta_baseline
 from asta.commands.cancel import sta_cancel
+from asta.commands.cases import sta_cases
 from asta.commands.diff import sta_diff
 from asta.commands.draft import sta_draft
 from asta.commands.explore import sta_explore
@@ -58,4 +59,5 @@ __all__ = [
     "sta_mcp",
     "sta_understand",
     "sta_usecases",
+    "sta_cases",
 ]

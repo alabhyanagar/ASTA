@@ -139,6 +139,8 @@ class PlanProvenance:
     draft_dir: str | None = None
     draft_bundle_sha256: str | None = None
     ai_advisory_used: bool = False
+    # G2: approved test-case plan payload (hash-bound when present)
+    test_cases: dict | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -183,6 +185,7 @@ def compute_plan_content_hash(checks: list[PlanCheck], provenance: Any) -> str:
         **({"ai_advisory_used": True} if _prov("ai_advisory_used", False) else {}),
         **({"draft_dir": _prov("draft_dir")} if _prov("draft_dir") is not None else {}),
         **({"draft_bundle_sha256": _prov("draft_bundle_sha256")} if _prov("draft_bundle_sha256") is not None else {}),
+        **({"test_cases": _prov("test_cases")} if _prov("test_cases") is not None else {}),
         "checks": [
             {
                 "key": c.key,
@@ -464,6 +467,7 @@ class DeterministicPlanner:
             draft_dir=draft_binding.get("draft_dir") if draft_binding else None,
             draft_bundle_sha256=draft_binding.get("draft_bundle_sha256") if draft_binding else None,
             ai_advisory_used=ai_advisory_used,
+            test_cases=authorization_manifest.get("test_cases"),
         )
 
         # Compute content hash
@@ -654,6 +658,7 @@ class DeterministicPlanner:
         draft_dir: str | None = None,
         draft_bundle_sha256: str | None = None,
         ai_advisory_used: bool = False,
+        test_cases: dict | None = None,
     ) -> PlanProvenance:
         """Generate provenance information."""
         evidence_sources = ["inspection", "capability_registry"]
@@ -697,6 +702,7 @@ class DeterministicPlanner:
             draft_dir=draft_dir,
             draft_bundle_sha256=draft_bundle_sha256,
             ai_advisory_used=ai_advisory_used,
+            test_cases=test_cases,
         )
 
     @staticmethod
