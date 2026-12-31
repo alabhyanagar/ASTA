@@ -153,7 +153,14 @@ Expected: plan maps approved cases to their generated
 `backend/tests/generated/…::test_tc_…` nodes instead of pending (manual
 cases stay checklist, declined/unsupported stay pending with reasons);
 run executes in Docker and ends with a per-case
-pass/fail/error/manual/pending summary keyed by case id.
+pass/fail/error/manual/pending/not_executed summary keyed by case id.
+Generated files carry `pytestmark = [pytest.mark.unit, …]` so the
+pytest unit check's `-m unit` filter selects them: the pytest check's
+executed count includes the generated tests (PolyCalc copy: 21
+generated + existing), and the summary shows `passed=21, pending=1`
+(the declined case, reason named) — never `pending=22`. A bound case
+absent from the results shows as `not_executed` with the reason, which
+means deselection/collection trouble, not a pass.
 
 ## 7. Optional: strengthen a weak case (user-confirmed oracle)
 

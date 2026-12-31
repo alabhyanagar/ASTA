@@ -108,6 +108,13 @@ def case_plan_payload(
         ],
         # G3: case -> generated node + file hash (plan-hash bound).
         "generated": generated_mapping(bundle, codegen_bundle),
+        # Cases codegen declined stay pending *with the reason*, so a
+        # run summary never shows an unexplained pending case.
+        "declined": (
+            {d.case_id: d.reason for d in codegen_bundle.declined}
+            if codegen_bundle is not None
+            else {}
+        ),
         "codegen_content_hash": (
             codegen_bundle.content_hash() if codegen_bundle is not None else None
         ),
@@ -279,6 +286,7 @@ def summarize_case_results(
     if not payload or not payload.get("case_ids"):
         return None
     generated: dict[str, Any] = payload.get("generated") or {}
+    declined: dict[str, Any] = payload.get("declined") or {}
     manual = set(payload.get("manual_case_ids") or [])
     node_to_case = {
         g["node_id"]: cid for cid, g in generated.items() if g.get("node_id")
@@ -317,7 +325,7 @@ def summarize_case_results(
     results: dict[str, dict[str, Any]] = {}
     counts = {
         "passed": 0, "failed": 0, "error": 0, "skipped": 0,
-        "manual": 0, "pending": 0,
+        "manual": 0, "pending": 0, "not_executed": 0,
     }
     for case_id in payload["case_ids"]:
         if case_id in manual:
@@ -325,13 +333,31 @@ def summarize_case_results(
         elif case_id in found:
             entry = found[case_id]
         elif case_id in generated:
+            # Node was bound into the plan but absent from JUnit:
+            # deselected (e.g. marker filter) or never collected.
+            # Distinct from pending — this must not look like a case
+            # that simply has no code yet.
+            entry = {
+                "status": "not_executed",
+                "node_id": generated[case_id].get("node_id"),
+                "message": (
+                    "generated test not executed in this run "
+                    "(deselected or not collected; check markers/"
+                    "selectors)"
+                ),
+            }
+        elif case_id in declined:
             entry = {
                 "status": "pending",
-                "node_id": generated[case_id].get("node_id"),
-                "message": "generated test not executed in this run",
+                "node_id": None,
+                "message": f"codegen declined: {declined[case_id]}",
             }
         else:
-            entry = {"status": "pending", "node_id": None}
+            entry = {
+                "status": "pending",
+                "node_id": None,
+                "message": "no generated test bound in this plan",
+            }
         results[case_id] = entry
         status = entry["status"] if entry["status"] in counts else "error"
         counts[status] += 1

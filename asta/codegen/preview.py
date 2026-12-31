@@ -107,12 +107,15 @@ def run_codegen_preview(
         if isinstance(c, dict)
     }
     case_results: dict[str, dict[str, Any]] = {}
-    counts = {"passed": 0, "failed": 0, "error": 0, "skipped": 0, "pending": 0}
+    counts = {
+        "passed": 0, "failed": 0, "error": 0, "skipped": 0,
+        "pending": 0, "not_executed": 0,
+    }
     for test in tests:
         entry = by_name.get(test.test_name)
         if entry is None:
-            status = "pending"
-            message = "not executed (collection error?)"
+            status = "not_executed"
+            message = "not executed (deselected or collection error?)"
         else:
             status = str(entry.get("outcome") or "error").lower()
             message = str(entry.get("message") or "")[:500]

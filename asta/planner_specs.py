@@ -445,6 +445,7 @@ def bind_execution_specs(
             # check selectors (exact files, deduped, hash-bound via
             # plan provenance test_cases.generated).
             generated_nodes: list[str] = []
+            generated_files: list[str] = []
             if check.capability_id == "pytest_unit" and not scoping_active:
                 _gen_map = (
                     (authorization_manifest.get("test_cases") or {})
@@ -458,6 +459,8 @@ def bind_execution_specs(
                     if not _file:
                         continue
                     generated_nodes.append(str(_g.get("node_id") or _file))
+                    if _file not in generated_files:
+                        generated_files.append(_file)
                     covered = any(
                         sel in {".", _file}
                         or _file.startswith(sel.rstrip("/") + "/")
@@ -478,6 +481,16 @@ def bind_execution_specs(
                 if candidate_level and selectors_use_marker(source_path, selectors, candidate_level)
                 else None
             )
+            if test_level and generated_files and not all(
+                selectors_use_marker(source_path, [gen_file], test_level)
+                for gen_file in generated_files
+            ):
+                # A generated file without the marker (applied before
+                # codegen emitted pytestmark) would be deselected by
+                # `-m <level>` and its cases silently not executed.
+                # Selectors are exact files, so drop the marker filter
+                # and run everything selected instead.
+                test_level = None
 
             limits_dict = _limits_from_manifest(PYTEST_ADAPTER_MANIFEST, timeout_ceiling)
             container_draft_selectors = draft_py_paths

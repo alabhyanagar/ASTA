@@ -200,6 +200,28 @@ def _one_assertion(
     return [f"{indent}assert True  # unknown assertion kind: {kind}"]
 
 
+def markers_for(case_type: str) -> list[str]:
+    """Pytest markers for a generated file (one type per file).
+
+    Generated tests execute through the pytest *unit* check, whose
+    command filters with ``-m unit`` when the project uses markers —
+    without a ``unit`` marker every generated test is deselected and
+    its case reports not-executed (G3 manual-testing bug). So every
+    generated file carries ``unit`` plus its own case-type marker
+    (``api``, ``integration``, ...) when that differs, keeping the
+    type visible to marker selection (``-m api`` still finds them).
+    """
+    markers = ["unit"]
+    if case_type and case_type != "unit" and case_type.isidentifier():
+        markers.append(case_type)
+    return markers
+
+
+def pytestmark_line(case_type: str) -> str:
+    marks = ", ".join(f"pytest.mark.{m}" for m in markers_for(case_type))
+    return f"pytestmark = [{marks}]"
+
+
 def header_comment(case: TestCase, conc: Concretization, generator: str) -> str:
     weak = " — weak assertions" if conc.assertion_strength == "weak" else ""
     confirmed = (
@@ -279,7 +301,7 @@ def render_file(
     imports: dict[str, dict[str, str]] = {}  # module -> {name: alias}
     used_names: dict[str, str] = {}  # alias -> module
     clients: dict[tuple[str, str], tuple[str, str]] = {}  # (module, app) -> (client, app alias)
-    needs_math = needs_pytest = needs_validation = needs_testclient = False
+    needs_math = needs_validation = needs_testclient = False
 
     def claim(module: str, name: str) -> str:
         alias = name
@@ -293,7 +315,6 @@ def render_file(
     for case, conc, test in ordered:
         kinds = {a.kind for a in conc.assertions}
         needs_math = needs_math or bool(kinds & {"finite_field", "result_finite"})
-        needs_pytest = needs_pytest or "raises_validation" in kinds
         needs_validation = needs_validation or "raises_validation" in kinds
         client_name = "client"
         schema_alias = symbol_alias = None
@@ -344,8 +365,8 @@ def render_file(
         for expr in sorted(inserts):
             import_lines.append(f"sys.path.insert(0, str({expr}))")
         import_lines.append("")
-    if needs_pytest:
-        import_lines.append("import pytest")
+    # Always: pytestmark below references pytest.mark.* (see markers_for).
+    import_lines.append("import pytest")
     from_imports: dict[str, str] = {}
     if needs_testclient:
         from_imports["fastapi.testclient"] = "TestClient"
@@ -359,7 +380,7 @@ def render_file(
         )
     for module in sorted(from_imports):
         import_lines.append(f"from {module} import {from_imports[module]}")
-    body_lines: list[str] = []
+    body_lines: list[str] = [pytestmark_line(ordered[0][0].type)]
     for client_var, app_alias in clients.values():
         body_lines.append(f"{client_var} = TestClient({app_alias})")
     prefix = "\n".join(header + import_lines + ([""] + body_lines if body_lines else []))
@@ -410,9 +431,16 @@ def render_ai_file(
         f"Cases: {', '.join(case_ids)}\n"
         '"""\n'
     )
+    # Same marker rule as template files: without `unit`, the pytest
+    # unit check's `-m unit` filter deselects AI-generated tests too.
+    hoisted.add("import pytest")
     parts = [header]
-    if hoisted:
-        parts.append("\n".join(sorted(hoisted)) + "\n")
+    parts.append(
+        "\n".join(sorted(hoisted))
+        + "\n\n"
+        + pytestmark_line(ordered[0][0].type)
+        + "\n"
+    )
     content = "\n".join(parts) + "\n" + "\n\n\n".join(bodies) + "\n"
     return GeneratedFile(
         path=target_file,

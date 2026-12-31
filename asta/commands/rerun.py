@@ -197,7 +197,11 @@ def sta_rerun(
             for case_id in sorted(case_results.get("results") or {}):
                 entry = case_results["results"][case_id]
                 node = f" ({entry['node_id']})" if entry.get("node_id") else ""
-                click.echo(f"    {case_id}: {entry['status']}{node}")
+                msg = entry.get("message") or ""
+                suffix = f" — {msg}" if msg and entry["status"] in {
+                    "pending", "not_executed"
+                } else ""
+                click.echo(f"    {case_id}: {entry['status']}{node}{suffix}")
         run_ref = summary.run_name or summary.run_id
         click.echo(f"  Inspect/Diff: asta report --run-id {run_ref} | asta diff {prior_run_id} {run_ref}")
 

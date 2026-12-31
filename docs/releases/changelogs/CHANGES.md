@@ -11,6 +11,7 @@
 - Approved write-back: `--apply` writes approved new files only on a new `asta/generated-tests-<date>-<hash>` branch (never the current branch, dirty/conflict refusal, original branch restored, idempotent re-apply); optional `--apply --pr` pushes + opens a PR through the integrations allowlist policy, no auto-merge. `asta plan --from-cases` maps cases to generated `file::test_name` nodes bound into the plan approval hash; `asta run` summarizes per-case results.
 - API `GET/POST /api/v1/projects/{id}/codegen|generate|diff|approve-all|approve|reject|apply` (deterministic generation; apply requires explicit `{"confirm": true, "content_hash": ...}` payload), Web UI Generated Tests page (labels, diff, approve/reject, explicit-confirm apply), MCP `asta_list_generated`/`asta_generate_code` (list/generate only, never apply), shell `/codegen`.
 - Manual test script: `docs/manual-test-script-g3.md` (write-back against a scratch copy of PolyCalc, never `polycalc/` itself). Not merged/released until user manual verification.
+- Fix (manual testing): generated files now carry `pytestmark = [pytest.mark.unit, pytest.mark.<type>]` — without the `unit` marker the pytest unit check's `-m unit` filter deselected every generated test and all cases reported pending despite a passing run. The planner also drops the marker filter when an already-applied generated file lacks the marker, and run summaries distinguish `not_executed` (bound node deselected/not collected, reason named) from `pending` (declined/no code, reason named).
 
 ---
 

@@ -29,9 +29,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+import pytest
 from app import app
 from fastapi.testclient import TestClient
 
+pytestmark = [pytest.mark.unit, pytest.mark.api]
 client = TestClient(app)
 
 

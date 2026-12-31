@@ -111,10 +111,11 @@ def test_summarize_case_results_keyed_by_node() -> None:
     assert summary["counts"]["manual"] == 1
     assert summary["node_to_case"] == {codegen.tests[0].node_id: "TC-001"}
     assert summarize_case_results(None, checks) is None
-    # Not executed -> pending, never silently passed.
+    # Not executed -> not_executed (distinct from pending), never
+    # silently passed.
     summary = summarize_case_results(payload, [])
     assert summary is not None
-    assert summary["results"]["TC-001"]["status"] == "pending"
+    assert summary["results"]["TC-001"]["status"] == "not_executed"
 
 
 class _FakeRunner:
