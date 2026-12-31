@@ -64,6 +64,11 @@ export function Layout() {
                 Test Cases
               </NavLink>
             </li>
+            <li>
+              <NavLink to="/codegen" className="nav-link">
+                Generated Tests
+              </NavLink>
+            </li>
           </ul>
         </nav>
         <div className="sidebar-footer">

@@ -116,6 +116,9 @@ class RunExecutionSummary:
     run_name: str | None = None
     prior_run_id: str | None = None
     flake_check: bool = False
+    # G3: per-case results keyed by case id via generated node mapping
+    # (plan provenance test_cases.generated); None for non-case plans.
+    case_results: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -423,3 +426,18 @@ def parse_api_adapter_output(
         "cases": [],
         "artifact_refs": artifact_refs,
     }
+
+
+def attach_case_results(summary: RunExecutionSummary, plan: Any) -> None:
+    """Key run results to approved case ids (G3 step 6, feeds G4)."""
+    provenance = getattr(plan, "provenance", None)
+    payload = (
+        provenance.get("test_cases")
+        if isinstance(provenance, dict)
+        else getattr(provenance, "test_cases", None)
+    )
+    if not payload:
+        return
+    from asta.cases.plan import summarize_case_results
+
+    summary.case_results = summarize_case_results(payload, summary.checks)

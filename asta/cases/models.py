@@ -79,6 +79,9 @@ class TestCase(BaseModel):
     steps: list[CaseStep] = Field(default_factory=list)
     expected_result: str = ""
     expected_source: ExpectedSource = "inferred"
+    # G3 user-confirmed oracle: the user vouched for expected_result via
+    # --confirm-expected, unlocking concrete value assertions in codegen.
+    expected_confirmed: bool = False
     execution: Execution = "automated"
     evidence: list[Evidence] = Field(default_factory=list)
     confidence: Confidence = "medium"
@@ -96,6 +99,24 @@ class TestCase(BaseModel):
             "technique": self.technique,
             "title": self.title.strip().lower(),
             "steps": [(s.action, s.input) for s in self.steps],
+        }
+        return hashlib.sha256(
+            json.dumps(payload, sort_keys=True).encode()
+        ).hexdigest()[:16]
+
+    def oracle_fingerprint(self) -> str:
+        """Identity + expected-result provenance, for codegen staleness.
+
+        ``signature()`` intentionally excludes the expected result (so
+        regeneration preserves review state); codegen binds to this
+        instead so editing/confirming the oracle marks generated code
+        stale.
+        """
+        payload = {
+            "signature": self.signature(),
+            "expected_result": self.expected_result,
+            "expected_source": self.expected_source,
+            "expected_confirmed": self.expected_confirmed,
         }
         return hashlib.sha256(
             json.dumps(payload, sort_keys=True).encode()

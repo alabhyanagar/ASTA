@@ -72,6 +72,11 @@ def generate_case_bundle(
             if prev is not None and prev.id not in claimed:
                 case.status = prev.status
                 case.id = prev.id
+                if prev.expected_confirmed:
+                    # A user-confirmed oracle survives regeneration.
+                    case.expected_result = prev.expected_result
+                    case.expected_source = prev.expected_source
+                    case.expected_confirmed = True
                 claimed.add(prev.id)
                 preserved_ids.add(id(case))
     # Unchanged cases keep their preserved ids; any newly generated case
@@ -110,6 +115,7 @@ def set_case_status(
     *,
     title: str | None = None,
     expected_result: str | None = None,
+    confirm_expected: bool = False,
 ) -> TestCaseBundle:
     bundle = load_cases(workspace_path, project_id)
     if bundle is None:
@@ -123,6 +129,19 @@ def set_case_status(
             if expected_result:
                 case.expected_result = expected_result
                 case.expected_source = "evidence"
+                if not confirm_expected:
+                    case.expected_confirmed = False
+            if confirm_expected:
+                if not case.expected_result:
+                    raise ValueError(
+                        "--confirm-expected needs an expected result: pass "
+                        "--expected \"result == 5 for a=2, b=3, operation=add\" "
+                        "or confirm the existing expected result."
+                    )
+                # User vouches for this oracle: spec-equivalent, recorded
+                # explicitly so codegen may assert concrete values.
+                case.expected_confirmed = True
+                case.expected_source = "spec"
             save_cases(workspace_path, project_id, bundle)
             return bundle
     raise ValueError(f"Test case '{case_id}' not found.")

@@ -52,6 +52,8 @@ def _print_bundle(bundle: TestCaseBundle, *, show_notice: bool = False) -> None:
     for case in sorted(bundle.cases, key=lambda c: c.id):
         stale = " [stale: use case changed, re-review]" if case.stale else ""
         inferred = " [expected: inferred]" if case.expected_source == "inferred" else ""
+        if case.expected_confirmed:
+            inferred += " [expected: user-confirmed]"
         click.echo(
             f"  {case.id} [{case.status}/{case.type}/{case.level}/"
             f"{case.technique}/{case.execution}] {case.title}{inferred}{stale}"
@@ -79,6 +81,11 @@ def _print_bundle(bundle: TestCaseBundle, *, show_notice: bool = False) -> None:
               help="Edit a case (with --title/--expected); marks it edited.")
 @click.option("--title", type=str, default=None)
 @click.option("--expected", type=str, default=None)
+@click.option("--confirm-expected", is_flag=True,
+              help="With --edit: vouch for the expected result as a "
+                   "user-confirmed oracle (unlocks concrete codegen "
+                   "assertions), e.g. --expected \"result == 5 for "
+                   "a=2, b=3, operation=add\".")
 @click.option("--status", "status_filter", type=str, default=None)
 @click.option("--type", "type_filter", type=str, default=None)
 @click.option("--technique", "technique_filter", type=str, default=None)
@@ -105,6 +112,7 @@ def sta_cases(
     edit_id: str | None = None,
     title: str | None = None,
     expected: str | None = None,
+    confirm_expected: bool = False,
     status_filter: str | None = None,
     type_filter: str | None = None,
     technique_filter: str | None = None,
@@ -120,6 +128,12 @@ def sta_cases(
         path, workspace, json_mode=json_mode, command="cases"
     )
     review = approve_all or approve_id or reject_id or edit_id
+    if confirm_expected and not edit_id:
+        raise AstaCliError(
+            "--confirm-expected requires --edit TC-xxx.",
+            exit_code=EXIT_BLOCKED_OR_INVALID, status="invalid_usage",
+            error_code="cases_invalid", command="cases",
+        )
     generated = False
     try:
         if approve_all:
@@ -136,6 +150,7 @@ def sta_cases(
             bundle = set_case_status(
                 workspace, project.id, edit_id, "edited",
                 title=title, expected_result=expected,
+                confirm_expected=confirm_expected,
             )
         elif list_only or show_id or export_fmt:
             existing = load_cases(workspace, project.id)

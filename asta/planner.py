@@ -407,6 +407,24 @@ class DeterministicPlanner:
                     check.state = "included"
                     check.reason = "Included via verified human-reviewed draft bundle"
 
+        # G3: applied generated tests are pytest files; promote the
+        # pytest unit check when scope includes it but signals missed it.
+        _gen = (authorization_manifest.get("test_cases") or {}).get("generated") or {}
+        if any(
+            isinstance(g, dict) and g.get("status") == "applied"
+            for g in _gen.values()
+        ):
+            for check in checks:
+                if (
+                    check.capability_id == "pytest_unit"
+                    and check.state in ("not_applicable", "unsupported")
+                ):
+                    check.state = "included"
+                    check.reason = (
+                        "Included via applied ASTA generated tests "
+                        "(codegen write-back)"
+                    )
+
         spec_manifest = (
             {**authorization_manifest, "draft_binding": draft_binding}
             if draft_binding

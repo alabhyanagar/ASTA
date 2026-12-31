@@ -756,6 +756,7 @@ def sta_plan(
 
     case_bundle = None
     case_payload = None
+    codegen_bundle = None
     if from_cases:
         from asta.cases.plan import case_plan_payload, scope_types_from_cases
         from asta.cases.storage import load_cases
@@ -767,8 +768,16 @@ def sta_plan(
                 exit_code=EXIT_BLOCKED_OR_INVALID, status="not_found",
                 error_code="cases_not_found", command="plan",
             )
+        # G3: bind approved/applied generated nodes + file hashes.
+        from asta.codegen.service import load_review_bundle
+        from asta.codegen.storage import load_codegen
+
+        if load_codegen(workspace_path, project.id) is not None:
+            codegen_bundle = load_review_bundle(workspace_path, project.id)
         try:
-            case_payload = case_plan_payload(case_bundle)
+            case_payload = case_plan_payload(
+                case_bundle, codegen_bundle, Path(resolved_path)
+            )
         except ValueError as exc:
             raise AstaCliError(
                 str(exc), exit_code=EXIT_BLOCKED_OR_INVALID,
@@ -776,7 +785,9 @@ def sta_plan(
                 command="plan",
             ) from exc
         if not scope_types:
-            derived = scope_types_from_cases(case_bundle)
+            derived = scope_types_from_cases(
+                    case_bundle, codegen_bundle, Path(resolved_path)
+                )
             if derived:
                 scope_types = tuple(derived)
 
@@ -1154,15 +1165,19 @@ def sta_plan(
             from asta.cases.plan import map_cases_to_checks
 
             mapping = map_cases_to_checks(
-                case_bundle, plan.get_included_checks(), plan.checks
+                case_bundle, plan.get_included_checks(), plan.checks,
+                codegen_bundle, Path(resolved_path),
             )
             click.echo("--- Test Cases (approved) ---")
             for entry in sorted(
                 (case_payload or {}).get("cases", []), key=lambda e: e["id"]
             ):
                 checks = mapping["mapping"].get(entry["id"], [])
+                node = mapping.get("generated_nodes", {}).get(entry["id"])
                 if entry["execution"] == "manual":
                     detail = "manual checklist"
+                elif checks and node:
+                    detail = f"generated {node} -> " + ", ".join(checks)
                 elif checks:
                     detail = "checks: " + ", ".join(checks)
                 else:
