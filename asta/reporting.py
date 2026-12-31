@@ -205,6 +205,7 @@ REPORT_JSON_SCHEMA: dict[str, Any] = {
         "triage": {"$ref": "#/$defs/triage_summary"},
         "bug_cards": {"type": "array", "items": {"$ref": "#/$defs/bug_card"}},
         "checks": {"type": "array", "items": {"$ref": "#/$defs/check"}},
+        "test_cases": {"$ref": "#/$defs/test_cases"},
         "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}},
         "visual_diffs": {"type": "array", "items": {"$ref": "#/$defs/visual_diff"}},
         "evidence": {"type": "array", "items": {"$ref": "#/$defs/evidence"}},
@@ -542,6 +543,173 @@ REPORT_JSON_SCHEMA: dict[str, Any] = {
                 "package_name": {"type": "string"},
             },
         },
+        "test_case_step": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["action", "input"],
+            "properties": {
+                "action": {"type": "string"},
+                "input": {"type": "string"},
+            },
+        },
+        "test_case_evidence": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["citation"],
+            "properties": {
+                "file": {"type": ["string", "null"]},
+                "line_start": {"type": ["integer", "null"]},
+                "line_end": {"type": ["integer", "null"]},
+                "symbol": {"type": ["string", "null"]},
+                "route": {"type": ["string", "null"]},
+                "url": {"type": ["string", "null"]},
+                "note": {"type": ["string", "null"]},
+                "citation": {"type": "string"},
+            },
+        },
+        "test_case_row": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": [
+                "case_id", "use_case_id", "title", "type", "level",
+                "technique", "box", "execution", "preconditions", "steps",
+                "expected_result", "expected_source", "expected_confirmed",
+                "evidence", "assertion_strength", "concrete_inputs",
+                "verdict", "reason", "actual", "failure_detail", "message",
+                "duration_seconds", "attempt", "attempt_number", "node_id",
+                "check_id", "declined", "weak_assertions", "weak_reason",
+                "detail_source", "defect_id", "selection_reasons",
+            ],
+            "properties": {
+                "case_id": {"type": "string", "minLength": 1},
+                "use_case_id": {"type": ["string", "null"]},
+                "title": {"type": ["string", "null"]},
+                "type": {"type": ["string", "null"]},
+                "level": {"type": ["string", "null"]},
+                "technique": {"type": ["string", "null"]},
+                "box": {"type": ["string", "null"]},
+                "execution": {"type": ["string", "null"]},
+                "preconditions": {"type": "array", "items": {"type": "string"}},
+                "steps": {
+                    "type": "array",
+                    "items": {"$ref": "#/$defs/test_case_step"},
+                },
+                "expected_result": {"type": ["string", "null"]},
+                "expected_source": {"type": ["string", "null"]},
+                "expected_confirmed": {"type": "boolean"},
+                "evidence": {
+                    "type": "array",
+                    "items": {"$ref": "#/$defs/test_case_evidence"},
+                },
+                "assertion_strength": {"type": ["string", "null"]},
+                "concrete_inputs": {"type": "object"},
+                "verdict": {
+                    "enum": [
+                        "passed", "failed", "error", "skipped",
+                        "manual", "pending", "not_executed", "not_selected",
+                    ]
+                },
+                "reason": {"type": ["string", "null"]},
+                "actual": {"type": ["string", "null"]},
+                "failure_detail": {"type": ["string", "null"]},
+                "message": {"type": "string"},
+                "duration_seconds": {"type": ["number", "null"], "minimum": 0},
+                "attempt": {"type": ["integer", "null"], "minimum": 0},
+                "attempt_number": {"type": ["integer", "null"], "minimum": 0},
+                "node_id": {"type": ["string", "null"]},
+                "check_id": {"type": ["string", "null"]},
+                "declined": {"type": "boolean"},
+                "weak_assertions": {"type": "boolean"},
+                "weak_reason": {"type": ["string", "null"]},
+                "detail_source": {
+                    "enum": [
+                        "plan_snapshot", "current_bundle_fallback",
+                        "unavailable",
+                    ]
+                },
+                "defect_id": {"type": ["string", "null"]},
+                "selection_reasons": {
+                    "type": "array", "items": {"type": "string"}
+                },
+            },
+        },
+        "test_cases": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": [
+                "counts", "detail_source", "detail_note", "groups",
+                "cases", "rejected_case_ids",
+            ],
+            "properties": {
+                "counts": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": [
+                        "passed", "failed", "error", "skipped", "manual",
+                        "pending", "not_executed", "not_selected", "total",
+                    ],
+                    "properties": {
+                        name: {"type": "integer", "minimum": 0}
+                        for name in (
+                            "passed", "failed", "error", "skipped", "manual",
+                            "pending", "not_executed", "not_selected", "total",
+                        )
+                    },
+                },
+                "detail_source": {
+                    "enum": [
+                        "plan_snapshot", "current_bundle_fallback",
+                        "unavailable",
+                    ]
+                },
+                "detail_note": {"type": ["string", "null"]},
+                "groups": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["use_case_id", "case_ids"],
+                        "properties": {
+                            "use_case_id": {"type": ["string", "null"]},
+                            "case_ids": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                        },
+                    },
+                },
+                "cases": {
+                    "type": "array",
+                    "items": {"$ref": "#/$defs/test_case_row"},
+                },
+                "rejected_case_ids": {
+                    "type": "array", "items": {"type": "string"}
+                },
+                "ai_narrative": {"$ref": "#/$defs/ai_case_narrative"},
+                "regression": {"type": "object"},
+            },
+        },
+        "ai_case_narrative": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": [
+                "advisory_only", "inferred", "status", "narrative",
+                "cited_case_ids", "model", "notice",
+            ],
+            "properties": {
+                "advisory_only": {"const": True},
+                "inferred": {"const": True},
+                "status": {
+                    "enum": ["accepted", "rejected", "unavailable"]
+                },
+                "narrative": {"type": "string"},
+                "cited_case_ids": {
+                    "type": "array", "items": {"type": "string"}
+                },
+                "model": {"type": "string"},
+                "notice": {"type": ["string", "null"]},
+            },
+        },
         "visual_diff": {
             "type": "object",
             "additionalProperties": False,
@@ -754,6 +922,594 @@ def _summary_count(summary: dict[str, Any], status: str, checks: list[dict[str, 
         except (TypeError, ValueError):
             pass
     return sum(_canonical_status(check.get("status")) == status for check in checks)
+
+
+CASE_VERDICTS = (
+    "passed", "failed", "error", "skipped", "manual", "pending",
+    "not_executed", "not_selected",
+)
+
+
+def _case_id_sort_key(case_id: str) -> tuple[Any, ...]:
+    """Natural sort: TC-2 before TC-10; deterministic for any id shape."""
+    parts = re.split(r"(\d+)", str(case_id))
+    return tuple((0, int(part)) if part.isdigit() else (1, part) for part in parts)
+
+
+AI_NARRATIVE_FALLBACK_NOTICE = (
+    "AI case narrative {status}; showing the deterministic per-case "
+    "counts and rows only, which remain authoritative."
+)
+
+
+def validate_case_narrative(
+    narrative: str,
+    section: dict[str, Any],
+    cited_case_ids: Sequence[str] = (),
+) -> str | None:
+    """G4 §3.3 grounding check for the optional AI case narrative.
+
+    Returns a rejection reason, or ``None`` when grounded. Every
+    number in the narrative must be one of the deterministic verdict
+    counts (case/use-case/defect ids are stripped first, so ``TC-005``
+    is not a count claim); percentages/durations therefore reject.
+    Cited case ids must exist in the section. Deterministic and
+    AI-free so ``build_report`` can re-validate any supplied payload.
+    """
+    text = str(narrative or "").strip()
+    if not text:
+        return "empty narrative"
+    rows = [r for r in (section.get("cases") or []) if isinstance(r, dict)]
+    known_ids = {str(r.get("case_id")) for r in rows}
+    unknown = [cid for cid in cited_case_ids if cid not in known_ids]
+    if unknown:
+        return f"cited unknown case id(s): {', '.join(sorted(set(unknown)))}"
+    stripped = re.sub(r"\b(?:TC|UC|DEF)-\d+\b", " ", text, flags=re.IGNORECASE)
+    for row in rows:
+        for key in ("case_id", "use_case_id", "defect_id"):
+            value = row.get(key)
+            if value:
+                stripped = stripped.replace(str(value), " ")
+    counts = section.get("counts") or {}
+    allowed = {
+        float(v) for v in counts.values()
+        if isinstance(v, (int, float)) and not isinstance(v, bool)
+    }
+    for match in re.finditer(r"\d+(?:\.\d+)?", stripped):
+        if float(match.group()) not in allowed:
+            return (
+                f"number {match.group()} does not match any deterministic "
+                f"case count {sorted(int(v) for v in allowed)}"
+            )
+    return None
+
+
+def _normalize_ai_case_narrative(
+    raw: Any, section: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """Validate/force-label an AI narrative payload for ``test_cases``.
+
+    Accepted narratives are re-validated against the deterministic
+    counts here (defense in depth: a caller-supplied payload cannot
+    smuggle hallucinated numbers in); anything failing becomes a
+    ``rejected`` fallback notice with no narrative text. ``rejected``
+    /``unavailable`` payloads keep only their notice.
+    """
+    if section is None or not isinstance(raw, dict):
+        return None
+    status = str(raw.get("status") or "").strip().lower()
+    if status not in ("accepted", "rejected", "unavailable"):
+        return None
+    cited = [
+        str(cid).strip() for cid in (raw.get("cited_case_ids") or [])
+        if str(cid).strip()
+    ][:50]
+    narrative = str(raw.get("narrative") or "").strip()[:2000]
+    notice = str(raw.get("notice") or "").strip()[:500] or None
+    if status == "accepted":
+        reason = validate_case_narrative(narrative, section, cited)
+        if reason is not None:
+            logger.warning("Rejecting AI case narrative: %s", reason)
+            status, narrative, cited = "rejected", "", []
+            notice = AI_NARRATIVE_FALLBACK_NOTICE.format(
+                status=f"rejected ({reason})")
+    else:
+        narrative, cited = "", []
+        if not notice:
+            notice = AI_NARRATIVE_FALLBACK_NOTICE.format(status=status)
+    return {
+        "advisory_only": True,
+        "inferred": True,
+        "status": status,
+        "narrative": narrative,
+        "cited_case_ids": list(dict.fromkeys(cited)),
+        "model": str(raw.get("model") or "")[:128],
+        "notice": notice,
+    }
+
+
+def _case_detail_from_bundle_case(case: Any) -> dict[str, Any]:
+    """Snapshot-shaped detail dict from a live-bundle TestCase."""
+    return {
+        "id": case.id,
+        "use_case_id": case.use_case_id,
+        "title": case.title,
+        "type": case.type,
+        "level": case.level,
+        "technique": case.technique,
+        "box": case.box,
+        "execution": case.execution,
+        "preconditions": list(case.preconditions),
+        "steps": [{"action": s.action, "input": s.input} for s in case.steps],
+        "expected_result": case.expected_result,
+        "expected_source": case.expected_source,
+        "expected_confirmed": case.expected_confirmed,
+        "evidence": [
+            {**e.model_dump(), "citation": e.citation()} for e in case.evidence
+        ],
+        "assertion_strength": None,
+        "concrete_inputs": {},
+    }
+
+
+def _build_test_cases_section(
+    summary: dict[str, Any], workspace_path: Path, project_id: Any
+) -> dict[str, Any] | None:
+    """G4 §3.3 per-case section from stored ``case_results``.
+
+    Detail comes from the plan snapshot persisted with the run
+    (``detail_source == "plan_snapshot"``). Runs predating the G4
+    snapshot fall back to the live case bundle and are labelled
+    ``current_bundle_fallback`` with the old-plan note; when no bundle
+    detail exists either, rows are ``unavailable`` — verdicts/reasons
+    still come from stored results, detail is never invented.
+    Deterministic: rows grouped by use case, sorted by case id;
+    counts recomputed from rows. ``defect_id`` is None until G4
+    step 4 links defects.
+    """
+    case_results = summary.get("case_results")
+    if not isinstance(case_results, dict):
+        return None
+    results = case_results.get("results")
+    if not isinstance(results, dict) or not results:
+        return None
+    case_ids = [
+        str(cid) for cid in (case_results.get("case_ids") or [])
+        if str(cid) in results
+    ]
+    if not case_ids:
+        case_ids = sorted((str(cid) for cid in results), key=_case_id_sort_key)
+    snapshot = {
+        str(c["id"]): c
+        for c in (case_results.get("cases") or [])
+        if isinstance(c, dict) and c.get("id")
+    }
+    rich = bool(case_results.get("snapshot_rich")) and all(
+        "expected_result" in snapshot.get(cid, {}) for cid in case_ids
+    )
+    declined = case_results.get("declined") or {}
+    if not isinstance(declined, dict):
+        declined = {}
+
+    live_detail: dict[str, dict[str, Any]] = {}
+    if not rich and project_id:
+        try:
+            from asta.cases.storage import load_cases
+
+            bundle = load_cases(workspace_path, str(project_id))
+        except Exception:
+            bundle = None
+        if bundle is not None:
+            live_detail = {
+                case.id: _case_detail_from_bundle_case(case)
+                for case in bundle.cases
+            }
+
+    rows: list[dict[str, Any]] = []
+    for case_id in case_ids:
+        entry = results.get(case_id)
+        if not isinstance(entry, dict):
+            entry = {}
+        verdict = str(entry.get("status") or "error").lower()
+        if verdict not in CASE_VERDICTS:
+            verdict = "error"
+        if rich and case_id in snapshot:
+            detail, detail_source = snapshot[case_id], "plan_snapshot"
+        elif case_id in live_detail:
+            detail = dict(live_detail[case_id])
+            # Thin snapshot identity (title/type/…) is plan-era truth;
+            # only the rich fields come from the current bundle.
+            thin = snapshot.get(case_id) or {}
+            for key in ("use_case_id", "title", "type", "level",
+                        "technique", "execution"):
+                if thin.get(key):
+                    detail[key] = thin[key]
+            detail_source = "current_bundle_fallback"
+        elif case_id in snapshot:
+            detail, detail_source = snapshot[case_id], "unavailable"
+        else:
+            detail, detail_source = {}, "unavailable"
+
+        message = str(entry.get("message") or "")
+        reason = entry.get("reason")
+        if not reason and verdict in ("manual", "pending", "not_executed",
+                                       "not_selected", "skipped"):
+            reason = message or None
+        actual = entry.get("actual")
+        if actual is None and "actual" not in entry:
+            # Pre-G4 stored entry: derive only from recorded data.
+            if verdict == "passed" and entry.get("node_id"):
+                actual = f"assertions passed (node {entry['node_id']})"
+            elif verdict in ("failed", "error", "skipped") and message:
+                actual = message.splitlines()[0].strip() or None
+        expected_source = detail.get("expected_source") or entry.get(
+            "expected_source")
+        expected_confirmed = bool(
+            detail.get("expected_confirmed", entry.get("expected_confirmed")))
+        assertion_strength = detail.get("assertion_strength") or entry.get(
+            "assertion_strength")
+        if isinstance(entry.get("weak_assertions"), bool):
+            weak = entry["weak_assertions"]
+        else:
+            weak = (
+                verdict in ("passed", "failed", "error")
+                and assertion_strength in (None, "weak")
+                and expected_source == "inferred"
+                and not expected_confirmed
+            )
+        duration = entry.get("duration_seconds")
+        if isinstance(duration, bool) or not isinstance(
+                duration, (int, float)) or duration < 0:
+            duration = None
+        attempt = entry.get("attempt")
+        if isinstance(attempt, bool) or not isinstance(attempt, int):
+            attempt = None
+        attempt_number = entry.get("attempt_number")
+        if isinstance(attempt_number, bool) or not isinstance(
+                attempt_number, int):
+            attempt_number = None
+        evidence = []
+        for item in detail.get("evidence") or []:
+            if not isinstance(item, dict):
+                continue
+            evidence.append({
+                "file": item.get("file"),
+                "line_start": item.get("line_start"),
+                "line_end": item.get("line_end"),
+                "symbol": item.get("symbol"),
+                "route": item.get("route"),
+                "url": item.get("url"),
+                "note": item.get("note"),
+                "citation": str(item.get("citation") or "(no citation)"),
+            })
+        steps = [
+            {"action": str(s.get("action") or ""),
+             "input": str(s.get("input") or "")}
+            for s in (detail.get("steps") or []) if isinstance(s, dict)
+        ]
+        concrete_inputs = detail.get("concrete_inputs")
+        rows.append({
+            "case_id": case_id,
+            "use_case_id": detail.get("use_case_id"),
+            "title": detail.get("title"),
+            "type": detail.get("type"),
+            "level": detail.get("level"),
+            "technique": detail.get("technique"),
+            "box": detail.get("box"),
+            "execution": detail.get("execution"),
+            "preconditions": [
+                str(p) for p in (detail.get("preconditions") or [])],
+            "steps": steps,
+            "expected_result": detail.get("expected_result"),
+            "expected_source": expected_source,
+            "expected_confirmed": expected_confirmed,
+            "evidence": evidence,
+            "assertion_strength": assertion_strength,
+            "concrete_inputs": (
+                concrete_inputs if isinstance(concrete_inputs, dict) else {}),
+            "verdict": verdict,
+            "reason": str(reason) if reason else None,
+            "actual": str(actual) if actual else None,
+            "failure_detail": (
+                str(entry["failure_detail"])
+                if entry.get("failure_detail") else None),
+            "message": message,
+            "duration_seconds": (
+                float(duration) if duration is not None else None),
+            "attempt": attempt,
+            "attempt_number": attempt_number,
+            "node_id": entry.get("node_id"),
+            "check_id": entry.get("check_id"),
+            "declined": bool(entry.get("declined", case_id in declined)),
+            "weak_assertions": weak,
+            "weak_reason": (
+                str(entry["weak_reason"]) if entry.get("weak_reason")
+                else ("weak assertions — expected result inferred, "
+                      "not user-confirmed" if weak else None)),
+            "detail_source": detail_source,
+            "defect_id": entry.get("defect_id") or None,
+            "selection_reasons": [
+                str(r) for r in (
+                    ((case_results.get("regression") or {}).get("reasons")
+                     or {}).get(case_id) or []
+                )
+            ],
+        })
+
+    # G4 step 4: link stored defects into rows when available.
+    # Signature match first (same case, same failure), then a defect
+    # whose history records this run for the case. Read-only here;
+    # creation happens in the report/defects commands (idempotent).
+    if project_id:
+        try:
+            from asta.defects.models import defect_signature_for_row
+            from asta.defects.storage import load_defects
+
+            defect_bundle = load_defects(workspace_path, str(project_id))
+        except Exception:
+            defect_bundle = None
+        if defect_bundle is not None and defect_bundle.defects:
+            by_signature = {d.signature: d.id for d in defect_bundle.defects}
+            run_id = str(summary.get("run_id") or "")
+            for row in rows:
+                if row.get("defect_id"):
+                    continue
+                linked = by_signature.get(defect_signature_for_row(row))
+                if linked is None and run_id:
+                    for defect in defect_bundle.defects:
+                        if defect.case_id == row["case_id"] and any(
+                            entry.run_id == run_id
+                            for entry in defect.history
+                        ):
+                            linked = defect.id
+                            break
+                if linked:
+                    row["defect_id"] = linked
+    rows.sort(key=lambda r: (
+        r["use_case_id"] is None,
+        str(r["use_case_id"] or ""),
+        _case_id_sort_key(r["case_id"]),
+    ))
+    counts = dict.fromkeys(CASE_VERDICTS, 0)
+    for row in rows:
+        counts[row["verdict"]] += 1
+    counts["total"] = len(rows)
+    groups: list[dict[str, Any]] = []
+    for row in rows:
+        if not groups or groups[-1]["use_case_id"] != row["use_case_id"]:
+            groups.append({"use_case_id": row["use_case_id"], "case_ids": []})
+        groups[-1]["case_ids"].append(row["case_id"])
+    sources = {row["detail_source"] for row in rows}
+    if sources == {"plan_snapshot"}:
+        section_source, note = "plan_snapshot", None
+    elif "current_bundle_fallback" in sources:
+        from asta.cases.plan import OLD_PLAN_DETAIL_NOTE
+
+        section_source, note = "current_bundle_fallback", OLD_PLAN_DETAIL_NOTE
+    else:
+        section_source = "unavailable"
+        note = (
+            "case detail unavailable (plan predates G4 snapshot and no "
+            "current case bundle detail was found); verdicts and "
+            "reasons are from stored run results"
+        )
+    section: dict[str, Any] = {
+        "counts": counts,
+        "detail_source": section_source,
+        "detail_note": note,
+        "groups": groups,
+        "cases": rows,
+        "rejected_case_ids": [
+            str(cid) for cid in (case_results.get("rejected_case_ids") or [])],
+    }
+    if isinstance(case_results.get("regression"), dict):
+        section["regression"] = case_results["regression"]
+    return section
+
+
+def _render_test_cases_html(report: dict[str, Any]) -> str:
+    """G4 §3.3 HTML per-case section: badges, <details>, evidence.
+
+    Server-rendered (no JS dependency) from the deterministic
+    ``test_cases`` section; every value escaped. Non-passed cases are
+    expanded by default, passed cases compact behind ``<details>``.
+    Evidence URLs link only for http(s); file citations stay text —
+    no invented links into the target repo.
+    """
+    section = report.get("test_cases")
+    if not isinstance(section, dict) or not section.get("cases"):
+        return ""
+    esc = lambda v: html.escape(str(v if v is not None else ""), quote=True)  # noqa: E731
+    rows = [r for r in section["cases"] if isinstance(r, dict)]
+    counts = section.get("counts") or {}
+    parts = [
+        '<section class="test-cases-panel" aria-label="Test Cases">',
+        "<h2>Test Cases</h2>",
+        '<p class="tc-counts">'
+        + " &middot; ".join(
+            f"{esc(v)}={int(counts.get(v, 0))}"
+            for v in CASE_VERDICTS if counts.get(v)
+        )
+        + f" &middot; total={len(rows)}</p>",
+    ]
+    if section.get("detail_note"):
+        parts.append(
+            f'<p class="tc-detail-note">{esc(section["detail_note"])}</p>')
+    narrative = section.get("ai_narrative")
+    if isinstance(narrative, dict):
+        if narrative.get("status") == "accepted" and narrative.get("narrative"):
+            cited = ", ".join(
+                f"<code>{esc(cid)}</code>"
+                for cid in narrative.get("cited_case_ids") or []
+            )
+            parts.append(
+                '<div class="ai-narrative-card">'
+                "<h3>AI Case Narrative (Inferred &mdash; "
+                "Non-Authoritative)</h3>"
+                f'<span class="ai-badge">Advisory Only &bull; '
+                f'{esc(narrative.get("model") or "configured-model")}</span>'
+                f"<p>{esc(narrative['narrative'])}</p>"
+                + (f"<p><strong>Cited cases:</strong> {cited}</p>" if cited else "")
+                + "</div>"
+            )
+        elif narrative.get("notice"):
+            parts.append(
+                f'<p class="tc-ai-fallback">{esc(narrative["notice"])}</p>')
+    if section.get("rejected_case_ids"):
+        parts.append(
+            "<p><strong>Rejected cases (not in plan):</strong> "
+            + ", ".join(
+                f"<code>{esc(cid)}</code>"
+                for cid in section["rejected_case_ids"])
+            + "</p>"
+        )
+    by_id = {str(r.get("case_id")): r for r in rows}
+    groups = section.get("groups") or [
+        {"use_case_id": None, "case_ids": [r["case_id"] for r in rows]}]
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        group_rows = [
+            by_id[cid] for cid in group.get("case_ids") or [] if cid in by_id
+        ]
+        if not group_rows:
+            continue
+        parts.append(
+            f"<h3>Use case {esc(group.get('use_case_id') or '—')}</h3>")
+        parts.append(
+            '<table class="tc-table"><thead><tr><th>Case</th>'
+            "<th>Title</th><th>Type / Level / Technique</th>"
+            "<th>Verdict</th><th>Duration</th><th>Flags</th>"
+            "<th>Detail</th></tr></thead><tbody>"
+        )
+        for row in group_rows:
+            verdict = str(row.get("verdict") or "error")
+            flags: list[str] = []
+            if row.get("weak_assertions"):
+                flags.append(
+                    '<span class="tc-flag tc-flag-weak">'
+                    "weak assertions</span>")
+            if row.get("expected_confirmed"):
+                flags.append(
+                    '<span class="tc-flag tc-flag-confirmed">'
+                    "expected user-confirmed</span>")
+            elif row.get("expected_source") == "inferred":
+                flags.append(
+                    '<span class="tc-flag tc-flag-inferred">'
+                    "expected inferred</span>")
+            if row.get("declined"):
+                flags.append(
+                    '<span class="tc-flag">codegen declined</span>')
+            if row.get("defect_id"):
+                flags.append(
+                    f'<span class="tc-flag tc-flag-defect">'
+                    f'defect {esc(row["defect_id"])}</span>')
+            duration = row.get("duration_seconds")
+            duration_text = (
+                f"{float(duration):.3f}s"
+                if isinstance(duration, (int, float))
+                and not isinstance(duration, bool) else "—"
+            )
+            provenance = str(row.get("expected_source") or "unknown")
+            if row.get("expected_confirmed"):
+                provenance += ", user-confirmed"
+            detail: list[str] = []
+            if row.get("preconditions"):
+                detail.append(
+                    "<p><strong>Preconditions:</strong></p><ul>"
+                    + "".join(
+                        f"<li>{esc(p)}</li>" for p in row["preconditions"])
+                    + "</ul>")
+            if row.get("steps"):
+                items = []
+                for step in row["steps"]:
+                    if not isinstance(step, dict):
+                        continue
+                    step_input = (
+                        f" (input: {esc(step['input'])})"
+                        if step.get("input") else ""
+                    )
+                    items.append(
+                        f"<li>{esc(step.get('action'))}{step_input}</li>")
+                detail.append(
+                    "<p><strong>Steps:</strong></p><ol>"
+                    + "".join(items) + "</ol>")
+            if row.get("concrete_inputs"):
+                detail.append(
+                    "<p><strong>Concrete inputs:</strong> <code>"
+                    + esc(json.dumps(row["concrete_inputs"], sort_keys=True))
+                    + "</code></p>")
+            detail.append(
+                f"<p><strong>Expected ({esc(provenance)}):</strong> "
+                f"{esc(row.get('expected_result') or 'not recorded')}</p>")
+            detail.append(
+                "<p><strong>Actual:</strong> "
+                f"{esc(row.get('actual') or 'not recorded')}</p>")
+            if row.get("reason"):
+                detail.append(
+                    f"<p><strong>Reason:</strong> {esc(row['reason'])}</p>")
+            if row.get("weak_assertions") and row.get("weak_reason"):
+                detail.append(
+                    "<p><strong>Weak assertions:</strong> "
+                    f"{esc(row['weak_reason'])}</p>")
+            meta = []
+            if row.get("attempt") is not None:
+                meta.append(f"attempts={esc(row['attempt'])}")
+            if row.get("node_id"):
+                meta.append(f"node <code>{esc(row['node_id'])}</code>")
+            if row.get("check_id"):
+                meta.append(f"check <code>{esc(row['check_id'])}</code>")
+            if row.get("detail_source") != "plan_snapshot":
+                meta.append(f"detail source {esc(row.get('detail_source'))}")
+            if meta:
+                detail.append(
+                    "<p><strong>Evidence:</strong> "
+                    + " &middot; ".join(meta) + "</p>")
+            evidence_items = []
+            for ev in row.get("evidence") or []:
+                if not isinstance(ev, dict):
+                    continue
+                url = str(ev.get("url") or "")
+                citation = esc(ev.get("citation") or "(no citation)")
+                if url.startswith(("http://", "https://")):
+                    evidence_items.append(
+                        f'<li><a href="{esc(url)}" rel="noopener">'
+                        f"{citation}</a></li>")
+                else:
+                    extra = " ".join(
+                        esc(ev[k]) for k in ("symbol", "route", "note")
+                        if ev.get(k)
+                    )
+                    evidence_items.append(
+                        f"<li><code>{citation}</code>"
+                        + (f" {extra}" if extra else "") + "</li>")
+            if evidence_items:
+                detail.append(
+                    "<ul class=\"tc-evidence\">"
+                    + "".join(evidence_items) + "</ul>")
+            if row.get("failure_detail"):
+                detail.append(
+                    "<p><strong>Failure detail:</strong></p>"
+                    f"<pre>{esc(row['failure_detail'])}</pre>")
+            open_attr = "" if verdict == "passed" else " open"
+            parts.append(
+                "<tr>"
+                f"<td><code>{esc(row.get('case_id'))}</code></td>"
+                f"<td>{esc(row.get('title') or '—')}</td>"
+                f"<td>{esc(row.get('type') or '—')} / "
+                f"{esc(row.get('level') or '—')} / "
+                f"{esc(row.get('technique') or '—')}</td>"
+                f'<td><span class="status status-{esc(verdict)}">'
+                f"{esc(verdict)}</span></td>"
+                f"<td>{duration_text}</td>"
+                f"<td>{' '.join(flags) or '—'}</td>"
+                f"<td><details{open_attr}><summary>Details</summary>"
+                + "".join(detail)
+                + "</details></td></tr>"
+            )
+        parts.append("</tbody></table>")
+    parts.append("</section>")
+    return "".join(parts)
 
 
 class ReportComposer:
@@ -1126,6 +1882,7 @@ class ReportComposer:
         artifact_manager: Any = None,
         ai_diagnosis: dict[str, Any] | None = None,
         ai_triage: dict[str, Any] | None = None,
+        ai_case_narrative: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         run_id = _safe_run_id(summary.get("run_id"))
         raw_checks = summary.get("checks") or []
@@ -1570,7 +2327,38 @@ class ReportComposer:
                 "details": gate_details,
             }
 
+        # G4 §3.3: per-test-case section from stored case results.
+        test_cases_section = _build_test_cases_section(
+            summary,
+            self.workspace_path,
+            summary.get("project_id") or project.get("id"),
+        )
+        # G4 step 3: optional AI narrative, re-validated against the
+        # deterministic counts; merged before redaction below so any
+        # echoed secret is redacted with the rest of the report.
+        normalized_narrative = _normalize_ai_case_narrative(
+            ai_case_narrative, test_cases_section)
+        if test_cases_section is not None and normalized_narrative is not None:
+            test_cases_section["ai_narrative"] = normalized_narrative
+
         limitations = []
+        if test_cases_section is not None:
+            if test_cases_section["detail_note"]:
+                limitations.append(
+                    "Test Cases: " + test_cases_section["detail_note"] + "."
+                )
+            tc_counts = test_cases_section["counts"]
+            not_run = (
+                tc_counts["manual"] + tc_counts["pending"]
+                + tc_counts["not_executed"] + tc_counts["not_selected"]
+            )
+            if not_run:
+                limitations.append(
+                    f"{not_run} approved test case(s) were manual, "
+                    "pending, not executed, or not selected in this "
+                    "run; see the Test Cases section for per-case "
+                    "reasons."
+                )
         if summary_excluded:
             limitations.append(
                 "Excluded checks (not executed): " + ", ".join(summary_excluded) + "."
@@ -1686,6 +2474,11 @@ class ReportComposer:
                 else {}
             ),
             "checks": checks,
+            **(
+                {"test_cases": test_cases_section}
+                if test_cases_section is not None
+                else {}
+            ),
             "findings": findings,
             **({"visual_diffs": visual_diffs} if visual_diffs else {}),
             "evidence": sorted(evidence_by_id.values(), key=lambda item: item["artifact_id"]),
@@ -1786,6 +2579,7 @@ class ReportComposer:
         extra_canaries: Iterable[str] = (),
         ai_diagnosis: dict[str, Any] | None = None,
         ai_triage: dict[str, Any] | None = None,
+        ai_case_narrative: dict[str, Any] | None = None,
         replay: bool = False,
         prebuilt_report: dict[str, Any] | None = None,
     ) -> list[GeneratedReport]:
@@ -1823,6 +2617,7 @@ class ReportComposer:
                 artifact_manager=persistence.artifact_manager,
                 ai_diagnosis=None if replay else ai_diagnosis,
                 ai_triage=None if replay else ai_triage,
+                ai_case_narrative=None if replay else ai_case_narrative,
             )
         )
         base = (
@@ -2096,6 +2891,200 @@ class ReportComposer:
                             f"  - Evidence `{evidence['artifact_id']}` SHA-256 `{evidence['sha256'] or 'not recorded'}` "
                             f"({evidence['integrity']})."
                         )
+        test_cases = report.get("test_cases")
+        if isinstance(test_cases, dict) and test_cases.get("cases"):
+            tc_rows = [
+                row for row in test_cases["cases"] if isinstance(row, dict)
+            ]
+            if domain is not None:
+                tc_rows = [
+                    row for row in tc_rows
+                    if str(row.get("type") or "").casefold()
+                    == domain.casefold()
+                ]
+            if tc_rows:
+                lines.extend(["", "## Test Cases", ""])
+                tc_counts = {
+                    verdict: sum(
+                        row["verdict"] == verdict for row in tc_rows)
+                    for verdict in CASE_VERDICTS
+                }
+                lines.append(
+                    "- **Counts:** "
+                    + ", ".join(
+                        f"{verdict}={tc_counts[verdict]}"
+                        for verdict in CASE_VERDICTS if tc_counts[verdict]
+                    )
+                    + f", total={len(tc_rows)}"
+                )
+                if test_cases.get("detail_note"):
+                    lines.append(f"- **Detail:** {md(test_cases['detail_note'])}")
+                regression = test_cases.get("regression")
+                if isinstance(regression, dict):
+                    lines.append(
+                        "- **Regression selection:** changed since "
+                        f"`{md(regression.get('changed_since'))}`; "
+                        f"selected {len(regression.get('selected_case_ids') or [])}, "
+                        f"not selected {len(regression.get('not_selected') or [])}"
+                        + (
+                            f"; {md(regression['fallback_reason'])}"
+                            if regression.get("fallback_reason") else ""
+                        )
+                    )
+                narrative = test_cases.get("ai_narrative")
+                if isinstance(narrative, dict):
+                    if narrative.get("status") == "accepted" and narrative.get(
+                            "narrative"):
+                        lines.extend([
+                            "",
+                            "> **AI Case Narrative (Inferred \u2014 "
+                            "Non-Authoritative, advisory only, model: "
+                            f"`{md(narrative.get('model') or 'configured-model')}`):** "
+                            f"{md(narrative['narrative'])}",
+                        ])
+                        if narrative.get("cited_case_ids"):
+                            lines.append(
+                                "> Cited cases: " + ", ".join(
+                                    f"`{md(cid)}`"
+                                    for cid in narrative["cited_case_ids"]))
+                    elif narrative.get("notice"):
+                        lines.append(
+                            f"- **AI narrative:** {md(narrative['notice'])}")
+                lines.extend([
+                    "",
+                    "| Case | Use case | Title | Type / Level / Technique "
+                    "| Verdict | Duration | Flags |",
+                    "|---|---|---|---|---|---:|---|",
+                ])
+                for row in tc_rows:
+                    flags = []
+                    if row.get("weak_assertions"):
+                        flags.append("weak assertions")
+                    if row.get("expected_confirmed"):
+                        flags.append("expected user-confirmed")
+                    elif row.get("expected_source") == "inferred":
+                        flags.append("expected inferred")
+                    if row.get("declined"):
+                        flags.append("codegen declined")
+                    if row.get("defect_id"):
+                        flags.append(f"defect {row['defect_id']}")
+                    duration = row.get("duration_seconds")
+                    lines.append(
+                        f"| `{md(row['case_id'])}` "
+                        f"| {md(row.get('use_case_id') or '—')} "
+                        f"| {md(row.get('title') or '—')} "
+                        f"| {md(row.get('type') or '—')} / "
+                        f"{md(row.get('level') or '—')} / "
+                        f"{md(row.get('technique') or '—')} "
+                        f"| **{md(row['verdict'])}** "
+                        f"| {f'{duration:.3f}s' if isinstance(duration, (int, float)) else '—'} "
+                        f"| {md(', '.join(flags) or '—')} |"
+                    )
+                # Detail: failed/error/skipped/pending/not_executed/
+                # manual expanded; passed compact (expected vs actual
+                # still shown for every case).
+                lines.extend(["", "### Test case details", ""])
+                for row in tc_rows:
+                    verdict = row["verdict"]
+                    expected = row.get("expected_result") or "not recorded"
+                    provenance = row.get("expected_source") or "unknown"
+                    if row.get("expected_confirmed"):
+                        provenance += ", user-confirmed"
+                    actual = row.get("actual") or "not recorded"
+                    if verdict == "passed":
+                        weak = (
+                            f" [{row['weak_reason']}]"
+                            if row.get("weak_assertions") else ""
+                        )
+                        node = (
+                            f" Node `{md(row['node_id'])}`."
+                            if row.get("node_id") else ""
+                        )
+                        selected_because = (
+                            " Selected because: "
+                            + md("; ".join(row["selection_reasons"]))
+                            + "."
+                            if row.get("selection_reasons") else ""
+                        )
+                        lines.append(
+                            f"- **`{md(row['case_id'])}` passed** — "
+                            f"expected ({md(provenance)}): {md(expected)}; "
+                            f"actual: {md(actual)}.{node}{md(weak)}"
+                            f"{selected_because}"
+                        )
+                        continue
+                    lines.extend([
+                        f"#### `{md(row['case_id'])}` "
+                        f"{md(row.get('title') or '')} — {md(verdict)}",
+                        "",
+                    ])
+                    if row.get("preconditions"):
+                        lines.append("- **Preconditions:**")
+                        lines.extend(
+                            f"  - {md(p)}" for p in row["preconditions"])
+                    if row.get("steps"):
+                        lines.append("- **Steps:**")
+                        for idx, step in enumerate(row["steps"], 1):
+                            step_input = (
+                                f" (input: {md(step['input'])})"
+                                if step.get("input") else ""
+                            )
+                            lines.append(
+                                f"  {idx}. {md(step['action'])}{step_input}")
+                    if row.get("concrete_inputs"):
+                        lines.append(
+                            "- **Concrete inputs:** `"
+                            + md(json.dumps(
+                                row["concrete_inputs"], sort_keys=True))
+                            + "`"
+                        )
+                    lines.append(
+                        f"- **Expected ({md(provenance)}):** {md(expected)}")
+                    lines.append(f"- **Actual:** {md(actual)}")
+                    if row.get("reason"):
+                        lines.append(f"- **Reason:** {md(row['reason'])}")
+                    if row.get("selection_reasons"):
+                        lines.append(
+                            "- **Selected because:** "
+                            + md("; ".join(row["selection_reasons"])))
+                    if row.get("weak_assertions"):
+                        lines.append(
+                            f"- **Weak assertions:** {md(row['weak_reason'])}")
+                    duration = row.get("duration_seconds")
+                    if isinstance(duration, (int, float)):
+                        lines.append(f"- **Duration:** {duration:.3f}s")
+                    if row.get("attempt") is not None:
+                        attempt_line = f"- **Attempts:** {row['attempt']}"
+                        if row.get("attempt_number") is not None:
+                            attempt_line += (
+                                f" (latest attempt "
+                                f"{row['attempt_number']})")
+                        lines.append(attempt_line)
+                    if row.get("node_id"):
+                        lines.append(f"- **Node:** `{md(row['node_id'])}`")
+                    if row.get("check_id"):
+                        lines.append(f"- **Check:** `{md(row['check_id'])}`")
+                    if row.get("evidence"):
+                        citations = ", ".join(
+                            f"`{md(e['citation'])}`"
+                            for e in row["evidence"])
+                        lines.append(f"- **Evidence:** {citations}")
+                    if row.get("detail_source") != "plan_snapshot":
+                        lines.append(
+                            f"- **Detail source:** "
+                            f"{md(row['detail_source'])}")
+                    if row.get("failure_detail"):
+                        detail_text = html.escape(
+                            str(row["failure_detail"]), quote=False
+                        ).replace("```", "` ` `")
+                        lines.extend([
+                            "- **Failure detail:**",
+                            "",
+                            "```text",
+                            detail_text,
+                            "```",
+                        ])
+                    lines.append("")
         lines.extend(["", "## Findings", ""])
         findings = [
             finding
@@ -2376,6 +3365,7 @@ class ReportComposer:
                 + "</section>"
             )
 
+        test_cases_panel = _render_test_cases_html(report)
         triage_info = report.get("triage")
         bug_cards = report.get("bug_cards") or []
         triage_panel = ""
@@ -2466,6 +3456,22 @@ class ReportComposer:
         .status-inconclusive {{ background: #e2d9f3; color: #383838; }}
         .status-unsupported {{ background: #ffe0b2; color: #e65100; }}
         .status-error {{ background: #f8d7da; color: #721c24; }}
+        .status-manual {{ background: #e2e3e5; color: #383d41; }}
+        .status-pending {{ background: #fff3cd; color: #856404; }}
+        .status-not_executed {{ background: #ffe0b2; color: #7a3b00; }}
+        .status-not_selected {{ background: #e2e3e5; color: #383d41; }}
+        .test-cases-panel {{ margin: 18px 0; }}
+        .test-cases-panel h2 {{ margin: 0 0 8px; font-size: 1.2rem; }}
+        .tc-counts {{ font-weight: 600; }}
+        .tc-detail-note, .tc-ai-fallback {{ color: #856404; background: #fff9ec; border: 1px solid #f0c36d; border-radius: 6px; padding: 8px 12px; }}
+        .ai-narrative-card {{ background: #fff9ec; border: 1px solid #f0c36d; border-left: 4px solid #d97706; border-radius: 6px; padding: 12px 16px; margin-bottom: 14px; }}
+        .tc-flag {{ display: inline-block; margin: 1px 2px; padding: 2px 8px; border-radius: 999px; font-size: 0.72rem; font-weight: 600; background: #e2e3e5; color: #383d41; }}
+        .tc-flag-weak, .tc-flag-inferred {{ background: #fff3cd; color: #856404; }}
+        .tc-flag-confirmed {{ background: #d4edda; color: #155724; }}
+        .tc-flag-defect {{ background: #f8d7da; color: #721c24; }}
+        .tc-table details {{ max-width: 560px; }}
+        .tc-table pre {{ white-space: pre-wrap; word-break: break-word; background: #f8f9fa; padding: 8px; border-radius: 4px; font-size: 0.8rem; }}
+        .tc-evidence {{ margin: 6px 0 6px 18px; font-size: 0.85rem; }}
         .details-btn {{ background: none; border: 1px solid #667eea; color: #667eea; padding: 4px 12px; border-radius: 4px; cursor: pointer; font-size: 0.8rem; }}
         .details-btn:hover {{ background: #667eea; color: white; }}
         .modal {{ display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.5); z-index: 1000; justify-content: center; align-items: center; }}
@@ -2524,6 +3530,7 @@ class ReportComposer:
         </div>
         <main>
             {coverage_section}
+            {test_cases_panel}
             {triage_panel}
             {ai_diagnosis_panel}
             <section id="visual-diffs-section" class="visual-diffs-panel" aria-label="Visual Diff Comparisons" hidden></section>

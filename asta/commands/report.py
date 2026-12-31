@@ -42,7 +42,7 @@ from asta.reporting import ReportComposer, ReportError
     "--ai/--no-ai",
     "ai_enabled",
     default=None,
-    help="Enable or disable AI failure diagnosis when failures exist (forced OFF on --replay).",
+    help="Enable or disable AI failure diagnosis when failures exist; explicit --ai also enables the advisory per-case narrative (forced OFF on --replay).",
 )
 @click.option(
     "--model",
@@ -157,6 +157,7 @@ def sta_report(
     summary, project = selected
     ai_diagnosis_dict: dict | None = None
     ai_triage_dict: dict | None = None
+    ai_case_narrative_dict: dict | None = None
     has_non_passing = any(
         (chk.get("status") if isinstance(chk, dict) else None)
         in {"Failed", "Flaky", "Blocked", "Error"}
@@ -167,7 +168,15 @@ def sta_report(
     )
     provisional_report: dict | None = None
     final_triage = None
-    if not replay and has_non_passing and ai_enabled is not False:
+    # G4 step 3: the advisory case narrative is opt-in only — explicit
+    # --ai (never the config-auto default) and a case-plan run.
+    want_case_narrative = (
+        not replay and ai_enabled is True
+        and isinstance(summary.get("case_results"), dict)
+    )
+    if not replay and ai_enabled is not False and (
+        has_non_passing or want_case_narrative
+    ):
         diag_project_path = (
             Path(project["source_path"])
             if project_arg is None and isinstance(project, dict) and project.get("source_path")
@@ -182,7 +191,10 @@ def sta_report(
             model_override=model_override,
         )
         if effective_ai and llm_client is not None:
-            from asta.ai.advisor import diagnose_report_with_ai
+            from asta.ai.advisor import (
+                diagnose_report_with_ai,
+                narrate_case_results_with_ai,
+            )
 
             provisional_report = composer.build_report(
                 summary,
@@ -191,15 +203,23 @@ def sta_report(
             )
             det_triage = build_triage_report(provisional_report)
             final_triage = det_triage
-            diag = diagnose_report_with_ai(
-                provisional_report,
-                llm_client=llm_client,
-                ai_enabled=True,
-                confirm_remote_cb=confirm_remote_cb,
-            )
-            if diag is not None:
-                ai_diagnosis_dict = diag.model_dump()
-            if det_triage.clusters:
+            if has_non_passing:
+                diag = diagnose_report_with_ai(
+                    provisional_report,
+                    llm_client=llm_client,
+                    ai_enabled=True,
+                    confirm_remote_cb=confirm_remote_cb,
+                )
+                if diag is not None:
+                    ai_diagnosis_dict = diag.model_dump()
+            if want_case_narrative:
+                ai_case_narrative_dict = narrate_case_results_with_ai(
+                    provisional_report,
+                    llm_client=llm_client,
+                    ai_enabled=True,
+                    confirm_remote_cb=confirm_remote_cb,
+                )
+            if has_non_passing and det_triage.clusters:
                 from asta.ai.triage import explain_triage_with_ai
 
                 final_triage = explain_triage_with_ai(
@@ -211,17 +231,44 @@ def sta_report(
                 )
                 ai_triage_dict = final_triage.model_dump()
 
+    # G4 step 4: deterministic defect creation from stored case
+    # results at report time (idempotent; replay stays read-only).
+    # Runs before generation so defect ids link into the report rows.
+    if not replay and isinstance(summary.get("case_results"), dict):
+        defect_project_id = summary.get("project_id") or (
+            project.get("id") if isinstance(project, dict) else None)
+        if defect_project_id:
+            from asta.defects.service import sync_defects_from_report
+
+            defect_source = provisional_report or composer.build_report(
+                summary,
+                project,
+                artifact_manager=PersistenceManager(
+                    workspace_path).artifact_manager,
+            )
+            sync_defects_from_report(
+                workspace_path, str(defect_project_id),
+                defect_source, summary=summary)
+            # Force the generation report to rebuild so defect ids
+            # link into its per-case rows.
+            provisional_report = None
+
     try:
         artifact_manager = PersistenceManager(workspace_path).artifact_manager
         report_for_generation = (
             provisional_report
-            if provisional_report is not None and ai_diagnosis_dict is None and ai_triage_dict is None
+            if provisional_report is not None
+            and ai_diagnosis_dict is None
+            and ai_triage_dict is None
+            and ai_case_narrative_dict is None
             else composer.build_report(
                 summary,
                 project,
                 artifact_manager=artifact_manager,
                 ai_diagnosis=None if replay else ai_diagnosis_dict,
                 ai_triage=None if replay else ai_triage_dict,
+                ai_case_narrative=(
+                    None if replay else ai_case_narrative_dict),
             )
         )
         generated = composer.generate(
@@ -231,6 +278,7 @@ def sta_report(
             output_dir=output_dir,
             ai_diagnosis=ai_diagnosis_dict,
             ai_triage=ai_triage_dict,
+            ai_case_narrative=ai_case_narrative_dict,
             replay=replay,
             prebuilt_report=report_for_generation,
         )
@@ -288,6 +336,10 @@ def sta_report(
             else {}
         ),
         **({"ai_diagnosis": ai_diagnosis_dict} if ai_diagnosis_dict is not None else {}),
+        **(
+            {"ai_case_narrative": ai_case_narrative_dict}
+            if ai_case_narrative_dict is not None else {}
+        ),
         "generated_reports": [
             {
                 "path": str(item.path),
@@ -325,6 +377,14 @@ def sta_report(
                 click.echo(
                     f"  [{card.severity.upper()}] {card.bug_id} ({card.category}): {card.title}"
                 )
+        if ai_case_narrative_dict is not None:
+            click.echo()
+            if ai_case_narrative_dict.get("status") == "accepted":
+                click.echo(
+                    "--- AI Case Narrative (Inferred — Non-Authoritative) ---")
+                click.echo(f"  {ai_case_narrative_dict.get('narrative', '')}")
+            else:
+                click.echo(f"  {ai_case_narrative_dict.get('notice', '')}")
         if ai_diagnosis_dict is not None:
             click.echo()
             click.echo("--- AI Failure Diagnosis (Inferred — Non-Authoritative) ---")

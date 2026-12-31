@@ -389,3 +389,118 @@ export interface CodegenBundle {
     message: string;
   };
 }
+
+export interface RunCaseEvidence {
+  file: string | null;
+  line_start: number | null;
+  line_end: number | null;
+  symbol: string | null;
+  route: string | null;
+  url: string | null;
+  note: string | null;
+  citation: string;
+}
+
+export interface RunCaseRow {
+  case_id: string;
+  use_case_id: string | null;
+  title: string | null;
+  type: string | null;
+  level: string | null;
+  technique: string | null;
+  box: string | null;
+  execution: string | null;
+  preconditions: string[];
+  steps: TestCaseStep[];
+  expected_result: string | null;
+  expected_source: string | null;
+  expected_confirmed: boolean;
+  evidence: RunCaseEvidence[];
+  assertion_strength: string | null;
+  concrete_inputs: Record<string, unknown>;
+  verdict: string;
+  reason: string | null;
+  actual: string | null;
+  failure_detail: string | null;
+  message: string;
+  duration_seconds: number | null;
+  attempt: number | null;
+  attempt_number: number | null;
+  node_id: string | null;
+  check_id: string | null;
+  declined: boolean;
+  weak_assertions: boolean;
+  weak_reason: string | null;
+  detail_source: string;
+  defect_id: string | null;
+  selection_reasons: string[];
+}
+
+export interface RunCaseReport {
+  project_id: string;
+  project_name: string;
+  run_id: string;
+  run_name: string | null;
+  verdict: string | null;
+  counts: Record<string, number>;
+  detail_source: string | null;
+  detail_note: string | null;
+  groups: { use_case_id: string | null; case_ids: string[] }[];
+  cases: RunCaseRow[];
+  rejected_case_ids: string[];
+  notice: string | null;
+  regression?: Record<string, unknown>;
+}
+
+export interface DefectHistoryEntry {
+  run_id: string;
+  verdict: string;
+  timestamp: string;
+  note: string;
+}
+
+export interface DefectItem {
+  id: string;
+  case_id: string;
+  use_case_id: string | null;
+  title: string;
+  severity_suggestion: string;
+  severity_confirmed: string | null;
+  effective_severity: string;
+  status: string;
+  first_seen_run: string;
+  last_seen_run: string;
+  history: DefectHistoryEntry[];
+  preconditions: string[];
+  steps: TestCaseStep[];
+  concrete_inputs: Record<string, unknown>;
+  expected: string | null;
+  expected_source: string | null;
+  expected_confirmed: boolean;
+  actual: string | null;
+  failure_detail: string | null;
+  message: string;
+  environment: {
+    run_id: string;
+    plan_name: string | null;
+    plan_revision: number | null;
+    plan_hash: string | null;
+    check_id: string | null;
+    adapter: string | null;
+    branch: string | null;
+    commit: string | null;
+    asta_version: string;
+  };
+  evidence_refs: string[];
+  triage_cluster_id: string | null;
+  markdown: string;
+}
+
+export interface DefectList {
+  project_id: string;
+  project_name: string;
+  count: number;
+  defects: DefectItem[];
+  index_markdown: string;
+  notice: string | null;
+}

@@ -41,6 +41,8 @@
    - [`asta cancel`](#asta-cancel)
 10. [Reporting & Comparison Commands](#10-reporting--comparison-commands)
     - [`asta report`](#asta-report)
+    - [`asta defects` (G4)](#asta-defects-g4--case-linked-defect-reports)
+    - [`asta retest` (G4)](#asta-retest-g4--rerun-failed-cases-only)
     - [`asta diff`](#asta-diff)
     - [`asta mcp serve`](#asta-mcp-serve)
     - [`asta serve`](#asta-serve)
@@ -769,6 +771,8 @@ done via MCP.
   - `--ai / --no-ai` *(default: auto when `.asta/ai.toml` is enabled)* — Enable or opt out of non-authoritative `AI Plan Advisory (Inferred)` and NL scope normalization.
   - `--model TEXT` — Override the configured AI model for this command.
   - `--name TEXT` — Optional human-readable label for the new plan revision (e.g., `smoke-unit`, `full-pr`).
+  - `--from-cases` *(flag, G2)* — Compose the plan from approved structured test cases (`asta cases`); cases lead, checks are execution detail, and the case payload (G4: rich per-case snapshot — steps, expected, evidence, assertion strength) is bound into the approval content hash.
+  - `--regression` *(flag, G4)* — With `--from-cases` **and** `--changed-since <git-ref>` (both required; ASTA never guesses the regression base): select cases impacted by changed files (evidence files/symbols + changed-file mapping + G1 graph) **plus** previously failed/error cases **plus** open-defect cases, each with a stated reason (`changed: backend/app.py`, `previously failed: run_…`, `open defect: DEF-003`). Unselected approved cases are listed `not_selected` with reasons in the plan and report — visible, never dropped. Uncertain changed-file mapping falls back to the full approved set with the fallback reason stated. The selection is recorded hash-bound in the plan payload. Cannot combine with `--propose-next` or `--full-suite`.
   - `--list` *(flag)* — List all saved plan revisions, names, scopes, hashes, and approval status without creating a plan.
   - `--select TEXT` — Switch the active selected plan revision (by integer revision or `--name` label) and synchronize project scope.
   - `--json` *(flag)* — Emit structured JSON (`command: "plan"`, `"plan.list"`, or `"plan.select"`).
@@ -994,7 +998,9 @@ done via MCP.
 
 ### `asta report`
 
-**Purpose:** Generate deterministic, AI-free reports in one or more formats (`markdown`, `json`, `html`, `junit`, `sarif`, `csv`, `pdf`, or `all`) from a saved run without rerunning target code — or deterministically replay and integrity-verify a specific run's saved evidence (`--replay`).
+**Purpose:** Generate deterministic reports in one or more formats (`markdown`, `json`, `html`, `junit`, `sarif`, `csv`, `pdf`, `bug-cards`, or `all`) from a saved run without rerunning target code — or deterministically replay and integrity-verify a specific run's saved evidence (`--replay`). Verdicts are always deterministic; AI is advisory only (see `--ai`).
+
+**Per-test-case section (G4):** for a run of a `--from-cases` plan, the HTML, Markdown, and JSON reports gain a **Test Cases** section listing **every** approved case exactly once (grouped by use case): title, type/level/technique, preconditions, steps + inputs, expected result (flagged weak/`inferred` or user-confirmed), actual result, verdict (`passed`/`failed`/`error`/`skipped`/`manual`/`pending`/`not_executed`/`not_selected`), duration, failure detail, evidence (node, check, citations), selection reasons, and the linked defect id when one exists. Pending/declined/manual/not-selected cases appear **with reasons**, never silently dropped. Case detail comes from the hash-bound plan snapshot; runs predating the G4 snapshot fall back to the current case bundle and are labelled `current_bundle_fallback`. Generating a report (not `--replay`) also deterministically creates/updates case-linked defects from failed/error rows (idempotent — see `asta defects`). CSV/JUnit/SARIF/PDF are unchanged; JUnit XML stays the machine-readable record. The same rows are available via API `GET /api/v1/projects/{id}/runs/{run_id}/cases`, the Web UI run-detail **Test Cases** table, and MCP `asta_case_report` (read-only).
 
 - **When to use:**
   - To export SARIF for GitHub Code Scanning, JUnit XML for CI dashboards, HTML/PDF for stakeholders, CSV for spreadsheets, or Markdown/JSON summaries.
@@ -1010,13 +1016,16 @@ done via MCP.
   - `--format TEXT` *(default: `all`)* — Output format(s): `all`, `markdown`, `json`, `html`, `junit`, `sarif`, `csv`, `pdf`, `bug-cards` (comma-separated list allowed, e.g., `--format markdown,sarif,bug-cards`).
   - `--output-dir PATH` — Directory to write generated reports (defaults to `reports/<run_id>/` inside workspace).
   - `--replay` *(flag)* — Rebuild reports from saved results and verify stored evidence integrity; never starts a worker (**requires `--run-id`**; forces AI OFF unconditionally).
-  - `--ai / --no-ai`, `--model TEXT` *(M2d/M3c)* — Enable or opt out of non-authoritative `AI Failure Diagnosis` and strictly evidence-cited triage explanations in JSON/Markdown/HTML/bug cards when non-passing checks exist (disabled when `--replay` is passed; summaries citing nonexistent evidence IDs are rejected/omitted).
+  - `--ai / --no-ai`, `--model TEXT` *(M2d/M3c, G4)* — Enable or opt out of non-authoritative `AI Failure Diagnosis` and strictly evidence-cited triage explanations in JSON/Markdown/HTML/bug cards when non-passing checks exist (disabled when `--replay` is passed; summaries citing nonexistent evidence IDs are rejected/omitted). Explicit `--ai` additionally enables the advisory per-case narrative on the Test Cases section: grounded only in the deterministic counts/rows, labelled inferred/non-authoritative, and dropped with a notice on any number mismatch. `--no-ai` is fully deterministic/offline.
   - `--json` *(flag)* — Emit structured JSON metadata including file paths, SHA-256 digests, and artifact IDs (`command: "report"`).
   - `-h`, `--help` — Show command help.
 - **Examples:**
   ```powershell
+  # Per-case HTML + Markdown report for a named case-plan run (quote comma lists in PowerShell)
+  asta report D:\repos\my-app --run-id case-run-1 --format "html,markdown" --no-ai
+
   # Export SARIF and JUnit XML for latest run of a project
-  asta report D:\repos\my-app --format sarif,junit
+  asta report D:\repos\my-app --format "sarif,junit"
 
   # Deterministically replay and integrity-verify a specific run
   asta report D:\repos\my-app --run-id run_b34e53c8d2c7 --replay --json
@@ -1024,6 +1033,93 @@ done via MCP.
   # Write HTML and PDF reports to a custom directory
   asta report D:\repos\my-app --format html,pdf --output-dir .\exports
   ```
+
+---
+
+### `asta defects` (G4) — case-linked defect reports
+
+**Purpose:** List, show, and export deterministic defect reports
+(`DEF-###`, per project) created from failed/error per-case results,
+and record the two user-only actions: confirming severity and
+closing. Defects sync idempotently from the selected/latest run
+before every action, so `asta defects` works whether or not
+`asta report` ran first; the same failure in a later run updates the
+existing defect (history appended) instead of duplicating it. Each
+defect carries title, severity **suggestion** (deterministic tiers:
+error/crash > concrete/user-confirmed failure > weak/inferred
+failure), status (`open`/`retest_passed`/`still_failing`/`closed`),
+linked case + use case, steps to reproduce (case preconditions,
+steps, inputs), expected vs actual, failure detail, environment
+(run, plan name/revision/hash, check/adapter, branch/commit when
+recorded, ASTA version), evidence refs, and history. A later
+full-run pass never auto-closes a defect — only `asta retest` or an
+explicit `--close` changes status. State lives in
+`.asta/projects/<id>/defects/`; nothing is written into the target
+repo, and no external tracker is filed (export only).
+
+- **Syntax:** `asta defects [PATH] [OPTIONS]` — choose **one**
+  action: `--list` (default), `--show DEF-001`, `--export md`,
+  `--close DEF-001`, or `--severity DEF-001 high`.
+- **Options:**
+  - `--export md` — Write `DEF-###.md` per defect plus `index.md`
+    (tracker-ready Markdown) to `--output-dir` (default
+    `reports/defects/<project>`).
+  - `--status open|retest_passed|still_failing|closed` — Filter the
+    list/export.
+  - `--run-id TEXT` — Sync defects from this run instead of the
+    latest.
+  - `--json` — Structured JSON (`command: "defects"`).
+- **Examples:**
+  ```powershell
+  asta defects D:\repos\my-app
+  asta defects D:\repos\my-app --show DEF-001
+  asta defects D:\repos\my-app --export md --output-dir D:\exports\defects
+  asta defects D:\repos\my-app --severity DEF-001 high
+  asta defects D:\repos\my-app --status open
+  asta defects D:\repos\my-app --close DEF-001
+  ```
+- **Other surfaces:** shell `/defects`; API
+  `GET /api/v1/projects/{id}/defects[/{defect_id}]` and
+  `POST /api/v1/projects/{id}/defects/{defect_id}/close|severity`
+  (write scope for mutations; a read-only token never creates or
+  changes defects — a write-scope list syncs the latest run first,
+  matching this CLI); Web UI **Defects** page (list, detail,
+  Markdown export, severity confirm, close); MCP
+  `asta_list_defects` (read-only — close/severity stay CLI/UI).
+
+---
+
+### `asta retest` (G4) — rerun failed cases only
+
+**Purpose:** Rerun only the failed/error test cases of a source run
+(or one defect's case), in the Docker sandbox under the existing
+approval/policy checks, and record the outcome against each linked
+defect (`retest_passed` / `still_failing` + history) with a
+before/after table. Manual/pending/not_executed/skipped cases are
+listed with reasons, never run. Application-code changes (the fix
+being retested) never block retest; changed **generated test code**
+is stale — retest refuses with a re-plan notice instead of
+executing stale nodes silently. Defects are never closed or
+re-severitised here.
+
+- **Syntax:** `asta retest [PATH] [OPTIONS]`
+- **Options:**
+  - `--run-id TEXT` — Source run ID or name (default: latest run,
+    or the defect's last-seen run with `--defect`).
+  - `--defect DEF-001` — Retest only this defect's case.
+  - `--name TEXT` / `--run-name TEXT` — Label for the retest run.
+  - `--json` — Structured JSON (`command: "retest"`).
+- **Exit codes:** `0` every retested case passed (or nothing to
+  retest), `1` at least one case still failed/error, `2`
+  blocked/invalid/stale or a retested case produced no verdict.
+- **Examples:**
+  ```powershell
+  asta retest D:\repos\my-app --name retest-1
+  asta retest D:\repos\my-app --defect DEF-001
+  asta retest D:\repos\my-app --run-id case-run-1
+  ```
+- **Other surfaces:** shell `/retest`. Retest stays CLI/shell-only —
+  it is deliberately not exposed via MCP or the API.
 
 ---
 
@@ -1055,7 +1151,7 @@ done via MCP.
 
 **Purpose:** Launch the Phase 2 Model Context Protocol (MCP) stdio server (`IF-MCP-001`) built on the official MIT-licensed `mcp` Python SDK (`asta.mcp_server` / `apps/mcp/server.py`).
 
-- **Exposed MCP Tools:** `asta_inspect`, `asta_plan`, `asta_list_plans`, `asta_select_plan`, `asta_approve`, `asta_run`, `asta_rerun`, `asta_test`, `asta_status`, `asta_cancel`, `asta_report`, `asta_diff`, `asta_suggest`, `asta_draft`, `asta_explore`, `asta_fix`, `asta_heal`, `asta_init`, and `asta_project_*`.
+- **Exposed MCP Tools:** `asta_inspect`, `asta_plan`, `asta_list_plans`, `asta_select_plan`, `asta_approve`, `asta_run`, `asta_rerun`, `asta_test`, `asta_status`, `asta_cancel`, `asta_report`, `asta_diff`, `asta_suggest`, `asta_draft`, `asta_explore`, `asta_fix`, `asta_heal`, `asta_init`, `asta_project_*`, `asta_understand`, `asta_list_use_cases` (G1), `asta_list_cases`, `asta_generate_cases` (G2), `asta_list_generated`, `asta_generate_code` (G3, never apply), and `asta_list_defects`, `asta_case_report` (G4, read-only — defect close/severity and retest stay CLI/UI).
 - **Safety Guarantees:** Shares the exact core engine and `ApprovalBinding` checks with the CLI; `asta_approve` refuses unconfirmed automatic approvals (`confirm_human_approval=false`) and directs the host back to human CLI confirmation when needed.
 - **Examples:**
   ```powershell

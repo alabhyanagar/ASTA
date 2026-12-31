@@ -2252,6 +2252,75 @@ class WorkerRunner:
                 ordered_cleanups.extend(entry[2])
         return ordered_evals, ordered_details, ordered_cleanups, bool(cancelled or _is_cancel_requested())
 
+    @staticmethod
+    def _narrow_to_case_nodes(
+        plan: Plan,
+        included_checks: list[PlanCheck],
+        case_node_selectors: list[str],
+        retest: dict[str, Any] | None,
+    ) -> list[PlanCheck]:
+        """Scope execution to exact generated nodes from the approved plan.
+
+        Refuses any selector that is not a generated node bound in the
+        plan's test_cases payload, so retest can never execute code
+        outside the approved scope. The narrowed check is a copy; the
+        persisted plan and its approval binding are untouched.
+        """
+        nodes = list(dict.fromkeys(case_node_selectors))
+        if not nodes:
+            raise PreflightError(
+                "Retest selection is empty; no generated nodes to execute."
+            )
+        provenance = plan.provenance
+        payload = (
+            provenance.get("test_cases")
+            if isinstance(provenance, dict)
+            else getattr(provenance, "test_cases", None)
+        ) or {}
+        generated = payload.get("generated") or {}
+        approved_nodes = {
+            str(g.get("node_id"))
+            for g in generated.values()
+            if isinstance(g, dict) and g.get("node_id")
+            and g.get("status") == "applied"
+        }
+        unapproved = [n for n in nodes if n not in approved_nodes]
+        if unapproved:
+            raise PreflightError(
+                "Retest selector(s) are not generated nodes bound in "
+                f"the approved plan: {', '.join(unapproved)}. Re-plan "
+                "with 'asta plan --from-cases' and re-approve."
+            )
+        pytest_checks = [
+            c for c in included_checks if c.adapter_id == "pytest_adapter"
+        ]
+        if not pytest_checks:
+            raise PreflightError(
+                "No included pytest check in the approved plan can "
+                "execute the generated retest nodes. Re-plan with "
+                "'asta plan --from-cases' (unit type) and re-approve."
+            )
+        check = sorted(
+            pytest_checks,
+            key=lambda c: (c.capability_id != "pytest_unit", c.capability_id),
+        )[0]
+        spec = dict(check.execution_spec or {})
+        coverage = "--cov=." in list(spec.get("command_argv") or [])
+        # Exact nodes only; drop marker/ignore narrowing from the full
+        # plan so a selected node can never be silently deselected.
+        argv = PytestAdapter().build_command(
+            selectors=nodes, ignore_paths=[], coverage=coverage
+        )
+        spec.update({
+            "command_argv": argv,
+            "selectors": list(nodes),
+            "ignore_paths": [],
+            "generated_case_nodes": list(nodes),
+            "retest": dict(retest or {}),
+        })
+        spec.pop("changed_since", None)
+        return [replace(check, execution_spec=spec)]
+
     def execute_run(
         self,
         *,
@@ -2269,11 +2338,21 @@ class WorkerRunner:
         flake_check: bool = False,
         max_workers: int | None = None,
         run_id: str | None = None,
+        case_node_selectors: list[str] | None = None,
+        retest: dict[str, Any] | None = None,
     ) -> RunExecutionSummary:
         """Validate approvals & isolation gate, execute approved checks in Docker, evaluate, and persist.
 
         If explicit_check_keys is provided, only checks with keys in that set will be executed.
         If flake_check is True, prior_run_id and flake_check are recorded in the run summary.
+
+        G4 retest: ``case_node_selectors`` narrows execution to exact
+        generated pytest nodes. Every selector must be a generated
+        node bound in the approved plan payload (subset of approved
+        scope, like flake-check check filtering); approval binding
+        validation runs against the unmodified plan first, so the
+        existing approval is reused and nothing outside the approved
+        nodes can execute.
         """
         from asta.capability import CapabilityRegistry
 
@@ -2321,6 +2400,12 @@ class WorkerRunner:
             plan_override_explicit=plan_selector is not None,
         )
         assert binding is not None
+
+        # G4 retest: narrow to exact generated nodes (approved subset).
+        if case_node_selectors is not None:
+            included_checks = self._narrow_to_case_nodes(
+                plan, included_checks, case_node_selectors, retest
+            )
 
         # Filter checks if explicit_check_keys provided (used for flake_check and resume)
         if explicit_check_keys is not None:
@@ -2490,6 +2575,7 @@ class WorkerRunner:
                 run_name=normalized_run_name,
                 prior_run_id=prior_run_id,
                 flake_check=flake_check,
+                retest=retest,
                 run_ctx=run_ctx,
             )
         except BaseException as exc:
@@ -2545,6 +2631,7 @@ class WorkerRunner:
         run_name: str | None = None,
         prior_run_id: str | None = None,
         flake_check: bool = False,
+        retest: dict[str, Any] | None = None,
         run_ctx: _RunExecutionContext | None = None,
     ) -> RunExecutionSummary:
         """Evaluate check outputs, generate reports atomically, and handle Partial recovery."""
@@ -2677,6 +2764,7 @@ class WorkerRunner:
                     run_name=run_name,
                     prior_run_id=prior_run_id,
                     flake_check=flake_check,
+                    retest=retest,
                 )
                 self.state_machine.snapshot(run_id)
                 attach_case_results(summary, plan)
@@ -2751,6 +2839,7 @@ class WorkerRunner:
             run_name=run_name,
             prior_run_id=prior_run_id,
             flake_check=flake_check,
+            retest=retest,
         )
         if run_eval.coverage is not None:
             try:
@@ -2958,11 +3047,15 @@ class WorkerRunner:
             prior_run_id=prior_run_id,
             flake_check=flake_check,
             max_workers=kwargs.get("max_workers"),
+            case_node_selectors=kwargs.get("case_node_selectors"),
+            retest=kwargs.get("retest"),
         )
         # Annotate link to prior run in persisted JSON without altering prior run files.
         summary_dict = summary.to_dict()
         summary_dict["prior_run_id"] = prior_run_id
         summary_dict["flake_check"] = flake_check
+        if kwargs.get("retest") is not None:
+            summary_dict["retest"] = kwargs["retest"]
         try:
             write_run_json_summary(self.workspace_path, project, summary_dict)
         except Exception:

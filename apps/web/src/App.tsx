@@ -3,6 +3,7 @@ import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 
 import { Layout } from './components/Layout';
 import { AuthProvider, useAuth } from './context/AuthContext';
+import { DefectsPage } from './pages/DefectsPage';
 import { DiffPage } from './pages/DiffPage';
 import { GeneratedTestsPage } from './pages/GeneratedTestsPage';
 import { LoginPage } from './pages/LoginPage';
@@ -46,6 +47,7 @@ export function App() {
             <Route path="/usecases" element={<UseCasesPage />} />
             <Route path="/cases" element={<TestCasesPage />} />
             <Route path="/codegen" element={<GeneratedTestsPage />} />
+            <Route path="/defects" element={<DefectsPage />} />
           </Route>
           <Route
             path="*"

@@ -599,6 +599,16 @@ def _render_plan_list(project: Any, rows: list[dict[str, Any]]) -> None:
     default=False,
     help="Compose plan from approved test cases (asta cases); cases lead, checks are execution detail.",
 )
+@click.option(
+    "--regression",
+    "regression",
+    is_flag=True,
+    default=False,
+    help="With --from-cases and --changed-since <ref>: select cases "
+         "impacted by changed files plus previously failed / open-defect "
+         "cases, with per-case reasons; unselected cases are listed "
+         "not_selected. --changed-since is required (no silent base ref).",
+)
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON.")
 def sta_plan(
     path: str | None,
@@ -633,12 +643,47 @@ def sta_plan(
     visual: bool | None = None,
     visual_threshold: float | None = None,
     from_cases: bool = False,
+    regression: bool = False,
 ) -> None:
     """Create and persist a versioned plan from the explicit project scope."""
     workspace_path = resolve_workspace_path()
     project, resolved_path = resolve_project_for_cli(
         path, workspace_path, json_mode=json_mode, command="plan"
     )
+
+    if regression and not from_cases:
+        raise AstaCliError(
+            "Option --regression requires --from-cases.",
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="invalid_usage",
+            error_code="conflicting_options",
+            command="plan",
+        )
+    if regression and not changed_since:
+        raise AstaCliError(
+            "Option --regression requires --changed-since <git-ref> "
+            "(explicit base ref; ASTA never guesses the regression base).",
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="invalid_usage",
+            error_code="missing_changed_since",
+            command="plan",
+        )
+    if regression and propose_next:
+        raise AstaCliError(
+            "Options --regression and --propose-next cannot be combined.",
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="invalid_usage",
+            error_code="conflicting_options",
+            command="plan",
+        )
+    if regression and full_suite:
+        raise AstaCliError(
+            "Options --regression and --full-suite cannot be combined.",
+            exit_code=EXIT_BLOCKED_OR_INVALID,
+            status="invalid_usage",
+            error_code="conflicting_options",
+            command="plan",
+        )
 
     if from_run_id is not None and not propose_next:
         raise AstaCliError(
@@ -757,6 +802,8 @@ def sta_plan(
     case_bundle = None
     case_payload = None
     codegen_bundle = None
+    changed_mapping = None
+    changed_result = None
     if from_cases:
         from asta.cases.plan import case_plan_payload, scope_types_from_cases
         from asta.cases.storage import load_cases
@@ -784,6 +831,74 @@ def sta_plan(
                 status="invalid_usage", error_code="no_approved_cases",
                 command="plan",
             ) from exc
+        if regression:
+            # G4 §3.6: changed-file impact + previously failed + open
+            # defects, recorded hash-bound in the payload.
+            changed_mapping, changed_result = resolve_changed_since(
+                Path(project.source_path), changed_since, command="plan"
+            )
+            previously_failed: dict[str, str] = {}
+            try:
+                from asta.reporting import ReportComposer
+
+                latest = ReportComposer(workspace_path).select_run(
+                    project_path=Path(str(project.source_path)))
+            except Exception:
+                latest = None
+            if latest is not None:
+                latest_summary, _latest_project = latest
+                if str(latest_summary.get("project_id") or "") in (
+                    "", str(project.id),
+                ):
+                    for cid, entry in (
+                        (latest_summary.get("case_results") or {})
+                        .get("results") or {}
+                    ).items():
+                        if isinstance(entry, dict) and entry.get(
+                            "status"
+                        ) in ("failed", "error"):
+                            previously_failed[str(cid)] = str(
+                                latest_summary.get("run_id") or "latest run")
+            open_defects: dict[str, list[str]] = {}
+            from asta.defects.service import list_defects
+
+            for defect in list_defects(workspace_path, project.id):
+                if defect.status in ("open", "still_failing"):
+                    open_defects.setdefault(defect.case_id, []).append(
+                        defect.id)
+            graph = None
+            from asta.understand.storage import load_index
+
+            index = load_index(workspace_path, project.id)
+            if index is not None:
+                from asta.understand.graph import build_graph
+
+                graph = build_graph(index)
+            from asta.cases.regression import select_regression_cases
+
+            regression_selection = select_regression_cases(
+                case_payload["cases"],
+                case_payload.get("generated") or {},
+                changed_since=str(changed_since),
+                resolved_ref=(
+                    changed_result.resolved_ref if changed_result else None),
+                changed_files=(
+                    list(changed_result.changed_files)
+                    if changed_result else []),
+                impacted_files=(
+                    list(changed_mapping.impacted_files)
+                    if changed_mapping else []),
+                uncertain_files=(
+                    list(changed_mapping.uncertain_files)
+                    if changed_mapping else []),
+                graph=graph,
+                previously_failed=previously_failed,
+                open_defects=open_defects,
+            )
+            case_payload = case_plan_payload(
+                case_bundle, codegen_bundle, Path(resolved_path),
+                regression=regression_selection,
+            )
         if not scope_types:
             derived = scope_types_from_cases(
                     case_bundle, codegen_bundle, Path(resolved_path)
@@ -969,12 +1084,12 @@ def sta_plan(
 
     inspection_facts = list(facts.to_dict()["facts"]) + api_facts + bb_facts
     # --full-suite takes precedence over --changed-since when both are given.
-    changed_mapping, changed_result = (None, None)
-    if changed_since and not full_suite:
+    # Regression already resolved the diff for case selection; reuse it.
+    if changed_since and not full_suite and changed_result is None:
         changed_mapping, changed_result = resolve_changed_since(
             Path(project.source_path), changed_since, command="plan"
         )
-    elif changed_since and full_suite:
+    elif changed_since and full_suite and changed_result is None:
         # Still resolve (validates the ref and records provenance) but do not narrow.
         changed_mapping, changed_result = resolve_changed_since(
             Path(project.source_path), changed_since, command="plan"
@@ -1058,6 +1173,10 @@ def sta_plan(
         **({"include_drafts": str(include_drafts.resolve())} if include_drafts is not None else {}),
         **({"ai_advisory_used": True} if advisory_payload is not None else {}),
         **({"test_cases": case_payload} if case_payload is not None else {}),
+        **(
+            {"regression": case_payload["regression"]}
+            if case_payload and case_payload.get("regression") else {}
+        ),
     }
     proposed_recommendations: list[dict[str, Any]] = []
     follow_up_observations: dict[str, Any] | None = None
@@ -1164,17 +1283,34 @@ def sta_plan(
         if case_bundle is not None:
             from asta.cases.plan import map_cases_to_checks
 
+            regression_info = (case_payload or {}).get("regression")
             mapping = map_cases_to_checks(
                 case_bundle, plan.get_included_checks(), plan.checks,
                 codegen_bundle, Path(resolved_path),
+                regression=regression_info,
             )
             click.echo("--- Test Cases (approved) ---")
+            if isinstance(regression_info, dict):
+                click.echo(
+                    "Regression selection: changed since "
+                    f"{regression_info.get('changed_since')}; selected "
+                    f"{len(regression_info.get('selected_case_ids') or [])}, "
+                    "not selected "
+                    f"{len(regression_info.get('not_selected') or [])}"
+                    + (
+                        f"; {regression_info['fallback_reason']}"
+                        if regression_info.get("fallback_reason") else ""
+                    )
+                )
             for entry in sorted(
                 (case_payload or {}).get("cases", []), key=lambda e: e["id"]
             ):
                 checks = mapping["mapping"].get(entry["id"], [])
                 node = mapping.get("generated_nodes", {}).get(entry["id"])
-                if entry["execution"] == "manual":
+                if entry["id"] in mapping.get("not_selected_case_ids", []):
+                    detail = mapping.get("reasons", {}).get(
+                        entry["id"], "not selected for regression")
+                elif entry["execution"] == "manual":
                     detail = "manual checklist"
                 elif checks and node:
                     detail = f"generated {node} -> " + ", ".join(checks)
@@ -1188,6 +1324,10 @@ def sta_plan(
                     f"  {entry['id']} [{entry['type']}/{entry['level']}/"
                     f"{entry['technique']}] {entry['title']} — {detail}"
                 )
+                for reason in mapping.get(
+                    "selection_reasons", {}
+                ).get(entry["id"], []):
+                    click.echo(f"    selected because: {reason}")
             click.echo("")
         click.echo("--- Included Checks ---")
         for check in plan.get_included_checks():
@@ -1291,6 +1431,10 @@ def sta_plan(
         ),
         **({"ai_advisory": advisory_payload} if advisory_payload is not None else {}),
         **({"test_cases": case_payload} if case_payload is not None else {}),
+        **(
+            {"regression": case_payload["regression"]}
+            if case_payload and case_payload.get("regression") else {}
+        ),
         "included_checks": [c.capability_id for c in plan.get_included_checks()],
         "excluded_checks": [c.capability_id for c in plan.get_excluded_checks()],
         "blocked_checks": [c.capability_id for c in plan.get_blocked_checks()],

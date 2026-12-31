@@ -1,4 +1,4 @@
-"""Case-plan composition (G2 step 5, G3 step 6): cases -> plan detail.
+"""Case-plan composition (G2 step 5, G3 step 6, G4 steps 1-2): cases -> plan.
 
 Approved cases are the primary plan the user reads; deterministic checks
 are execution detail. With a codegen bundle, each approved/applied
@@ -7,15 +7,82 @@ generated test maps its case to an exact pytest node
 ``generated`` mapping (node + file hash). Manual cases and cases whose
 generated code is not applied yet are manual/pending with named
 reasons — never silently dropped. Run results are keyed back to case
-ids through the same node mapping (feeds G4 reporting).
+ids through the same node mapping.
+
+G4: the payload snapshots the full case detail (preconditions, steps,
+expected result + provenance, evidence, assertion strength + concrete
+inputs when a generated test is bound) so a report built later shows
+the cases as approved for that run, not whatever the live bundle says
+now. Plans predating the rich snapshot are labelled as such
+(``detail_source == "current_bundle_fallback"``) — never presented as
+historically exact. Actuals/verdicts/durations come only from stored
+execution data; nothing here invents an actual result.
 """
 
 from __future__ import annotations
 
+import copy
+import math
 from pathlib import Path
 from typing import Any
 
 from asta.cases.models import TestCaseBundle
+
+# Stored-entry text bounds (G4 §3.2). Console summaries stay terse by
+# only printing pending/not_executed reasons; the stored entry carries
+# the fuller, redacted detail reports and defects need.
+MESSAGE_MAX_CHARS = 1000
+ACTUAL_MAX_CHARS = 500
+FAILURE_DETAIL_MAX_CHARS = 2000
+
+CASE_RESULT_STATUSES = (
+    "passed", "failed", "error", "skipped",
+    "manual", "pending", "not_executed", "not_selected",
+)
+
+# Exact label for rows whose detail could not come from the plan
+# snapshot (plan predates G4) and fell back to the live bundle.
+OLD_PLAN_DETAIL_NOTE = (
+    "case detail from current bundle (plan predates G4 snapshot)"
+)
+WEAK_ASSERTIONS_REASON = (
+    "weak assertions — expected result inferred, not user-confirmed"
+)
+
+
+def _redact_bound(text: Any, max_chars: int) -> str:
+    """Redact secrets, then bound length (deterministic truncation)."""
+    from asta.audit import SecretRedactor
+
+    redacted, _ = SecretRedactor.redact_text(str(text or ""))
+    if len(redacted) > max_chars:
+        return redacted[:max_chars] + "...[TRUNCATED]"
+    return redacted
+
+
+def _duration_seconds(entry: dict[str, Any]) -> float | None:
+    """Per-case duration from adapter case data, or None if unrecorded.
+
+    Pytest JUnit cases carry ``time_seconds``; other adapters use
+    ``duration_seconds``/``time``. Invalid values are unrecorded, never
+    estimated.
+    """
+    for key in ("time_seconds", "duration_seconds", "time"):
+        value = entry.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        seconds = float(value)
+        if math.isfinite(seconds) and seconds >= 0:
+            return seconds
+        return None
+    return None
+
+
+def _first_line(text: str) -> str:
+    for line in text.splitlines():
+        if line.strip():
+            return line.strip()
+    return ""
 
 # Case type -> plan check test_types that can execute it.
 CASE_TYPE_TO_CHECK_TYPES: dict[str, tuple[str, ...]] = {
@@ -87,6 +154,8 @@ def generated_mapping(
             "present": present,
             "applied_branch": getattr(codegen_bundle, "applied_branch", None),
             "assertion_strength": test.assertion_strength,
+            "concrete_inputs": copy.deepcopy(test.concrete_inputs or {}),
+            "expected_source": test.expected_source,
             "generator": test.generator,
         }
     return mapping
@@ -95,17 +164,30 @@ def generated_mapping(
 def case_plan_payload(
     bundle: TestCaseBundle, codegen_bundle: Any | None = None,
     project_path: Path | str | None = None,
+    regression: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Hash-bound payload stored in plan provenance."""
+    """Hash-bound payload stored in plan provenance.
+
+    G4 step 6: ``regression`` (from
+    ``asta.cases.regression.select_regression_cases``) is recorded
+    verbatim plus selected/not-selected id lists, so plan approval
+    covers exactly which cases execute and why the rest do not.
+    """
     approved = approved_cases(bundle)
     if not approved:
         raise ValueError(
             "No approved test cases. Run 'asta cases <project>' and approve "
             "cases with 'asta cases <project> --approve-all' first."
         )
-    return {
+    generated = generated_mapping(bundle, codegen_bundle, project_path)
+    payload = {
         "selection": bundle.selection.model_dump(),
         "case_ids": [c.id for c in approved],
+        # G4 §3.1: rich per-case snapshot, hash-bound with the plan, so
+        # reports show the case as approved for this run even if the
+        # live bundle is edited afterwards. assertion_strength /
+        # concrete_inputs are populated only when a generated test is
+        # bound for the case (None / {} otherwise).
         "cases": [
             {
                 "id": c.id,
@@ -114,8 +196,28 @@ def case_plan_payload(
                 "type": c.type,
                 "level": c.level,
                 "technique": c.technique,
+                "box": c.box,
                 "execution": c.execution,
                 "signature": c.signature(),
+                "preconditions": list(c.preconditions),
+                "steps": [
+                    {"action": s.action, "input": s.input} for s in c.steps
+                ],
+                "expected_result": c.expected_result,
+                "expected_source": c.expected_source,
+                "expected_confirmed": c.expected_confirmed,
+                "evidence": [
+                    {**e.model_dump(), "citation": e.citation()}
+                    for e in c.evidence
+                ],
+                "assertion_strength": (
+                    generated[c.id].get("assertion_strength")
+                    if c.id in generated else None
+                ),
+                "concrete_inputs": (
+                    copy.deepcopy(generated[c.id].get("concrete_inputs") or {})
+                    if c.id in generated else {}
+                ),
             }
             for c in approved
         ],
@@ -124,7 +226,7 @@ def case_plan_payload(
             c.id for c in bundle.cases if c.status == "rejected"
         ],
         # G3: case -> generated node + file hash (plan-hash bound).
-        "generated": generated_mapping(bundle, codegen_bundle, project_path),
+        "generated": generated,
         # Cases codegen declined stay pending *with the reason*, so a
         # run summary never shows an unexplained pending case.
         "declined": (
@@ -136,6 +238,29 @@ def case_plan_payload(
             codegen_bundle.content_hash() if codegen_bundle is not None else None
         ),
     }
+    if regression is not None:
+        approved_ids = {c.id for c in approved}
+        selected = [
+            str(cid) for cid in regression.get("selected_case_ids") or []
+            if str(cid) in approved_ids
+        ]
+        not_selected = [
+            item for item in regression.get("not_selected") or []
+            if isinstance(item, dict)
+            and str(item.get("case_id")) in approved_ids
+        ]
+        payload["regression"] = copy.deepcopy(regression)
+        payload["selected_case_ids"] = selected
+        payload["selection_reasons"] = copy.deepcopy(
+            regression.get("reasons") or {})
+        payload["not_selected_case_ids"] = [
+            str(item["case_id"]) for item in not_selected
+        ]
+        payload["not_selected_reasons"] = {
+            str(item["case_id"]): str(item.get("reason") or "")
+            for item in not_selected
+        }
+    return payload
 
 
 def scope_types_from_cases(
@@ -175,6 +300,7 @@ def map_cases_to_checks(
     all_checks: list[Any] | None = None,
     codegen_bundle: Any | None = None,
     project_path: Path | str | None = None,
+    regression: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Map each approved case to included checks / generated node.
 
@@ -195,7 +321,18 @@ def map_cases_to_checks(
         gen_by_case = {t.case_id: t for t in codegen_bundle.tests}
         declined_by_case = {d.case_id: d.reason for d in codegen_bundle.declined}
     included_types = sorted({c.test_type for c in included_checks})
+    not_selected: dict[str, str] = {}
+    if regression is not None:
+        for item in regression.get("not_selected") or []:
+            if isinstance(item, dict) and item.get("case_id"):
+                not_selected[str(item["case_id"])] = str(
+                    item.get("reason") or "not selected for regression")
     for case in approved_cases(bundle):
+        if case.id in not_selected:
+            mapping[case.id] = []
+            reasons[case.id] = (
+                f"not selected for regression — {not_selected[case.id]}")
+            continue
         if case.execution == "manual":
             manual.append(case.id)
             mapping[case.id] = []
@@ -307,23 +444,66 @@ def map_cases_to_checks(
         "pending_case_ids": pending,
         "generated_nodes": generated_nodes,
         "generated": generated,
+        "not_selected_case_ids": sorted(not_selected),
+        "selection_reasons": (
+            copy.deepcopy(regression.get("reasons") or {})
+            if regression is not None else {}
+        ),
     }
 
 
+def _snapshot_is_rich(payload: dict[str, Any]) -> bool:
+    """True when every approved case carries the G4 rich snapshot."""
+    cases = payload.get("cases")
+    if not isinstance(cases, list) or not cases:
+        return False
+    by_id = {c.get("id"): c for c in cases if isinstance(c, dict)}
+    return all(
+        isinstance(by_id.get(case_id), dict)
+        and "expected_result" in by_id[case_id]
+        and "steps" in by_id[case_id]
+        and "preconditions" in by_id[case_id]
+        for case_id in payload.get("case_ids") or []
+    )
+
+
 def summarize_case_results(
-    payload: dict[str, Any] | None, checks: list[dict[str, Any]]
+    payload: dict[str, Any] | None,
+    checks: list[dict[str, Any]],
+    *,
+    selected_case_ids: list[str] | None = None,
+    not_selected_reason: str | None = None,
 ) -> dict[str, Any] | None:
     """Key pytest results back to case ids via the generated node map.
 
     ``payload`` is the plan-provenance ``test_cases`` payload; ``checks``
     are run-summary check dicts (attempts -> adapter_output -> cases).
-    Returns per-case status + counts, or None for non-case plans.
+    Returns per-case results + counts + the case snapshot, or None for
+    non-case plans. The returned dict is persisted in the run summary
+    (``case_results``) and is the sole input the G4 per-case report
+    section needs, so reports stay historically correct.
+
+    G4 §3.2 entry fields: ``status``, ``node_id``, ``check_id``,
+    ``message`` (bounded), ``actual`` (bounded; derived only from
+    execution — passed cases read "assertions passed (node …)", never
+    an invented value), ``failure_detail`` (traceback excerpt, bounded
+    + redacted), ``duration_seconds`` (None when unrecorded),
+    ``attempt`` (how many attempts executed the case; the entry is the
+    latest attempt's), ``attempt_number`` (that attempt's recorded
+    number, else None), ``reason`` (why manual/pending/not_executed/
+    skipped), ``declined``, ``weak_assertions`` + ``weak_reason``,
+    ``assertion_strength``, ``expected_source``, ``expected_confirmed``.
     """
     if not payload or not payload.get("case_ids"):
         return None
     generated: dict[str, Any] = payload.get("generated") or {}
     declined: dict[str, Any] = payload.get("declined") or {}
     manual = set(payload.get("manual_case_ids") or [])
+    snapshot = [
+        c for c in (payload.get("cases") or []) if isinstance(c, dict)
+    ]
+    snapshot_by_id = {c.get("id"): c for c in snapshot}
+    rich = _snapshot_is_rich(payload)
     node_to_case = {
         g["node_id"]: cid for cid, g in generated.items() if g.get("node_id")
     }
@@ -332,86 +512,257 @@ def summarize_case_results(
         node.rsplit("::", 1)[-1]: (cid, node)
         for node, cid in node_to_case.items()
     }
+
+    def _base_entry(case_id: str) -> dict[str, Any]:
+        snap = snapshot_by_id.get(case_id) or {}
+        gen = generated.get(case_id) or {}
+        strength = snap.get("assertion_strength") or gen.get(
+            "assertion_strength"
+        )
+        return {
+            "status": "pending",
+            "node_id": gen.get("node_id"),
+            "check_id": None,
+            "message": "",
+            "actual": None,
+            "failure_detail": None,
+            "duration_seconds": None,
+            "attempt": 0,
+            "attempt_number": None,
+            "reason": None,
+            "declined": case_id in declined,
+            "weak_assertions": False,
+            "weak_reason": None,
+            "assertion_strength": strength,
+            "expected_source": snap.get("expected_source")
+            or gen.get("expected_source"),
+            "expected_confirmed": bool(snap.get("expected_confirmed")),
+        }
+
     found: dict[str, dict[str, Any]] = {}
     for check in checks or []:
         if not isinstance(check, dict):
             continue
-        pytest_cases: list[dict[str, Any]] = []
+        # (attempt_number, adapter cases) per attempt, in recorded
+        # order; the latest attempt executing a case wins its entry.
+        attempt_cases: list[tuple[Any, list[dict[str, Any]]]] = []
         for attempt in check.get("attempts") or []:
             if not isinstance(attempt, dict):
                 continue
             output = attempt.get("adapter_output")
-            if isinstance(output, dict) and isinstance(output.get("cases"), list):
-                pytest_cases = output["cases"]
-        if not pytest_cases and isinstance(check.get("pytest_cases"), list):
-            pytest_cases = check["pytest_cases"]
-        for entry in pytest_cases:
-            if not isinstance(entry, dict):
-                continue
-            hit = by_test_name.get(str(entry.get("name") or ""))
-            if hit is None:
-                continue
-            case_id, node_id = hit
-            found[case_id] = {
-                "status": str(entry.get("outcome") or "error").lower(),
-                "node_id": node_id,
-                "check_id": check.get("capability_id") or check.get("check_id"),
-                "message": str(entry.get("message") or "")[:500],
-            }
-    results: dict[str, dict[str, Any]] = {}
-    counts = {
-        "passed": 0, "failed": 0, "error": 0, "skipped": 0,
-        "manual": 0, "pending": 0, "not_executed": 0,
+            if isinstance(output, dict) and isinstance(
+                output.get("cases"), list
+            ):
+                attempt_cases.append(
+                    (attempt.get("attempt_number"), output["cases"])
+                )
+        if not attempt_cases and isinstance(check.get("pytest_cases"), list):
+            attempt_cases.append((None, check["pytest_cases"]))
+        for attempt_number, pytest_cases in attempt_cases:
+            for entry in pytest_cases:
+                if not isinstance(entry, dict):
+                    continue
+                hit = by_test_name.get(str(entry.get("name") or ""))
+                if hit is None:
+                    continue
+                case_id, node_id = hit
+                status = str(entry.get("outcome") or "error").lower()
+                if status not in ("passed", "failed", "error", "skipped"):
+                    status = "error"
+                message = _redact_bound(
+                    entry.get("message"), MESSAGE_MAX_CHARS
+                )
+                details = _redact_bound(
+                    entry.get("details"), FAILURE_DETAIL_MAX_CHARS
+                )
+                if status == "passed":
+                    # Derived from execution only — no invented value.
+                    actual: str | None = f"assertions passed (node {node_id})"
+                    failure_detail = None
+                    reason = None
+                elif status == "skipped":
+                    actual = _redact_bound(
+                        _first_line(message) or _first_line(details),
+                        ACTUAL_MAX_CHARS,
+                    ) or None
+                    failure_detail = details or None
+                    reason = actual or "skipped; reason not recorded in JUnit"
+                else:  # failed / error
+                    actual = _redact_bound(
+                        _first_line(message) or _first_line(details),
+                        ACTUAL_MAX_CHARS,
+                    ) or None
+                    failure_detail = details or None
+                    reason = None
+                result = _base_entry(case_id)
+                weak = result["assertion_strength"] == "weak" or (
+                    result["assertion_strength"] is None
+                    and result["expected_source"] == "inferred"
+                    and not result["expected_confirmed"]
+                )
+                result.update(
+                    {
+                        "status": status,
+                        "node_id": node_id,
+                        "check_id": check.get("capability_id")
+                        or check.get("check_id"),
+                        "message": message,
+                        "actual": actual,
+                        "failure_detail": failure_detail,
+                        "duration_seconds": _duration_seconds(entry),
+                        "attempt": (found.get(case_id) or {}).get(
+                            "attempt", 0
+                        ) + 1,
+                        "attempt_number": (
+                            attempt_number
+                            if isinstance(attempt_number, int)
+                            and not isinstance(attempt_number, bool)
+                            else None
+                        ),
+                        "reason": reason,
+                        "weak_assertions": weak,
+                        "weak_reason": (
+                            WEAK_ASSERTIONS_REASON if weak else None
+                        ),
+                    }
+                )
+                found[case_id] = result
+
+    # G4 steps 5-6: explicit not-selected set (regression payload)
+    # wins over every other status; a scoped-selection run (retest)
+    # relabels bound-but-not-run cases not_selected instead of the
+    # misleading not_executed, while manual/pending keep their status.
+    explicit_not_selected = {
+        str(cid) for cid in (payload.get("not_selected_case_ids") or [])
     }
+    not_selected_reasons = payload.get("not_selected_reasons") or {}
+    scoped_selected = (
+        {str(cid) for cid in selected_case_ids}
+        if selected_case_ids is not None else None
+    )
+    results: dict[str, dict[str, Any]] = {}
+    counts = dict.fromkeys(CASE_RESULT_STATUSES, 0)
     for case_id in payload["case_ids"]:
-        if case_id in manual:
-            entry = {"status": "manual", "node_id": None}
+        if case_id in explicit_not_selected:
+            reason = str(
+                not_selected_reasons.get(case_id)
+                or "not selected for this run"
+            )
+            entry = _base_entry(case_id)
+            entry.update(
+                {"status": "not_selected", "message": reason,
+                 "reason": reason}
+            )
+        elif case_id in manual:
+            entry = _base_entry(case_id)
+            entry.update(
+                {
+                    "status": "manual",
+                    "node_id": None,
+                    "message": "manual checklist (never automated)",
+                    "reason": (
+                        "manual checklist (never automated); no automated "
+                        "outcome recorded for this run"
+                    ),
+                }
+            )
         elif case_id in found:
             entry = found[case_id]
         elif case_id in generated and generated[case_id].get(
             "status"
         ) == "not_present":
             branch = generated[case_id].get("applied_branch")
-            entry = {
-                "status": "pending",
-                "node_id": generated[case_id].get("node_id"),
-                "message": (
-                    "generated file not in current checkout"
-                    + (f" (applied on branch '{branch}'; check it out)"
-                       if branch else "")
-                ),
-            }
+            reason = (
+                "generated file not in current checkout"
+                + (f" (applied on branch '{branch}'; check it out)"
+                   if branch else "")
+            )
+            entry = _base_entry(case_id)
+            entry.update(
+                {"status": "pending", "message": reason, "reason": reason}
+            )
         elif case_id in generated:
             # Node was bound into the plan but absent from JUnit:
             # deselected (e.g. marker filter) or never collected.
             # Distinct from pending — this must not look like a case
-            # that simply has no code yet.
-            entry = {
-                "status": "not_executed",
-                "node_id": generated[case_id].get("node_id"),
-                "message": (
+            # that simply has no code yet. In a scoped run (retest)
+            # an unselected case is not_selected, with the reason.
+            if scoped_selected is not None and case_id not in scoped_selected:
+                reason = not_selected_reason or (
+                    "not selected for this scoped run"
+                )
+                entry = _base_entry(case_id)
+                entry.update(
+                    {
+                        "status": "not_selected",
+                        "message": reason,
+                        "reason": reason,
+                    }
+                )
+            else:
+                reason = (
                     "generated test not executed in this run "
-                    "(deselected or not collected; check markers/"
-                    "selectors)"
-                ),
-            }
+                    "(deselected or not collected; check markers/selectors)"
+                )
+                entry = _base_entry(case_id)
+                entry.update(
+                    {
+                        "status": "not_executed",
+                        "message": reason,
+                        "reason": reason,
+                    }
+                )
         elif case_id in declined:
-            entry = {
-                "status": "pending",
-                "node_id": None,
-                "message": f"codegen declined: {declined[case_id]}",
-            }
+            reason = f"codegen declined: {declined[case_id]}"
+            entry = _base_entry(case_id)
+            entry.update(
+                {
+                    "status": "pending",
+                    "node_id": None,
+                    "message": reason,
+                    "reason": reason,
+                }
+            )
         else:
-            entry = {
-                "status": "pending",
-                "node_id": None,
-                "message": "no generated test bound in this plan",
-            }
+            reason = "no generated test bound in this plan"
+            entry = _base_entry(case_id)
+            entry.update(
+                {
+                    "status": "pending",
+                    "node_id": None,
+                    "message": reason,
+                    "reason": reason,
+                }
+            )
         results[case_id] = entry
-        status = entry["status"] if entry["status"] in counts else "error"
-        counts[status] += 1
+        counts[entry["status"]] += 1
     return {
         "results": results,
         "counts": counts,
         "node_to_case": node_to_case,
+        # G4: snapshot + labelling data persisted with the run so the
+        # per-case report section needs no live-bundle lookup for
+        # G4-era plans, and old plans are labelled, not faked.
+        "case_ids": list(payload["case_ids"]),
+        "cases": copy.deepcopy(snapshot),
+        "manual_case_ids": list(payload.get("manual_case_ids") or []),
+        "declined": dict(declined),
+        "rejected_case_ids": list(payload.get("rejected_case_ids") or []),
+        "snapshot_rich": rich,
+        "detail_source": (
+            "plan_snapshot" if rich else "current_bundle_fallback"
+        ),
+        "detail_note": None if rich else OLD_PLAN_DETAIL_NOTE,
+        # G4 step 6: regression selection persisted with the run so
+        # reports show selected/not_selected reasons historically.
+        **(
+            {
+                "regression": copy.deepcopy(payload["regression"]),
+                "selected_case_ids": list(
+                    payload.get("selected_case_ids") or []),
+                "not_selected_case_ids": list(
+                    payload.get("not_selected_case_ids") or []),
+            }
+            if isinstance(payload.get("regression"), dict) else {}
+        ),
     }

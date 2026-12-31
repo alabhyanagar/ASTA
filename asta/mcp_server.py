@@ -1091,6 +1091,24 @@ class AstaMCPService:
                         confirm_remote_cb=confirm_remote_cb,
                     )
                     ai_triage_dict = final_triage.model_dump()
+        # G4: deterministic defect creation at report time (idempotent;
+        # replay stays read-only), mirroring `asta report`, so API/MCP
+        # generated reports link defect ids into per-case rows.
+        if not replay and isinstance(summary.get("case_results"), dict):
+            defect_project_id = summary.get("project_id") or (
+                project.get("id") if isinstance(project, dict) else None)
+            if defect_project_id:
+                from asta.defects.service import sync_defects_from_report
+
+                try:
+                    sync_defects_from_report(
+                        self.workspace_path, str(defect_project_id),
+                        provisional, summary=summary)
+                except ValueError as exc:
+                    return {
+                        "ok": False, "status": "defect_sync_failed",
+                        "error": str(exc),
+                    }
         try:
             generated = composer.generate(
                 summary=summary,
@@ -1330,6 +1348,74 @@ class AstaMCPService:
         except ValueError as exc:
             return {"ok": False, "status": "invalid_usage", "error": str(exc)}
         return {"ok": True, "status": "ok", "project_name": project.name, **bundle.to_dict()}
+
+    def list_defects(
+        self, path_or_url: str, *, status: str | None = None
+    ) -> dict[str, Any]:
+        """List case-linked defect reports for a project (G4). Read-only.
+
+        Stored defects only: this never creates, closes, or re-severities
+        a defect. Defects are created deterministically when a report is
+        generated, `asta defects`/the Web UI syncs the latest run, or a
+        retest runs; closing/confirming severity stays a user action in
+        the CLI/Web UI, and retest stays CLI-only.
+        """
+        from asta.defects.models import DEFECT_STATUSES
+        from asta.defects.service import list_defects as _list_defects
+        from asta.defects.service import render_defect_markdown
+
+        if status is not None and status not in DEFECT_STATUSES:
+            return {
+                "ok": False, "status": "invalid_usage",
+                "error": f"status must be one of {', '.join(DEFECT_STATUSES)}.",
+            }
+        project = Project.load(path_or_url, self.workspace_path)
+        if project is None:
+            return {"ok": False, "status": "not_found", "error": "Project not found."}
+        defects = _list_defects(self.workspace_path, project.id, status=status)
+        return {
+            "ok": True, "status": "ok",
+            "project_id": project.id, "project_name": project.name,
+            "count": len(defects),
+            "defects": [
+                {**d.to_dict(), "markdown": render_defect_markdown(d)}
+                for d in defects
+            ],
+            "notice": (
+                None if defects else
+                "No defects recorded yet. Generate a report or run "
+                "`asta defects` to sync defects from the latest run; "
+                "this tool is read-only and never creates defects."),
+        }
+
+    def case_report(
+        self, path_or_url: str, *, run_id: str | None = None
+    ) -> dict[str, Any]:
+        """Per-test-case report rows for a run (G4). Read-only.
+
+        Latest run by default. Every approved case appears with
+        expected vs actual, verdict, weak/inferred flags, reasons for
+        pending/manual/not_executed cases, and the linked defect id
+        when one is stored. Nothing is created or changed.
+        """
+        from asta.defects.service import case_report_payload
+
+        project = Project.load(path_or_url, self.workspace_path)
+        if project is None:
+            return {"ok": False, "status": "not_found", "error": "Project not found."}
+        try:
+            payload = case_report_payload(
+                self.workspace_path, project_id=project.id,
+                project_name=project.name,
+                source_path=str(project.source_path), run_id=run_id)
+        except ReportError as exc:
+            return {"ok": False, "status": "ambiguous", "error": str(exc)}
+        if payload is None:
+            return {
+                "ok": False, "status": "not_found",
+                "error": "No saved run found for this project.",
+            }
+        return {"ok": True, "status": "ok", **payload}
 
 def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
     """Construct an official MCP v2 server exposing shared ASTA operations."""
@@ -2574,5 +2660,23 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
         done via MCP; it needs explicit human approval via CLI/Web UI.
         """
         return service.generate_code(path_or_url)
+
+    @mcp.tool()
+    def asta_list_defects(
+        path_or_url: str, status: str | None = None
+    ) -> dict[str, Any]:
+        """List case-linked defect reports (G4). Read-only.
+
+        Never creates/closes defects or confirms severity — those stay
+        user actions in the CLI (`asta defects`) or Web UI Defects page.
+        """
+        return service.list_defects(path_or_url, status=status)
+
+    @mcp.tool()
+    def asta_case_report(
+        path_or_url: str, run_id: str | None = None
+    ) -> dict[str, Any]:
+        """Per-test-case expected-vs-actual report for a run (G4). Read-only."""
+        return service.case_report(path_or_url, run_id=run_id)
 
     return mcp

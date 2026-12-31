@@ -6,6 +6,7 @@ from asta.commands.baseline import sta_baseline
 from asta.commands.cancel import sta_cancel
 from asta.commands.cases import sta_cases
 from asta.commands.codegen import sta_codegen
+from asta.commands.defects import sta_defects
 from asta.commands.diff import sta_diff
 from asta.commands.draft import sta_draft
 from asta.commands.explore import sta_explore
@@ -24,6 +25,7 @@ from asta.commands.project_lifecycle import (
 from asta.commands.publish import sta_publish
 from asta.commands.report import sta_report
 from asta.commands.rerun import sta_rerun
+from asta.commands.retest import sta_retest
 from asta.commands.run import sta_run
 from asta.commands.serve import sta_serve
 from asta.commands.status import sta_status
@@ -62,4 +64,6 @@ __all__ = [
     "sta_usecases",
     "sta_cases",
     "sta_codegen",
+    "sta_defects",
+    "sta_retest",
 ]

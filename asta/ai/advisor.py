@@ -12,8 +12,10 @@ from collections.abc import Callable
 from typing import Any
 
 from asta.ai.prompts import (
+    CaseNarrativePayload,
     PlanAdvisoryPayload,
     ReportDiagnosisPayload,
+    build_case_narrative_prompts,
     build_plan_recommend_prompts,
     build_report_diagnose_prompts,
 )
@@ -174,7 +176,84 @@ def diagnose_report_with_ai(
         return None
 
 
+def narrate_case_results_with_ai(
+    report_dict: dict[str, Any],
+    *,
+    llm_client: Any = None,
+    ai_enabled: bool = False,
+    confirm_remote_cb: Callable[[Any], bool] | None = None,
+) -> dict[str, Any] | None:
+    """Return the G4 advisory case-narrative payload, or ``None``.
+
+    ``None`` only when AI was not enabled for the report command or
+    the run has no per-case section (never default-on: the caller
+    passes ``ai_enabled=True`` only for an explicit ``--ai``). When AI
+    was requested but fails or hallucinates numbers/citations, a
+    ``rejected``/``unavailable`` payload carrying the deterministic
+    fallback notice is returned instead of narrative text.
+    """
+    section = report_dict.get("test_cases")
+    if not ai_enabled or llm_client is None:
+        return None
+    if not isinstance(section, dict) or not section.get("cases"):
+        return None
+    from asta.reporting import (
+        AI_NARRATIVE_FALLBACK_NOTICE,
+        validate_case_narrative,
+    )
+
+    def _fallback(status: str, detail: str = "") -> dict[str, Any]:
+        label = f"{status} ({detail})" if detail else status
+        return {
+            "advisory_only": True,
+            "inferred": True,
+            "status": status,
+            "narrative": "",
+            "cited_case_ids": [],
+            "model": "",
+            "notice": AI_NARRATIVE_FALLBACK_NOTICE.format(status=label),
+        }
+
+    spec = build_case_narrative_prompts(test_cases=section)
+    try:
+        result = llm_client.generate_structured(
+            task=AITask.REPORT_DIAGNOSE,
+            system_prompt=spec.system_prompt,
+            user_prompt=spec.user_prompt,
+            response_model=CaseNarrativePayload,
+            untrusted_context=spec.untrusted_context,
+            confirm_remote_cb=confirm_remote_cb,
+        )
+        parsed = result.parsed
+        if not isinstance(parsed, CaseNarrativePayload):
+            parsed = CaseNarrativePayload.model_validate(parsed)
+    except Exception as exc:
+        logger.warning(
+            "AI case narrative unavailable (%s); deterministic report only.",
+            exc)
+        return _fallback("unavailable", type(exc).__name__)
+    from asta.audit import SecretRedactor
+
+    narrative = SecretRedactor.redact_text(parsed.narrative.strip())[0][:2000]
+    cited = list(dict.fromkeys(
+        cid.strip() for cid in parsed.cited_case_ids if cid.strip()))
+    reason = validate_case_narrative(narrative, section, cited)
+    if reason is not None:
+        logger.warning("Rejecting AI case narrative: %s", reason)
+        return _fallback("rejected", reason)
+    return {
+        "advisory_only": True,
+        "inferred": True,
+        "status": "accepted",
+        "narrative": narrative,
+        "cited_case_ids": cited,
+        "model": str(getattr(result, "model", "") or parsed.model or ""),
+        "notice": None,
+    }
+
+
 __all__ = [
     "recommend_plan_with_ai",
     "diagnose_report_with_ai",
+    "narrate_case_results_with_ai",
 ]

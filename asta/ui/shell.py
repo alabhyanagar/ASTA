@@ -57,6 +57,8 @@ SLASH_COMMANDS: tuple[tuple[str, str, str], ...] = (
     ("/usecases", "[path] [opts]", "List/review extracted use cases"),
     ("/cases", "[path] [opts]", "Design/review structured test cases"),
     ("/codegen", "[path] [opts]", "Generate/review/apply test code from approved cases"),
+    ("/defects", "[path] [opts]", "List/show/export defects; close/confirm severity"),
+    ("/retest", "[path] [opts]", "Rerun failed/error cases; update defects (--run-id, --defect)"),
     ("/draft", "[path]", "Draft test scaffolding safely inside .asta/"),
     ("/explore", "[path|url] [opts]", "Run bounded exploratory Playwright agent in Docker"),
     ("/fix", "[path] --allow-source-fix", "Draft & Docker-verify isolated APP_BUG patch (opt-in)"),
@@ -133,6 +135,8 @@ _VALUE_OPTIONS: dict[str, frozenset[str]] = {
     "usecases": frozenset({"--show", "--approve", "--reject", "--edit", "--title", "--goal", "--status"}),
     "cases": frozenset({"--types", "--level", "--techniques", "--show", "--approve", "--reject", "--edit", "--title", "--expected", "--status", "--type", "--technique", "--execution", "--export", "--model"}),
     "codegen": frozenset({"--show", "--approve", "--reject", "--export", "--model", "--pr-provider", "--pr-target", "--pr-base", "--credential-ref", "--api-base", "--remote", "--run-timeout"}),
+    "defects": frozenset({"--show", "--export", "--output-dir", "--close", "--severity", "--status", "--run-id"}),
+    "retest": frozenset({"--run-id", "--defect", "--name", "--run-name"}),
     "draft": frozenset(
         {
             "--output-dir",
