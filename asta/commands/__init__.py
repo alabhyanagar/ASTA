@@ -14,6 +14,7 @@ from asta.commands.fix import sta_fix
 from asta.commands.heal import sta_heal
 from asta.commands.inspect import sta_inspect
 from asta.commands.mcp import sta_mcp
+from asta.commands.mocks import sta_mocks
 from asta.commands.plan import sta_plan
 from asta.commands.project_add import project_add
 from asta.commands.project_lifecycle import (
@@ -66,4 +67,5 @@ __all__ = [
     "sta_codegen",
     "sta_defects",
     "sta_retest",
+    "sta_mocks",
 ]

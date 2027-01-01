@@ -17,6 +17,12 @@ export function PlansPage() {
 
   const [scopeInput, setScopeInput] = useState('unit');
   const [planName, setPlanName] = useState('');
+  const [mutation, setMutation] = useState(false);
+  const [mutationPaths, setMutationPaths] = useState('');
+  const [mutationMaxMutants, setMutationMaxMutants] = useState(200);
+  const [requiresMocks, setRequiresMocks] = useState('');
+  const [mockExpect, setMockExpect] = useState('');
+  const [mockRuntime, setMockRuntime] = useState('builtin');
   const [creating, setCreating] = useState(false);
 
   const [approveOpen, setApproveOpen] = useState(false);
@@ -88,6 +94,29 @@ export function PlansPage() {
             scope_types: scopeTypes,
             plan_name: planName.trim() || undefined,
             no_ai: true,
+            ...(mutation
+              ? {
+                  techniques: ['mutation'],
+                  mutation_paths: mutationPaths
+                    .split(',')
+                    .map((s) => s.trim())
+                    .filter(Boolean),
+                  mutation_max_mutants: mutationMaxMutants,
+                }
+              : {}),
+            ...(requiresMocks.trim()
+              ? {
+                  requires_mocks: requiresMocks
+                    .split(',')
+                    .map((s) => s.trim())
+                    .filter(Boolean),
+                  mock_expect: mockExpect
+                    .split(';')
+                    .map((s) => s.trim())
+                    .filter(Boolean),
+                  mock_runtime: mockRuntime,
+                }
+              : {}),
           }),
         },
       );
@@ -188,6 +217,69 @@ export function PlansPage() {
           <button type="submit" className="btn btn-primary" disabled={creating}>
             {creating ? 'Generating…' : 'Create plan'}
           </button>
+          <div className="field" style={{ marginBottom: 0 }}>
+            <label>
+              <input
+                type="checkbox"
+                checked={mutation}
+                onChange={(e) => setMutation(e.target.checked)}
+              />{' '}
+              Mutation testing (unit/integration, opt-in)
+            </label>
+            {mutation ? (
+              <>
+                <label htmlFor="mutation-paths">
+                  Mutation paths (comma-separated, optional)
+                </label>
+                <input
+                  id="mutation-paths"
+                  type="text"
+                  value={mutationPaths}
+                  onChange={(e) => setMutationPaths(e.target.value)}
+                  placeholder="backend/app.py"
+                />
+                <label htmlFor="mutation-max">Max mutants</label>
+                <input
+                  id="mutation-max"
+                  type="number"
+                  value={mutationMaxMutants}
+                  onChange={(e) => setMutationMaxMutants(Number(e.target.value))}
+                />
+              </>
+            ) : null}
+          </div>
+          <div className="field" style={{ marginBottom: 0 }}>
+            <label htmlFor="requires-mocks">
+              Requires mocks (approved services, comma-separated)
+            </label>
+            <input
+              id="requires-mocks"
+              type="text"
+              value={requiresMocks}
+              onChange={(e) => setRequiresMocks(e.target.value)}
+              placeholder="default"
+            />
+            <label htmlFor="mock-expect">
+              Expected mock calls (; separated, e.g. GET /health)
+            </label>
+            <input
+              id="mock-expect"
+              type="text"
+              value={mockExpect}
+              onChange={(e) => setMockExpect(e.target.value)}
+            />
+            <label htmlFor="mock-runtime">Mock runtime</label>
+            <select
+              id="mock-runtime"
+              value={mockRuntime}
+              onChange={(e) => setMockRuntime(e.target.value)}
+            >
+              <option value="builtin">Built-in stub server</option>
+              <option value="wiremock">
+                WireMock (opt-in, pre-pull required)
+              </option>
+            </select>
+          </div>
         </form>
       </div>
 

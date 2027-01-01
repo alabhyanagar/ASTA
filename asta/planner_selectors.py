@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from asta.fs_utils import iter_pruned_files
@@ -77,6 +77,43 @@ def expand_pytest_selectors(source_path: Path, sels: list[str], ignores: list[st
     return expanded
 
 
+def _expand_braces(pattern: str) -> list[str]:
+    match = re.search(r"\{([^{}]+)\}", pattern)
+    if not match:
+        return [pattern]
+    out: list[str] = []
+    for alt in match.group(1).split(","):
+        out.extend(_expand_braces(pattern[:match.start()] + alt + pattern[match.end():]))
+    return out
+
+
+def _vitest_include_patterns(pkg_root: Path) -> list[str]:
+    """Literal `include: [...]` patterns from the Vitest config, if any.
+
+    Vitest applies config include patterns on top of CLI file filters:
+    a selector outside them yields "No test files found" (exit 1, no
+    JUnit) instead of running — e.g. PolyCalc's
+    ``include: ['tests/**/*.test.tsx']`` excludes
+    ``tests/integration/api.test.ts`` (manual M5b finding).
+    """
+    for cfg in ("vitest.config.ts", "vitest.config.js",
+                "vitest.config.mts", "vitest.config.mjs"):
+        path = pkg_root / cfg
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return []
+        match = re.search(r"include\s*:\s*\[([^\]]*)\]", text)
+        if not match:
+            return []
+        patterns: list[str] = []
+        for raw in re.findall(r"['\"]([^'\"]+)['\"]", match.group(1)):
+            patterns.extend(_expand_braces(raw.removeprefix("./")))
+        return patterns
+    return []
+
 def resolve_js_selectors(
     source_path: Path, *, integration: bool = False
 ) -> tuple[str, str, list[str], list[str]]:
@@ -128,6 +165,20 @@ def resolve_js_selectors(
     selected = int_files if integration else unit_files
     if not selected and not integration and test_files:
         selected = test_files
+    if runner == "vitest" and selected:
+        include = _vitest_include_patterns(pkg_root)
+        if include:
+            selected = [
+                p for p in selected
+                if any(
+                    PurePosixPath(p.relative_to(pkg_root).as_posix()).match(pat)
+                    # Glob **/ also matches zero directories in Vitest.
+                    or PurePosixPath(
+                        p.relative_to(pkg_root).as_posix()
+                    ).match(pat.replace("**/", ""))
+                    for pat in include
+                )
+            ]
     selectors = sorted(p.relative_to(pkg_root).as_posix() for p in selected)
     return rel_pkg, runner, selectors, []
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 import uuid
 from dataclasses import dataclass, field
@@ -27,6 +28,11 @@ class SidecarSpec:
     seed: str | None = None  # Deterministic seed for reproducible state
     reset_cmd: str | None = None  # Command to reset to known state
     init_script: str | None = None  # Initialization script
+    # M5b http_mock: override image entrypoint/command (allowlisted argv,
+    # never a shell string) and read-only host mounts "host:container:ro".
+    entrypoint: list[str] | None = None
+    command: list[str] | None = None
+    aliases: list[str] = field(default_factory=list)
 
 
 # Predefined sidecar specifications
@@ -136,6 +142,58 @@ SIDECAR_REGISTRY = {
 }
 
 
+# M5b: built-in HTTP stub sidecar.  Uses the ASTA worker image (which
+# already carries /opt/asta) so no new heavy image is required; rebuild
+# asta-worker:1.0 after upgrading ASTA.  Sandbox-network only.
+HTTP_MOCK_IMAGE = "asta-worker:1.0"
+# Optional WireMock runtime (opt-in, pre-pull required, labelled in
+# reports; ASTA does not verify it live).
+WIREMOCK_IMAGE = "wiremock/wiremock:3.9.1"
+
+
+def http_mock_spec(service: str, stubs_host_path: str) -> SidecarSpec:
+    from asta.mocks.models import dns_name_for_service
+
+    return SidecarSpec(
+        name=f"http_mock:{service}",
+        image=HTTP_MOCK_IMAGE,
+        port=8080,
+        env={"ASTA_MOCK_STUBS_FILE": "/opt/asta-mocks/stubs.json",
+             "ASTA_MOCK_PORT": "8080", "PYTHONPATH": "/opt/asta"},
+        volumes=[f"{stubs_host_path}:/opt/asta-mocks/stubs.json:ro"],
+        health_check={
+            "test": ["CMD", "python", "-c",
+                     "import urllib.request; "
+                     "urllib.request.urlopen("
+                     "'http://127.0.0.1:8080/__asta/health', timeout=2)"],
+            "interval": 2_000_000_000, "timeout": 3_000_000_000,
+            "retries": 15, "start_period": 2_000_000_000,
+        },
+        seed=f"http-mock-{service}",
+        entrypoint=["python", "-m", "asta.mocks.server"],
+        aliases=[dns_name_for_service(service)],
+    )
+
+
+def wiremock_spec(service: str, mappings_host_dir: str) -> SidecarSpec:
+    from asta.mocks.models import dns_name_for_service
+
+    return SidecarSpec(
+        name=f"wiremock:{service}",
+        image=WIREMOCK_IMAGE,
+        port=8080,
+        volumes=[f"{mappings_host_dir}:/home/wiremock/mappings:ro"],
+        health_check={
+            "test": ["CMD-SHELL",
+                     "wget -qO- http://127.0.0.1:8080/__admin/health || exit 1"],
+            "interval": 2_000_000_000, "timeout": 3_000_000_000,
+            "retries": 15, "start_period": 5_000_000_000,
+        },
+        seed=f"wiremock-{service}",
+        aliases=[dns_name_for_service(service)],
+    )
+
+
 class SidecarManager:
     """Manages lifecycle of infrastructure sidecars."""
 
@@ -238,8 +296,16 @@ class SidecarManager:
 
         mounts = []
         for vol in spec.volumes:
-            if vol.startswith("/"):
-                parts = vol.split(":")
+            if vol.startswith("/") or (len(vol) > 2 and vol[1] == ":"):
+                # host:container[:ro] (Windows host paths contain a colon)
+                read_only = vol.endswith(":ro")
+                core = vol[:-3] if read_only else vol
+                if len(core) > 2 and core[1] == ":":
+                    host_raw, _, container_path = core[2:].partition(":")
+                    host_raw = core[:2] + host_raw
+                else:
+                    host_raw, _, container_path = core.partition(":")
+                parts = [host_raw, container_path]
                 host_path = Path(parts[0]).resolve()
                 _home = Path.home().resolve()
                 if (
@@ -249,11 +315,11 @@ class SidecarManager:
                     or any(part in {".ssh", ".aws", ".gnupg"} for part in host_path.parts)
                 ):
                     raise ValueError(f"Refusing sensitive sidecar volume source: {host_path}")
-                container_path = parts[1] if len(parts) > 1 else parts[0]
+                container_path = parts[1] if len(parts) > 1 and parts[1] else parts[0]
                 mounts.append(MountSpec(
                     source=str(host_path),
                     target=container_path,
-                    read_only=False,
+                    read_only=read_only,
                 ))
             else:
                 mounts.append(MountSpec(
@@ -277,8 +343,19 @@ class SidecarManager:
         if self._run_id:
             labels["asta.run_id"] = self._run_id
 
+        # Register DNS aliases at container-create time via
+        # networking_config.  Creating with network_mode=<net> and then
+        # calling network.connect(aliases=...) afterwards fails with
+        # "already exists in network" (swallowed), so aliases such as
+        # mock-default never resolved and journal stayed empty
+        # (manual M5b finding).  Only valid DNS labels are used as
+        # aliases (e.g. "http_mock:default" is not one).
+        aliases: list[str] = []
+        for candidate in [name, *(spec.aliases or [])]:
+            if re.fullmatch(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?", candidate or ""):
+                if candidate not in aliases:
+                    aliases.append(candidate)
         host_config = self._client.api.create_host_config(
-            network_mode=self._network_name,
             mounts=[
                 {"Source": m.source, "Target": m.target, "ReadOnly": m.read_only, "Type": m.mount_type}
                 for m in mounts
@@ -311,21 +388,24 @@ class SidecarManager:
             "host_config": host_config,
             "stdin_open": False,
             "labels": labels,
+            "networking_config": {
+                "EndpointsConfig": {
+                    self._network_name: {"Aliases": aliases},
+                }
+            },
         }
         if healthcheck is not None:
             create_kwargs["healthcheck"] = healthcheck
+        if spec.entrypoint:
+            create_kwargs["entrypoint"] = list(spec.entrypoint)
+        if spec.command:
+            create_kwargs["command"] = list(spec.command)
 
         try:
             created = self._client.api.create_container(**create_kwargs)
             container = self._client.containers.get(created["Id"])
         except (APIError, DockerException) as exc:
             raise RuntimeError(f"Failed to create sidecar container for {name}: {exc}") from exc
-
-        if self._network is not None:
-            try:
-                self._network.connect(container, aliases=[name])
-            except APIError:
-                pass
 
         with self._lock:
             self._containers[name] = container
@@ -427,6 +507,49 @@ class SidecarManager:
             "network": self._network_name,
             "seed": spec.seed,
         }
+
+    def build_mock_env(self) -> dict[str, str]:
+        from asta.mocks.models import dns_name_for_service, env_var_for_service
+
+        env: dict[str, str] = {}
+        for name in list(self._containers):
+            for prefix in ("http_mock:", "wiremock:"):
+                if name.startswith(prefix):
+                    service = name[len(prefix):]
+                    env[env_var_for_service(service)] = (
+                        f"http://{dns_name_for_service(service)}:8080"
+                    )
+        return env
+
+    def fetch_mock_journal(self, service: str, runtime: str = "builtin") -> list[dict]:
+        """Fetch one mock journal via container exec (no host port)."""
+        import json as _json
+
+        name = f"{'wiremock' if runtime == 'wiremock' else 'http_mock'}:{service}"
+        container = self._containers.get(name)
+        if container is None:
+            raise RuntimeError(f"mock sidecar '{name}' is not running")
+        path = "/__admin/requests" if runtime == "wiremock" else "/__asta/journal"
+        script = (
+            "import urllib.request,sys; "
+            f"sys.stdout.write(urllib.request.urlopen("
+            f"'http://127.0.0.1:8080{path}', timeout=5).read().decode())"
+        )
+        if runtime == "wiremock":
+            result = container.exec_run(["wget", "-qO-", f"http://127.0.0.1:8080{path}"])
+        else:
+            result = container.exec_run(["python", "-c", script])
+        if result.exit_code != 0:
+            raise RuntimeError(
+                f"journal fetch failed for '{service}': "
+                f"{result.output.decode(errors='replace')[:500]}"
+            )
+        payload = _json.loads(result.output.decode())
+        if runtime == "wiremock":
+            from asta.mocks.verification import normalize_wiremock_journal
+
+            return normalize_wiremock_journal(payload, service)
+        return list(payload.get("entries") or [])
 
     def cleanup_sidecar(self, name: str) -> bool:
         """Stop and remove a sidecar container. False if removal failed."""

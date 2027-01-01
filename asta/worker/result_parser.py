@@ -122,6 +122,12 @@ class RunExecutionSummary:
     # G4 step 5: retest provenance {source_run_id, case_ids, defect_ids}
     # when this run is a scoped retest; None for ordinary runs.
     retest: dict[str, Any] | None = None
+    # M5b: normalized mutation aggregate; None unless a real mutation
+    # run produced scored mutants (score then recomputed, never stored
+    # as a bare number).
+    mutation: dict[str, Any] | None = None
+    # M5b: mock journal verification; None for non-mock plans.
+    mocks: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -246,6 +252,7 @@ def parse_non_api_adapter_output(
     axe_json_bytes: bytes | None = None,
     scan_json_bytes: bytes | None = None,
     jest_json_bytes: bytes | None = None,
+    mutation_json_bytes: bytes | None = None,
 ) -> Any:
     """Dispatch raw execution evidence to the approved non-API language/security adapter."""
     adapter_id = plan_check.adapter_id
@@ -345,6 +352,36 @@ def parse_non_api_adapter_output(
             worker_meta_bytes=worker_meta_bytes,
             artifact_refs=artifact_refs,
             fail_on_severity=str(spec.get("fail_on_severity") or "high"),
+        )
+    if adapter_id == "mutmut_adapter":
+        from asta.adapters.mutmut_adapter import MutmutAdapter
+
+        return MutmutAdapter().parse_output(
+            exit_code=exit_code,
+            duration_seconds=duration_seconds,
+            stdout=stdout,
+            stderr=stderr,
+            mutation_json_bytes=mutation_json_bytes,
+            timed_out=timed_out,
+            killed=killed,
+            cancelled=cancelled,
+            worker_meta_bytes=worker_meta_bytes,
+            artifact_refs=artifact_refs,
+        )
+    if adapter_id == "stryker_adapter":
+        from asta.adapters.stryker_adapter import StrykerAdapter
+
+        return StrykerAdapter().parse_output(
+            exit_code=exit_code,
+            duration_seconds=duration_seconds,
+            stdout=stdout,
+            stderr=stderr,
+            mutation_json_bytes=mutation_json_bytes,
+            timed_out=timed_out,
+            killed=killed,
+            cancelled=cancelled,
+            worker_meta_bytes=worker_meta_bytes,
+            artifact_refs=artifact_refs,
         )
     if adapter_id == "pytest_adapter":
         return pytest_adapter.parse_output(

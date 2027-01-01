@@ -388,6 +388,12 @@ def __getattr__(name: str):
     elif name == "DOTNET_TEST_ADAPTER_MANIFEST":
         from asta.adapters.dotnet_test_adapter import DOTNET_TEST_ADAPTER_MANIFEST
         return DOTNET_TEST_ADAPTER_MANIFEST
+    elif name == "MUTMUT_ADAPTER_MANIFEST":
+        from asta.adapters.mutmut_adapter import MUTMUT_ADAPTER_MANIFEST
+        return MUTMUT_ADAPTER_MANIFEST
+    elif name == "STRYKER_ADAPTER_MANIFEST":
+        from asta.adapters.stryker_adapter import STRYKER_ADAPTER_MANIFEST
+        return STRYKER_ADAPTER_MANIFEST
     elif name == "SECURITY_ADAPTER_MANIFEST":
         from asta.adapters.security_adapter import SECURITY_ADAPTER_MANIFEST
         return SECURITY_ADAPTER_MANIFEST
@@ -405,10 +411,12 @@ class AdapterRegistry:
             from asta.adapters.httpx_adapter import HTTPX_ADAPTER_MANIFEST
             from asta.adapters.jest_adapter import JEST_ADAPTER_MANIFEST
             from asta.adapters.junit_adapter import JUNIT_ADAPTER_MANIFEST
+            from asta.adapters.mutmut_adapter import MUTMUT_ADAPTER_MANIFEST
             from asta.adapters.playwright_adapter import PLAYWRIGHT_ADAPTER_MANIFEST
             from asta.adapters.pytest_adapter import PYTEST_ADAPTER_MANIFEST
             from asta.adapters.schemathesis_adapter import SCHEMATHESIS_ADAPTER_MANIFEST
             from asta.adapters.security_adapter import SECURITY_ADAPTER_MANIFEST
+            from asta.adapters.stryker_adapter import STRYKER_ADAPTER_MANIFEST
 
             self.register(PYTEST_ADAPTER_MANIFEST)
             self.register(HTTPX_ADAPTER_MANIFEST)
@@ -419,6 +427,8 @@ class AdapterRegistry:
             self.register(GOTEST_ADAPTER_MANIFEST)
             self.register(DOTNET_TEST_ADAPTER_MANIFEST)
             self.register(SECURITY_ADAPTER_MANIFEST)
+            self.register(MUTMUT_ADAPTER_MANIFEST)
+            self.register(STRYKER_ADAPTER_MANIFEST)
 
     def register(self, manifest: AdapterManifest | dict[str, Any]) -> AdapterManifest:
         validated = validate_manifest(manifest)

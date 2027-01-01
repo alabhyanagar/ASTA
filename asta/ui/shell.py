@@ -59,6 +59,8 @@ SLASH_COMMANDS: tuple[tuple[str, str, str], ...] = (
     ("/codegen", "[path] [opts]", "Generate/review/apply test code from approved cases"),
     ("/defects", "[path] [opts]", "List/show/export defects; close/confirm severity"),
     ("/retest", "[path] [opts]", "Rerun failed/error cases; update defects (--run-id, --defect)"),
+    ("/mutation", "[path]", "Show latest mutation score and survivors (read-only)"),
+    ("/mocks", "<generate|list|show|approve|reject|edit> [path] [opts]", "Review/approve sandbox mock stubs"),
     ("/draft", "[path]", "Draft test scaffolding safely inside .asta/"),
     ("/explore", "[path|url] [opts]", "Run bounded exploratory Playwright agent in Docker"),
     ("/fix", "[path] --allow-source-fix", "Draft & Docker-verify isolated APP_BUG patch (opt-in)"),
@@ -95,6 +97,14 @@ _VALUE_OPTIONS: dict[str, frozenset[str]] = {
             "--include-drafts",
             "--from-run",
             "--model",
+            "--techniques",
+            "--mutation-paths",
+            "--mutation-max-mutants",
+            "--mutation-timeout-seconds",
+            "--mutation-per-mutant-timeout-seconds",
+            "--requires-mocks",
+            "--mock-expect",
+            "--mock-runtime",
         }
     ),
     "approve": frozenset(
@@ -137,6 +147,7 @@ _VALUE_OPTIONS: dict[str, frozenset[str]] = {
     "codegen": frozenset({"--show", "--approve", "--reject", "--export", "--model", "--pr-provider", "--pr-target", "--pr-base", "--credential-ref", "--api-base", "--remote", "--run-timeout"}),
     "defects": frozenset({"--show", "--export", "--output-dir", "--close", "--severity", "--status", "--run-id"}),
     "retest": frozenset({"--run-id", "--defect", "--name", "--run-name"}),
+    "mocks": frozenset({"--service", "--openapi", "--method", "--path-pattern", "--status-code", "--body-json", "--delay-ms", "--fault"}),
     "draft": frozenset(
         {
             "--output-dir",
@@ -611,6 +622,57 @@ class AstaInteractiveShell:
             "or a natural-language test request (e.g. 'run unit and api checks').[/dim]"
         )
 
+    def _handle_mutation(self, args: list[str]) -> None:
+        """Read-only latest mutation score/survivors for a project."""
+        target = args[0] if args else self._target_for_active_project()
+        proj = Project.load(target, self.workspace_path) if target else None
+        if proj is None:
+            self.console.print(
+                "[red]No project selected. Use /mutation <path> or "
+                "/projects to select one.[/red]")
+            return
+        from asta.api.routers.mocks import mutation_payload
+
+        payload = mutation_payload(self.workspace_path, proj)
+        if not payload.get("measured"):
+            self.console.print(
+                "Mutation score: not measured (plan with "
+                "--types unit --techniques mutation, approve, run).")
+            return
+        counts = payload.get("counts") or {}
+        self.console.print(
+            f"Mutation score: {payload.get('mutation_score_label')} "
+            f"(killed={counts.get('killed', 0)}, "
+            f"survived={counts.get('survived', 0)}, "
+            f"timeout={counts.get('timeout', 0)}, "
+            f"no_coverage={counts.get('no_coverage', 0)})")
+        for mutant in payload.get("survivors") or []:
+            self.console.print(
+                f"  survivor {mutant.get('file')}:{mutant.get('line')} "
+                f"{mutant.get('operator')} "
+                f"{mutant.get('original')} -> {mutant.get('mutated')}"
+                + (f" suggested={mutant['suggested_case_id']}"
+                   if mutant.get("suggested_case_id") else ""))
+
+    def _handle_mocks(self, args: list[str]) -> None:
+        """Route /mocks <subcommand> to the CLI, injecting active project."""
+        subcommands = {"generate", "list", "show", "approve", "reject", "edit"}
+        if not args or args[0] not in subcommands:
+            self.console.print(
+                "[red]Usage: /mocks <generate|list|show|approve|reject|edit> "
+                "[path] [opts][/red]")
+            return
+        sub, rest = args[0], list(args[1:])
+        # Inject active project when the next token is not a path-like
+        # positional (show/approve/reject/edit take a stub id after path).
+        target = self._target_for_active_project()
+        first = rest[0] if rest else None
+        looks_like_path = bool(first) and (
+            first.startswith((".", "/", "\\")) or Path(first).exists())
+        if target and not looks_like_path:
+            rest = [target, *rest]
+        self._invoke_cli(["mocks", sub, *rest])
+
     def _handle_projects(self, args: list[str]) -> None:
         projects = Project.list_all(self.workspace_path)
         if not projects:
@@ -967,6 +1029,12 @@ class AstaInteractiveShell:
                 return True
             if slash == "/diff":
                 self._handle_diff(args)
+                return True
+            if slash == "/mutation":
+                self._handle_mutation(args)
+                return True
+            if slash == "/mocks":
+                self._handle_mocks(args)
                 return True
             if slash == "/add":
                 code = self._invoke_cli(["project", "add", *args])

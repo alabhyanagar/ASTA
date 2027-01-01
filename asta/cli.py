@@ -27,6 +27,7 @@ from asta.commands import (
     sta_init,
     sta_inspect,
     sta_mcp,
+    sta_mocks,
     sta_plan,
     sta_publish,
     sta_report,
@@ -115,6 +116,7 @@ cli.add_command(sta_cases)
 cli.add_command(sta_codegen)
 cli.add_command(sta_defects)
 cli.add_command(sta_retest)
+cli.add_command(sta_mocks)
 
 
 def main() -> None:

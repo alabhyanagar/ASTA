@@ -1123,6 +1123,70 @@ re-severitised here.
 
 ---
 
+### Mutation testing + `asta mocks` (M5b) — test strength & service stubs
+
+**Mutation (opt-in technique):** `asta plan [PATH] --types unit
+--techniques mutation [--mutation-paths backend/app.py]
+[--mutation-max-mutants 200] [--mutation-timeout-seconds 600]
+[--mutation-per-mutant-timeout-seconds 60]`. Valid for unit/integration
+only; scope/caps are bound into the approval hash. mutmut (Python) and
+StrykerJS (JS/TS, capability-gated) run inside the Docker sandbox on a
+copy — the source tree is never mutated. Only a real run replaces
+`mutation_score=not measured` with `killed/(killed+survived)`;
+timeout/no-coverage/error mutants are reported separately. The
+`[quality_gates] mutation_threshold` gate then enforces for real
+(warn/skip while not measured). Reports (HTML/Markdown/JSON) gain a
+Mutation section: score, per-file table, survivors with diffs.
+Survivors propose suggested test cases (expected flagged inferred,
+evidence = mutant diff) via `asta cases --list`; a survivor is a
+test-strength finding, never an auto-created defect. Rebuild worker
+images after upgrading so the pinned tools are present
+(`docker build -t asta-worker:1.0 -f asta/worker/Dockerfile .`, node
+image for StrykerJS). Unsupported stacks report the reason, never a
+silent skip.
+
+**Mocks:** `asta mocks generate|list|show|approve|reject|edit [PATH]
+…` — deterministic stub proposals from G1 routes (`asta understand`
+first) or `--openapi <spec inside the project>`, grouped by
+`--service` (default `default`). Response bodies are schema-shaped and
+flagged inferred unless the OpenAPI document carries an example;
+secret-shaped values are scanned/redacted before storage. Regeneration
+preserves approved/rejected/edited stubs; editing an approved stub
+returns it to `edited` for re-approval. Fault modes
+(`--fault timeout|error_500|malformed`) and `--delay-ms` support
+error-path cases. Stubs live under `.asta/projects/<id>/mocks/`,
+never in the target repo, and absolute/external/production paths are
+rejected at validation.
+
+**Mock-backed plans:** `asta plan [PATH] --types integration
+--requires-mocks default --mock-expect "GET /health"
+[--mock-runtime builtin|wiremock]`. Only approved stubs bind
+(hash-bound into provenance + check specs); integration/API checks
+receive `ASTA_MOCK_<SERVICE>_URL=http://mock-<service>:8080` on the
+isolated internal sandbox network with egress disabled — external/
+production `--target-url` values are rejected in mock mode. The
+built-in runtime is a stdlib stub server in `asta-worker:1.0` (no new
+image; rebuild it after upgrading); `wiremock` is opt-in, requires
+pre-pulling `wiremock/wiremock:3.9.1`, and is labelled not verified
+live by ASTA. After the run the request journal is fetched and
+verified against `--mock-expect` calls: unstubbed calls and unmet
+expectations are findings that fail the verdict — never silently
+passed. Sidecars publish no host ports and are cleaned up in
+`finally`.
+
+**Other surfaces:** API `GET /api/v1/projects/{id}/mutation`,
+`GET /api/v1/runs/{run_id}/mutation|mocks`,
+`GET/POST /api/v1/projects/{id}/mocks[/generate|approve-all|{id}/approve|reject|edit]`
+(write scope for review actions; read-only tokens never mutate), plan
+create fields `techniques`/`mutation_*`/`requires_mocks`/`mock_expect`/
+`mock_runtime`; Web UI run-detail Mutation + Mocks panels, Mocks page,
+plan-form options; MCP `asta_mutation_results` / `asta_list_mocks`
+(read-only — never run mutation or approve mocks); shell `/mutation`
+(read-only) + `/mocks <subcommand>`. Manual script:
+`docs/manual-test-script-m5b.md`.
+
+---
+
 ### `asta diff`
 
 **Purpose:** Compare two saved runs (`RUN_A` baseline vs. `RUN_B` target) to report regressions (`Passed → Failed/Error`), fixes (`Failed/Error → Passed`), newly flaky or resolved-flaky checks, newly added or removed tests, and significant duration changes (`> 10%`).
@@ -1151,7 +1215,7 @@ re-severitised here.
 
 **Purpose:** Launch the Phase 2 Model Context Protocol (MCP) stdio server (`IF-MCP-001`) built on the official MIT-licensed `mcp` Python SDK (`asta.mcp_server` / `apps/mcp/server.py`).
 
-- **Exposed MCP Tools:** `asta_inspect`, `asta_plan`, `asta_list_plans`, `asta_select_plan`, `asta_approve`, `asta_run`, `asta_rerun`, `asta_test`, `asta_status`, `asta_cancel`, `asta_report`, `asta_diff`, `asta_suggest`, `asta_draft`, `asta_explore`, `asta_fix`, `asta_heal`, `asta_init`, `asta_project_*`, `asta_understand`, `asta_list_use_cases` (G1), `asta_list_cases`, `asta_generate_cases` (G2), `asta_list_generated`, `asta_generate_code` (G3, never apply), and `asta_list_defects`, `asta_case_report` (G4, read-only — defect close/severity and retest stay CLI/UI).
+- **Exposed MCP Tools:** `asta_inspect`, `asta_plan`, `asta_list_plans`, `asta_select_plan`, `asta_approve`, `asta_run`, `asta_rerun`, `asta_test`, `asta_status`, `asta_cancel`, `asta_report`, `asta_diff`, `asta_suggest`, `asta_draft`, `asta_explore`, `asta_fix`, `asta_heal`, `asta_init`, `asta_project_*`, `asta_understand`, `asta_list_use_cases` (G1), `asta_list_cases`, `asta_generate_cases` (G2), `asta_list_generated`, `asta_generate_code` (G3, never apply), and `asta_list_defects`, `asta_case_report` (G4, read-only — defect close/severity and retest stay CLI/UI), and `asta_mutation_results`, `asta_list_mocks` (M5b, read-only — never run mutation or approve mocks).
 - **Safety Guarantees:** Shares the exact core engine and `ApprovalBinding` checks with the CLI; `asta_approve` refuses unconfirmed automatic approvals (`confirm_human_approval=false`) and directs the host back to human CLI confirmation when needed.
 - **Examples:**
   ```powershell

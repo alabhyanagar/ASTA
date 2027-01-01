@@ -2,21 +2,37 @@ FROM node:22-slim
 
 LABEL org.opencontainers.image.title="asta-worker-node" \
       org.opencontainers.image.version="1.1.0" \
-      org.opencontainers.image.description="Isolated ASTA Jest/Vitest execution worker"
+      org.opencontainers.image.description="Isolated ASTA Jest/Vitest and StrykerJS mutation execution worker"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    NODE_ENV=test
+    NODE_ENV=test \
+    PYTHONPATH=/opt/asta
 
-RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates \
+# Python deps are only what the ASTA mutation worker import chain needs
+# (pydantic models, YAML/JSON-schema validation, httpx via adapters);
+# StrykerJS is pinned here and in sandbox env-prep, never on the host.
+# NOTE: StrykerJS path is fixture-tested; not verified live until a
+# Docker run is recorded (results carry that label).
+RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-pip ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && ln -sf /usr/bin/python3 /usr/local/bin/python \
+    && python3 -m pip install --break-system-packages --no-cache-dir \
+        pydantic==2.14.4 PyYAML==6.0.2 jsonschema==4.26.0 httpx==0.28.1 \
+    && mkdir -p /opt/stryker \
+    && cd /opt/stryker && npm init -y >/dev/null 2>&1 \
+    && npm install --ignore-scripts --no-audit --no-fund \
+        @stryker-mutator/core@10.2.0 \
+        @stryker-mutator/jest-runner@10.2.0 \
+        @stryker-mutator/vitest-runner@10.2.0 \
+    && ln -sf /opt/stryker/node_modules/.bin/stryker /usr/local/bin/stryker \
     && groupadd -o -g 1000 asta \
     && useradd -o -u 1000 -g 1000 -m -d /home/asta -s /bin/sh asta \
-    && mkdir -p /workspace /workspace/source /workspace/outputs /workspace/env_cache \
+    && mkdir -p /workspace /workspace/source /workspace/outputs /workspace/env_cache /opt/asta \
     && chown -R 1000:1000 /workspace /home/asta
 
 COPY --chown=1000:1000 asta/worker/entrypoint.py /usr/local/bin/asta-worker-entrypoint
+COPY --chown=1000:1000 asta /opt/asta/asta
 RUN chmod 0755 /usr/local/bin/asta-worker-entrypoint
 
 WORKDIR /workspace/source

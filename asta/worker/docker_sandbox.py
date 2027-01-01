@@ -37,6 +37,7 @@ import docker
 from docker.errors import APIError, DockerException, ImageNotFound, NotFound
 
 from asta.audit import SecretRedactor
+from asta.mutation.models import STRYKER_VERSION
 from asta.worker.sandbox import (
     BaseSandbox,
     ExecutionRequest,
@@ -594,22 +595,26 @@ class DockerSandbox(BaseSandbox):
                 "|| test -d /workspace/env_cache/osv-home/.cache/osv-scanner",
             ]
 
-        if adapter_id == "pytest_adapter" or any("requirements" in f or "pyproject.toml" in f for f in lockfiles):
+        if adapter_id in {"pytest_adapter", "mutmut_adapter"} or any("requirements" in f or "pyproject.toml" in f for f in lockfiles):
             req_candidates = [f for f in lockfiles if "requirements" in Path(f).name]
             target_arg = "--target=/workspace/env_cache/py" if has_env_cache else "--user"
+            # mutmut is baked into the worker image (Dockerfile pin);
+            # never pip-install it per run (disk/time, semantics drift).
+            extra_deps: list[str] = []
             if req_candidates:
                 req_path = f"/workspace/source/{req_candidates[0]}"
-                return ["python", "-m", "pip", "install", "--no-cache-dir", target_arg, "-r", req_path]
+                return ["python", "-m", "pip", "install", "--no-cache-dir", target_arg, "-r", req_path, *extra_deps]
             py_script = (
                 "import pathlib,subprocess,sys,tomllib;"
                 f"p=pathlib.Path({pkg_root!r})/'pyproject.toml';"
                 "deps=tomllib.loads(p.read_text()).get('project',{}).get('dependencies',[]);"
+                f"deps=list(deps)+{extra_deps!r};"
                 "deps and subprocess.check_call([sys.executable,'-m','pip','install','--no-cache-dir',"
                 f"{target_arg!r},*deps])"
             )
             return ["python", "-c", py_script]
 
-        if adapter_id in {"jest_adapter", "playwright_adapter"} or any(
+        if adapter_id in {"jest_adapter", "playwright_adapter", "stryker_adapter"} or any(
             name in f for f in lockfiles for name in ("package-lock.json", "pnpm-lock.yaml", "yarn.lock", "package.json")
         ):
             dest = "/workspace/env_cache/node" if has_env_cache else "/workspace/outputs/node_env"
@@ -624,6 +629,18 @@ class DockerSandbox(BaseSandbox):
                 f"mkdir -p {shlex.quote(dest)} && cp {shlex.quote(pkg_root)}/package*.json {shlex.quote(dest)}/ 2>/dev/null || true && "
                 f"cd {shlex.quote(dest)} && {pm}"
             )
+            if adapter_id == "stryker_adapter":
+                # Pinned StrykerJS into the sandbox env cache (never host),
+                # so phase-2 mutation runs offline at a fixed version.
+                pins = " ".join(
+                    shlex.quote(pin)
+                    for pin in (
+                        f"@stryker-mutator/core@{STRYKER_VERSION}",
+                        f"@stryker-mutator/jest-runner@{STRYKER_VERSION}",
+                        f"@stryker-mutator/vitest-runner@{STRYKER_VERSION}",
+                    )
+                )
+                script += f" && npm install --ignore-scripts --no-save {pins}"
             return ["sh", "-c", script]
 
         if adapter_id == "go_test_adapter" or any("go.mod" in f for f in lockfiles):

@@ -7,6 +7,7 @@ import { DefectsPage } from './pages/DefectsPage';
 import { DiffPage } from './pages/DiffPage';
 import { GeneratedTestsPage } from './pages/GeneratedTestsPage';
 import { LoginPage } from './pages/LoginPage';
+import { MocksPage } from './pages/MocksPage';
 import { PlansPage } from './pages/PlansPage';
 import { ProjectDetailPage } from './pages/ProjectDetailPage';
 import { ProjectsPage } from './pages/ProjectsPage';
@@ -48,6 +49,7 @@ export function App() {
             <Route path="/cases" element={<TestCasesPage />} />
             <Route path="/codegen" element={<GeneratedTestsPage />} />
             <Route path="/defects" element={<DefectsPage />} />
+            <Route path="/mocks" element={<MocksPage />} />
           </Route>
           <Route
             path="*"

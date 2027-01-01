@@ -504,3 +504,76 @@ export interface DefectList {
   index_markdown: string;
   notice: string | null;
 }
+
+export interface MockStub {
+  id: string;
+  name: string;
+  service: string;
+  method: string;
+  path_pattern: string;
+  response_status: number;
+  response_body?: unknown;
+  delay_ms: number;
+  fault_mode: string;
+  status: string;
+  inferred: boolean;
+  source: string;
+  evidence?: string;
+  redactions?: string[];
+}
+
+export interface MockList {
+  project_id?: string;
+  project_name?: string;
+  count: number;
+  approved_count: number;
+  services: string[];
+  stubs: MockStub[];
+  notice?: string | null;
+}
+
+export interface MutantRow {
+  id: string;
+  file: string;
+  line: number;
+  operator: string;
+  original: string;
+  mutated: string;
+  status: string;
+  suggested_case_id?: string | null;
+}
+
+export interface MutationResults {
+  measured: boolean;
+  mutation_score: number | null;
+  mutation_score_label: string;
+  counts?: Record<string, number> | null;
+  per_file?: Array<{
+    file: string;
+    killed: number;
+    survived: number;
+    mutation_score: number | null;
+  }>;
+  survivors?: MutantRow[];
+  suggested_case_ids?: string[];
+  notice?: string;
+}
+
+export interface RunMocks {
+  run_id: string;
+  mocks: {
+    runtime_label?: string;
+    verified: boolean;
+    journal: Array<{
+      service: string;
+      method: string;
+      path: string;
+      status: number;
+      matched: boolean;
+      unstubbed: boolean;
+    }>;
+    unstubbed: unknown[];
+    findings: string[];
+  } | null;
+  notice?: string | null;
+}
