@@ -660,6 +660,26 @@ def aggregate_results(results: list[dict[str, Any]]) -> dict[str, Any]:
         None,
     )
     failed_names = [r["id"] for r in results if r["status"] == "failed"]
+    # Name the first failed assertion, not just the check id (manual
+    # M5c: "failed checks: ws-echo" gave no clue which expectation
+    # missed).  Bounded so the summary line stays readable.
+    failed_detail = ""
+    for result in results:
+        if result["status"] != "failed":
+            continue
+        for assertion in result.get("assertions") or []:
+            if assertion.get("passed"):
+                continue
+            detail = assertion.get("message") or (
+                f"expected {assertion.get('expected')!r}, "
+                f"actual {assertion.get('actual')!r}"
+            )
+            failed_detail = (
+                f"{result['id']}: {assertion.get('name')}: {detail}"
+            )[:512]
+            break
+        if failed_detail:
+            break
     return {
         "raw_outcome": raw,
         "tests_total": len(results),
@@ -678,7 +698,10 @@ def aggregate_results(results: list[dict[str, Any]]) -> dict[str, Any]:
                    if failed_names else "")
             )
             if "error" in statuses and first_error
-            else f"failed checks: {', '.join(failed_names)}" if failed_names
+            else (
+                f"failed checks: {', '.join(failed_names)}"
+                + (f" ({failed_detail})" if failed_detail else "")
+            ) if failed_names
             else (first_error or "")
         ),
     }

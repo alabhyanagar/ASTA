@@ -168,22 +168,40 @@ def run_websocket_check(ctx: Any, check: ProtocolCheckSpec, *, clients: Any = No
                     check.expect_message_contains or check.expect_messages
                 ) else 0,
             )
-            for _ in range(min(wanted, MAX_MESSAGES)):
+            def recv_one() -> bool:
+                """Receive one reply; False when closed/timed out."""
+                nonlocal close_code
                 try:
                     reply = conn.recv(timeout=remaining())
                 except TimeoutError:
-                    break
+                    return False
                 except Exception as exc:
-                    close_code = getattr(exc, "code", None)
-                    if close_code is None:
+                    code = getattr(exc, "code", None)
+                    if code is None:
                         raise
-                    break
+                    close_code = code
+                    return False
                 replies.append(
                     reply if isinstance(reply, str)
                     else bytes(reply).decode("utf-8", errors="replace")
                 )
                 if len(replies[-1].encode()) > MAX_MESSAGE_BYTES:
                     raise ValueError("websocket reply exceeds 64 KiB cap")
+                return True
+
+            for _ in range(min(wanted, MAX_MESSAGES)):
+                if not recv_one():
+                    break
+            # The pinned websockets sync client has no ``close_code``
+            # attribute: the server's close code is only observable from
+            # the ConnectionClosed raised by a recv() that reads the
+            # close frame.  When a close code is asserted, drain until
+            # that frame (or the deadline) instead of closing first and
+            # reading a non-existent attribute (manual M5c: ws-echo
+            # reply received, close_code always None, check failed).
+            if check.expect_close_code is not None and close_code is None:
+                while len(replies) < MAX_MESSAGES and recv_one():
+                    pass
         finally:
             try:
                 conn.close()
@@ -215,9 +233,16 @@ def run_websocket_check(ctx: Any, check: ProtocolCheckSpec, *, clients: Any = No
                 evaluate_value_assertions(parsed, check.expect_messages,
                                           prefix="reply."))
         if check.expect_close_code is not None:
+            matched = close_code == check.expect_close_code
             assertions.append(assertion_result(
-                "close_code", close_code == check.expect_close_code,
+                "close_code", matched,
                 expected=check.expect_close_code, actual=close_code,
+                message="" if matched else (
+                    f"expected close code {check.expect_close_code}, "
+                    + ("no close frame received before timeout"
+                       if close_code is None
+                       else f"server closed with {close_code}")
+                ),
             ))
     except Exception as exc:
         return finalize_check_result(
