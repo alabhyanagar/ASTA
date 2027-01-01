@@ -77,6 +77,35 @@ def expand_pytest_selectors(source_path: Path, sels: list[str], ignores: list[st
     return expanded
 
 
+_MOCK_ENV_RE = re.compile(r"\bASTA_MOCK_[A-Z0-9_]*_URL\b")
+
+
+def mock_dependent_test_files(source_path: Path) -> list[str]:
+    """Relative paths of test files that require ASTA mock sidecars.
+
+    Such tests read ``ASTA_MOCK_<SERVICE>_URL`` (injected only when a
+    plan opts into ``--requires-mocks``).  Including them in a plan
+    without mocks guarantees a KeyError failure unrelated to the code
+    under test (manual M5c finding: leftover M5b ``test_mock_health``
+    failed the protocol/async run), so the planner excludes them
+    unless mocks are part of the plan.
+    """
+    if not source_path.exists() or not source_path.is_dir():
+        return []
+    found: list[str] = []
+    for path in iter_pruned_files(source_path, ("*.py",), ignore_dirs=IGNORED_DIRS):
+        rel = path.relative_to(source_path)
+        if not (rel.name.startswith("test_") or rel.name.endswith("_test.py")):
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if _MOCK_ENV_RE.search(text):
+            found.append(rel.as_posix())
+    return sorted(found)
+
+
 def _expand_braces(pattern: str) -> list[str]:
     match = re.search(r"\{([^{}]+)\}", pattern)
     if not match:
@@ -202,8 +231,16 @@ def js_coverage_supported(source_path: Path, pkg_rel: str) -> bool:
 def resolve_pytest_selectors(
     source_path: Path,
     included_caps: set[str],
+    *,
+    mocks_enabled: bool = True,
 ) -> dict[str, dict[str, Any]]:
-    """Compute non-overlapping test selectors for unit and integration pytest checks."""
+    """Compute non-overlapping test selectors for unit and integration pytest checks.
+
+    When ``mocks_enabled`` is False, mock-dependent test files (see
+    :func:`mock_dependent_test_files`) are excluded: dropped from
+    explicit file selectors and added to ``ignore_paths`` (pytest
+    ``--ignore=``) when a directory selector would collect them.
+    """
     if not included_caps:
         return {}
 
@@ -224,6 +261,13 @@ def resolve_pytest_selectors(
         name = rel.name
         if name.startswith("test_") or name.endswith("_test.py"):
             all_tests.append(rel)
+
+    mock_dependent = (
+        [] if mocks_enabled else mock_dependent_test_files(source_path)
+    )
+    if mock_dependent:
+        mock_set = set(mock_dependent)
+        all_tests = [rel for rel in all_tests if rel.as_posix() not in mock_set]
 
     integration_files = [
         rel
@@ -329,4 +373,49 @@ def resolve_pytest_selectors(
             result["pytest_integration"] = {
                 "unsupported_reason": "No distinct integration test selector found."
             }
+    if mock_dependent:
+        def _is_integration(rel: str) -> bool:
+            parts = PurePosixPath(rel).parts
+            return (
+                any(part.lower() == "integration" for part in parts[:-1])
+                or "integration" in parts[-1].lower()
+            )
+
+        for cap, entry in result.items():
+            selectors = entry.get("selectors")
+            if not selectors:
+                continue
+            kept: list[str] = []
+            ignores = list(entry.get("ignore_paths", []))
+            excluded_here: list[str] = []
+            for sel in selectors:
+                if sel in mock_dependent:
+                    excluded_here.append(sel)
+                    continue
+                kept.append(sel)
+                for mock_file in mock_dependent:
+                    if sel == "." or mock_file.startswith(sel.rstrip("/") + "/"):
+                        if mock_file not in ignores:
+                            ignores.append(mock_file)
+                        excluded_here.append(mock_file)
+            # Explicit file selectors already dropped mock files via
+            # all_tests filtering; still record what was excluded.
+            relevant = [
+                m for m in mock_dependent
+                if _is_integration(m) == (cap == "pytest_integration")
+            ]
+            if excluded_here or relevant:
+                entry["excluded_mock_dependent"] = sorted(
+                    set(excluded_here) | set(relevant))
+            if kept:
+                entry["selectors"] = kept
+                entry["ignore_paths"] = ignores
+            else:
+                entry.pop("selectors", None)
+                entry.pop("ignore_paths", None)
+                entry["unsupported_reason"] = (
+                    "Only mock-dependent tests found (require "
+                    "--requires-mocks); excluded from this plan: "
+                    + ", ".join(sorted(set(excluded_here)))
+                )
     return result

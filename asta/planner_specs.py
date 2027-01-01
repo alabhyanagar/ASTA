@@ -264,7 +264,11 @@ def bind_execution_specs(
         for c in checks
         if c.adapter_id == "pytest_adapter" and c.state == "included"
     }
-    selector_plan = resolve_pytest_selectors(source_path, set(included_pytest.keys()))
+    selector_plan = resolve_pytest_selectors(
+        source_path,
+        set(included_pytest.keys()),
+        mocks_enabled=bool(authorization_manifest.get("mocks")),
+    )
 
     scoping_active = (
         changed_mapping is not None and changed_result is not None and not full_suite

@@ -65,6 +65,25 @@ def _rejection_detail(exc: Exception) -> tuple[bool, str]:
     return False, text
 
 
+def _is_transport_error(exc: Exception) -> bool:
+    """True for DNS/connect/timeout failures (environment, not verdict).
+
+    A name-resolution failure against the app sidecar must surface as
+    Error with its reason, never as a failed auth-rejection assertion
+    (manual M5c finding: ws-auth "failed" because "sidecar" did not
+    resolve, hiding the real cause).
+    """
+    if isinstance(exc, (OSError, TimeoutError, ConnectionError)):
+        return True
+    text = f"{type(exc).__name__}: {exc}".lower()
+    return any(tok in text for tok in (
+        "name resolution", "name or service not known", "nodename",
+        "connection refused", "connection reset", "timed out",
+        "timeout", "temporary failure in name resolution",
+        "network is unreachable", "no route to host",
+    ))
+
+
 def run_websocket_check(ctx: Any, check: ProtocolCheckSpec, *, clients: Any = None) -> dict:
     started = time.monotonic()
     deadline = started + min(check.timeout_seconds, 30.0)
@@ -93,6 +112,17 @@ def run_websocket_check(ctx: Any, check: ProtocolCheckSpec, *, clients: Any = No
                 )
             except Exception as exc:
                 rejected, detail = _rejection_detail(exc)
+                if not rejected and _is_transport_error(exc):
+                    evidence["auth_rejection"] = detail[:512]
+                    return finalize_check_result(
+                        check, kind="websocket", assertions=assertions,
+                        evidence=evidence,
+                        duration_seconds=time.monotonic() - started,
+                        first_error=(
+                            "websocket connect failed (transport, not an "
+                            f"auth verdict): {detail}"
+                        ),
+                    )
                 assertions.append(assertion_result(
                     "auth_rejection", rejected,
                     expected="unauthenticated connect rejected (401/403/1008)",

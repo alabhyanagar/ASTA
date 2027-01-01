@@ -54,6 +54,13 @@ diagnosable "rebuild it" error, never a silent pass:
 docker build -t asta-worker:1.0 -f asta/worker/Dockerfile .
 ```
 
+Pre-pull the Redis sidecar image — ASTA never pulls images at run
+time, and the async checks need its own Redis sidecar:
+
+```powershell
+docker pull redis:7-alpine
+```
+
 Rebuild the web bundle (stale `dist` is a known trap — the Protocol &
 Async panel will not appear otherwise):
 
@@ -85,7 +92,12 @@ git -C D:\Alabhya\ASTA-manual-test\polycalc-copy status --short
 ```
 
 Expected: empty (clean copy) or only the known M5b fixture state. If
-unexpected files appear, stop and look before continuing.
+unexpected files appear, stop and look before continuing. A leftover
+M5b `backend/tests/integration/test_mock_health.py` is fine: plans
+without `--requires-mocks` automatically exclude mock-dependent tests
+(they read `ASTA_MOCK_<SERVICE>_URL`, injected only in mock mode) —
+the plan command shows them under `--ignore=`. Removing the file is
+also fine.
 
 ## 1. Add the M5c fixture to the PolyCalc copy only
 

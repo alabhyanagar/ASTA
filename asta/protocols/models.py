@@ -668,8 +668,17 @@ def aggregate_results(results: list[dict[str, Any]]) -> dict[str, Any]:
         "failed_count": statuses.count("failed"),
         "error_count": statuses.count("error"),
         "skipped_count": statuses.count("unsupported"),
+        # An environment Error must not be hidden behind failed-check
+        # names (manual M5c: DNS error masked as "failed checks:
+        # ws-auth").  Lead with the error, keep failed names visible.
         "failure_reason": (
-            f"failed checks: {', '.join(failed_names)}" if failed_names
+            (
+                first_error
+                + (f" (also failed checks: {', '.join(failed_names)})"
+                   if failed_names else "")
+            )
+            if "error" in statuses and first_error
+            else f"failed checks: {', '.join(failed_names)}" if failed_names
             else (first_error or "")
         ),
     }

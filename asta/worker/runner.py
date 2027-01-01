@@ -1194,7 +1194,15 @@ class WorkerRunner:
             sandbox._prepared = True
 
             host_config = sandbox._build_host_config(req)
-            host_config["network_mode"] = network_name
+            # Register the "sidecar" DNS alias at container-create time
+            # via networking_config (same fix as M5b mock sidecars).
+            # Creating with network_mode=<net> and then calling
+            # network.connect(aliases=["sidecar"]) fails with "already
+            # exists in network"; swallowing that left "sidecar"
+            # unresolvable, so protocol/async workers died with DNS
+            # errors while the app itself was healthy (manual M5c
+            # finding).  networking_config replaces network_mode.
+            host_config.pop("network_mode", None)
 
             container = sandbox._client.api.create_container(
                 image=sandbox._image,
@@ -1202,15 +1210,16 @@ class WorkerRunner:
                 working_dir=req.workdir,
                 environment=service_env or {},
                 host_config=host_config,
+                networking_config={
+                    "EndpointsConfig": {
+                        network_name: {"Aliases": ["sidecar"]},
+                    }
+                },
                 user="1000:1000",
                 stdin_open=False,
                 labels={"asta.managed": "true", "asta.run_id": run_id, "asta.type": "sidecar"},
             )
             sidecar_container = sandbox._client.containers.get(container["Id"])
-            try:
-                network.connect(sidecar_container, aliases=["sidecar"])
-            except Exception:
-                pass
             sidecar_container.start()
 
             health_path = health_url if str(health_url).startswith("/") else f"/{health_url}"
