@@ -65,6 +65,7 @@ class IndexedFile(BaseModel):
     calls: list[str] = Field(default_factory=list)  # called names, file level
     test_names: list[str] = Field(default_factory=list)
     headings: list[str] = Field(default_factory=list)  # docs (.md) headings
+    protocol_signals: list[dict] = Field(default_factory=list)  # M5c discovery
     parse_error: bool = False
 
 
@@ -81,6 +82,7 @@ class IndexStats(BaseModel):
     schemas: int = 0
     test_files: int = 0
     tests: int = 0
+    protocol_signals: int = 0
 
 
 class CodeIndex(BaseModel):

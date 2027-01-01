@@ -577,3 +577,63 @@ export interface RunMocks {
   } | null;
   notice?: string | null;
 }
+
+export interface ProtocolAssertion {
+  name: string;
+  passed: boolean;
+  expected?: unknown;
+  actual?: unknown;
+  message?: string;
+}
+
+export interface ProtocolAsyncResult {
+  id: string;
+  name: string;
+  kind: string;
+  status: string;
+  expected_source?: string;
+  expected_confirmed?: boolean;
+  case_id?: string | null;
+  assertions: ProtocolAssertion[];
+  evidence?: Record<string, unknown>;
+  first_error?: string | null;
+  unsupported_reason?: string | null;
+  schema_diff?: string[];
+  soap_fault?: string | null;
+  polling?: {
+    attempts: number;
+    elapsed_seconds: number;
+    timeout_seconds: number;
+    poll_interval_ms: number;
+    last_observed?: unknown;
+    last_error?: string | null;
+  } | null;
+}
+
+export interface ProtocolResults {
+  measured: boolean;
+  protocols: Record<
+    string,
+    { passed: number; total: number; results: ProtocolAsyncResult[] }
+  >;
+  summary_lines: string[];
+  notice?: string | null;
+  discovery?: {
+    total: number;
+    by_group: Record<string, number>;
+    signals: Array<Record<string, unknown>>;
+    notice?: string | null;
+  };
+}
+
+export interface AsyncResults {
+  measured: boolean;
+  async: {
+    passed: number;
+    total: number;
+    max_wait_seconds: number;
+    results: ProtocolAsyncResult[];
+  };
+  summary_lines: string[];
+  notice?: string | null;
+}

@@ -135,7 +135,11 @@ def get_project(
     workspace: Path = request.app.state.settings.workspace_path
     project = _load_project_or_404(workspace, project_id)
     require_project_access(principal, project.id)
-    return _serialize_project(project, include_profile=True)
+    payload = _serialize_project(project, include_profile=True)
+    from asta.api.routers.protocols import discovery_payload
+
+    payload["protocol_async_discovery"] = discovery_payload(workspace, project)
+    return payload
 
 
 @router.patch("/{project_id}")

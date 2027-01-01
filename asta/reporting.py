@@ -201,6 +201,7 @@ REPORT_JSON_SCHEMA: dict[str, Any] = {
         "unmeasured_metrics": {"type": "object", "additionalProperties": {"const": "not measured"}},
         "coverage": {"$ref": "#/$defs/coverage"},
         "mutation": {"$ref": "#/$defs/mutation"},
+        "protocol_async": {"type": "object"},
         "quality_gates": {"$ref": "#/$defs/quality_gates_result"},
         "ai_diagnosis": {"$ref": "#/$defs/ai_diagnosis"},
         "triage": {"$ref": "#/$defs/triage_summary"},
@@ -2354,6 +2355,18 @@ class ReportComposer:
             integrity_issues.append(
                 "Stored mutation_score metric was not included because it was not backed by validated mutant records; mutation score reported as not measured."
             )
+        # M5c protocol/async: recompute counts from stored results;
+        # malformed aggregates are not reported as measurements.
+        from asta.protocols.reporting import validate_protocol_async_summary
+
+        measured_protocol_async = validate_protocol_async_summary(
+            summary.get("protocol_async"))
+        if measured_protocol_async is None and summary.get("protocol_async") is not None:
+            integrity_issues.append(
+                "Stored protocol/async results failed validation and were "
+                "not included in the report."
+            )
+
         # Bound quality-gate outcome (ASTA-210): sanitized passthrough so an
         # advisory breach (fail_on_gate_breach=false) is visible in reports.
         measured_quality_gates: dict[str, Any] | None = None
@@ -2542,6 +2555,10 @@ class ReportComposer:
             "unmeasured_metrics": unmeasured_metrics,
             **({"coverage": measured_coverage} if measured_coverage is not None else {}),
             **({"mutation": measured_mutation} if measured_mutation is not None else {}),
+            **(
+                {"protocol_async": measured_protocol_async}
+                if measured_protocol_async is not None else {}
+            ),
             **(
                 {"quality_gates": measured_quality_gates}
                 if measured_quality_gates is not None
@@ -3249,6 +3266,11 @@ class ReportComposer:
                     diff_text = html.escape(str(mutant["diff"]), quote=False).replace("```", "` ` `")
                     lines.extend(["", "```diff", diff_text, "```", ""])
             lines.append("")
+        protocol_async_obj = report.get("protocol_async")
+        if isinstance(protocol_async_obj, dict):
+            from asta.protocols.reporting import render_markdown_lines
+
+            lines.extend(render_markdown_lines(protocol_async_obj))
         gates_obj = report.get("quality_gates")
         if isinstance(gates_obj, dict):
             if gates_obj.get("passed"):
@@ -3529,6 +3551,14 @@ class ReportComposer:
             mutation_card = ""
             mutation_section = "<p>Mutation score: not measured</p>"
 
+        _protocol_async = report.get("protocol_async") if isinstance(report, dict) else None
+        if isinstance(_protocol_async, dict):
+            from asta.protocols.reporting import render_html_section
+
+            protocol_async_section = render_html_section(_protocol_async)
+        else:
+            protocol_async_section = ""
+
         ai_diag = report.get("ai_diagnosis")
         ai_diagnosis_panel = ""
         if isinstance(ai_diag, dict):
@@ -3728,6 +3758,7 @@ class ReportComposer:
         <main>
             {coverage_section}
             {mutation_section}
+            {protocol_async_section}
             {test_cases_panel}
             {triage_panel}
             {ai_diagnosis_panel}

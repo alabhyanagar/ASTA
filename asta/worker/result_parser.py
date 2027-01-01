@@ -128,6 +128,8 @@ class RunExecutionSummary:
     mutation: dict[str, Any] | None = None
     # M5b: mock journal verification; None for non-mock plans.
     mocks: dict[str, Any] | None = None
+    # M5c: protocol/async results aggregate; None for non-M5c plans.
+    protocol_async: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

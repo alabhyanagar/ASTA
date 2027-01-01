@@ -60,6 +60,8 @@ SLASH_COMMANDS: tuple[tuple[str, str, str], ...] = (
     ("/defects", "[path] [opts]", "List/show/export defects; close/confirm severity"),
     ("/retest", "[path] [opts]", "Rerun failed/error cases; update defects (--run-id, --defect)"),
     ("/mutation", "[path]", "Show latest mutation score and survivors (read-only)"),
+    ("/protocol", "[path]", "Show latest protocol results (read-only)"),
+    ("/async", "[path]", "Show latest async results (read-only)"),
     ("/mocks", "<generate|list|show|approve|reject|edit> [path] [opts]", "Review/approve sandbox mock stubs"),
     ("/draft", "[path]", "Draft test scaffolding safely inside .asta/"),
     ("/explore", "[path|url] [opts]", "Run bounded exploratory Playwright agent in Docker"),
@@ -105,6 +107,8 @@ _VALUE_OPTIONS: dict[str, frozenset[str]] = {
             "--requires-mocks",
             "--mock-expect",
             "--mock-runtime",
+            "--protocol-check",
+            "--async-check",
         }
     ),
     "approve": frozenset(
@@ -654,6 +658,51 @@ class AstaInteractiveShell:
                 + (f" suggested={mutant['suggested_case_id']}"
                    if mutant.get("suggested_case_id") else ""))
 
+    def _handle_protocol_async(self, args: list[str], *, kind: str) -> None:
+        """Read-only latest protocol/async results for a project."""
+        target = args[0] if args else self._target_for_active_project()
+        proj = Project.load(target, self.workspace_path) if target else None
+        if proj is None:
+            self.console.print(
+                f"[red]No project selected. Use /{kind} <path> or "
+                "/projects to select one.[/red]")
+            return
+        from asta.api.routers.protocols import (
+            async_payload,
+            discovery_payload,
+            protocol_payload,
+        )
+
+        payload = (
+            protocol_payload(self.workspace_path, proj)
+            if kind == "protocol"
+            else async_payload(self.workspace_path, proj)
+        )
+        if not payload.get("measured"):
+            self.console.print(str(payload.get("notice")))
+        else:
+            for line in payload.get("summary_lines") or []:
+                self.console.print(line)
+            groups = (
+                list((payload.get("protocols") or {}).values())
+                if kind == "protocol"
+                else [payload.get("async") or {}]
+            )
+            for group in groups:
+                for result in group.get("results") or []:
+                    self.console.print(
+                        f"  {result.get('kind')} {result.get('id')}: "
+                        f"{result.get('status')}"
+                        + (f" — {result['first_error']}"
+                           if result.get("first_error") else "")
+                        + (f" — {result['unsupported_reason']}"
+                           if result.get("unsupported_reason") else ""))
+        discovery = discovery_payload(self.workspace_path, proj)
+        if discovery.get("total"):
+            self.console.print(
+                f"Discovery evidence: {discovery['total']} signal(s) "
+                f"{discovery.get('by_group')}")
+
     def _handle_mocks(self, args: list[str]) -> None:
         """Route /mocks <subcommand> to the CLI, injecting active project."""
         subcommands = {"generate", "list", "show", "approve", "reject", "edit"}
@@ -1035,6 +1084,9 @@ class AstaInteractiveShell:
                 return True
             if slash == "/mocks":
                 self._handle_mocks(args)
+                return True
+            if slash in {"/protocol", "/async"}:
+                self._handle_protocol_async(args, kind=slash[1:])
                 return True
             if slash == "/add":
                 code = self._invoke_cli(["project", "add", *args])

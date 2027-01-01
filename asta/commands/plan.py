@@ -614,7 +614,9 @@ def _render_plan_list(project: Any, rows: list[dict[str, Any]]) -> None:
     "techniques",
     multiple=True,
     help="Design/execution technique(s), repeatable or comma-separated. "
-         "Currently: mutation (unit/integration test-strength measurement, opt-in).",
+         "mutation (unit/integration), protocol (api/integration/system, "
+         "needs --protocol-check), async (integration/system, needs "
+         "--async-check).",
 )
 @click.option(
     "--mutation-paths",
@@ -664,6 +666,18 @@ def _render_plan_list(project: Any, rows: list[dict[str, Any]]) -> None:
     help="Mock runtime: builtin stub server, or wiremock (opt-in, "
          "pre-pull wiremock/wiremock:3.9.1, not verified live by ASTA).",
 )
+@click.option(
+    "--protocol-check", "protocol_checks", multiple=True,
+    help="Approved protocol spec file (JSON/YAML inside the project, "
+         "hash-bound), repeatable: GraphQL/WebSocket/SOAP/gRPC checks. "
+         "Implies --techniques protocol.",
+)
+@click.option(
+    "--async-check", "async_checks", multiple=True,
+    help="Approved async spec file (JSON/YAML inside the project, "
+         "hash-bound), repeatable: trigger -> poll -> outcome checks. "
+         "Implies --techniques async.",
+)
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON.")
 def sta_plan(
     path: str | None,
@@ -707,6 +721,8 @@ def sta_plan(
     requires_mocks: tuple[str, ...] = (),
     mock_expect: tuple[str, ...] = (),
     mock_runtime: str = "builtin",
+    protocol_checks: tuple[str, ...] = (),
+    async_checks: tuple[str, ...] = (),
 ) -> None:
     """Create and persist a versioned plan from the explicit project scope."""
     workspace_path = resolve_workspace_path()
@@ -1221,11 +1237,14 @@ def sta_plan(
     selected_techniques = _parse_techniques(list(techniques))
     mutation_manifest: dict | None = None
     if selected_techniques:
-        unknown = [t for t in selected_techniques if t != "mutation"]
+        unknown = [
+            t for t in selected_techniques
+            if t not in {"mutation", "protocol", "async"}
+        ]
         if unknown:
             raise AstaCliError(
                 f"Unknown plan technique(s): {', '.join(unknown)}. "
-                "Valid plan techniques: mutation.",
+                "Valid plan techniques: mutation, protocol, async.",
                 exit_code=EXIT_BLOCKED_OR_INVALID,
                 status="invalid_usage",
                 error_code="unknown_technique",
@@ -1287,6 +1306,94 @@ def sta_plan(
             error_code="missing_technique",
             command="plan",
         )
+
+    # M5c protocol/async: approved spec files only, hash-bound.
+    protocol_manifest: dict | None = None
+    async_manifest: dict | None = None
+    if protocol_checks and "protocol" not in selected_techniques:
+        selected_techniques = [*selected_techniques, "protocol"]
+    if async_checks and "async" not in selected_techniques:
+        selected_techniques = [*selected_techniques, "async"]
+    if "protocol" in selected_techniques and not protocol_checks:
+        raise AstaCliError(
+            "--techniques protocol requires --protocol-check <spec-file> "
+            "(approved GraphQL/WebSocket/SOAP/gRPC checks).",
+            exit_code=EXIT_BLOCKED_OR_INVALID, status="invalid_usage",
+            error_code="missing_protocol_spec", command="plan",
+        )
+    if "async" in selected_techniques and not async_checks:
+        raise AstaCliError(
+            "--techniques async requires --async-check <spec-file> "
+            "(approved trigger/outcome checks).",
+            exit_code=EXIT_BLOCKED_OR_INVALID, status="invalid_usage",
+            error_code="missing_async_spec", command="plan",
+        )
+    if "protocol" in selected_techniques and not (
+        {"api", "integration", "system"} & set(project.scope.types)
+    ):
+        raise AstaCliError(
+            "Technique 'protocol' is valid for api/integration/system only; "
+            f"selected types: {', '.join(project.scope.types)}. "
+            "Add --types api (or integration/system).",
+            exit_code=EXIT_BLOCKED_OR_INVALID, status="invalid_usage",
+            error_code="invalid_technique_combination", command="plan",
+        )
+    if "async" in selected_techniques and not (
+        {"integration", "system"} & set(project.scope.types)
+    ):
+        raise AstaCliError(
+            "Technique 'async' is valid for integration/system only; "
+            f"selected types: {', '.join(project.scope.types)}. "
+            "Add --types integration (or system).",
+            exit_code=EXIT_BLOCKED_OR_INVALID, status="invalid_usage",
+            error_code="invalid_technique_combination", command="plan",
+        )
+    if protocol_checks or async_checks:
+        from asta.protocols.models import (
+            load_async_spec_file,
+            load_protocol_spec_file,
+            merge_spec_payloads,
+            validate_spec_targets,
+        )
+
+        try:
+            if protocol_checks:
+                protocol_manifest = merge_spec_payloads(
+                    [
+                        load_protocol_spec_file(
+                            Path(raw), source_root=Path(project.source_path)
+                        )
+                        for raw in protocol_checks
+                    ],
+                    kind="protocol",
+                )
+            if async_checks:
+                async_manifest = merge_spec_payloads(
+                    [
+                        load_async_spec_file(
+                            Path(raw), source_root=Path(project.source_path)
+                        )
+                        for raw in async_checks
+                    ],
+                    kind="async",
+                )
+            _sidecar_mode = bool((api_execution.get("sidecar") or {}).get("enabled"))
+            validate_spec_targets(
+                protocol_manifest, kind="protocol",
+                allowed_targets=list(api_execution.get("allowed_targets") or []),
+                sidecar_mode=_sidecar_mode,
+            )
+            validate_spec_targets(
+                async_manifest, kind="async",
+                allowed_targets=list(api_execution.get("allowed_targets") or []),
+                sidecar_mode=_sidecar_mode,
+            )
+        except ValueError as exc:
+            raise AstaCliError(
+                str(exc), exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="invalid_usage", error_code="invalid_protocol_spec",
+                command="plan",
+            ) from exc
 
     # M5b mocks: approved stubs only, sandbox-only, hash-bound.
     mocks_manifest: dict | None = None
@@ -1364,6 +1471,8 @@ def sta_plan(
         **({"test_cases": case_payload} if case_payload is not None else {}),
         **({"mutation": mutation_manifest} if mutation_manifest is not None else {}),
         **({"mocks": mocks_manifest} if mocks_manifest is not None else {}),
+        **({"protocol": protocol_manifest} if protocol_manifest is not None else {}),
+        **({"async_checks": async_manifest} if async_manifest is not None else {}),
         **(
             {"regression": case_payload["regression"]}
             if case_payload and case_payload.get("regression") else {}
@@ -1413,6 +1522,12 @@ def sta_plan(
             raise AstaCliError(
                 str(exc), exit_code=EXIT_BLOCKED_OR_INVALID,
                 status="invalid_usage", error_code="invalid_mocks_config",
+                command="plan",
+            ) from exc
+        if any(k in str(exc).lower() for k in ("protocol", "async", "schema_file", "wsdl_file", "proto_file")):
+            raise AstaCliError(
+                str(exc), exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="invalid_usage", error_code="invalid_protocol_spec",
                 command="plan",
             ) from exc
         if "mutation" in str(exc).lower():
@@ -1636,6 +1751,14 @@ def sta_plan(
         ),
         **({"ai_advisory": advisory_payload} if advisory_payload is not None else {}),
         **({"test_cases": case_payload} if case_payload is not None else {}),
+        **(
+            {"protocol_checks": [c["id"] for c in protocol_manifest["checks"]]}
+            if protocol_manifest else {}
+        ),
+        **(
+            {"async_checks": [c["id"] for c in async_manifest["checks"]]}
+            if async_manifest else {}
+        ),
         **(
             {"regression": case_payload["regression"]}
             if case_payload and case_payload.get("regression") else {}

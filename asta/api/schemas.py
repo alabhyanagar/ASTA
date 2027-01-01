@@ -101,6 +101,9 @@ class PlanCreateRequest(_StrictModel):
     requires_mocks: list[str] | None = None
     mock_expect: list[str] | None = None
     mock_runtime: Literal["builtin", "wiremock"] = "builtin"
+    # M5c protocol/async spec files (inside project, hash-bound)
+    protocol_checks: list[str] | None = None
+    async_checks: list[str] | None = None
     visual: bool | None = None
     visual_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
 

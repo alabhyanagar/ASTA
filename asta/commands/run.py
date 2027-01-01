@@ -230,6 +230,10 @@ def sta_run(
                 f"  Unmeasured: coverage={summary.unmeasured.get('coverage')}, "
                 f"mutation_score={mutation_label}"
             )
+        protocol_async = getattr(summary, "protocol_async", None)
+        if isinstance(protocol_async, dict):
+            for line in protocol_async.get("summary_lines") or []:
+                click.echo(f"  {line}")
         mocks = getattr(summary, "mocks", None)
         if isinstance(mocks, dict):
             journal = mocks.get("journal") or []

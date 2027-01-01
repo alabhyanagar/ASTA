@@ -16,6 +16,12 @@ from enum import StrEnum
 from typing import Any
 
 from asta.mutation.models import MUTMUT_VERSION, STRYKER_VERSION
+from asta.protocols.models import (
+    GRPCIO_VERSION,
+    KAFKA_PYTHON_VERSION,
+    REDIS_VERSION,
+    WEBSOCKETS_VERSION,
+)
 
 # ==============================================================================
 # Capability State Enum
@@ -826,6 +832,87 @@ class CapabilityRegistry:
                                "Offline OSV-Scanner lockfile audit in the security worker",
                                "osv-scanner", [_dep_signal()]))
 
+        # ================================================================
+        # M5c: non-REST protocols + async verification (opt-in specs)
+        # ================================================================
+        # Opt-in via --protocol-check/--async-check spec files; planner
+        # excludes these without approved specs, with the reason named.
+        def _m5c_cap(cap_id, name, description, adapter_id, types, signal, tool_versions):
+            return Capability(
+                capability_id=cap_id,
+                name=name,
+                description=description,
+                adapter_id=adapter_id,
+                test_types=types,
+                risk_level="medium",
+                signals=[
+                    CapabilitySignal(
+                        name=signal, category="config", required=True,
+                        description="User-approved hash-bound spec file checks",
+                    ),
+                    CapabilitySignal(
+                        name="api_target_authorized", category="authorization",
+                        required=True,
+                        description="Authorized target URL or app sidecar",
+                    ),
+                ],
+                prerequisites=["Docker worker (asta-worker:1.0, rebuilt for M5c)"],
+                supported_os=["linux"],
+                supported_python=">=3.12",
+                version="1.0.0",
+                license="MIT",
+                tool_versions=tool_versions,
+                evidence_mapping={
+                    "all_assertions_pass": "Passed",
+                    "any_assertion_fail": "Failed",
+                    "transport_error": "Error",
+                    "inferred_unconfirmed": "Inconclusive",
+                    "unsupported_feature": "Unsupported",
+                },
+                limits={
+                    "timeout_seconds": 900, "memory_mb": 512, "cpu_cores": 1.0,
+                    "process_limit": 10, "output_mb": 5,
+                },
+                unsupported_conditions=[],
+            )
+
+        self.register(_m5c_cap(
+            "graphql_api", "GraphQL API Testing",
+            "Introspection snapshot/diff and query/mutation assertions "
+            "against an approved target in the Docker sandbox",
+            "protocol_adapter", ["api", "integration", "system"],
+            "protocol_spec", {"httpx": "0.28.1"},
+        ))
+        self.register(_m5c_cap(
+            "websocket_api", "WebSocket API Testing",
+            "Bounded message exchange, reply/close-code and auth-rejection "
+            "assertions in the Docker sandbox",
+            "protocol_adapter", ["api", "integration", "system"],
+            "protocol_spec", {"websockets": WEBSOCKETS_VERSION},
+        ))
+        self.register(_m5c_cap(
+            "soap_api", "SOAP API Testing",
+            "WSDL operation listing and bounded envelope calls with XML "
+            "assertions and SOAP Fault handling in the Docker sandbox",
+            "protocol_adapter", ["api", "integration", "system"],
+            "protocol_spec", {"httpx": "0.28.1"},
+        ))
+        self.register(_m5c_cap(
+            "grpc_api", "gRPC API Testing",
+            "Server-reflection listing and unary call assertions in the "
+            "Docker sandbox (not live-verified until user manual test)",
+            "protocol_adapter", ["api", "integration", "system"],
+            "protocol_spec", {"grpcio": GRPCIO_VERSION},
+        ))
+        self.register(_m5c_cap(
+            "async_worker", "Async Worker Verification",
+            "Trigger (HTTP/Redis/Kafka) then deterministic polling of an "
+            "outcome (Redis/Kafka/HTTP/DLQ) within an approved timeout",
+            "async_adapter", ["integration", "system"],
+            "async_spec",
+            {"redis": REDIS_VERSION, "kafka-python": KAFKA_PYTHON_VERSION},
+        ))
+
     def register(self, capability: Capability) -> None:
         """Register a capability in the registry."""
         self.capabilities[capability.capability_id] = capability
@@ -1045,6 +1132,11 @@ class ApplicabilityEvaluator:
             # Check for docker-compose with services
             deploy = facts_by_category.get("deployment", [])
             return any("docker" in f.get("name", "").lower() for f in deploy)
+
+        elif signal.name in {"protocol_spec", "async_spec"}:
+            key = "protocol" if signal.name == "protocol_spec" else "async_checks"
+            payload = authorization_manifest.get(key) or {}
+            return bool(payload.get("checks"))
 
         elif signal.name == "assertion_definitions":
             assertions = authorization_manifest.get("api_assertions", [])

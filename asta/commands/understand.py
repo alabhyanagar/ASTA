@@ -119,8 +119,12 @@ def sta_understand(
             error_code="understand_failed",
             command="understand",
         ) from exc
+    from asta.protocols.discovery import aggregate_signals, signal_summary
+
+    _signals = aggregate_signals(index)
     data = {
         "project_id": project.id,
+        "protocol_async": signal_summary(_signals),
         "project_name": project.name,
         "index": {
             "index_hash": index.index_hash,
@@ -141,6 +145,17 @@ def sta_understand(
                f"{s.symbols} symbols, {s.routes} routes, {s.tests} existing tests")
     if index.truncated:
         click.echo(f"Warning: index truncated; {len(index.omitted_files)} file(s) omitted.")
+    if _signals:
+        click.echo(f"Protocol/async evidence: {len(_signals)} signal(s)")
+        for signal in _signals[:20]:
+            click.echo(
+                f"  [{signal['group']}/{signal['kind']}] "
+                f"{signal['name'] or '-'} ({signal['citation']})"
+            )
+        click.echo(
+            "Design checks with: asta cases <project> --types api "
+            "--techniques protocol (or --types integration --techniques async)"
+        )
     _print_bundle(bundle)
     click.echo("Review with: asta usecases <project> --show UC-001 | --approve-all")
     finish_command(json_mode=False, command="understand", status="completed",
@@ -218,8 +233,14 @@ def sta_usecases(
                 exit_code=EXIT_BLOCKED_OR_INVALID, status="not_found",
                 error_code="usecase_not_found", command="usecases",
             )
+    from asta.protocols.discovery import aggregate_signals, signal_summary
+    from asta.understand.storage import load_index
+
+    _stored_index = load_index(workspace, project.id)
+    _signals = aggregate_signals(_stored_index) if _stored_index else []
     data = {
         "project_id": project.id,
+        "protocol_async": signal_summary(_signals),
         "project_name": project.name,
         "mode": bundle.mode,
         "notice": bundle.notice,

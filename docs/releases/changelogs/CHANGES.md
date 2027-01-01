@@ -1,6 +1,17 @@
 # ASTA Project - Recent Changes Log
 
-## Last Updated: 2026-12-31
+## Last Updated: 2027-01-01
+
+---
+
+## Unreleased - M5c protocol + async testing (v2.4.0, combined M5b+M5c)
+
+- Specs: approved protocol/async checks live in JSON/YAML spec files inside the project (`--protocol-check`/`--async-check`, repeatable, imply techniques `protocol`/`async`); file + referenced schema/WSDL/proto hashes, targets, caps, timeouts and credential *references* (never values) are bound into the plan approval hash. Literal secret fields in specs are rejected; spec files outside the project are rejected. Without specs the capabilities are excluded with an opt-in reason, never silently passed; technique/type combinations are validated with the valid alternatives named.
+- Discovery + cases: G1 indexes GraphQL/WebSocket/SOAP/gRPC/Celery/Redis/Kafka evidence deterministically (file:line citations, target code never imported/executed) in `asta understand`/`asta usecases`; G2 proposes protocol/async cases with inferred expected results (manual checklist when nothing executable is evidenced — never fake-automated). Inferred-unconfirmed expectations produce neither Passed nor Failed until the user confirms them.
+- Workers (fixed ASTA code in Docker, egress allowlist, external/production targets rejected in sidecar modes, caps re-enforced in the worker, secrets redacted): GraphQL query/error/path assertions + introspection schema snapshot/diff (breaking = removed type/field, changed field type; introspection unavailable = unsupported/inconclusive with reason); SOAP WSDL operations + envelope/Fault assertions (DOCTYPE/ENTITY rejected, remote WSDL imports unsupported with reason); WebSocket bounded exchange (<=20 messages, <=64 KiB, <=30 s; pinned `websockets==13.1`) with auth-rejection and close-code assertions; async trigger (HTTP/Redis Stream/List/Kafka/none) -> poll -> assert over ASTA's own Redis/Kafka sidecars only (external brokers rejected; pinned `redis==5.2.1`, `kafka-python==2.0.2`), DLQ assertions, polling attempts/elapsed/last-observed evidence, timeout fails with that evidence (never retry-until-green); gRPC reflection service listing + unary calls with status/field assertions (pinned `grpcio==1.68.1`; streaming and reflection-unavailable are unsupported with reason).
+- Reporting/defects: run/report summary lines (`Protocols: graphql 1/1, …`, `Async: 1/1 outcomes verified (max wait …s)`), HTML/Markdown/JSON Protocol & Async sections (assertions, schema diff, SOAP Fault, polling, DLQ), spec `case_id` mapping into per-case results, deterministic deduped defects (user-only close/severity, never auto-closed), retest/regression include protocol/async cases.
+- Surfaces: API plan fields `protocol_checks`/`async_checks` + read-only project/run protocol/async results and project-detail discovery evidence (read-only roles never mutate); Web UI run-detail Protocol & Async panel + plan-form spec options; MCP read-only `asta_protocol_results`/`asta_async_results` (never execute/approve via MCP); shell `/protocol` + `/async` (read-only).
+- Compatibility/verification status: rebuild the worker image (`docker build -t asta-worker:1.0 -f asta/worker/Dockerfile .` — now carries websockets/redis/kafka-python/grpcio) and the web bundle after upgrading. **Not live-verified yet:** gRPC (fake-tested only), Kafka (fake-tested + optional manual), and the Docker sidecar paths for WebSocket/Redis/SOAP/GraphQL until the user runs `docs/manual-test-script-m5c.md` on Windows/Docker. Version `2.4.0` in `pyproject.toml`, `asta/__init__.py`, `apps/web/package.json`. Not merged/released until manual verification.
 
 ---
 

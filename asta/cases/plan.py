@@ -628,6 +628,78 @@ def summarize_case_results(
                 )
                 found[case_id] = result
 
+    # M5c: protocol/async spec results keyed by spec case_id map back to
+    # approved cases, so failures create defects and retest/regression
+    # selection includes them unchanged.
+    _case_id_set = {str(cid) for cid in payload.get("case_ids") or []}
+    for check in checks or []:
+        if not isinstance(check, dict):
+            continue
+        for attempt in check.get("attempts") or []:
+            if not isinstance(attempt, dict):
+                continue
+            output = attempt.get("adapter_output")
+            if not isinstance(output, dict):
+                continue
+            for key in ("protocol_results", "async_results"):
+                for entry in output.get(key) or []:
+                    if not isinstance(entry, dict):
+                        continue
+                    case_id = str(entry.get("case_id") or "")
+                    if case_id not in _case_id_set:
+                        continue
+                    raw_status = str(entry.get("status") or "error").lower()
+                    status = raw_status if raw_status in (
+                        "passed", "failed", "error") else "skipped"
+                    failed_assertions = [
+                        a for a in entry.get("assertions") or []
+                        if isinstance(a, dict) and not a.get("passed")
+                    ]
+                    detail_text = "; ".join(
+                        str(a.get("message") or a.get("name"))
+                        for a in failed_assertions
+                    ) or str(entry.get("first_error") or "")
+                    result = _base_entry(case_id)
+                    result.update({
+                        "status": status,
+                        "node_id": f"{entry.get('kind')}:{entry.get('id')}",
+                        "check_id": check.get("capability_id")
+                        or check.get("check_id"),
+                        "message": _redact_bound(detail_text, MESSAGE_MAX_CHARS),
+                        "actual": (
+                            f"assertions passed ({entry.get('kind')} "
+                            f"check {entry.get('id')})"
+                            if status == "passed"
+                            else _redact_bound(
+                                detail_text or raw_status, ACTUAL_MAX_CHARS)
+                            or None
+                        ),
+                        "failure_detail": (
+                            _redact_bound(detail_text, FAILURE_DETAIL_MAX_CHARS)
+                            or None
+                        ) if status in {"failed", "error"} else None,
+                        "duration_seconds": _duration_seconds(entry),
+                        "attempt": (found.get(case_id) or {}).get("attempt", 0) + 1,
+                        "attempt_number": (
+                            attempt.get("attempt_number")
+                            if isinstance(attempt.get("attempt_number"), int)
+                            else None
+                        ),
+                        "reason": (
+                            str(entry.get("unsupported_reason")
+                                or entry.get("first_error") or raw_status)
+                            if status == "skipped" else None
+                        ),
+                        "weak_assertions": entry.get("expected_source") == "inferred"
+                        and not entry.get("expected_confirmed"),
+                        "weak_reason": (
+                            WEAK_ASSERTIONS_REASON
+                            if entry.get("expected_source") == "inferred"
+                            and not entry.get("expected_confirmed") else None
+                        ),
+                    })
+                    found[case_id] = result
+
     # G4 steps 5-6: explicit not-selected set (regression payload)
     # wins over every other status; a scoped-selection run (retest)
     # relabels bound-but-not-run cases not_selected instead of the

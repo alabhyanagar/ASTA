@@ -1022,13 +1022,15 @@ class WorkerRunner:
         "security_adapter": "asta-worker-security:1.1",
         "mutmut_adapter": DockerSandbox.DEFAULT_IMAGE,
         "stryker_adapter": "asta-worker-node:1.1",
+        "protocol_adapter": DockerSandbox.DEFAULT_IMAGE,
+        "async_adapter": DockerSandbox.DEFAULT_IMAGE,
     }
 
     def _image_for_adapter(self, adapter_id: str) -> str:
         """Resolve hardened Docker worker image for an execution adapter."""
         if adapter_id in {
             "pytest_adapter", "httpx_adapter", "schemathesis_adapter",
-            "mutmut_adapter",
+            "mutmut_adapter", "protocol_adapter", "async_adapter",
         }:
             return self.worker_image
         return self.ADAPTER_WORKER_IMAGES.get(adapter_id, self.worker_image)
@@ -1919,7 +1921,10 @@ class WorkerRunner:
                         and _pw_auth_mode in {"header_token", "token_exchange"}
                     )
                     if (
-                        plan_check.adapter_id in {"httpx_adapter", "schemathesis_adapter"}
+                        plan_check.adapter_id in {
+                            "httpx_adapter", "schemathesis_adapter",
+                            "protocol_adapter", "async_adapter",
+                        }
                         or _is_bb_pw_header_auth
                     ):
                         credential, credential_reason = self._resolve_api_credential(
@@ -2387,42 +2392,84 @@ class WorkerRunner:
             if isinstance(g, dict) and g.get("node_id")
             and g.get("status") == "applied"
         }
-        unapproved = [n for n in nodes if n not in approved_nodes]
+        # M5c: protocol/async spec checks are retestable through their
+        # spec-bound node ids ("graphql:g1", "async:a1"); the spec hash
+        # is part of the approved plan, so narrowing to a subset stays
+        # inside approved scope exactly like generated nodes.
+        spec_nodes: dict[str, str] = {}
+        if isinstance(provenance, dict):
+            for section in ("protocol", "async_checks"):
+                section_payload = provenance.get(section) or {}
+                for spec_check in section_payload.get("checks") or []:
+                    if isinstance(spec_check, dict) and spec_check.get("case_id"):
+                        kind = str(spec_check.get("kind") or "async")
+                        spec_nodes[f"{kind}:{spec_check.get('id')}"] = str(
+                            spec_check.get("id"))
+        pytest_nodes = [n for n in nodes if n in approved_nodes]
+        selected_spec_nodes = [n for n in nodes if n in spec_nodes]
+        unapproved = [
+            n for n in nodes
+            if n not in approved_nodes and n not in spec_nodes
+        ]
         if unapproved:
             raise PreflightError(
                 "Retest selector(s) are not generated nodes bound in "
                 f"the approved plan: {', '.join(unapproved)}. Re-plan "
                 "with 'asta plan --from-cases' and re-approve."
             )
-        pytest_checks = [
-            c for c in included_checks if c.adapter_id == "pytest_adapter"
-        ]
-        if not pytest_checks:
-            raise PreflightError(
-                "No included pytest check in the approved plan can "
-                "execute the generated retest nodes. Re-plan with "
-                "'asta plan --from-cases' (unit type) and re-approve."
+        narrowed: list[PlanCheck] = []
+        if selected_spec_nodes:
+            wanted_ids = {spec_nodes[n] for n in selected_spec_nodes}
+            for check in included_checks:
+                if check.adapter_id not in ("protocol_adapter", "async_adapter"):
+                    continue
+                spec = dict(check.execution_spec or {})
+                checks = [
+                    c for c in spec.get("checks") or []
+                    if isinstance(c, dict) and str(c.get("id")) in wanted_ids
+                ]
+                if not checks:
+                    continue
+                spec["checks"] = checks
+                spec["retest"] = dict(retest or {})
+                narrowed.append(replace(check, execution_spec=spec))
+            if not narrowed:
+                raise PreflightError(
+                    "No included protocol/async check in the approved "
+                    "plan can execute the selected spec checks. Re-plan "
+                    "with --protocol-check/--async-check and re-approve."
+                )
+        if pytest_nodes:
+            pytest_checks = [
+                c for c in included_checks if c.adapter_id == "pytest_adapter"
+            ]
+            if not pytest_checks:
+                raise PreflightError(
+                    "No included pytest check in the approved plan can "
+                    "execute the generated retest nodes. Re-plan with "
+                    "'asta plan --from-cases' (unit type) and re-approve."
+                )
+            check = sorted(
+                pytest_checks,
+                key=lambda c: (c.capability_id != "pytest_unit", c.capability_id),
+            )[0]
+            spec = dict(check.execution_spec or {})
+            coverage = "--cov=." in list(spec.get("command_argv") or [])
+            # Exact nodes only; drop marker/ignore narrowing from the full
+            # plan so a selected node can never be silently deselected.
+            argv = PytestAdapter().build_command(
+                selectors=pytest_nodes, ignore_paths=[], coverage=coverage
             )
-        check = sorted(
-            pytest_checks,
-            key=lambda c: (c.capability_id != "pytest_unit", c.capability_id),
-        )[0]
-        spec = dict(check.execution_spec or {})
-        coverage = "--cov=." in list(spec.get("command_argv") or [])
-        # Exact nodes only; drop marker/ignore narrowing from the full
-        # plan so a selected node can never be silently deselected.
-        argv = PytestAdapter().build_command(
-            selectors=nodes, ignore_paths=[], coverage=coverage
-        )
-        spec.update({
-            "command_argv": argv,
-            "selectors": list(nodes),
-            "ignore_paths": [],
-            "generated_case_nodes": list(nodes),
-            "retest": dict(retest or {}),
-        })
-        spec.pop("changed_since", None)
-        return [replace(check, execution_spec=spec)]
+            spec.update({
+                "command_argv": argv,
+                "selectors": list(pytest_nodes),
+                "ignore_paths": [],
+                "generated_case_nodes": list(pytest_nodes),
+                "retest": dict(retest or {}),
+            })
+            spec.pop("changed_since", None)
+            narrowed.append(replace(check, execution_spec=spec))
+        return narrowed
 
     def execute_run(
         self,
@@ -2860,6 +2907,9 @@ class WorkerRunner:
             # otherwise mutation_score stays "not measured".
             if aggregate is not None and aggregate.get("measured"):
                 run_mutation = aggregate
+        from asta.protocols.reporting import summarize_protocol_async
+
+        run_protocol_async = summarize_protocol_async(check_details)
         # Journal fetched while mock sidecars are still up; cleanup
         # happens in the finally paths below / execute_run finally.
         run_mocks = self._fetch_mock_verification(run_ctx)
@@ -2929,6 +2979,7 @@ class WorkerRunner:
                     security_findings=security_findings,
                     mutation=run_eval.mutation,
                     mocks=run_eval.mocks,
+                    protocol_async=run_protocol_async,
                     run_name=run_name,
                     prior_run_id=prior_run_id,
                     flake_check=flake_check,
@@ -3006,6 +3057,7 @@ class WorkerRunner:
             security_findings=security_findings,
             mutation=run_eval.mutation,
             mocks=run_eval.mocks,
+            protocol_async=run_protocol_async,
             run_name=run_name,
             prior_run_id=prior_run_id,
             flake_check=flake_check,
@@ -3751,7 +3803,10 @@ class WorkerRunner:
             wall_clock_seconds=effective_timeout,
             output_mb=int(limits_cfg.get("output_mb", 5)),
         )
-        is_api_check = plan_check.adapter_id in {"httpx_adapter", "schemathesis_adapter"}
+        is_api_check = plan_check.adapter_id in {
+            "httpx_adapter", "schemathesis_adapter",
+            "protocol_adapter", "async_adapter",
+        }
         is_playwright = plan_check.adapter_id == "playwright_adapter"
         network_cfg = spec.get("network_policy", {})
 

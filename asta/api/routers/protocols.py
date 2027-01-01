@@ -1,0 +1,156 @@
+"""Protocol + async result routes (M5c step 7).
+
+Read-only for every role: running protocol/async checks stays a
+plan/approve/run action, never an API side effect. Results derive
+from the stored run summary, validated/recomputed before serving.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, Depends, Request
+
+from asta.api.auth import Principal, get_current_principal, require_project_access
+from asta.api.errors import ApiError
+from asta.models import Project
+from asta.protocols.reporting import validate_protocol_async_summary
+
+router = APIRouter(prefix="/api/v1", tags=["protocol", "async"])
+
+
+def _project(request: Request, project_id: str,
+             principal: Principal) -> Project:
+    workspace: Path = request.app.state.settings.workspace_path
+    project = Project.load(project_id, workspace)
+    if project is None:
+        raise ApiError("project_not_found",
+                       f"Project '{project_id}' not found.", status_code=404)
+    require_project_access(principal, project.id, write=False)
+    return project
+
+
+def _latest_summary(workspace: Path, project: Project,
+                    run_id: str | None) -> dict[str, Any] | None:
+    entries = [
+        e for e in Project.get_runs(workspace)
+        if e.get("project_id") == project.id
+        and (run_id is None or e.get("run_id") == run_id)
+        and isinstance(e.get("protocol_async"), dict)
+    ]
+    if not entries:
+        return None
+    validated = validate_protocol_async_summary(entries[-1]["protocol_async"])
+    if validated is None:
+        return None
+    return {"run_id": entries[-1].get("run_id"), **validated}
+
+
+def protocol_payload(workspace: Path, project: Project,
+                     run_id: str | None = None) -> dict[str, Any]:
+    summary = _latest_summary(workspace, project, run_id)
+    if summary is None:
+        return {
+            "project_id": project.id, "project_name": project.name,
+            "run_id": run_id, "measured": False, "protocols": {},
+            "summary_lines": [],
+            "notice": "No protocol results yet. Plan with "
+                      "--protocol-check <spec-file>, approve, then run.",
+        }
+    return {
+        "project_id": project.id, "project_name": project.name,
+        "run_id": summary["run_id"], "measured": True,
+        "protocols": summary.get("protocols") or {},
+        "summary_lines": [
+            line for line in summary.get("summary_lines") or []
+            if line.startswith("Protocols:")
+        ],
+        "notice": None,
+    }
+
+
+def async_payload(workspace: Path, project: Project,
+                  run_id: str | None = None) -> dict[str, Any]:
+    summary = _latest_summary(workspace, project, run_id)
+    if summary is None or not (summary.get("async") or {}).get("results"):
+        return {
+            "project_id": project.id, "project_name": project.name,
+            "run_id": run_id, "measured": False,
+            "async": {"passed": 0, "total": 0, "max_wait_seconds": 0.0,
+                      "results": []},
+            "summary_lines": [],
+            "notice": "No async results yet. Plan with "
+                      "--async-check <spec-file>, approve, then run.",
+        }
+    return {
+        "project_id": project.id, "project_name": project.name,
+        "run_id": summary["run_id"], "measured": True,
+        "async": summary.get("async") or {},
+        "summary_lines": [
+            line for line in summary.get("summary_lines") or []
+            if line.startswith("Async:")
+        ],
+        "notice": None,
+    }
+
+
+def discovery_payload(workspace: Path, project: Project) -> dict[str, Any]:
+    """Stored G1 protocol/async evidence (never rescans target code)."""
+    from asta.protocols.discovery import aggregate_signals, signal_summary
+    from asta.understand.storage import load_index
+
+    index = load_index(workspace, project.id)
+    if index is None:
+        return {"total": 0, "by_group": {}, "signals": [],
+                "notice": "Run 'asta understand' to collect "
+                          "protocol/async evidence."}
+    return {**signal_summary(aggregate_signals(index)), "notice": None}
+
+
+@router.get("/projects/{project_id}/protocol")
+def project_protocol(project_id: str, request: Request,
+                     principal: Principal = Depends(get_current_principal),
+                     ) -> dict[str, Any]:
+    project = _project(request, project_id, principal)
+    workspace: Path = request.app.state.settings.workspace_path
+    return {**protocol_payload(workspace, project),
+            "discovery": discovery_payload(workspace, project)}
+
+
+@router.get("/projects/{project_id}/async")
+def project_async(project_id: str, request: Request,
+                  principal: Principal = Depends(get_current_principal),
+                  ) -> dict[str, Any]:
+    project = _project(request, project_id, principal)
+    workspace: Path = request.app.state.settings.workspace_path
+    return {**async_payload(workspace, project),
+            "discovery": discovery_payload(workspace, project)}
+
+
+def _run_project(request: Request, run_id: str,
+                 principal: Principal) -> Project:
+    workspace: Path = request.app.state.settings.workspace_path
+    for entry in Project.get_runs(workspace):
+        if entry.get("run_id") == run_id and entry.get("project_id"):
+            return _project(request, str(entry["project_id"]), principal)
+    raise ApiError("run_not_found", f"Run '{run_id}' not found.",
+                   status_code=404)
+
+
+@router.get("/runs/{run_id}/protocol")
+def run_protocol(run_id: str, request: Request,
+                 principal: Principal = Depends(get_current_principal),
+                 ) -> dict[str, Any]:
+    project = _run_project(request, run_id, principal)
+    workspace: Path = request.app.state.settings.workspace_path
+    return protocol_payload(workspace, project, run_id=run_id)
+
+
+@router.get("/runs/{run_id}/async")
+def run_async(run_id: str, request: Request,
+              principal: Principal = Depends(get_current_principal),
+              ) -> dict[str, Any]:
+    project = _run_project(request, run_id, principal)
+    workspace: Path = request.app.state.settings.workspace_path
+    return async_payload(workspace, project, run_id=run_id)

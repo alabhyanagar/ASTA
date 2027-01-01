@@ -280,11 +280,18 @@ def sta_retest(
         # only source truth; file-hash comparison uses current bound.
         for item in selected:
             source_generated[item["case_id"]] = {"node_id": item["node_id"]}
+    # Protocol/async spec cases carry no generated file; their spec
+    # hash is bound in the approved plan hash, so only generated-node
+    # cases participate in the stale-generated check.
+    _spec_prefixes = ("graphql:", "websocket:", "soap:", "grpc:", "async:")
     stale = stale_generated_cases(
         project_path=Path(str(project.source_path)),
         source_generated=source_generated,
         current_generated=current_payload.get("generated") or {},
-        case_ids=[item["case_id"] for item in selected],
+        case_ids=[
+            item["case_id"] for item in selected
+            if not str(item.get("node_id") or "").startswith(_spec_prefixes)
+        ],
     )
     plan_changed = (
         execution_plan.content_hash != summary.get("content_hash"))

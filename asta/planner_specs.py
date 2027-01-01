@@ -195,6 +195,30 @@ def _limits_from_manifest(manifest: Any, timeout_override: int | None = None) ->
     }
 
 
+
+def _bound_protocol_files(source_path: Path, specs: list[dict[str, Any]]) -> dict[str, str]:
+    """SHA-256 of schema/WSDL/proto files referenced by specs (hash-bound)."""
+    import hashlib
+
+    bound: dict[str, str] = {}
+    for sp in specs:
+        for key in ("schema_file", "wsdl_file", "proto_file"):
+            rel = sp.get(key)
+            if not rel or rel in bound:
+                continue
+            candidate = (source_path / Path(*str(rel).split("/"))).resolve()
+            try:
+                candidate.relative_to(source_path.resolve())
+            except ValueError:
+                raise ValueError(f"{key} escapes the project: {rel!r}") from None
+            if not candidate.is_file():
+                raise ValueError(f"{key} not found in project: {rel!r}")
+            raw = candidate.read_bytes()
+            if len(raw) > 2 * 1024 * 1024:
+                raise ValueError(f"{key} exceeds 2 MiB cap: {rel!r}")
+            bound[str(rel)] = hashlib.sha256(raw).hexdigest()
+    return bound
+
 def bind_execution_specs(
     *,
     project: Project,
@@ -275,6 +299,145 @@ def bind_execution_specs(
             if check.adapter_id == "playwright_adapter"
             else PYTEST_ADAPTER_MANIFEST.limits.timeout_seconds,
         )
+        if check.adapter_id in {"protocol_adapter", "async_adapter"}:
+            if check.state != "included":
+                continue
+            from asta.adapters.protocol_adapter import (
+                ASYNC_ADAPTER_MANIFEST,
+                PROTOCOL_ADAPTER_MANIFEST,
+            )
+            from asta.protocols.models import (
+                PROTOCOL_CAPABILITY_IDS,
+                AsyncCheckSpec,
+            )
+
+            is_async = check.adapter_id == "async_adapter"
+            manifest = ASYNC_ADAPTER_MANIFEST if is_async else PROTOCOL_ADAPTER_MANIFEST
+            payload = authorization_manifest.get(
+                "async_checks" if is_async else "protocol"
+            ) or {}
+            all_specs = list(payload.get("checks") or [])
+            if is_async:
+                specs = all_specs
+            else:
+                proto = next(
+                    (k for k, v in PROTOCOL_CAPABILITY_IDS.items()
+                     if v == check.capability_id),
+                    None,
+                )
+                specs = [sp for sp in all_specs if sp.get("protocol") == proto]
+            if not specs:
+                check.state = "excluded"
+                check.reason = (
+                    "Excluded: no approved "
+                    + ("async" if is_async else str(proto))
+                    + " spec checks in this plan"
+                )
+                continue
+            target_url = api.get("target_url")
+            allowed_targets = list(api.get("allowed_targets") or [])
+            # Async checks that only talk to ASTA sidecars still need the
+            # shared internal network; the sidecar origin is the target.
+            if not target_url and sidecar_cfg.get("enabled"):
+                port = int(sidecar_cfg.get("port", 8000) or 8000)
+                origin = "http://sidecar" if port == 80 else f"http://sidecar:{port}"
+                target_url = f"{origin}/"
+                allowed_targets = [origin]
+            if not target_url or not allowed_targets:
+                check.state = "blocked"
+                check.reason = (
+                    "Blocked: protocol/async checks require an explicitly "
+                    "configured and approved target URL or app sidecar "
+                    "(--sidecar --start-cmd ... or --target-url ...)."
+                )
+                continue
+            required_sidecars: set[str] = set()
+            if is_async:
+                for sp in specs:
+                    required_sidecars.update(
+                        AsyncCheckSpec.model_validate(sp).required_sidecars
+                    )
+                missing = sorted(required_sidecars - set(service_sidecars))
+                if missing:
+                    check.state = "blocked"
+                    check.reason = (
+                        "Blocked: async checks require ASTA service "
+                        f"sidecar(s) {', '.join(missing)}; re-plan with "
+                        + " ".join(f"--service-sidecar {m}" for m in missing)
+                        + " (external brokers are rejected)."
+                    )
+                    continue
+            total_timeout = int(
+                min(900, sum(float(sp.get("timeout_seconds", 30)) for sp in specs) + 30)
+            )
+            limits_dict = _limits_from_manifest(manifest, timeout_override=total_timeout)
+            credential_refs = sorted({
+                str(sp["credential_reference"]) for sp in specs
+                if sp.get("credential_reference")
+            })
+            if len(credential_refs) > 1:
+                check.state = "blocked"
+                check.reason = (
+                    "Blocked: one protocol/async check group supports one "
+                    f"credential_reference, got {len(credential_refs)}; "
+                    "split spec files per credential."
+                )
+                continue
+            check.target = target_url
+            check.limits = dict(limits_dict)
+            spec_payload = {
+                "schema_version": "1.0",
+                "adapter_id": manifest.adapter_id,
+                "adapter_version": manifest.adapter_version,
+                "capability_id": check.capability_id,
+                "tool_name": manifest.tool_name,
+                "tool_versions": {"python": manifest.supported_runtime},
+                "command_argv": [
+                    "python", "-m", "asta.worker.protocol_worker",
+                    "--input", "/workspace/outputs/api_input.json",
+                ],
+                "source_path": resolved_source,
+                "target": target_url,
+                "target_url": target_url,
+                "protocol_checks": [] if is_async else specs,
+                "async_checks": specs if is_async else [],
+                "spec_files": list(payload.get("files") or []),
+                "bound_files": _bound_protocol_files(source_path, specs),
+                "credential_reference": (
+                    credential_refs[0] if credential_refs
+                    else api.get("credential_reference")
+                ),
+                "credential_settings": {
+                    "header": api.get("credential_header", "Authorization"),
+                    "prefix": api.get("credential_prefix", "Bearer "),
+                },
+                "network_policy": {
+                    "enabled": True,
+                    "allowed_targets": allowed_targets,
+                    "allowed_hosts": list(api.get("allowed_hosts") or []),
+                    "allow_dns": True,
+                    "allow_private_targets": bool(
+                        api.get("allow_private_targets", False)
+                        or sidecar_cfg.get("enabled")
+                    ),
+                    "allow_loopback_targets": bool(
+                        api.get("allow_loopback_targets", False)
+                    ),
+                },
+                "limits": limits_dict,
+                "expectation_source": "user_criteria",
+                "evidence_requirements": [
+                    "adapter_output", "request_response_evidence",
+                ],
+            }
+            if sidecar_cfg.get("enabled"):
+                spec_payload["sidecar"] = sidecar_cfg
+            bound_sidecars = sorted(set(service_sidecars) | required_sidecars)
+            if bound_sidecars:
+                spec_payload["service_sidecars"] = bound_sidecars
+            check.execution_spec = spec_payload
+            continue
+
         if check.adapter_id in {"httpx_adapter", "schemathesis_adapter"}:
             if check.state != "included":
                 continue

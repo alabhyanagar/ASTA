@@ -145,6 +145,9 @@ class PlanProvenance:
     mutation: dict | None = None
     # M5b: approved mock stubs + expectations (hash-bound when opted in)
     mocks: dict | None = None
+    # M5c: approved protocol/async spec payloads (hash-bound when opted in)
+    protocol: dict | None = None
+    async_checks: dict | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -192,6 +195,8 @@ def compute_plan_content_hash(checks: list[PlanCheck], provenance: Any) -> str:
         **({"test_cases": _prov("test_cases")} if _prov("test_cases") is not None else {}),
         **({"mutation": _prov("mutation")} if _prov("mutation") is not None else {}),
         **({"mocks": _prov("mocks")} if _prov("mocks") is not None else {}),
+        **({"protocol": _prov("protocol")} if _prov("protocol") is not None else {}),
+        **({"async_checks": _prov("async_checks")} if _prov("async_checks") is not None else {}),
         "checks": [
             {
                 "key": c.key,
@@ -394,6 +399,9 @@ class DeterministicPlanner:
         checks = self._apply_mutation_opt_in(
             checks, project_scope, mutation_config
         )
+        checks = self._apply_protocol_async_opt_in(
+            checks, project_scope, authorization_manifest
+        )
         if mutation_config is not None:
             # Bind the resolved config for spec binding/provenance without
             # mutating the caller's manifest.
@@ -557,6 +565,8 @@ class DeterministicPlanner:
                 mutation_config.model_dump() if mutation_config is not None else None
             ),
             mocks=authorization_manifest.get("mocks"),
+            protocol=authorization_manifest.get("protocol"),
+            async_checks=authorization_manifest.get("async_checks"),
         )
 
         # Compute content hash
@@ -781,6 +791,93 @@ class DeterministicPlanner:
                 }
         return checks
 
+    @staticmethod
+    def _apply_protocol_async_opt_in(
+        checks: list[PlanCheck],
+        project_scope: ProjectScope,
+        authorization_manifest: dict,
+    ) -> list[PlanCheck]:
+        """Gate M5c checks on approved spec files (opt-in, reasoned).
+
+        Without --protocol-check/--async-check specs the checks are
+        excluded with the opt-in named — never silently run or passed.
+        With specs, each capability adopts a selected valid type and
+        keeps its state so missing targets stay blocked with a reason.
+        """
+        from asta.protocols.models import (
+            ASYNC_CAPABILITY_ID,
+            PROTOCOL_CAPABILITY_IDS,
+        )
+
+        protocol_payload = authorization_manifest.get("protocol") or {}
+        async_payload = authorization_manifest.get("async_checks") or {}
+        by_protocol: dict[str, list[dict]] = {}
+        for spec in protocol_payload.get("checks") or []:
+            by_protocol.setdefault(str(spec.get("protocol")), []).append(spec)
+        cap_to_protocol = {v: k for k, v in PROTOCOL_CAPABILITY_IDS.items()}
+        for check in checks:
+            if check.capability_id in cap_to_protocol:
+                proto = cap_to_protocol[check.capability_id]
+                specs = by_protocol.get(proto) or []
+                check.technique = "protocol"
+                check.protocol = proto
+                selected = [
+                    t for t in ("api", "integration", "system")
+                    if t in project_scope.types
+                ]
+                if not specs:
+                    check.state = "excluded"
+                    check.reason = (
+                        f"{proto} checks are opt-in: re-plan with "
+                        "--protocol-check <spec-file> containing approved "
+                        f"{proto} checks (not measured until then)"
+                    )
+                elif not selected:
+                    check.state = "excluded"
+                    check.reason = (
+                        "Technique 'protocol' is valid for "
+                        "api/integration/system only; selected types: "
+                        f"{', '.join(project_scope.types) or 'none'}"
+                    )
+                else:
+                    check.test_type = selected[0]
+                    if check.state == "included":
+                        check.reason = (
+                            f"Included via --protocol-check ({len(specs)} "
+                            f"approved {proto} check(s); specs/targets/caps/"
+                            "timeouts/credential refs bound in plan hash)"
+                        )
+            elif check.capability_id == ASYNC_CAPABILITY_ID:
+                specs = async_payload.get("checks") or []
+                check.technique = "async"
+                selected = [
+                    t for t in ("integration", "system")
+                    if t in project_scope.types
+                ]
+                if not specs:
+                    check.state = "excluded"
+                    check.reason = (
+                        "Async verification is opt-in: re-plan with "
+                        "--async-check <spec-file> containing approved "
+                        "trigger/outcome checks (not measured until then)"
+                    )
+                elif not selected:
+                    check.state = "excluded"
+                    check.reason = (
+                        "Technique 'async' is valid for integration/system "
+                        f"only; selected types: "
+                        f"{', '.join(project_scope.types) or 'none'}"
+                    )
+                else:
+                    check.test_type = selected[0]
+                    if check.state == "included":
+                        check.reason = (
+                            f"Included via --async-check ({len(specs)} "
+                            "approved async check(s); trigger/outcome/caps/"
+                            "timeouts bound in plan hash)"
+                        )
+        return checks
+
     def _apply_scope_filter(
         self, checks: list[PlanCheck], project_scope: ProjectScope
     ) -> list[PlanCheck]:
@@ -819,6 +916,8 @@ class DeterministicPlanner:
         test_cases: dict | None = None,
         mutation: dict | None = None,
         mocks: dict | None = None,
+        protocol: dict | None = None,
+        async_checks: dict | None = None,
     ) -> PlanProvenance:
         """Generate provenance information."""
         evidence_sources = ["inspection", "capability_registry"]
@@ -865,6 +964,8 @@ class DeterministicPlanner:
             test_cases=test_cases,
             mutation=mutation,
             mocks=mocks,
+            protocol=protocol,
+            async_checks=async_checks,
         )
 
     @staticmethod

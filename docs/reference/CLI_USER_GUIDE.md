@@ -1,6 +1,6 @@
 # ASTA CLI User Guide & Command Manual
 
-**Latest ASTA Version:** `v2.3.1` *(Package metadata: `asta 2.3.1` · Milestone baseline: `M1 + M2a–M2d + M3a–M3d + M4a Parallel Pool + M4b REST API & Web UI + M4c PR/Issue Sync + M5a Visual Regression & Cross-Browser Matrix`)*  
+**Latest ASTA Version:** `v2.4.0` *(Package metadata: `asta 2.4.0` · Milestone baseline: `M1 + M2a–M2d + M3a–M3d + M4a Parallel Pool + M4b REST API & Web UI + M4c PR/Issue Sync + M5a Visual Regression & Cross-Browser Matrix`)*  
 **CLI Entrypoints:** `asta` (`python -m asta.cli`)  
 **Required Runtime:** Host Python `>= 3.12` (`.venv/`), Docker Desktop / Linux Docker Engine (worker containers run Python `3.12` inside `asta-worker:1.0`)
 
@@ -1185,6 +1185,88 @@ plan-form options; MCP `asta_mutation_results` / `asta_list_mocks`
 (read-only) + `/mocks <subcommand>`. Manual script:
 `docs/manual-test-script-m5b.md`.
 
+### Protocol + async testing (M5c) — GraphQL/WebSocket/SOAP/gRPC + async outcomes
+
+**Opt-in spec files:** approved checks live in JSON/YAML files inside
+the project. `asta plan [PATH] --types "api,integration"
+--protocol-check specs/protocol.json --async-check specs/async.json`
+(repeatable; each flag implies its technique: `protocol` is valid for
+api/integration/system, `async` for integration/system). Spec file
+hashes, referenced schema/WSDL/proto hashes, targets, caps, timeouts
+and credential *references* (never values) are bound into the plan
+approval hash — editing a spec means a new plan + approval. Literal
+secret fields in specs are rejected. Without specs, the capabilities
+are excluded with an opt-in reason, never silently passed.
+
+Protocol check example (`specs/protocol.json`):
+
+```json
+{"checks": [
+  {"id": "gql-hello", "name": "GraphQL hello", "protocol": "graphql",
+   "target": "/graphql", "query": "{ hello }",
+   "assertions": [{"path": "data.hello", "equals": "world"}]},
+  {"id": "ws-echo", "name": "WebSocket echo", "protocol": "websocket",
+   "target": "/ws/echo", "messages": ["ping"],
+   "expect_message_contains": ["pong"]},
+  {"id": "soap-add", "name": "SOAP add", "protocol": "soap",
+   "target": "/soap", "wsdl_target": "/soap/wsdl",
+   "expect_operations": ["Add"],
+   "envelope": "<soap:Envelope xmlns:soap=\"http://schemas.xmlsoap.org/soap/envelope/\"><soap:Body><Add><a>2</a><b>3</b></Add></soap:Body></soap:Envelope>",
+   "xml_assertions": [{"path": "Envelope.Body.AddResponse.result",
+                       "equals": "5"}]},
+  {"id": "grpc-list", "name": "gRPC services", "protocol": "grpc",
+   "expect_services": ["calc.Calculator"]}
+]}
+```
+
+Async check example (`specs/async.json`; needs
+`--service-sidecar redis` and the app sidecar for the HTTP trigger):
+
+```json
+{"checks": [
+  {"id": "job-done", "name": "Job completes",
+   "trigger": {"kind": "http", "target": "/jobs", "method": "POST",
+               "body": {"a": 2, "b": 3}},
+   "outcome": {"kind": "redis_key", "key": "job:result",
+               "equals": "5"},
+   "timeout_seconds": 30, "poll_interval_ms": 500},
+  {"id": "poison-dlq", "name": "Poison message lands in DLQ",
+   "trigger": {"kind": "http", "target": "/jobs/poison",
+               "method": "POST"},
+   "outcome": {"kind": "dlq_redis_stream", "stream": "dlq:jobs",
+               "contains": "poison"},
+   "timeout_seconds": 30}
+]}
+```
+
+GraphQL also supports `introspection: true` with `schema_file` /
+`schema_snapshot` breaking-change diff; WebSocket supports
+`expect_auth_rejection`, `expect_close_code`, `expect_messages`;
+SOAP supports `expect_fault`/`fault_contains`; gRPC supports unary
+`grpc_service`/`grpc_method`/`request`/`expect_grpc_status` (streaming
+is unsupported with reason; reflection must be enabled on the server).
+Async triggers: `http`, `redis_stream`, `redis_list`, `kafka`, `none`
+(scheduled/cron outcome window); outcomes: `redis_key`,
+`redis_stream`, `kafka_topic`, `http`, `dlq_redis_stream`,
+`dlq_kafka_topic`. ASTA talks only to its own Redis/Kafka sidecars —
+external brokers and external/production targets in sidecar mode are
+rejected. Caps are re-enforced in the worker (WebSocket <= 20
+messages, <= 64 KiB, <= 30 s; async timeout <= 300 s). A timeout fails
+with polling evidence (attempts/elapsed/last observed); inferred,
+unconfirmed expected results can neither pass nor fail.
+
+**Other surfaces:** API plan fields `protocol_checks`/`async_checks`,
+read-only `GET /api/v1/projects/{id}/protocol|async` and
+`GET /api/v1/runs/{run_id}/protocol|async`, project-detail discovery
+evidence; Web UI run-detail Protocol & Async panel + plan-form spec
+options; MCP `asta_protocol_results` / `asta_async_results`
+(read-only — never execute checks or approve specs); shell
+`/protocol` + `/async` (read-only). Manual script:
+`docs/manual-test-script-m5c.md`. gRPC is not live-verified yet; Kafka
+is fake-tested with optional manual verification. Rebuild the worker
+image after upgrading (it now carries pinned websockets/redis/
+kafka-python/grpcio).
+
 ---
 
 ### `asta diff`
@@ -1215,7 +1297,7 @@ plan-form options; MCP `asta_mutation_results` / `asta_list_mocks`
 
 **Purpose:** Launch the Phase 2 Model Context Protocol (MCP) stdio server (`IF-MCP-001`) built on the official MIT-licensed `mcp` Python SDK (`asta.mcp_server` / `apps/mcp/server.py`).
 
-- **Exposed MCP Tools:** `asta_inspect`, `asta_plan`, `asta_list_plans`, `asta_select_plan`, `asta_approve`, `asta_run`, `asta_rerun`, `asta_test`, `asta_status`, `asta_cancel`, `asta_report`, `asta_diff`, `asta_suggest`, `asta_draft`, `asta_explore`, `asta_fix`, `asta_heal`, `asta_init`, `asta_project_*`, `asta_understand`, `asta_list_use_cases` (G1), `asta_list_cases`, `asta_generate_cases` (G2), `asta_list_generated`, `asta_generate_code` (G3, never apply), and `asta_list_defects`, `asta_case_report` (G4, read-only — defect close/severity and retest stay CLI/UI), and `asta_mutation_results`, `asta_list_mocks` (M5b, read-only — never run mutation or approve mocks).
+- **Exposed MCP Tools:** `asta_inspect`, `asta_plan`, `asta_list_plans`, `asta_select_plan`, `asta_approve`, `asta_run`, `asta_rerun`, `asta_test`, `asta_status`, `asta_cancel`, `asta_report`, `asta_diff`, `asta_suggest`, `asta_draft`, `asta_explore`, `asta_fix`, `asta_heal`, `asta_init`, `asta_project_*`, `asta_understand`, `asta_list_use_cases` (G1), `asta_list_cases`, `asta_generate_cases` (G2), `asta_list_generated`, `asta_generate_code` (G3, never apply), and `asta_list_defects`, `asta_case_report` (G4, read-only — defect close/severity and retest stay CLI/UI), and `asta_mutation_results`, `asta_list_mocks` (M5b, read-only — never run mutation or approve mocks), and `asta_protocol_results`, `asta_async_results` (M5c, read-only — never execute protocol/async checks or approve specs).
 - **Safety Guarantees:** Shares the exact core engine and `ApprovalBinding` checks with the CLI; `asta_approve` refuses unconfirmed automatic approvals (`confirm_human_approval=false`) and directs the host back to human CLI confirmation when needed.
 - **Examples:**
   ```powershell
