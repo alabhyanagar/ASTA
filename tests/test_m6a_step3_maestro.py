@@ -61,5 +61,9 @@ def test_android_dockerfile_pinned():
     assert "system-images;android-${ANDROID_API_LEVEL};google_apis;x86_64" in text
     assert "asta-worker-android" in text
     assert "USER 1000:1000" in text
-    # slim-bookworm has no groupadd/useradd without passwd.
+    # slim-bookworm has no groupadd/useradd without passwd, and passwd
+    # installs them in /usr/sbin, which the image PATH omits.
     assert "install -y --no-install-recommends passwd" in text
+    assert "/usr/sbin/groupadd -g 1000 asta" in text
+    assert "/usr/sbin/useradd -u 1000" in text
+    assert "RUN groupadd" not in text

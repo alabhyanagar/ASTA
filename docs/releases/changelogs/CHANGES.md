@@ -6,6 +6,8 @@
 
 ## Unreleased - M6a mobile + doctor (v2.6.0)
 
+- Manual-testing fix: Android image build still failed at `groupadd: not found` after installing `passwd` — that package installs `groupadd`/`useradd` under `/usr/sbin`, which the image's custom `PATH` omits. The user-creation step now calls `/usr/sbin/groupadd` and `/usr/sbin/useradd` by full path (changing the early `PATH` would invalidate the cached SDK/Maestro download layers); regression test asserts the full paths. Other worker Dockerfiles do not override `PATH`, so their bare `groupadd`/`useradd` are unaffected.
+
 - Manual-testing fix: Android image build then failed at `groupadd: not found` — `python:3.12-slim-bookworm` lacks `groupadd`/`useradd`. Added `passwd` install as a separate layer after the SDK/Maestro downloads so rebuilds reuse those cached layers; regression test asserts it.
 - Manual-testing fix: `docker build -f asta/worker/Dockerfile.android` failed with `E: Unable to locate package openjdk-17-jdk-headless` — unpinned `python:3.12-slim` moved to Debian trixie, which dropped OpenJDK 17 (and renamed `libasound2` to `libasound2t64`). Base pinned to `python:3.12-slim-bookworm`, which provides every apt package in the image; regression test asserts the pin.
 

@@ -61,14 +61,17 @@ RUN curl -fsSL -o /tmp/maestro.zip \
     && rm -rf /tmp/maestro.zip /tmp/maestro-extract \
     && chmod +x /opt/maestro/bin/maestro
 
-# slim-bookworm lacks groupadd/useradd (passwd package). Separate layer
-# after the SDK/Maestro downloads so rebuilds reuse those cached layers.
+# slim-bookworm lacks groupadd/useradd (passwd package, which installs
+# them under /usr/sbin). Separate layer after the SDK/Maestro downloads
+# so rebuilds reuse those cached layers. Full /usr/sbin paths below:
+# the ENV PATH above deliberately omits sbin dirs, and changing it
+# would invalidate the cached SDK/Maestro layers.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends passwd \
     && rm -rf /var/lib/apt/lists/*
 
-RUN groupadd -g 1000 asta \
-    && useradd -u 1000 -g asta -m -d /home/asta -s /bin/sh asta \
+RUN /usr/sbin/groupadd -g 1000 asta \
+    && /usr/sbin/useradd -u 1000 -g asta -m -d /home/asta -s /bin/sh asta \
     && mkdir -p /workspace /workspace/source /workspace/outputs \
     && chown -R asta:asta /workspace /home/asta
 
