@@ -154,3 +154,50 @@ def run_async(run_id: str, request: Request,
     project = _run_project(request, run_id, principal)
     workspace: Path = request.app.state.settings.workspace_path
     return async_payload(workspace, project, run_id=run_id)
+
+
+def m5d_payload(workspace: Path, project: Project,
+                run_id: str | None = None,
+                kind: str | None = None) -> dict[str, Any]:
+    """Latest M5d results (read-only, validated/recomputed)."""
+    from asta.m5d.reporting import validate_m5d_summary
+
+    entries = [
+        e for e in Project.get_runs(workspace)
+        if e.get("project_id") == project.id
+        and (run_id is None or e.get("run_id") == run_id)
+        and isinstance(e.get("m5d"), dict)
+    ]
+    validated = validate_m5d_summary(entries[-1]["m5d"]) if entries else None
+    if validated is None:
+        return {"project_id": project.id, "project_name": project.name,
+                "run_id": run_id, "measured": False, "groups": {},
+                "summary_lines": [],
+                "notice": "No M5d results yet. Plan with --db-check/--authz-check/"
+                          "--load-check/--dast-check/--iac, approve, then run."}
+    groups = validated.get("groups") or {}
+    if kind:
+        groups = {kind: groups[kind]} if kind in groups else {}
+    return {"project_id": project.id, "project_name": project.name,
+            "run_id": entries[-1].get("run_id"), "measured": bool(groups),
+            "groups": groups, "summary_lines": validated.get("summary_lines") or [],
+            "notice": None}
+
+
+@router.get("/projects/{project_id}/m5d")
+def project_m5d(project_id: str, request: Request,
+                principal: Principal = Depends(get_current_principal),
+                ) -> dict[str, Any]:
+    project = _project(request, project_id, principal)
+    workspace: Path = request.app.state.settings.workspace_path
+    return {**m5d_payload(workspace, project),
+            "discovery": discovery_payload(workspace, project)}
+
+
+@router.get("/runs/{run_id}/m5d")
+def run_m5d(run_id: str, request: Request,
+            principal: Principal = Depends(get_current_principal),
+            ) -> dict[str, Any]:
+    project = _run_project(request, run_id, principal)
+    workspace: Path = request.app.state.settings.workspace_path
+    return m5d_payload(workspace, project, run_id=run_id)

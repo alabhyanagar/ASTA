@@ -3,7 +3,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 
 import { apiRequest } from '../api/client';
 import { streamSse } from '../api/sse';
-import type { AsyncResults, LeaseRow, MutationResults, ProtocolAsyncResult, ProtocolResults, RunCaseReport, RunCaseRow, RunCheckRow, RunDetail, RunMocks } from '../api/types';
+import type { AsyncResults, LeaseRow, MutationResults, ProtocolAsyncResult, ProtocolResults, M5dResults, RunCaseReport, RunCaseRow, RunCheckRow, RunDetail, RunMocks } from '../api/types';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { StatusBadge } from '../components/StatusBadge';
 
@@ -18,6 +18,7 @@ export function RunDetailPage() {
   const [runMocks, setRunMocks] = useState<RunMocks | null>(null);
   const [protocol, setProtocol] = useState<ProtocolResults | null>(null);
   const [asyncResults, setAsyncResults] = useState<AsyncResults | null>(null);
+  const [m5d, setM5d] = useState<M5dResults | null>(null);
   const [expandedCase, setExpandedCase] = useState<string | null>(null);
   const [announcement, setAnnouncement] = useState('');
   const [error, setError] = useState<unknown>(null);
@@ -56,6 +57,9 @@ export function RunDetailPage() {
         void apiRequest<AsyncResults>(
           `/api/v1/runs/${encodeURIComponent(runId)}/async`,
         ).then(setAsyncResults).catch(() => setAsyncResults(null));
+        void apiRequest<M5dResults>(
+          `/api/v1/runs/${encodeURIComponent(runId)}/m5d`,
+        ).then(setM5d).catch(() => setM5d(null));
       }
       return data;
     } catch (err) {
@@ -508,6 +512,27 @@ export function RunDetailPage() {
             No protocol/async results in this run. Plan with protocol/async
             spec files, approve, and run.
           </p>
+        )}
+      </div>
+
+
+      <div className="card">
+        <h2>DB / AuthZ / Load / DAST / IaC</h2>
+        {m5d?.measured ? (
+          <>
+            {(m5d.summary_lines || []).map((line) => (
+              <p key={line}>{line}</p>
+            ))}
+            {Object.values(m5d.groups || {}).flatMap((g) => g.results || []).map((result) => (
+              <div key={`${result.kind}:${result.id}`}>
+                <h3>{result.kind}: {result.name} ({result.id}) — {result.status}</h3>
+                {result.first_error ? <p>First error: {result.first_error}</p> : null}
+              </div>
+            ))}
+          </>
+        ) : (
+          <p>No DB/AuthZ/load/DAST/IaC results in this run. Plan with
+            db/authz/load/dast spec files or IaC, approve, and run.</p>
         )}
       </div>
 

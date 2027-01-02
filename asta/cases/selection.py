@@ -24,6 +24,11 @@ TECHNIQUE_TYPES: dict[str, frozenset[str]] = {
     # outcome verification designs integration/system cases.
     "protocol": frozenset({"api", "integration", "system"}),
     "async": frozenset({"integration", "system"}),
+    "db_migration": frozenset({"integration", "system"}),
+    "authz": frozenset({"api", "integration", "system", "security"}),
+    "load": frozenset({"integration", "system", "security"}),
+    "dast": frozenset({"api", "integration", "system", "security"}),
+    "iac": frozenset({"integration", "system", "security"}),
 }
 
 # Type -> levels at which it can be designed.
@@ -174,6 +179,15 @@ def propose_selection(use_cases: list, index=None) -> Selection:  # type: ignore
                 + ", ".join(sorted(groups & {"graphql", "websocket", "soap", "grpc"}))
                 + ")"
             )
+        for group, tech, types_needed in (
+            ("db", "db_migration", "integration"), ("authz", "authz", "api"),
+            ("iac", "iac", "security"),
+        ):
+            if group in groups:
+                if types_needed not in types:
+                    types.append(types_needed)
+                techniques.append(tech)
+                reasons.append(f"{tech}: {group} evidence indexed")
         if "async" in groups:
             if "integration" not in types:
                 types.append("integration")

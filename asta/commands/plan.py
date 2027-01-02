@@ -241,13 +241,14 @@ def _resolve_api_plan_inputs(
                     "Fetched OpenAPI specification is empty or exceeds 2 MiB."
                 )
             try:
+                text = raw.decode("utf-8-sig")  # tolerate BOM
                 if spec_url.lower().endswith((".yaml", ".yml")):
-                    document = yaml.safe_load(raw)
+                    document = yaml.safe_load(text)
                 else:
                     try:
-                        document = json.loads(raw)
+                        document = json.loads(text)
                     except json.JSONDecodeError:
-                        document = yaml.safe_load(raw)
+                        document = yaml.safe_load(text)
             except (yaml.YAMLError, json.JSONDecodeError) as exc:
                 raise click.ClickException(
                     f"Fetched OpenAPI specification is invalid: {exc}"
@@ -295,9 +296,9 @@ def _resolve_api_plan_inputs(
                 )
             try:
                 document = (
-                    yaml.safe_load(raw)
+                    yaml.safe_load(raw.decode("utf-8-sig"))
                     if resolved.suffix.lower() in {".yaml", ".yml"}
-                    else json.loads(raw)
+                    else json.loads(raw.decode("utf-8-sig"))
                 )
             except (yaml.YAMLError, json.JSONDecodeError) as exc:
                 raise click.ClickException(f"OpenAPI specification is invalid: {exc}") from exc
@@ -678,6 +679,18 @@ def _render_plan_list(project: Any, rows: list[dict[str, Any]]) -> None:
          "hash-bound), repeatable: trigger -> poll -> outcome checks. "
          "Implies --techniques async.",
 )
+@click.option("--db-check", "db_checks", multiple=True,
+    help="Approved DB spec file (hash-bound): migration/rollback/constraint/seed checks. Sandbox postgres only.")
+@click.option("--authz-check", "authz_checks", multiple=True,
+    help="Approved AuthZ spec file (hash-bound): persona x resource allow/deny matrix. Sandbox sidecar only.")
+@click.option("--load-check", "load_checks", multiple=True,
+    help="Approved load spec file (hash-bound, HIGH RISK): bounded <=50 users/<=200 RPS/<=120s, sandbox only.")
+@click.option("--dast-check", "dast_checks", multiple=True,
+    help="Approved DAST spec file (hash-bound): passive checks, or kind=zap active (extra gate). Sandbox only.")
+@click.option("--iac", "iac_enabled", is_flag=True, default=False,
+    help="Enable IaC/container config checks (deterministic rules, SARIF).")
+@click.option("--iac-check", "iac_checks", multiple=True,
+    help="Approved IaC spec file (hash-bound): rule selection/waivers/max_findings.")
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON.")
 def sta_plan(
     path: str | None,
@@ -723,6 +736,12 @@ def sta_plan(
     mock_runtime: str = "builtin",
     protocol_checks: tuple[str, ...] = (),
     async_checks: tuple[str, ...] = (),
+    db_checks: tuple[str, ...] = (),
+    authz_checks: tuple[str, ...] = (),
+    load_checks: tuple[str, ...] = (),
+    dast_checks: tuple[str, ...] = (),
+    iac_enabled: bool = False,
+    iac_checks: tuple[str, ...] = (),
 ) -> None:
     """Create and persist a versioned plan from the explicit project scope."""
     workspace_path = resolve_workspace_path()
@@ -1239,12 +1258,12 @@ def sta_plan(
     if selected_techniques:
         unknown = [
             t for t in selected_techniques
-            if t not in {"mutation", "protocol", "async"}
+            if t not in {"mutation", "protocol", "async", "db_migration", "authz", "load", "dast", "iac"}
         ]
         if unknown:
             raise AstaCliError(
                 f"Unknown plan technique(s): {', '.join(unknown)}. "
-                "Valid plan techniques: mutation, protocol, async.",
+                "Valid plan techniques: mutation, protocol, async, db_migration, authz, load, dast, iac.",
                 exit_code=EXIT_BLOCKED_OR_INVALID,
                 status="invalid_usage",
                 error_code="unknown_technique",
@@ -1395,6 +1414,56 @@ def sta_plan(
                 command="plan",
             ) from exc
 
+
+    # M5d: approved spec files only, hash-bound, sandbox-only.
+    m5d_manifest: dict | None = None
+    _m5d_inputs = {"db": db_checks, "authz": authz_checks, "load": load_checks,
+                   "dast": dast_checks, "iac": iac_checks}
+    _tech_kind = {"db_migration": "db", "authz": "authz", "load": "load",
+                  "dast": "dast", "iac": "iac"}
+    for tech, kind in _tech_kind.items():
+        if _m5d_inputs[kind] and tech not in selected_techniques:
+            selected_techniques = [*selected_techniques, tech]
+        if tech in selected_techniques and not _m5d_inputs[kind] and not (kind == "iac" and iac_enabled):
+            raise AstaCliError(
+                f"--techniques {tech} requires --{kind}-check <spec-file>"
+                + (" or --iac." if kind == "iac" else " (approved checks)."),
+                exit_code=EXIT_BLOCKED_OR_INVALID, status="invalid_usage",
+                error_code=f"missing_{kind}_spec", command="plan")
+    if any(_m5d_inputs.values()) or iac_enabled:
+        from asta.m5d.models import load_m5d_spec_file, merge_m5d_payloads, validate_m5d_targets
+        try:
+            m5d_manifest = {}
+            _sidecar = bool((api_execution.get("sidecar") or {}).get("enabled"))
+            for kind, raws in _m5d_inputs.items():
+                if not raws:
+                    continue
+                # DAST file may contain kind=zap checks: split by declared kind.
+                if kind == "dast":
+                    payload = merge_m5d_payloads(
+                        [load_m5d_spec_file(Path(r), kind="dast",
+                                            source_root=Path(project.source_path))
+                         for r in raws], kind="dast")
+                    zap = [c for c in payload["checks"] if c.get("kind") == "zap"]
+                    passive = [c for c in payload["checks"] if c.get("kind") != "zap"]
+                    if passive:
+                        m5d_manifest["dast"] = {**payload, "checks": passive}
+                    if zap:
+                        m5d_manifest["zap"] = {**payload, "kind": "zap", "checks": zap}
+                else:
+                    m5d_manifest[kind] = merge_m5d_payloads(
+                        [load_m5d_spec_file(Path(r), kind=kind,
+                                            source_root=Path(project.source_path))
+                         for r in raws], kind=kind)
+            if iac_enabled and "iac" not in m5d_manifest:
+                m5d_manifest["iac"] = {"kind": "iac", "enabled": True, "checks": [], "files": []}
+            for kind, payload in m5d_manifest.items():
+                validate_m5d_targets(payload, kind=kind, sidecar_mode=_sidecar,
+                                     target_url=api_execution.get("target_url"))
+        except (ValueError, OSError) as exc:
+            raise AstaCliError(str(exc), exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="invalid_usage", error_code="invalid_m5d_spec", command="plan") from exc
+
     # M5b mocks: approved stubs only, sandbox-only, hash-bound.
     mocks_manifest: dict | None = None
     mock_services: list[str] = []
@@ -1473,6 +1542,7 @@ def sta_plan(
         **({"mocks": mocks_manifest} if mocks_manifest is not None else {}),
         **({"protocol": protocol_manifest} if protocol_manifest is not None else {}),
         **({"async_checks": async_manifest} if async_manifest is not None else {}),
+        **({"m5d": m5d_manifest} if m5d_manifest is not None else {}),
         **(
             {"regression": case_payload["regression"]}
             if case_payload and case_payload.get("regression") else {}

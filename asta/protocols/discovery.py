@@ -110,6 +110,10 @@ def scan_text(rel_path: str, source: str) -> list[dict[str, Any]]:
                         name = def_match.group(1)
                         break
             add(kind, group, idx, name=name, detail=line.strip())
+    from asta.m5d.discovery import scan_m5d_text
+    for sig in scan_m5d_text(rel_path, source):
+        if sig not in signals:
+            signals.append(sig)
     return signals
 
 

@@ -104,6 +104,12 @@ class PlanCreateRequest(_StrictModel):
     # M5c protocol/async spec files (inside project, hash-bound)
     protocol_checks: list[str] | None = None
     async_checks: list[str] | None = None
+    db_checks: list[str] | None = None
+    authz_checks: list[str] | None = None
+    load_checks: list[str] | None = None
+    dast_checks: list[str] | None = None
+    iac: bool = False
+    iac_checks: list[str] | None = None
     visual: bool | None = None
     visual_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
 

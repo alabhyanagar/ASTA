@@ -913,6 +913,42 @@ class CapabilityRegistry:
             {"redis": REDIS_VERSION, "kafka-python": KAFKA_PYTHON_VERSION},
         ))
 
+        # M5d: DB/AuthZ/load/DAST/IaC (opt-in specs, sandbox-only)
+        def _m5d_cap(cap_id,name,desc,types,risk="medium"):
+            return Capability(
+                capability_id=cap_id,name=name,description=desc,
+                adapter_id="m5d_adapter",test_types=types,risk_level=risk,
+                signals=[CapabilitySignal(name="m5d_spec",category="config",required=True,
+                    description="User-approved hash-bound M5d spec file checks"),
+                    CapabilitySignal(name="api_target_authorized",category="authorization",required=True,
+                    description="Sandbox app sidecar target")],
+                prerequisites=["Docker worker (asta-worker:1.0, rebuilt for M5d)"],
+                supported_os=["linux"],supported_python=">=3.12",version="1.0.0",license="MIT",
+                tool_versions={"httpx":"0.28.1"},
+                evidence_mapping={"all_assertions_pass":"Passed","any_assertion_fail":"Failed",
+                    "transport_error":"Error","inferred_unconfirmed":"Inconclusive",
+                    "unsupported_feature":"Unsupported"},
+                limits={"timeout_seconds":900,"memory_mb":1024,"cpu_cores":1.0,"process_limit":20,"output_mb":10},
+                unsupported_conditions=[])
+        self.register(_m5d_cap("db_migration","DB Migration & Integrity Testing",
+            "Migration up/rollback/re-up, constraint probes, seed personas on disposable postgres sidecar",
+            ["integration","system"]))
+        self.register(_m5d_cap("authz_matrix","Multi-Role Authorization (IDOR/BOLA) Testing",
+            "Persona x resource allow/deny matrix against app sidecar; cross-tenant success is a finding",
+            ["api","integration","system","security"]))
+        self.register(_m5d_cap("load_performance","Bounded Load Testing",
+            "ASTA-native bounded load (<=50 users/<=200 RPS/<=120s) with percentile/threshold verdicts, sandbox only",
+            ["performance","load","integration","system"],risk="high"))
+        self.register(_m5d_cap("dast_passive","DAST Passive Checks",
+            "Security headers/cookies/CORS/error-leakage passive checks on running sidecar app",
+            ["security","api","integration","system"]))
+        self.register(_m5d_cap("dast_zap","OWASP ZAP Active Scan",
+            "Active scan, pinned ZAP image pre-pull, extra active_security gate, sandbox only (not live-verified)",
+            ["security","api","integration","system"],risk="high"))
+        self.register(_m5d_cap("iac_config","IaC / Container Config Checks",
+            "Deterministic Dockerfile/Compose/K8s/Helm/Terraform rules to SARIF with explicit waivers",
+            ["security","integration","system"]))
+
     def register(self, capability: Capability) -> None:
         """Register a capability in the registry."""
         self.capabilities[capability.capability_id] = capability
@@ -1137,6 +1173,14 @@ class ApplicabilityEvaluator:
             key = "protocol" if signal.name == "protocol_spec" else "async_checks"
             payload = authorization_manifest.get(key) or {}
             return bool(payload.get("checks"))
+
+        elif signal.name == "m5d_spec":
+            payload = authorization_manifest.get("m5d") or {}
+            return any(
+                bool((payload.get(kind) or {}).get("checks"))
+                or bool((payload.get(kind) or {}).get("enabled"))
+                for kind in ("db", "authz", "load", "dast", "zap", "iac")
+            )
 
         elif signal.name == "assertion_definitions":
             assertions = authorization_manifest.get("api_assertions", [])

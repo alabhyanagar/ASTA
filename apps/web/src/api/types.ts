@@ -637,3 +637,10 @@ export interface AsyncResults {
   summary_lines: string[];
   notice?: string | null;
 }
+
+export interface M5dResults {
+  measured: boolean;
+  groups: Record<string, { passed: number; total: number; results: ProtocolAsyncResult[] }>;
+  summary_lines: string[];
+  notice?: string | null;
+}

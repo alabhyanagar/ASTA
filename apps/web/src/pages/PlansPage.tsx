@@ -22,6 +22,11 @@ export function PlansPage() {
   const [mutationMaxMutants, setMutationMaxMutants] = useState(200);
   const [protocolChecks, setProtocolChecks] = useState('');
   const [asyncChecks, setAsyncChecks] = useState('');
+  const [dbChecks, setDbChecks] = useState('');
+  const [authzChecks, setAuthzChecks] = useState('');
+  const [loadChecks, setLoadChecks] = useState('');
+  const [dastChecks, setDastChecks] = useState('');
+  const [iac, setIac] = useState(false);
   const [requiresMocks, setRequiresMocks] = useState('');
   const [mockExpect, setMockExpect] = useState('');
   const [mockRuntime, setMockRuntime] = useState('builtin');
@@ -101,6 +106,11 @@ export function PlansPage() {
                 ...(mutation ? ['mutation'] : []),
                 ...(protocolChecks.trim() ? ['protocol'] : []),
                 ...(asyncChecks.trim() ? ['async'] : []),
+                ...(dbChecks.trim() ? ['db_migration'] : []),
+                ...(authzChecks.trim() ? ['authz'] : []),
+                ...(loadChecks.trim() ? ['load'] : []),
+                ...(dastChecks.trim() ? ['dast'] : []),
+                ...(iac ? ['iac'] : []),
               ];
               return techniques.length
                 ? {
@@ -130,6 +140,22 @@ export function PlansPage() {
                             .filter(Boolean),
                         }
                       : {}),
+                    ...Object.fromEntries(
+                      (
+                        [
+                          ['db_checks', dbChecks],
+                          ['authz_checks', authzChecks],
+                          ['load_checks', loadChecks],
+                          ['dast_checks', dastChecks],
+                        ] as const
+                      )
+                        .filter(([, v]) => v.trim())
+                        .map(([k, v]) => [
+                          k,
+                          v.split(',').map((s) => s.trim()).filter(Boolean),
+                        ]),
+                    ),
+                    ...(iac ? { iac: true } : {}),
                   }
                 : {};
             })(),
@@ -300,6 +326,24 @@ export function PlansPage() {
               onChange={(e) => setAsyncChecks(e.target.value)}
               placeholder="specs/async.json"
             />
+            {(
+              [
+                ['db-checks', 'DB spec files (sandbox postgres)', dbChecks, setDbChecks, 'specs/db.json'],
+                ['authz-checks', 'AuthZ spec files (persona matrix)', authzChecks, setAuthzChecks, 'specs/authz.json'],
+                ['load-checks', 'Load spec files (HIGH RISK, bounded, sandbox only)', loadChecks, setLoadChecks, 'specs/load.json'],
+                ['dast-checks', 'DAST spec files (passive / gated ZAP)', dastChecks, setDastChecks, 'specs/dast.json'],
+              ] as const
+            ).map(([id, label, value, setter, placeholder]) => (
+              <span key={id}>
+                <label htmlFor={id}>{label}</label>
+                <input id={id} type="text" value={value}
+                  onChange={(e) => setter(e.target.value)} placeholder={placeholder} />
+              </span>
+            ))}
+            <label htmlFor="iac-enabled">
+              <input id="iac-enabled" type="checkbox" checked={iac}
+                onChange={(e) => setIac(e.target.checked)} /> IaC config checks
+            </label>
           </div>
           <div className="field" style={{ marginBottom: 0 }}>
             <label htmlFor="requires-mocks">

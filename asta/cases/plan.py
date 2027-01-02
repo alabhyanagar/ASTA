@@ -641,7 +641,7 @@ def summarize_case_results(
             output = attempt.get("adapter_output")
             if not isinstance(output, dict):
                 continue
-            for key in ("protocol_results", "async_results"):
+            for key in ("protocol_results", "async_results", "m5d_results"):
                 for entry in output.get(key) or []:
                     if not isinstance(entry, dict):
                         continue

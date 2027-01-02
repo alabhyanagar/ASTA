@@ -452,6 +452,37 @@ def _async_cases(uc: UseCase, index, case_type: str, technique: str,
         ),
     ]
 
+def _m5d_cases(uc, index, case_type, technique, selection):
+    group = {"db_migration": "db", "authz": "authz", "load": "load",
+             "dast": "dast", "iac": "iac"}[technique]
+    signals = _signals_for(uc, index, {group}) if group in {"db", "authz", "iac"} else []
+    spec_flag = {"db_migration": "--db-check", "authz": "--authz-check",
+                 "load": "--load-check", "dast": "--dast-check", "iac": "--iac-check"}[technique]
+    expected = {
+        "db_migration": "Migrations apply, constraints reject invalid rows, rollback and re-apply succeed; seed personas match confirmed counts",
+        "authz": "Every persona x resource cell matches confirmed allow/deny; cross-tenant access denied (no IDOR/BOLA)",
+        "load": "p95/p99 latency and error rate stay within confirmed thresholds at bounded approved load (sandbox numbers)",
+        "dast": "Passive security checks pass (headers/cookies/CORS/no error leakage); active scan only with extra gate",
+        "iac": "No unwaived dangerous IaC/container settings; findings in SARIF with waivers explicit",
+    }[technique]
+    if not signals and technique in {"db_migration", "authz", "iac"}:
+        return [TestCase(
+            **{**_base(uc, case_type, technique, selection), "execution": "manual"},
+            title=f"{uc.title}: {technique} (manual)",
+            steps=[CaseStep(action=f"Manually verify {technique} behaviour and record evidence",
+                            input=f"no {group} evidence was indexed")],
+            expected_result=expected + " (manual judgement)",
+            expected_source="inferred", confidence="low")]
+    ev = [Evidence(file=s["file"], line_start=s["line"], symbol=s["name"] or None,
+                   note=f"{s['kind']} discovery evidence") for s in signals[:4]]
+    return [TestCase(
+        **_base(uc, case_type, technique, selection, evidence=ev),
+        title=f"{uc.title}: {technique} verified",
+        steps=[CaseStep(action=f"Run approved checks from a {spec_flag} spec file in the sandbox",
+                        input=signals[0]["citation"] if signals else "user-confirmed spec")],
+        expected_result=expected, expected_source="inferred", confidence="medium")]
+
+
 def _manual_cases(uc: UseCase, case_type: str, technique: str,
                   selection: Selection) -> list[TestCase]:
     prompts = {
@@ -513,6 +544,8 @@ def generate_cases(
                         produced += _protocol_cases(uc, index, case_type, technique, selection)
                     elif technique == "async":
                         produced += _async_cases(uc, index, case_type, technique, selection)
+                    elif technique in {"db_migration", "authz", "load", "dast", "iac"}:
+                        produced += _m5d_cases(uc, index, case_type, technique, selection)
                     elif technique == "error_guessing":
                         produced += _route_cases(uc, index, case_type, technique, selection)
                         produced += _flow_cases(uc, case_type, technique, selection)

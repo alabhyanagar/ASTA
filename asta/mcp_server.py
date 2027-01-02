@@ -246,6 +246,12 @@ class AstaMCPService:
         mock_runtime: str = "builtin",
         protocol_checks: list[str] | None = None,
         async_checks: list[str] | None = None,
+        db_checks: list[str] | None = None,
+        authz_checks: list[str] | None = None,
+        load_checks: list[str] | None = None,
+        dast_checks: list[str] | None = None,
+        iac: bool = False,
+        iac_checks: list[str] | None = None,
     ) -> dict[str, Any]:
         """Generate and persist a content-hashed test plan via DeterministicPlanner."""
         if from_run_id is not None and not propose_next:
@@ -481,11 +487,11 @@ class AstaMCPService:
         ]
         unknown_techniques = [
             t for t in selected_techniques
-            if t not in {"mutation", "protocol", "async"}
+            if t not in {"mutation", "protocol", "async", "db_migration", "authz", "load", "dast", "iac"}
         ]
         if unknown_techniques:
             return {"ok": False, "status": "invalid_usage",
-                    "error": "Valid plan techniques: mutation, protocol, async."}
+                    "error": "Valid plan techniques: mutation, protocol, async, db_migration, authz, load, dast, iac."}
         if protocol_checks and "protocol" not in selected_techniques:
             selected_techniques = [*selected_techniques, "protocol"]
         if async_checks and "async" not in selected_techniques:
@@ -544,6 +550,46 @@ class AstaMCPService:
             except ValueError as exc:
                 return {"ok": False, "status": "invalid_usage",
                         "error": str(exc)}
+
+        m5d_manifest = None
+        _m5d_inputs = {"db": db_checks, "authz": authz_checks, "load": load_checks,
+                       "dast": dast_checks, "iac": iac_checks}
+        _tech_kind = {"db_migration": "db", "authz": "authz", "load": "load",
+                      "dast": "dast", "iac": "iac"}
+        for tech, kind in _tech_kind.items():
+            if _m5d_inputs[kind] and tech not in selected_techniques:
+                selected_techniques = [*selected_techniques, tech]
+            if tech in selected_techniques and not _m5d_inputs[kind] and not (kind == "iac" and iac):
+                return {"ok": False, "status": "invalid_usage",
+                        "error": f"techniques=['{tech}'] requires {kind}_checks spec files."}
+        if any(_m5d_inputs.values()) or iac:
+            from asta.m5d.models import load_m5d_spec_file, merge_m5d_payloads, validate_m5d_targets
+            try:
+                m5d_manifest = {}
+                _sidecar = bool((api_execution.get("sidecar") or {}).get("enabled"))
+                for kind, raws in _m5d_inputs.items():
+                    if not raws:
+                        continue
+                    payload = merge_m5d_payloads(
+                        [load_m5d_spec_file(Path(r), kind=kind,
+                                            source_root=Path(project.source_path))
+                         for r in raws], kind=kind)
+                    if kind == "dast":
+                        zap = [c for c in payload["checks"] if c.get("kind") == "zap"]
+                        passive = [c for c in payload["checks"] if c.get("kind") != "zap"]
+                        if passive:
+                            m5d_manifest["dast"] = {**payload, "checks": passive}
+                        if zap:
+                            m5d_manifest["zap"] = {**payload, "kind": "zap", "checks": zap}
+                    else:
+                        m5d_manifest[kind] = payload
+                if iac and "iac" not in m5d_manifest:
+                    m5d_manifest["iac"] = {"kind": "iac", "enabled": True, "checks": [], "files": []}
+                for kind, payload in m5d_manifest.items():
+                    validate_m5d_targets(payload, kind=kind, sidecar_mode=_sidecar,
+                                         target_url=api_execution.get("target_url"))
+            except (ValueError, OSError) as exc:
+                return {"ok": False, "status": "invalid_usage", "error": str(exc)}
         if "mutation" in selected_techniques or mutation_paths:
             if "mutation" not in selected_techniques:
                 return {"ok": False, "status": "invalid_usage",
@@ -630,6 +676,7 @@ class AstaMCPService:
                if protocol_manifest is not None else {}),
             **({"async_checks": async_manifest}
                if async_manifest is not None else {}),
+            **({"m5d": m5d_manifest} if m5d_manifest is not None else {}),
         }
 
         existing_plans = project.list_plans(self.workspace_path)
@@ -1574,6 +1621,22 @@ class AstaMCPService:
                 **async_payload(self.workspace_path, project, run_id=run_id),
                 "discovery": discovery_payload(self.workspace_path, project)}
 
+
+    def m5d_results(self, path_or_url: str, *, run_id: str | None = None,
+                    kind: str | None = None) -> dict[str, Any]:
+        """DB/AuthZ/load/DAST/IaC results (M5d). Read-only.
+
+        Never executes load/active scans or approves specs via MCP.
+        """
+        from asta.api.routers.protocols import discovery_payload, m5d_payload
+
+        project = Project.load(path_or_url, self.workspace_path)
+        if project is None:
+            return {"ok": False, "status": "not_found", "error": "Project not found."}
+        return {"ok": True, "status": "ok",
+                **m5d_payload(self.workspace_path, project, run_id=run_id, kind=kind),
+                "discovery": discovery_payload(self.workspace_path, project)}
+
     def list_mocks(self, path_or_url: str) -> dict[str, Any]:
         """List mock stubs for a project (M5b). Read-only.
 
@@ -1695,6 +1758,12 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
         mock_runtime: str = "builtin",
         protocol_checks: list[str] | None = None,
         async_checks: list[str] | None = None,
+        db_checks: list[str] | None = None,
+        authz_checks: list[str] | None = None,
+        load_checks: list[str] | None = None,
+        dast_checks: list[str] | None = None,
+        iac: bool = False,
+        iac_checks: list[str] | None = None,
     ) -> dict[str, Any]:
         """Create and persist a deterministic content-hashed test plan."""
         return service.plan(
@@ -1737,6 +1806,9 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
             mock_runtime=mock_runtime,
             protocol_checks=protocol_checks,
             async_checks=async_checks,
+            db_checks=db_checks, authz_checks=authz_checks,
+            load_checks=load_checks, dast_checks=dast_checks,
+            iac=iac, iac_checks=iac_checks,
         )
 
     @mcp.tool()
@@ -2929,6 +3001,22 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
         Never executes checks or approves specs via MCP.
         """
         return service.async_results(path_or_url, run_id=run_id)
+
+
+    @mcp.tool()
+    def asta_authz_results(path_or_url: str, run_id: str | None = None) -> dict[str, Any]:
+        """AuthZ matrix/IDOR results (M5d). Read-only; never executes checks."""
+        return service.m5d_results(path_or_url, run_id=run_id, kind="authz")
+
+    @mcp.tool()
+    def asta_load_results(path_or_url: str, run_id: str | None = None) -> dict[str, Any]:
+        """Bounded load results (M5d). Read-only; never runs load via MCP."""
+        return service.m5d_results(path_or_url, run_id=run_id, kind="load")
+
+    @mcp.tool()
+    def asta_iac_findings(path_or_url: str, run_id: str | None = None) -> dict[str, Any]:
+        """IaC findings (M5d). Read-only."""
+        return service.m5d_results(path_or_url, run_id=run_id, kind="iac")
 
     @mcp.tool()
     def asta_list_mocks(path_or_url: str) -> dict[str, Any]:

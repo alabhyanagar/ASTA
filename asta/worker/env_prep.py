@@ -76,7 +76,7 @@ def prepare_adapter_environments(
     adapter_lockfiles: dict[str, list[str]] = {}
     adapter_pkg_dirs: dict[str, str] = {}
     for check in checks:
-        if check.state != "included" or check.adapter_id in {"httpx_adapter", "schemathesis_adapter", "protocol_adapter", "async_adapter"}:
+        if check.state != "included" or check.adapter_id in {"httpx_adapter", "schemathesis_adapter", "protocol_adapter", "async_adapter", "m5d_adapter"}:
             continue
         adapter_id = check.adapter_id
         spec = check.execution_spec or {}

@@ -234,6 +234,10 @@ def sta_run(
         if isinstance(protocol_async, dict):
             for line in protocol_async.get("summary_lines") or []:
                 click.echo(f"  {line}")
+        m5d_summary = getattr(summary, "m5d", None)
+        if isinstance(m5d_summary, dict):
+            for line in m5d_summary.get("summary_lines") or []:
+                click.echo(f"  {line}")
         mocks = getattr(summary, "mocks", None)
         if isinstance(mocks, dict):
             journal = mocks.get("journal") or []

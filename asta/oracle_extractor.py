@@ -241,7 +241,7 @@ def extract_oracles_from_file(
     size = path.stat().st_size
     if size > MAX_SPEC_BYTES:
         raise ValueError(f"Spec file '{spec_path}' exceeds {MAX_SPEC_BYTES} bytes limit.")
-    text = path.read_text(encoding="utf-8")
+    text = path.read_text(encoding="utf-8-sig")
     source_name = path.name
     suffix = path.suffix.lower()
 
