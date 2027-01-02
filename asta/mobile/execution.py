@@ -121,6 +121,7 @@ def run_mobile_check(
     tool_probe: Callable[[str], str | None] | None = None,
     host_platform: str | None = None,
     sleep: Callable[[float], None] = time.sleep,
+    kvm_available: bool | None = None,
 ) -> dict[str, Any]:
     started = time.monotonic()
     if check.platform == "ios":
@@ -176,7 +177,9 @@ def run_mobile_check(
                 "app artifact changed after approval (hash mismatch); "
                 "regenerate the plan and re-approve")
         tools = resolve_mobile_tools(probe)
-        evidence["kvm_available"] = Path("/dev/kvm").exists()
+        evidence["kvm_available"] = (Path("/dev/kvm").exists()
+                                     if kvm_available is None
+                                     else kvm_available)
         artifact_dir.mkdir(parents=True, exist_ok=True)
         avd_name = f"asta-{check.id}"
         # avdmanager NPEs ('Path.getFileSystem() because path is null')
@@ -219,15 +222,36 @@ def run_mobile_check(
         evidence["emulator_log"] = f"mobile_artifacts/{check.id}/emulator.log"
         accel = "on" if evidence["kvm_available"] else "off"
         evidence["emulator_accel"] = accel
+        # No KVM (Docker Desktop/WSL2 without nested virtualization):
+        # the emulator refuses `-accel off` outright ("Software CPU
+        # emulation (-accel off) is not supported ... set
+        # ANDROID_I_WANT_MY_TCG=yes to force TCG software emulation",
+        # manual run m6a-run-8). Force TCG and trim resources so the
+        # unaccelerated boot has a chance inside the check deadline:
+        # 2 cores, RAM capped at 2 GiB, 2 GiB userdata partition, no
+        # snapshots/cameras. KVM path unchanged.
+        emulator_env = dict(env)
+        tcg = accel == "off"
+        evidence["emulator_tcg"] = tcg
+        if tcg:
+            emulator_env["ANDROID_I_WANT_MY_TCG"] = "yes"
+        emulator_argv = [
+            tools["emulator"], "-avd", avd_name, "-no-window", "-no-audio",
+            "-no-boot-anim", "-gpu", "swiftshader_indirect",
+            "-accel", accel,
+            "-memory", str(min(check.device.ram_mb, 2048) if tcg
+                           else check.device.ram_mb),
+            "-cores", "2",
+            "-no-snapshot-save", "-no-snapshot-load", "-wipe-data"]
+        if tcg:
+            emulator_argv += ["-no-snapshot", "-partition-size", "2048",
+                              "-camera-back", "none",
+                              "-camera-front", "none"]
         log_fh = emulator_log.open("wb")
         try:
             emulator_proc = spawn(
-                [tools["emulator"], "-avd", avd_name, "-no-window", "-no-audio",
-                 "-no-boot-anim", "-gpu", "swiftshader_indirect",
-                 "-accel", accel,
-                 "-memory", str(check.device.ram_mb), "-cores", "2",
-                 "-no-snapshot-save", "-no-snapshot-load", "-wipe-data"],
-                stdout=log_fh, stderr=subprocess.STDOUT, env=env)
+                emulator_argv,
+                stdout=log_fh, stderr=subprocess.STDOUT, env=emulator_env)
         finally:
             log_fh.close()
 
@@ -240,9 +264,11 @@ def run_mobile_check(
             return _redact(text.strip(), credential)[-800:]
 
         # Wait for boot completion (environment error on timeout).
-        # Software-accel first boot is slow: allow up to 360s within the
-        # check deadline (adapter limit 900s, default check 480s).
-        boot_deadline = min(deadline, time.monotonic() + 360)
+        # TCG first boot is very slow: give boot everything except a
+        # 120s reserve for install + Maestro + logcat, within the
+        # check deadline (660s as planned/approved in manual runs).
+        boot_deadline = min(deadline,
+                            max(time.monotonic() + 60, deadline - 120))
         booted = False
         while time.monotonic() < boot_deadline:
             if emulator_proc.poll() is not None:

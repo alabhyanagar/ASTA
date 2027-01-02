@@ -159,3 +159,77 @@ def test_emulator_exit_error_includes_stderr_tail(tmp_path):
     assert argv[argv.index("-gpu") + 1] == "swiftshader_indirect"
     assert argv[argv.index("-accel") + 1] in ("on", "off")
     assert result["evidence"]["emulator_accel"] in ("on", "off")
+
+
+def _run_with_kvm(tmp_path, kvm):
+    from asta.mobile.execution import run_mobile_check
+    from asta.mobile.models import parse_mobile_check
+
+    (tmp_path / "app.apk").write_bytes(b"fake")
+    check = parse_mobile_check({
+        "id": "main", "name": "Main", "platform": "android",
+        "app_id": "com.example.app", "app_path": "app.apk",
+        "timeout_seconds": 600,
+        "device": {"ram_mb": 4096},
+        "steps": [{"action": "launch"},
+                  {"action": "assert_visible", "text": "Home"}]})
+    captured = {}
+
+    def runner(argv, *, timeout, env=None, cwd=None):
+        if "getprop" in argv:
+            return 0, "1\n", ""
+        if "install" in argv:
+            return 0, "Success", ""
+        return 0, "ok", ""
+
+    class Proc:
+        killed = False
+
+        def poll(self):
+            return 0 if self.killed else None
+
+        def wait(self, timeout=None):
+            self.killed = True
+            return 0
+
+        def terminate(self):
+            self.killed = True
+
+    def popen(argv, **kwargs):
+        captured["argv"] = list(argv)
+        captured["env"] = dict(kwargs.get("env") or {})
+        return Proc()
+
+    result = run_mobile_check(
+        check, spec={}, source_root=tmp_path,
+        output_root=tmp_path / "out", runner=runner, popen=popen,
+        tool_probe=lambda t: f"/usr/bin/{t}", sleep=lambda s: None,
+        kvm_available=kvm)
+    assert result["status"] == "passed", result
+    return captured, result
+
+
+def test_no_kvm_forces_tcg_with_trimmed_resources(tmp_path):
+    """Regression m6a-run-8: emulator refuses -accel off unless
+    ANDROID_I_WANT_MY_TCG=yes forces TCG software emulation."""
+    captured, result = _run_with_kvm(tmp_path, kvm=False)
+    argv, env = captured["argv"], captured["env"]
+    assert env["ANDROID_I_WANT_MY_TCG"] == "yes"
+    assert argv[argv.index("-accel") + 1] == "off"
+    assert argv[argv.index("-cores") + 1] == "2"
+    # RAM capped for TCG even though spec asked 4096.
+    assert argv[argv.index("-memory") + 1] == "2048"
+    assert "-no-snapshot" in argv
+    assert argv[argv.index("-partition-size") + 1] == "2048"
+    assert result["evidence"]["emulator_tcg"] is True
+    assert result["evidence"]["emulator_accel"] == "off"
+
+
+def test_kvm_path_unchanged_no_tcg_env(tmp_path):
+    captured, result = _run_with_kvm(tmp_path, kvm=True)
+    argv, env = captured["argv"], captured["env"]
+    assert "ANDROID_I_WANT_MY_TCG" not in env
+    assert argv[argv.index("-accel") + 1] == "on"
+    assert argv[argv.index("-memory") + 1] == "4096"
+    assert "-partition-size" not in argv
+    assert result["evidence"]["emulator_tcg"] is False
