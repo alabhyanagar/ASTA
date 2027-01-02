@@ -94,7 +94,7 @@ def _manifest(adapter_id: str, capability: str, tool: str) -> Any:
             "inferred_unconfirmed": "Inconclusive",
             "unsupported_host_or_feature": "Unsupported",
         },
-        "limits": {"timeout_seconds": 900,
+        "limits": {"timeout_seconds": 1500,
                    "cpu_cores": ANDROID_CPU_CORES if android else 2.0,
                    "memory_mb": ANDROID_MEMORY_MB if android else 512,
                    "disk_mb": ANDROID_DISK_MB if android else 128,

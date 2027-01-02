@@ -180,7 +180,7 @@ asta plan D:\Alabhya\ASTA-manual-test\polycalc-copy --types "unit" --mobile-chec
 Expected: rejection (sandbox-only/external link). If it succeeds, stop: bug.
 Literal-secret trap: add `"password": "hunter2"` to a copy of the spec —
 plan must reject naming `credential_reference`. Over-cap trap:
-`"timeout_seconds": 601` — plan must reject (cap 600).
+`"timeout_seconds": 1201` — plan must reject (cap 1200; TCG boot needs the headroom).
 
 ## 5. Plan, approve, run (Android flow + iOS unsupported)
 

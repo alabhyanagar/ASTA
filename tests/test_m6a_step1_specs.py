@@ -21,7 +21,7 @@ ANDROID = {
 
 def test_caps_enforced():
     with pytest.raises(ValueError):
-        parse_mobile_check({**ANDROID, "timeout_seconds": 601})
+        parse_mobile_check({**ANDROID, "timeout_seconds": 1201})
     with pytest.raises(ValueError):
         parse_mobile_check({**ANDROID, "max_screenshots": 51})
     with pytest.raises(ValueError):

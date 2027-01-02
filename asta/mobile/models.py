@@ -39,7 +39,10 @@ CAPABILITY_PLATFORM = {v: k for k, v in PLATFORM_CAPABILITY.items()}
 ALL_MOBILE_CAPABILITY_IDS = frozenset(PLATFORM_CAPABILITY.values())
 MOBILE_TYPES = ("system", "ui", "integration")
 MAX_STEPS = 200
-MAX_TIMEOUT = 600.0
+# TCG (no KVM) first boot alone exceeded the old 600s cap in manual
+# run m6a-run-10 (boot timeout, modem/update-check noise); 1200s bounds
+# a single check while giving software emulation room to boot+install.
+MAX_TIMEOUT = 1200.0
 MAX_SCREENSHOTS = 50
 MAX_CHECKS = 50
 MAX_SPEC_BYTES = 2 * 1024 * 1024
@@ -161,9 +164,10 @@ class MobileCheckSpec(BaseModel):
     app_path: str | None = None
     device: DeviceProfile = Field(default_factory=DeviceProfile)
     steps: list[MobileStep] = Field(min_length=1, max_length=MAX_STEPS)
-    # 480 default: software-accel (no KVM) first boot alone can take
-    # minutes; adapter limit is 900s, spec cap MAX_TIMEOUT=600.
-    timeout_seconds: float = Field(default=480.0, gt=0, le=MAX_TIMEOUT)
+    # 900 default: TCG (no KVM) first boot can take >10 minutes
+    # (m6a-run-10 timed out at 660s planned); adapter/planner limit
+    # 1500s, spec cap MAX_TIMEOUT=1200.
+    timeout_seconds: float = Field(default=900.0, gt=0, le=MAX_TIMEOUT)
     max_screenshots: int = Field(default=10, ge=0, le=MAX_SCREENSHOTS)
     expected_source: Literal["spec", "evidence", "inferred"] = "spec"
     expected_confirmed: bool = False

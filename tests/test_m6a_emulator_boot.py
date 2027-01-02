@@ -233,3 +233,26 @@ def test_kvm_path_unchanged_no_tcg_env(tmp_path):
     assert argv[argv.index("-memory") + 1] == "4096"
     assert "-partition-size" not in argv
     assert result["evidence"]["emulator_tcg"] is False
+
+
+def test_boot_noise_flags_and_timeout_cap(tmp_path):
+    """Regression m6a-run-10: TCG boot timed out at 660s planned with
+    modem '::1' resolution + UpdateCheck noise. Emulator must disable
+    metrics/netsim/sim; spec timeout cap 1200/default 900; runner adds
+    localhost extra_host for mobile."""
+    captured, _ = _run_with_kvm(tmp_path, kvm=False)
+    argv = captured["argv"]
+    for flag in ("-no-metrics", "-no-netsim", "-no-sim"):
+        assert flag in argv
+    from asta.mobile.models import MAX_TIMEOUT, parse_mobile_check
+    assert MAX_TIMEOUT == 1200.0
+    check = parse_mobile_check(CHECK)
+    assert check.timeout_seconds == 900.0
+    with pytest.raises(ValueError):
+        parse_mobile_check({**CHECK, "timeout_seconds": 1201})
+    assert parse_mobile_check(
+        {**CHECK, "timeout_seconds": 1200}).timeout_seconds == 1200
+    src = Path("asta/worker/runner.py").read_text(encoding="utf-8")
+    assert '"localhost": "127.0.0.1"' in src
+    from asta.adapters.mobile_adapter import MOBILE_ADAPTER_MANIFEST
+    assert MOBILE_ADAPTER_MANIFEST.limits.timeout_seconds == 1500

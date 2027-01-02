@@ -3993,9 +3993,15 @@ class WorkerRunner:
             timeout_seconds=effective_timeout,
             output_format="json" if is_api_check else None,
             extra_hosts=(
-                {"host.docker.internal": "host-gateway"}
-                if (is_api_check and allow_loopback)
-                else None
+                {**({"host.docker.internal": "host-gateway"}
+                    if (is_api_check and allow_loopback) else {}),
+                 # Emulator modem/netsim resolve localhost/::1 during
+                 # boot; network=none containers may lack the entry
+                 # (m6a-run-10 modem resolution failure).
+                 **({"localhost": "127.0.0.1"}
+                    if plan_check.adapter_id == "mobile_adapter"
+                    else {})}
+                or None
             ),
             # Always request /dev/kvm for mobile: on Windows the host has
             # no /dev/kvm path, but the Docker Desktop/WSL2 Linux VM may

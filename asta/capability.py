@@ -966,7 +966,7 @@ class CapabilityRegistry:
                     "transport_or_environment_error": "Error",
                     "inferred_unconfirmed": "Inconclusive",
                     "unsupported_host_or_feature": "Unsupported"},
-                limits={"timeout_seconds": 900, "memory_mb": 4096,
+                limits={"timeout_seconds": 1500, "memory_mb": 4096,
                         "cpu_cores": 2.0, "process_limit": 50, "output_mb": 20},
                 unsupported_conditions=[])
         self.register(_mobile_cap("android_mobile", "Android Mobile Testing",

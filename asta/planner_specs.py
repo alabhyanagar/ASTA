@@ -370,7 +370,7 @@ def bind_execution_specs(
                 check.reason = blocked
                 continue
             total_timeout = int(min(
-                900, sum(float(s.get("timeout_seconds", 300)) for s in specs) + 180))
+                1500, sum(float(s.get("timeout_seconds", 900)) for s in specs) + 180))
             limits_dict = _limits_from_manifest(manifest, timeout_override=total_timeout)
             # Network isolated by default; only a declared app sidecar
             # (mock/backend under test) is reachable, at alias-at-create.
