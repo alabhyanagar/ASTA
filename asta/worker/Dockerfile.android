@@ -70,6 +70,13 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends passwd \
     && rm -rf /var/lib/apt/lists/*
 
+# typing_extensions is imported by asta.worker.__init__ (sandbox) when
+# the mobile worker starts; pin it explicitly instead of relying on
+# pydantic's transitive dependency. Late layer: SDK cache preserved.
+# The worker must NOT need schemathesis/requests/etc. (base-image-only
+# deps) — mobile_worker imports are stdlib + asta.spec_files/mobile.
+RUN pip install --no-cache-dir typing_extensions==4.16.0
+
 RUN /usr/sbin/groupadd -g 1000 asta \
     && /usr/sbin/useradd -u 1000 -g asta -m -d /home/asta -s /bin/sh asta \
     && mkdir -p /workspace /workspace/source /workspace/outputs \

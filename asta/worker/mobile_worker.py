@@ -3,6 +3,15 @@
 Android: Maestro flows against a headless emulator in the dedicated
 runner image. iOS: host-gate unsupported verdict. Spec/app hashes are
 verified against the approved plan before anything runs.
+
+Import discipline: top level is stdlib only. The Android runner image
+installs a minimal pip set (no schemathesis/requests/fastapi), and the
+M6a manual run died at import time through
+``protocol_worker -> asta.adapters`` with empty stdout, surfacing only
+as "Invalid API adapter output: JSONDecodeError". All ASTA imports are
+therefore deferred into ``run_payload`` and ``main`` always emits a
+schema-valid JSON error (with the exception detail) instead of dying
+silently.
 """
 from __future__ import annotations
 
@@ -13,11 +22,47 @@ import time
 from pathlib import Path
 from typing import Any
 
-from asta.mobile.execution import run_mobile_check
-from asta.mobile.models import aggregate, parse_mobile_check
-from asta.worker.protocol_worker import scrub_secrets, verify_spec_files
-
 MAX_INPUT_BYTES = 2 * 1024 * 1024
+
+
+def _scrub(value: Any, credential: str | None) -> Any:
+    """Stdlib-only secret scrub so error reporting never needs imports."""
+    if not credential:
+        return value
+    if isinstance(value, str):
+        return value.replace(credential, "REDACTED")
+    if isinstance(value, dict):
+        return {_scrub(k, credential): _scrub(v, credential)
+                for k, v in value.items()}
+    if isinstance(value, list):
+        return [_scrub(v, credential) for v in value]
+    return value
+
+
+def _error_output(adapter_id: str, message: str,
+                  duration_seconds: float = 0.0) -> dict[str, Any]:
+    """Schema-valid error result (mobile adapter output contract)."""
+    return {
+        "adapter_id": adapter_id if adapter_id in {
+            "mobile_adapter", "mobile_ios_adapter"} else "mobile_adapter",
+        "adapter_version": "1.0.0",
+        "tool_name": "asta-mobile-worker",
+        "tool_version": "1.0.0",
+        "exit_code": 2,
+        "duration_seconds": round(max(duration_seconds, 0.0), 3),
+        "raw_outcome": "error",
+        "tests_total": 0,
+        "tests_executed": 0,
+        "passed_count": 0,
+        "failed_count": 0,
+        "error_count": 1,
+        "skipped_count": 0,
+        "junit_valid": False,
+        "failure_reason": message,
+        "cases": [],
+        "artifact_refs": {},
+        "mobile_results": [],
+    }
 
 
 def run_payload(payload: dict[str, Any], credential: str | None = None, *,
@@ -26,6 +71,11 @@ def run_payload(payload: dict[str, Any], credential: str | None = None, *,
                 runner: Any = None, popen: Any = None,
                 tool_probe: Any = None,
                 host_platform: str | None = None) -> dict[str, Any]:
+    # Deferred: keep module import stdlib-only (see module docstring).
+    from asta.mobile.execution import run_mobile_check
+    from asta.mobile.models import aggregate, parse_mobile_check
+    from asta.spec_files import scrub_secrets, verify_spec_files
+
     spec = payload.get("spec")
     if not isinstance(spec, dict) or spec.get("adapter_id") not in {
             "mobile_adapter", "mobile_ios_adapter"}:
@@ -69,6 +119,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     credential = os.environ.pop("ASTA_API_CREDENTIAL", None)
     adapter_id = "mobile_adapter"
+    started = time.monotonic()
     try:
         raw = Path(args[1]).read_bytes()
         if len(raw) > MAX_INPUT_BYTES:
@@ -80,11 +131,13 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.write(json.dumps(output, sort_keys=True, separators=(",", ":")) + "\n")
         return int(output.get("exit_code", 1))
     except Exception as exc:
-        message = scrub_secrets(f"{type(exc).__name__}: {exc}",
-                                [credential] if credential else [])
-        sys.stdout.write(json.dumps(
-            {"adapter_id": adapter_id, "raw_outcome": "malformed_output",
-             "failure_reason": message}, sort_keys=True) + "\n")
+        # Always emit valid JSON with the detail (import errors included);
+        # empty stdout hides the real cause behind a JSONDecodeError.
+        message = _scrub(f"{type(exc).__name__}: {exc}", credential)
+        output = _error_output(adapter_id, str(message),
+                               time.monotonic() - started)
+        sys.stdout.write(json.dumps(output, sort_keys=True) + "\n")
+        sys.stderr.write(f"asta-mobile-worker: {message}\n")
         return 2
     finally:
         credential = None

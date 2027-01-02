@@ -411,6 +411,7 @@ def parse_api_adapter_output(
     plan_check: PlanCheck,
     exit_code: int,
     stdout: str,
+    stderr: str = "",
     duration_seconds: float,
     timed_out: bool,
     killed: bool,
@@ -449,6 +450,11 @@ def parse_api_adapter_output(
         except Exception as exc:
             raw_outcome = "malformed_output"
             reason = f"Invalid API adapter output: {type(exc).__name__}: {exc}"
+            # Surface the worker's own (already redacted) stderr tail:
+            # an import-time crash otherwise hides behind JSONDecodeError.
+            tail = " ".join((stderr or "").strip().splitlines()[-3:])[:500]
+            if tail:
+                reason = f"{reason}; worker stderr: {tail}"
 
     manifest = adapter_registry.get(adapter_id)
     tool_version = manifest.tool_version if manifest is not None else "unknown"
