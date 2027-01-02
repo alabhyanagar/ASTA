@@ -4,6 +4,10 @@
 
 ---
 
+## Unreleased - M6a mobile + doctor (v2.6.0)
+
+- Manual-testing fix: `docker build -f asta/worker/Dockerfile.android` failed with `E: Unable to locate package openjdk-17-jdk-headless` — unpinned `python:3.12-slim` moved to Debian trixie, which dropped OpenJDK 17 (and renamed `libasound2` to `libasound2t64`). Base pinned to `python:3.12-slim-bookworm`, which provides every apt package in the image; regression test asserts the pin.
+
 ## Unreleased - M5d DB/AuthZ/load/DAST/IaC (v2.5.0)
 
 - Manual-testing fix: plan with all five M5d spec flags included none of the M5d checks (only pytest + security scanners; load appeared only as awaiting authorization at approve). The `m5d_spec` capability signal was never evaluated, so the checks stayed hidden `not_applicable`, and the scope filter overwrote opt-in reasons. Spec-flag opt-in is now the selection: approved spec checks are included regardless of `--types` (adopting a valid type, sandbox sidecar still required — otherwise visibly blocked with reason), no-spec checks stay excluded with the opt-in reason, and scope `risk_approval` authorizes high-risk checks up to that level (`--risk-approval high` authorizes bounded load; without it load stays awaiting authorization). Manual script uses `--types "api,integration" --risk-approval high` so SAST/SCA/OSV scanners are not pulled in.

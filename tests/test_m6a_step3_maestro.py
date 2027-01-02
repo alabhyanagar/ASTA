@@ -53,6 +53,10 @@ def test_android_dockerfile_pinned():
 
     text = (Path(__file__).parent.parent
             / "asta/worker/Dockerfile.android").read_text()
+    # Base must stay bookworm-pinned: trixie dropped openjdk-17.
+    assert "FROM python:3.12-slim-bookworm" in text
+    assert "openjdk-17-jdk-headless" in text
+    assert "libasound2" in text
     assert "MAESTRO_VERSION=2.14.0" in text
     assert "system-images;android-${ANDROID_API_LEVEL};google_apis;x86_64" in text
     assert "asta-worker-android" in text

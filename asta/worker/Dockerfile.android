@@ -3,7 +3,11 @@
 # Emulator needs KVM (/dev/kvm) for usable speed; without it boot is very
 # slow and the worker labels the run Error (environment), never Failed.
 # NOT live-verified until the user manual test on Windows/Docker Desktop.
-FROM python:3.12-slim
+# Base pinned to bookworm: unpinned python:3.12-slim moved to Debian
+# trixie, which dropped openjdk-17-jdk-headless (and renamed
+# libasound2 -> libasound2t64). Bookworm provides every apt package
+# below; Maestro/Android cmdline tools require JDK 17.
+FROM python:3.12-slim-bookworm
 
 LABEL org.opencontainers.image.title="asta-worker-android" \
       org.opencontainers.image.version="1.0.0" \
