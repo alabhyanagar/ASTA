@@ -33,6 +33,50 @@ CommandRunner = Callable[..., tuple[int, str, str]]
 _SECRET_RE = re.compile(
     r"(password|passwd|secret|token|api[_-]?key|authorization)\s*[:=]\s*\S+",
     re.I)
+# In-image tool locations (Dockerfile.android). The Docker sandbox
+# allowlist env replaces the image PATH with /usr/local/bin:/usr/bin:/bin,
+# so bare names (adb/emulator/maestro/avdmanager) do not resolve even
+# though sdkmanager installed them under /opt/android-sdk. Resolve by
+# absolute path as a fallback; the runner also sets the Android env.
+ANDROID_SDK_ROOT = "/opt/android-sdk"
+_TOOL_RELATIVE_PATHS = {
+    "adb": "platform-tools/adb",
+    "emulator": "emulator/emulator",
+    "avdmanager": "cmdline-tools/latest/bin/avdmanager",
+    "sdkmanager": "cmdline-tools/latest/bin/sdkmanager",
+}
+_MAESTRO_PATH = "/opt/maestro/bin/maestro"
+
+
+def resolve_mobile_tools(
+    probe: Callable[[str], str | None],
+    sdk_root: str | Path | None = None,
+    maestro_path: str | Path | None = None,
+) -> dict[str, str]:
+    """Map tool name -> argv[0]. PATH hit keeps the bare name (fake
+    runners/tests see stable argv); otherwise fall back to the known
+    in-image absolute path; missing everywhere raises RuntimeError."""
+    root = Path(sdk_root or os.environ.get("ANDROID_HOME")
+                or os.environ.get("ANDROID_SDK_ROOT") or ANDROID_SDK_ROOT)
+    tools: dict[str, str] = {}
+    for tool in ("adb", "emulator", "maestro", "avdmanager"):
+        if probe(tool):
+            tools[tool] = tool
+            continue
+        candidate = (Path(maestro_path or _MAESTRO_PATH) if tool == "maestro"
+                     else root / _TOOL_RELATIVE_PATHS[tool])
+        if candidate.is_file():
+            tools[tool] = str(candidate)
+            continue
+        raise RuntimeError(
+            f"mobile tool {tool!r} not found in runner image "
+            f"(not on PATH and {candidate} missing); "
+            "rebuild asta-worker-android:1.0 "
+            "(docker build -t asta-worker-android:1.0 "
+            "-f asta/worker/Dockerfile.android .)")
+    return tools
+
+
 _ASSERTION_HINTS = (
     "assertion is false", "element not found", "assertvisible",
     "assertnotvisible", "no element found", "is false",
@@ -100,6 +144,7 @@ def run_mobile_check(
     }
     assertions: list[dict[str, Any]] = []
     emulator_proc: Any = None
+    tools: dict[str, str] = {"adb": "adb"}
     serial = "emulator-5554"
     deadline = started + check.timeout_seconds
 
@@ -130,29 +175,27 @@ def run_mobile_check(
             raise RuntimeError(
                 "app artifact changed after approval (hash mismatch); "
                 "regenerate the plan and re-approve")
-        for tool in ("adb", "emulator", "maestro", "avdmanager"):
-            if not probe(tool):
-                raise RuntimeError(
-                    f"mobile tool {tool!r} not found in runner image; "
-                    "rebuild asta-worker-android:1.0 "
-                    "(docker build -t asta-worker-android:1.0 "
-                    "-f asta/worker/Dockerfile.android .)")
+        tools = resolve_mobile_tools(probe)
         evidence["kvm_available"] = Path("/dev/kvm").exists()
         artifact_dir.mkdir(parents=True, exist_ok=True)
         avd_name = f"asta-{check.id}"
         code, out, err = run(
-            ["avdmanager", "create", "avd", "-n", avd_name, "-k",
+            [tools["avdmanager"], "create", "avd", "-n", avd_name, "-k",
              f"system-images;android-{ANDROID_API_LEVEL};google_apis;x86_64",
              "--force"],
             timeout=remaining(120))
         if code != 0:
             raise RuntimeError(f"avdmanager create avd failed: {_redact(err or out, credential)[-500:]}")
         env = {**os.environ, "ANDROID_SERIAL": serial}
+        env.setdefault("ANDROID_HOME", ANDROID_SDK_ROOT)
+        env.setdefault("ANDROID_SDK_ROOT", ANDROID_SDK_ROOT)
+        env.setdefault("ANDROID_AVD_HOME", "/workspace/outputs/.android/avd")
+        env.setdefault("JAVA_HOME", "/usr/lib/jvm/java-17-openjdk-amd64")
         if credential:
             env[CREDENTIAL_ENV] = credential
         spawn = popen or subprocess.Popen
         emulator_proc = spawn(
-            ["emulator", "-avd", avd_name, "-no-window", "-no-audio",
+            [tools["emulator"], "-avd", avd_name, "-no-window", "-no-audio",
              "-no-boot-anim", "-gpu", "swiftshader_indirect",
              "-memory", str(check.device.ram_mb), "-cores", "2",
              "-no-snapshot-save", "-wipe-data"],
@@ -167,7 +210,7 @@ def run_mobile_check(
                     "may be unavailable; enable it or use the fallback "
                     "criteria in the M6a manual script)")
             code, out, _ = run(
-                ["adb", "-s", serial, "shell", "getprop", "sys.boot_completed"],
+                [tools["adb"], "-s", serial, "shell", "getprop", "sys.boot_completed"],
                 timeout=remaining(15), env=env)
             if code == 0 and out.strip() == "1":
                 booted = True
@@ -179,7 +222,7 @@ def run_mobile_check(
                 "virtualization and Docker Desktop resources)")
         evidence["emulator_booted"] = True
         code, out, err = run(
-            ["adb", "-s", serial, "install", "-r", str(apk)],
+            [tools["adb"], "-s", serial, "install", "-r", str(apk)],
             timeout=remaining(180), env=env)
         if code != 0 or "Success" not in (out + err):
             raise RuntimeError(
@@ -194,12 +237,12 @@ def run_mobile_check(
                 step = segment["step"]
                 if step["action"] == "permission":
                     verb = "grant" if step["grant"] else "revoke"
-                    argv = ["adb", "-s", serial, "shell", "pm", verb,
+                    argv = [tools["adb"], "-s", serial, "shell", "pm", verb,
                             check.app_id, step["permission"]]
                     label = f"permission {verb} {step['permission']}"
                 else:
                     verb = "enable" if step["enabled"] else "disable"
-                    argv = ["adb", "-s", serial, "shell", "cmd", "connectivity",
+                    argv = [tools["adb"], "-s", serial, "shell", "cmd", "connectivity",
                             "airplane-mode", verb]
                     label = f"airplane_mode {verb}"
                 code, out, err = run(argv, timeout=remaining(30), env=env)
@@ -214,7 +257,7 @@ def run_mobile_check(
             flow_path.write_text(
                 render_flow_yaml(check, segment["commands"]), encoding="utf-8")
             code, out, err = run(
-                ["maestro", "test", str(flow_path)],
+                [tools["maestro"], "test", str(flow_path)],
                 timeout=remaining(check.timeout_seconds), env=env,
                 cwd=artifact_dir)
             tail = _redact((out + "\n" + err).strip(), credential)[-2000:]
@@ -239,7 +282,7 @@ def run_mobile_check(
              "bytes": p.stat().st_size, "sha256": _sha256_file(p)}
             for p in shots]
         code, out, _ = run(
-            ["adb", "-s", serial, "logcat", "-d", "-t", "200"],
+            [tools["adb"], "-s", serial, "logcat", "-d", "-t", "200"],
             timeout=remaining(30), env=env)
         evidence["logcat_tail"] = _redact(out, credential)[-8000:]
         return finalize_result(
@@ -254,7 +297,7 @@ def run_mobile_check(
     finally:
         # Cleanup always: kill emulator, verify the process is gone.
         try:
-            run(["adb", "-s", serial, "emu", "kill"], timeout=15)
+            run([tools["adb"], "-s", serial, "emu", "kill"], timeout=15)
         except Exception:
             pass
         if emulator_proc is not None:

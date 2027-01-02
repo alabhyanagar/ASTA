@@ -3914,6 +3914,21 @@ class WorkerRunner:
             if "/opt/asta" not in raw_py:
                 raw_py.append("/opt/asta")
             req_env["PYTHONPATH"] = ":".join(raw_py)
+        if plan_check.adapter_id == "mobile_adapter":
+            # The sandbox allowlist env replaces the image ENV, so the
+            # Android image PATH/ANDROID_HOME never reach the worker:
+            # adb/emulator/maestro/avdmanager (installed by sdkmanager
+            # under /opt/android-sdk) were "not found" despite being in
+            # the image. Pass them explicitly (mirrors Dockerfile.android).
+            req_env["PATH"] = (
+                "/opt/android-sdk/cmdline-tools/latest/bin:"
+                "/opt/android-sdk/platform-tools:/opt/android-sdk/emulator:"
+                "/opt/maestro/bin:/usr/local/bin:/usr/bin:/bin"
+            )
+            req_env["ANDROID_HOME"] = "/opt/android-sdk"
+            req_env["ANDROID_SDK_ROOT"] = "/opt/android-sdk"
+            req_env["ANDROID_AVD_HOME"] = "/workspace/outputs/.android/avd"
+            req_env["JAVA_HOME"] = "/usr/lib/jvm/java-17-openjdk-amd64"
         if plan_check.adapter_id == "go_test_adapter":
             # /tmp tmpfs may be mounted noexec in hardened Docker engines; keep
             # compiled Go test binaries and build cache inside writable outputs.
