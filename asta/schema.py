@@ -312,7 +312,7 @@ def load_toml(config_path: Path) -> tuple[dict[str, Any] | None, list[str]]:
     """Read and validate asta.toml without creating or changing files."""
     config_path = Path(config_path)
     try:
-        raw = config_path.read_text(encoding="utf-8")
+        raw = config_path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError) as exc:
         return None, [f"Cannot read configuration file {config_path}: {exc}"]
 

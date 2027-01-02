@@ -245,7 +245,7 @@ def load_m5d_spec_file(path: Path, *, kind: str, source_root: Path) -> dict[str,
     raw_bytes = candidate.read_bytes()
     if len(raw_bytes) > MAX_SPEC_BYTES:
         raise ValueError(f"{kind} spec file exceeds 2 MiB")
-    text = raw_bytes.decode("utf-8")
+    text = raw_bytes.decode("utf-8-sig")  # PowerShell utf8 = BOM
     if candidate.suffix.lower() in {".yaml", ".yml"}:
         import yaml
 

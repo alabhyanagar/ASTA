@@ -176,7 +176,7 @@ def load_openapi(source_root: Path, spec_path: str | Path) -> dict:
         raise ValueError(f"OpenAPI spec not found: {spec_path}")
     if candidate.stat().st_size > MAX_OPENAPI_BYTES:
         raise ValueError("OpenAPI spec exceeds the 2 MiB limit.")
-    text = candidate.read_text(encoding="utf-8")
+    text = candidate.read_text(encoding="utf-8-sig")
     if candidate.suffix.lower() == ".json":
         import json
 

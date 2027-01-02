@@ -403,7 +403,7 @@ class AsyncSpecFile(BaseModel):
 def _parse_spec_document(raw: bytes, *, kind: str) -> dict[str, Any]:
     if not raw or len(raw) > MAX_SPEC_FILE_BYTES:
         raise ValueError(f"{kind} spec file is empty or exceeds 2 MiB")
-    text = raw.decode("utf-8")
+    text = raw.decode("utf-8-sig")  # PowerShell Set-Content -Encoding utf8 writes a BOM
     stripped = text.lstrip()
     if stripped.startswith(("{", "[")):
         document = json.loads(text)

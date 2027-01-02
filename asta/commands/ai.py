@@ -443,7 +443,7 @@ def ai_disable(workspace: Path | None, json_mode: bool) -> None:
     existing: dict[str, Any] = {}
     if ai_toml_path.is_file():
         try:
-            raw = tomllib.loads(ai_toml_path.read_text(encoding="utf-8"))
+            raw = tomllib.loads(ai_toml_path.read_text(encoding="utf-8-sig"))
             if isinstance(raw.get("ai"), dict):
                 existing = dict(raw["ai"])
         except (OSError, tomllib.TOMLDecodeError):

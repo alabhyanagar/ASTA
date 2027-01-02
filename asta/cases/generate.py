@@ -457,7 +457,7 @@ def _m5d_cases(uc, index, case_type, technique, selection):
              "dast": "dast", "iac": "iac"}[technique]
     signals = _signals_for(uc, index, {group}) if group in {"db", "authz", "iac"} else []
     spec_flag = {"db_migration": "--db-check", "authz": "--authz-check",
-                 "load": "--load-check", "dast": "--dast-check", "iac": "--iac"}[technique]
+                 "load": "--load-check", "dast": "--dast-check", "iac": "--iac-check"}[technique]
     expected = {
         "db_migration": "Migrations apply, constraints reject invalid rows, rollback and re-apply succeed; seed personas match confirmed counts",
         "authz": "Every persona x resource cell matches confirmed allow/deny; cross-tenant access denied (no IDOR/BOLA)",
@@ -544,6 +544,8 @@ def generate_cases(
                         produced += _protocol_cases(uc, index, case_type, technique, selection)
                     elif technique == "async":
                         produced += _async_cases(uc, index, case_type, technique, selection)
+                    elif technique in {"db_migration", "authz", "load", "dast", "iac"}:
+                        produced += _m5d_cases(uc, index, case_type, technique, selection)
                     elif technique == "error_guessing":
                         produced += _route_cases(uc, index, case_type, technique, selection)
                         produced += _flow_cases(uc, case_type, technique, selection)

@@ -44,7 +44,7 @@ def _load_spec(
             raise ValueError("OpenAPI specification is empty or exceeds 2 MiB")
         if hashlib.sha256(raw).hexdigest() != expected_hash:
             raise ValueError("OpenAPI specification hash differs from the approved plan")
-        document = json.loads(raw)
+        document = json.loads(raw.decode("utf-8-sig"))
         if not isinstance(document, dict):
             raise ValueError("OpenAPI document must contain a mapping/object")
         _reject_remote_refs(document)
@@ -60,9 +60,9 @@ def _load_spec(
     if hashlib.sha256(raw).hexdigest() != expected_hash:
         raise ValueError("OpenAPI specification hash differs from the approved plan")
     if candidate.suffix.lower() in {".yaml", ".yml"}:
-        document = yaml.safe_load(raw)
+        document = yaml.safe_load(raw.decode("utf-8-sig"))
     else:
-        document = json.loads(raw)
+        document = json.loads(raw.decode("utf-8-sig"))
     if not isinstance(document, dict):
         raise ValueError("OpenAPI document must contain a mapping/object")
     _reject_remote_refs(document)

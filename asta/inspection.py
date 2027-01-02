@@ -1004,11 +1004,11 @@ class StaticInspector:
             if path.exists():
                 try:
                     if path.suffix == ".json":
-                        spec = json.loads(path.read_text())
+                        spec = json.loads(path.read_text(encoding="utf-8-sig"))
                     else:
                         import yaml
 
-                        spec = yaml.safe_load(path.read_text())
+                        spec = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
 
                     openapi_version = spec.get("openapi") or spec.get("swagger")
                     title = spec.get("info", {}).get("title", "Unknown API")
@@ -1141,7 +1141,7 @@ class StaticInspector:
                 try:
                     import yaml
 
-                    compose = yaml.safe_load(path.read_text())
+                    compose = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
                     services = list(compose.get("services", {}).keys())
                     self.result.facts.append(
                         InspectionFact(

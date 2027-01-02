@@ -9,6 +9,10 @@ load/DAST-active are high-risk gated. ZAP active is **not live-verified**
 (optional section 7); this script live-verifies DB, AuthZ, load,
 DAST passive and IaC.
 
+**BOM-safe:** PowerShell 5.1 `Set-Content -Encoding utf8` writes a UTF-8
+BOM — ASTA spec/config readers decode `utf-8-sig`, so the files below work
+as written; do not strip BOMs by hand.
+
 ## 0. Branch, pre-pull images, rebuild worker + web, clean leftovers
 
 ```powershell
@@ -65,6 +69,11 @@ Remove-Item -ErrorAction SilentlyContinue D:\Alabhya\ASTA-manual-test\polycalc-c
 ```
 
 ## 1. Fixture in copy only (intentional IDOR + secure headers + migration)
+
+If you already ran section 6 (fix applied) before a successful section 5
+run, rewrite `m5d_fixture.py` and `Dockerfile.m5d` from this section first
+(intentional IDOR + insecure `python:latest`) — otherwise the first run
+finds nothing and proves nothing.
 
 ```powershell
 @'

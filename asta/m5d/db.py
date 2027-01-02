@@ -85,7 +85,7 @@ def run_db_check(ctx: Any, check: Any, *, spec: dict[str, Any],
                     path = (root / str(seed["file"])).resolve()
                     if root not in path.parents:
                         raise ValueError("seed file escapes source mount")
-                    sql = path.read_text()
+                    sql = path.read_text(encoding="utf-8-sig")
                 cur.execute(str(sql))
                 expect_rows = seed.get("expect_rows")
                 if expect_rows is not None and seed.get("table"):

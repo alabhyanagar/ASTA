@@ -241,13 +241,14 @@ def _resolve_api_plan_inputs(
                     "Fetched OpenAPI specification is empty or exceeds 2 MiB."
                 )
             try:
+                text = raw.decode("utf-8-sig")  # tolerate BOM
                 if spec_url.lower().endswith((".yaml", ".yml")):
-                    document = yaml.safe_load(raw)
+                    document = yaml.safe_load(text)
                 else:
                     try:
-                        document = json.loads(raw)
+                        document = json.loads(text)
                     except json.JSONDecodeError:
-                        document = yaml.safe_load(raw)
+                        document = yaml.safe_load(text)
             except (yaml.YAMLError, json.JSONDecodeError) as exc:
                 raise click.ClickException(
                     f"Fetched OpenAPI specification is invalid: {exc}"
@@ -295,9 +296,9 @@ def _resolve_api_plan_inputs(
                 )
             try:
                 document = (
-                    yaml.safe_load(raw)
+                    yaml.safe_load(raw.decode("utf-8-sig"))
                     if resolved.suffix.lower() in {".yaml", ".yml"}
-                    else json.loads(raw)
+                    else json.loads(raw.decode("utf-8-sig"))
                 )
             except (yaml.YAMLError, json.JSONDecodeError) as exc:
                 raise click.ClickException(f"OpenAPI specification is invalid: {exc}") from exc

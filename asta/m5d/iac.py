@@ -94,7 +94,7 @@ def scan_iac_tree(root: Path, *, paths: list[str] | None = None,
             continue
         rel = path.relative_to(root).as_posix() if path.is_relative_to(root) else path.name
         files_scanned += 1
-        findings.extend(scan_iac_text(rel, path.read_text(errors="ignore")))
+        findings.extend(scan_iac_text(rel, path.read_text(encoding="utf-8-sig", errors="ignore")))
     if rules:
         findings = [f for f in findings if f["rule"] in set(rules)]
     waived: list[dict[str, Any]] = []
