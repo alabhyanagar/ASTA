@@ -31,7 +31,11 @@ WORKER_IMAGES = (
     ("asta-worker-android:1.0",
      "docker build -t asta-worker-android:1.0 -f asta/worker/Dockerfile.android ."),
 )
-MIN_DISK_FREE_BYTES = 5 * 1024**3
+# Align with the Android adapter scratch cap (ANDROID_DISK_MB = 16 GiB):
+# a mobile run may write up to that much AVD/APK data under outputs, so
+# warn below it. Kept as a literal to avoid importing mobile models here;
+# tests/test_m6a_mobile_disk_limit.py pins the two together.
+MIN_DISK_FREE_BYTES = 16 * 1024**3
 Runner = Callable[..., tuple[int, str, str]]
 
 
@@ -192,7 +196,8 @@ def run_doctor(*, workspace: Path | None = None, port: int = 8000,
     checks.append(_check(
         "disk", "ok" if free >= MIN_DISK_FREE_BYTES else "warn",
         f"{free / 1024**3:.1f} GiB free at {root} "
-        f"(worker images + Android SDK need several GiB)",
+        f"(worker images + Android SDK + up to 16 GiB emulator "
+        f"scratch per mobile run)",
         "" if free >= MIN_DISK_FREE_BYTES else
         "free disk space; inspect Docker usage: docker system df"))
 

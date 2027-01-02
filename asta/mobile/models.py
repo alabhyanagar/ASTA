@@ -44,6 +44,12 @@ MAX_SCREENSHOTS = 50
 MAX_CHECKS = 50
 MAX_SPEC_BYTES = 2 * 1024 * 1024
 MAX_APP_BYTES = 500 * 1024 * 1024
+# Sandbox scratch-disk cap for the Android adapter only: the AVD
+# (userdata/system images) + installed APK live under /workspace/outputs
+# and exceed the generic 2 GiB adapter cap (container killed with
+# disk_limit_exceeded in manual testing). 16 GiB bounds a single
+# emulator run while leaving headroom for AVD growth + screenshots.
+ANDROID_DISK_MB = 16 * 1024
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _APP_ID = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$")
 _SECRET = re.compile(
