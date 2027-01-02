@@ -1,3 +1,6 @@
+import zipfile
+from pathlib import Path
+
 from asta.doctor import run_doctor, wheel_build_smoke
 
 
@@ -36,6 +39,66 @@ def test_wheel_smoke_warns_outside_repo(tmp_path):
     check = wheel_build_smoke(tmp_path)
     assert check["status"] == "warn"
     assert "asta doctor --wheel" in check["fix"]
+
+
+def _write_wheel(out_dir):
+    wheel = Path(out_dir) / "asta-2.6.0-py3-none-any.whl"
+    with zipfile.ZipFile(wheel, "w") as zf:
+        for name in ("asta/cli.py", "asta/mobile/models.py", "asta/doctor.py",
+                     "asta-2.6.0.dist-info/entry_points.txt"):
+            zf.writestr(name, "")
+
+
+def _repo(tmp_path):
+    (tmp_path / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+    return tmp_path
+
+
+def test_wheel_smoke_prefers_uv_build_without_pip(tmp_path):
+    calls = []
+
+    def runner(argv, *, timeout=20):
+        calls.append(argv)
+        if argv[1:3] == ["build", "--wheel"]:
+            _write_wheel(argv[argv.index("--out-dir") + 1])
+            return 0, "Successfully built", ""
+        return 1, "", "No module named pip"
+
+    check = wheel_build_smoke(_repo(tmp_path), runner=runner,
+                              which=lambda t: "/usr/bin/uv" if t == "uv" else None)
+    assert check["status"] == "ok"
+    assert "via uv build" in check["detail"]
+    assert len(calls) == 1  # pip never attempted
+
+
+def test_wheel_smoke_falls_back_build_then_pip(tmp_path):
+    calls = []
+
+    def runner(argv, *, timeout=20):
+        calls.append(argv)
+        if argv[1:3] == ["-m", "build"]:
+            return 1, "", "No module named build"
+        if argv[1:3] == ["-m", "pip"]:
+            _write_wheel(argv[argv.index("-w") + 1])
+            return 0, "", ""
+        return 1, "", "unexpected"
+
+    check = wheel_build_smoke(_repo(tmp_path), runner=runner,
+                              which=lambda t: None)
+    assert check["status"] == "ok"
+    assert "via python -m pip wheel" in check["detail"]
+    assert [c[2] for c in calls] == ["build", "pip"]
+
+
+def test_wheel_smoke_all_builders_fail_fix_names_uv(tmp_path):
+    def runner(argv, *, timeout=20):
+        return 1, "", "No module named pip"
+
+    check = wheel_build_smoke(_repo(tmp_path), runner=runner,
+                              which=lambda t: None)
+    assert check["status"] == "fail"
+    assert "uv build --wheel" in check["fix"]
+    assert "pip install -e" not in check["fix"]
 
 
 def test_doctor_cli_registered():

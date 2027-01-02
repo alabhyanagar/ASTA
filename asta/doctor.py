@@ -49,37 +49,66 @@ def _check(name: str, status: str, detail: str, fix: str = "") -> dict[str, Any]
 
 
 def wheel_build_smoke(source_root: Path | None = None, *,
-                      runner: Runner | None = None) -> dict[str, Any]:
+                      runner: Runner | None = None,
+                      which: Callable[[str], str | None] | None = None,
+                      ) -> dict[str, Any]:
     """Build the wheel into a temp dir and verify its contents.
 
-    Uses --no-build-isolation (no network) when setuptools is present;
-    documented manual equivalent:
-      python -m pip wheel . --no-deps -w dist
+    Builder fallback chain: `uv build` first (uv-managed venvs ship no
+    pip), then `python -m build`, then `python -m pip wheel`
+    (--no-build-isolation first, build isolation if setuptools is
+    missing). Documented manual equivalent:
+      uv build --wheel --out-dir dist
       python -m venv .venv-clean; .venv-clean/Scripts/python -m pip install dist/*.whl
       .venv-clean/Scripts/asta --help
     """
     run = runner or _default_runner
+    find = which or shutil.which
     root = (source_root or Path.cwd()).resolve()
     if not (root / "pyproject.toml").is_file():
         return _check("wheel_build", "warn",
                       f"no pyproject.toml in {root}; run from the ASTA repo root",
                       "cd <asta-repo> then re-run: asta doctor --wheel")
     with tempfile.TemporaryDirectory(prefix="asta-wheel-") as tmp:
-        code, out, err = run(
-            [sys.executable, "-m", "pip", "wheel", str(root), "--no-deps",
-             "--no-build-isolation", "-w", tmp], timeout=300)
-        if code != 0 and "setuptools" in (err + out):
-            # Build isolation fetches setuptools/wheel (needs network).
-            code, out, err = run(
-                [sys.executable, "-m", "pip", "wheel", str(root),
-                 "--no-deps", "-w", tmp], timeout=300)
-        wheels = sorted(Path(tmp).glob("*.whl"))
-        if code != 0 or not wheels:
+        attempts: list[tuple[str, list[str]]] = []
+        uv = find("uv")
+        if uv:
+            attempts.append(("uv build",
+                             [uv, "build", "--wheel", "--out-dir", tmp,
+                              str(root)]))
+        attempts.append(("python -m build",
+                         [sys.executable, "-m", "build", "--wheel",
+                          "--outdir", tmp, str(root)]))
+        attempts.append(("python -m pip wheel",
+                         [sys.executable, "-m", "pip", "wheel", str(root),
+                          "--no-deps", "--no-build-isolation", "-w", tmp]))
+        builder = ""
+        failures: list[str] = []
+        wheels: list[Path] = []
+        for label, argv in attempts:
+            code, out, err = run(argv, timeout=300)
+            if (label == "python -m pip wheel" and code != 0
+                    and "setuptools" in (err + out)):
+                # Build isolation fetches setuptools/wheel (needs network).
+                code, out, err = run(
+                    [sys.executable, "-m", "pip", "wheel", str(root),
+                     "--no-deps", "-w", tmp], timeout=300)
+            wheels = sorted(Path(tmp).glob("*.whl"))
+            if code == 0 and wheels:
+                builder = label
+                break
+            detail = (err or out).strip().splitlines()
+            failures.append(f"{label}: {detail[-1] if detail else 'no output'}")
+            wheels = []
+        if not builder or not wheels:
             return _check(
                 "wheel_build", "fail",
-                f"wheel build failed: {(err or out)[-400:]}",
-                "python -m pip install -e \".[dev]\" then: "
-                "python -m pip wheel . --no-deps -w dist")
+                "wheel build failed via every builder ("
+                + "; ".join(failures)[-400:] + ")",
+                "uv-managed venvs have no pip: install uv, then "
+                "uv build --wheel --out-dir dist; or add a builder to "
+                "the venv (uv pip install build) and re-run: "
+                "asta doctor --wheel")
         with zipfile.ZipFile(wheels[0]) as zf:
             names = set(zf.namelist())
         missing = [n for n in ("asta/cli.py", "asta/mobile/models.py",
@@ -90,7 +119,8 @@ def wheel_build_smoke(source_root: Path | None = None, *,
                           f"wheel {wheels[0].name} missing {missing or 'entry_points'}",
                           "check [tool.setuptools.packages.find] in pyproject.toml")
         return _check("wheel_build", "ok",
-                      f"built {wheels[0].name} ({wheels[0].stat().st_size} bytes, "
+                      f"built {wheels[0].name} via {builder} "
+                      f"({wheels[0].stat().st_size} bytes, "
                       f"{len(names)} files, entry point present)")
 
 
@@ -183,7 +213,7 @@ def run_doctor(*, workspace: Path | None = None, port: int = 8000,
         "report unsupported (never fake-passed)"))
 
     if check_wheel:
-        checks.append(wheel_build_smoke(runner=run))
+        checks.append(wheel_build_smoke(runner=run, which=find))
 
     failed = [c for c in checks if c["status"] == "fail"]
     warned = [c for c in checks if c["status"] == "warn"]

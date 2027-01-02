@@ -6,6 +6,7 @@
 
 ## Unreleased - M6a mobile + doctor (v2.6.0)
 
+- Manual-testing fix: `asta doctor --wheel` failed on the user's uv-managed `.venv` with `No module named pip` (uv venvs ship no pip) and its fix text wrongly suggested `pip install -e`. The wheel smoke now tries `uv build --wheel` first, then `python -m build`, then `python -m pip wheel`; the success line names the builder used and the failure fix names `uv build --wheel --out-dir dist`. Android image `asta-worker-android:1.0` built OK on the user's machine.
 - Manual-testing fix: Android image build still failed at `groupadd: not found` after installing `passwd` — that package installs `groupadd`/`useradd` under `/usr/sbin`, which the image's custom `PATH` omits. The user-creation step now calls `/usr/sbin/groupadd` and `/usr/sbin/useradd` by full path (changing the early `PATH` would invalidate the cached SDK/Maestro download layers); regression test asserts the full paths. Other worker Dockerfiles do not override `PATH`, so their bare `groupadd`/`useradd` are unaffected.
 
 - Manual-testing fix: Android image build then failed at `groupadd: not found` — `python:3.12-slim-bookworm` lacks `groupadd`/`useradd`. Added `passwd` install as a separate layer after the SDK/Maestro downloads so rebuilds reuse those cached layers; regression test asserts it.
