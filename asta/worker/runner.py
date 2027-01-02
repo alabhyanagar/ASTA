@@ -1024,13 +1024,14 @@ class WorkerRunner:
         "stryker_adapter": "asta-worker-node:1.1",
         "protocol_adapter": DockerSandbox.DEFAULT_IMAGE,
         "async_adapter": DockerSandbox.DEFAULT_IMAGE,
+        "m5d_adapter": DockerSandbox.DEFAULT_IMAGE,
     }
 
     def _image_for_adapter(self, adapter_id: str) -> str:
         """Resolve hardened Docker worker image for an execution adapter."""
         if adapter_id in {
             "pytest_adapter", "httpx_adapter", "schemathesis_adapter",
-            "mutmut_adapter", "protocol_adapter", "async_adapter",
+            "mutmut_adapter", "protocol_adapter", "async_adapter", "m5d_adapter",
         }:
             return self.worker_image
         return self.ADAPTER_WORKER_IMAGES.get(adapter_id, self.worker_image)
@@ -1932,7 +1933,7 @@ class WorkerRunner:
                     if (
                         plan_check.adapter_id in {
                             "httpx_adapter", "schemathesis_adapter",
-                            "protocol_adapter", "async_adapter",
+                            "protocol_adapter", "async_adapter", "m5d_adapter",
                         }
                         or _is_bb_pw_header_auth
                     ):
@@ -2430,7 +2431,7 @@ class WorkerRunner:
         if selected_spec_nodes:
             wanted_ids = {spec_nodes[n] for n in selected_spec_nodes}
             for check in included_checks:
-                if check.adapter_id not in ("protocol_adapter", "async_adapter"):
+                if check.adapter_id not in ("protocol_adapter", "async_adapter", "m5d_adapter"):
                     continue
                 spec = dict(check.execution_spec or {})
                 checks = [
@@ -2919,6 +2920,9 @@ class WorkerRunner:
         from asta.protocols.reporting import summarize_protocol_async
 
         run_protocol_async = summarize_protocol_async(check_details)
+        from asta.m5d.reporting import summarize_m5d
+
+        run_m5d = summarize_m5d(check_details)
         # Journal fetched while mock sidecars are still up; cleanup
         # happens in the finally paths below / execute_run finally.
         run_mocks = self._fetch_mock_verification(run_ctx)
@@ -2989,6 +2993,7 @@ class WorkerRunner:
                     mutation=run_eval.mutation,
                     mocks=run_eval.mocks,
                     protocol_async=run_protocol_async,
+                    m5d=run_m5d,
                     run_name=run_name,
                     prior_run_id=prior_run_id,
                     flake_check=flake_check,
@@ -3067,6 +3072,7 @@ class WorkerRunner:
             mutation=run_eval.mutation,
             mocks=run_eval.mocks,
             protocol_async=run_protocol_async,
+                    m5d=run_m5d,
             run_name=run_name,
             prior_run_id=prior_run_id,
             flake_check=flake_check,
@@ -3814,7 +3820,7 @@ class WorkerRunner:
         )
         is_api_check = plan_check.adapter_id in {
             "httpx_adapter", "schemathesis_adapter",
-            "protocol_adapter", "async_adapter",
+            "protocol_adapter", "async_adapter", "m5d_adapter",
         }
         is_playwright = plan_check.adapter_id == "playwright_adapter"
         network_cfg = spec.get("network_policy", {})

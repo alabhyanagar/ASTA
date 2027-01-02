@@ -124,6 +124,12 @@ async def create_plan(
                 Path(project.source_path), payload.async_checks,
                 field_name="async_checks")
             if payload.async_checks else None),
+        db_checks=(_contain_paths_within(Path(project.source_path), payload.db_checks, field_name="db_checks") if payload.db_checks else None),
+        authz_checks=(_contain_paths_within(Path(project.source_path), payload.authz_checks, field_name="authz_checks") if payload.authz_checks else None),
+        load_checks=(_contain_paths_within(Path(project.source_path), payload.load_checks, field_name="load_checks") if payload.load_checks else None),
+        dast_checks=(_contain_paths_within(Path(project.source_path), payload.dast_checks, field_name="dast_checks") if payload.dast_checks else None),
+        iac=payload.iac,
+        iac_checks=(_contain_paths_within(Path(project.source_path), payload.iac_checks, field_name="iac_checks") if payload.iac_checks else None),
         requires_mocks=payload.requires_mocks,
         mock_expect=payload.mock_expect,
         mock_runtime=payload.mock_runtime,

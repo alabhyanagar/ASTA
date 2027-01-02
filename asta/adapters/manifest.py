@@ -403,6 +403,9 @@ def __getattr__(name: str):
     elif name == "ASYNC_ADAPTER_MANIFEST":
         from asta.adapters.protocol_adapter import ASYNC_ADAPTER_MANIFEST
         return ASYNC_ADAPTER_MANIFEST
+    elif name == "M5D_ADAPTER_MANIFEST":
+        from asta.adapters.m5d_adapter import M5D_ADAPTER_MANIFEST
+        return M5D_ADAPTER_MANIFEST
     raise AttributeError(f"module 'asta.adapters.manifest' has no attribute '{name}'")
 
 
@@ -417,6 +420,7 @@ class AdapterRegistry:
             from asta.adapters.httpx_adapter import HTTPX_ADAPTER_MANIFEST
             from asta.adapters.jest_adapter import JEST_ADAPTER_MANIFEST
             from asta.adapters.junit_adapter import JUNIT_ADAPTER_MANIFEST
+            from asta.adapters.m5d_adapter import M5D_ADAPTER_MANIFEST
             from asta.adapters.mutmut_adapter import MUTMUT_ADAPTER_MANIFEST
             from asta.adapters.playwright_adapter import PLAYWRIGHT_ADAPTER_MANIFEST
             from asta.adapters.protocol_adapter import (
@@ -441,6 +445,7 @@ class AdapterRegistry:
             self.register(STRYKER_ADAPTER_MANIFEST)
             self.register(PROTOCOL_ADAPTER_MANIFEST)
             self.register(ASYNC_ADAPTER_MANIFEST)
+            self.register(M5D_ADAPTER_MANIFEST)
 
     def register(self, manifest: AdapterManifest | dict[str, Any]) -> AdapterManifest:
         validated = validate_manifest(manifest)

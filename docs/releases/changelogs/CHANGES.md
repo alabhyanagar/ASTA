@@ -1,6 +1,16 @@
 # ASTA Project - Recent Changes Log
 
-## Last Updated: 2027-01-01
+## Last Updated: 2027-01-02
+
+---
+
+## Unreleased - M5d DB/AuthZ/load/DAST/IaC (v2.5.0)
+
+- Specs: approved `--db-check`/`--authz-check`/`--load-check`/`--dast-check`/`--iac`/`--iac-check` JSON/YAML files, hash-bound (targets/personas/caps/thresholds/waivers/credential references, never values; literal secrets rejected). Sandbox-sidecar targets only — external/production rejected at plan time (trap-tested). Load caps <=50 users/<=200 RPS/<=120s enforced plan + worker, high-risk gate; ZAP active needs extra `active_security_approved` gate.
+- Discovery/cases: G1 migration/auth-role/IaC evidence with citations; G2 db_migration/authz/load/dast/iac cases inferred-flagged, manual when no evidence.
+- Workers (fixed ASTA code in Docker): DB migration up/rollback/re-up + constraint probes + seed personas on disposable postgres sidecar (mysql unsupported labelled; pinned psycopg 3.2.3 in worker image); AuthZ persona matrix with IDOR/BOLA findings (status-only evidence, bodies hashed); ASTA-native bounded load with p50/p95/p99 + threshold verdicts and sandbox caveat; DAST passive headers/cookies/CORS/leakage/safe probes; ZAP active gated/deferrable, unsupported with reason without sidecar, **not live-verified**; IaC deterministic Dockerfile/Compose/K8s/Helm/Terraform rules to SARIF with explicit waivers.
+- Reporting/surfaces: summary lines (`AuthZ: x/y cells (n IDOR findings)`, `Load: p95=... (sandbox)`, `IaC: n findings`), report section, case mapping to defects/retest; API plan fields + read-only `/m5d` results; Web UI panel + plan form; MCP read-only `asta_authz_results`/`asta_load_results`/`asta_iac_findings` (never execute load/active via MCP); shell `/authz` `/load` `/iac`.
+- Compatibility: rebuild worker image + web bundle; pre-pull `postgres:16-alpine` (ZAP image optional). Manual script `docs/manual-test-script-m5d.md`. Not merged until user manual verification.
 
 ---
 

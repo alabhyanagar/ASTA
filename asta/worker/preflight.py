@@ -390,6 +390,7 @@ def validate_approval_and_execution_bindings(
             "playwright_adapter",
             "protocol_adapter",
             "async_adapter",
+            "m5d_adapter",
         }:
             raise PreflightError(
                 f"Check '{check.capability_id}' ({check.adapter_id}) carries an auth_session "
@@ -804,12 +805,41 @@ def validate_approval_and_execution_bindings(
                         "Async check requires ASTA service sidecar(s) "
                         f"{', '.join(missing)} bound in the plan."
                     )
+        elif check.adapter_id == "m5d_adapter":
+            if spec.get("command_argv") != ["python", "-m", "asta.worker.m5d_worker",
+                                            "--input", "/workspace/outputs/api_input.json"]:
+                raise PreflightError(f"M5d check '{check.capability_id}' uses an unapproved worker command.")
+            if net_policy.get("enabled") is not True or not net_policy.get("allowed_targets"):
+                raise PreflightError(f"M5d check '{check.capability_id}' lacks target-scoped egress policy.")
+            if net_policy.get("allow_metadata_endpoints", False):
+                raise PreflightError("Cloud metadata endpoints cannot be enabled for M5d checks.")
+            from urllib.parse import urlsplit as _split
+
+            from asta.m5d.models import CAPABILITY_KIND, parse_check, validate_m5d_targets
+            kind = CAPABILITY_KIND.get(check.capability_id)
+            if kind is None or spec.get("m5d_kind") != kind:
+                raise PreflightError(f"M5d check '{check.capability_id}' kind binding mismatch.")
+            host = _split(str(spec.get("target_url") or "")).hostname or ""
+            if host != "sidecar":
+                raise PreflightError(f"M5d check '{check.capability_id}' target is not sandbox sidecar (external/production rejected).")
+            raw_specs = spec.get("checks") or []
+            if not raw_specs:
+                raise PreflightError(f"M5d check '{check.capability_id}' has no bound spec checks.")
+            try:
+                for sp in raw_specs:
+                    parse_check(kind, sp)
+                validate_m5d_targets({"checks": raw_specs}, kind=kind, sidecar_mode=True,
+                                     target_url=spec.get("target_url"))
+            except ValueError as exc:
+                raise PreflightError(f"Invalid bound M5d specs: {exc}") from exc
+            if kind == "db" and "postgres" not in set(spec.get("service_sidecars") or []):
+                raise PreflightError("DB check requires postgres service sidecar bound in plan.")
         else:
             raise PreflightError(
                 f"Adapter '{check.adapter_id}' is not permitted for sandboxed execution."
             )
 
-        if check.adapter_id in {"httpx_adapter", "schemathesis_adapter", "security_adapter", "protocol_adapter", "async_adapter"}:
+        if check.adapter_id in {"httpx_adapter", "schemathesis_adapter", "security_adapter", "protocol_adapter", "async_adapter", "m5d_adapter"}:
             continue
 
         lang_binding = boundary_engine.determine_binding(

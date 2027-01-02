@@ -326,7 +326,8 @@ class TestRegistration:
         ids = {c.capability_id for c in caps}
         assert {"security_sast", "security_secrets", "security_sca"} <= ids
         for cap in caps:
-            assert cap.adapter_id == "security_adapter"
+            # M5d adds security-type authz/dast/iac caps on m5d_adapter.
+            assert cap.adapter_id in {"security_adapter", "m5d_adapter"}
 
     def test_adapter_manifest_registered(self) -> None:
         from asta.adapters.manifest import AdapterRegistry

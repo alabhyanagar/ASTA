@@ -62,6 +62,9 @@ SLASH_COMMANDS: tuple[tuple[str, str, str], ...] = (
     ("/mutation", "[path]", "Show latest mutation score and survivors (read-only)"),
     ("/protocol", "[path]", "Show latest protocol results (read-only)"),
     ("/async", "[path]", "Show latest async results (read-only)"),
+    ("/authz", "[path]", "Show latest AuthZ/IDOR results (read-only)"),
+    ("/load", "[path]", "Show latest bounded load results (read-only)"),
+    ("/iac", "[path]", "Show latest IaC findings (read-only)"),
     ("/mocks", "<generate|list|show|approve|reject|edit> [path] [opts]", "Review/approve sandbox mock stubs"),
     ("/draft", "[path]", "Draft test scaffolding safely inside .asta/"),
     ("/explore", "[path|url] [opts]", "Run bounded exploratory Playwright agent in Docker"),
@@ -673,11 +676,16 @@ class AstaInteractiveShell:
             protocol_payload,
         )
 
-        payload = (
-            protocol_payload(self.workspace_path, proj)
-            if kind == "protocol"
-            else async_payload(self.workspace_path, proj)
-        )
+        if kind in {"authz", "load", "iac"}:
+            from asta.api.routers.protocols import m5d_payload
+
+            payload = m5d_payload(self.workspace_path, proj, kind=kind)
+        else:
+            payload = (
+                protocol_payload(self.workspace_path, proj)
+                if kind == "protocol"
+                else async_payload(self.workspace_path, proj)
+            )
         if not payload.get("measured"):
             self.console.print(str(payload.get("notice")))
         else:
@@ -686,6 +694,8 @@ class AstaInteractiveShell:
             groups = (
                 list((payload.get("protocols") or {}).values())
                 if kind == "protocol"
+                else list((payload.get("groups") or {}).values())
+                if kind in {"authz", "load", "iac"}
                 else [payload.get("async") or {}]
             )
             for group in groups:
@@ -1085,7 +1095,7 @@ class AstaInteractiveShell:
             if slash == "/mocks":
                 self._handle_mocks(args)
                 return True
-            if slash in {"/protocol", "/async"}:
+            if slash in {"/protocol", "/async", "/authz", "/load", "/iac"}:
                 self._handle_protocol_async(args, kind=slash[1:])
                 return True
             if slash == "/add":

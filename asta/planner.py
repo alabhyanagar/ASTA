@@ -148,6 +148,8 @@ class PlanProvenance:
     # M5c: approved protocol/async spec payloads (hash-bound when opted in)
     protocol: dict | None = None
     async_checks: dict | None = None
+    # M5d: approved db/authz/load/dast/iac spec payloads (hash-bound)
+    m5d: dict | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -402,6 +404,9 @@ class DeterministicPlanner:
         checks = self._apply_protocol_async_opt_in(
             checks, project_scope, authorization_manifest
         )
+        checks = self._apply_m5d_opt_in(
+            checks, project_scope, authorization_manifest
+        )
         if mutation_config is not None:
             # Bind the resolved config for spec binding/provenance without
             # mutating the caller's manifest.
@@ -567,6 +572,7 @@ class DeterministicPlanner:
             mocks=authorization_manifest.get("mocks"),
             protocol=authorization_manifest.get("protocol"),
             async_checks=authorization_manifest.get("async_checks"),
+            m5d=authorization_manifest.get("m5d"),
         )
 
         # Compute content hash
@@ -878,6 +884,41 @@ class DeterministicPlanner:
                         )
         return checks
 
+
+    @staticmethod
+    def _apply_m5d_opt_in(checks, project_scope, authorization_manifest):
+        """Gate M5d checks on approved spec files (opt-in, reasoned)."""
+        from asta.m5d.models import CAPABILITY_KIND, KIND_TECHNIQUE, KIND_TYPES
+        payload = authorization_manifest.get("m5d") or {}
+        for check in checks:
+            kind = CAPABILITY_KIND.get(check.capability_id)
+            if not kind:
+                continue
+            check.technique = KIND_TECHNIQUE[kind]
+            specs = ((payload.get(kind) or {}).get("checks") or [])
+            # IaC may be enabled by flag payload {"iac": {"enabled": true}}
+            iac_enabled = kind == "iac" and bool((payload.get("iac") or {}).get("enabled"))
+            selected = [t for t in KIND_TYPES[kind] if t in project_scope.types]
+            flag = {"db":"--db-check","authz":"--authz-check","load":"--load-check",
+                    "dast":"--dast-check","zap":"--dast-check (zap kind)","iac":"--iac"}[kind]
+            if not specs and not iac_enabled:
+                check.state = "excluded"
+                check.reason = (f"{kind} checks are opt-in: re-plan with {flag} "
+                    f"<spec-file> containing approved {kind} checks (not measured until then)")
+            elif not selected:
+                check.state = "excluded"
+                check.reason = (f"Technique '{KIND_TECHNIQUE[kind]}' is valid for "
+                    f"{'/'.join(KIND_TYPES[kind])} only; selected types: "
+                    f"{', '.join(project_scope.types) or 'none'}")
+            else:
+                check.test_type = selected[0]
+                if check.state == "included":
+                    n = len(specs) if specs else 1
+                    risk = " HIGH RISK load/active-security gate;" if kind in {"load","zap"} else ""
+                    check.reason = (f"Included via {flag} ({n} approved {kind} check(s);{risk} "
+                        "specs/targets/caps/thresholds/credential refs bound in plan hash; sandbox-only)")
+        return checks
+
     def _apply_scope_filter(
         self, checks: list[PlanCheck], project_scope: ProjectScope
     ) -> list[PlanCheck]:
@@ -918,6 +959,7 @@ class DeterministicPlanner:
         mocks: dict | None = None,
         protocol: dict | None = None,
         async_checks: dict | None = None,
+        m5d: dict | None = None,
     ) -> PlanProvenance:
         """Generate provenance information."""
         evidence_sources = ["inspection", "capability_registry"]
@@ -966,6 +1008,7 @@ class DeterministicPlanner:
             mocks=mocks,
             protocol=protocol,
             async_checks=async_checks,
+            m5d=m5d,
         )
 
     @staticmethod

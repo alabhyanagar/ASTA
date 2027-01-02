@@ -202,6 +202,7 @@ REPORT_JSON_SCHEMA: dict[str, Any] = {
         "coverage": {"$ref": "#/$defs/coverage"},
         "mutation": {"$ref": "#/$defs/mutation"},
         "protocol_async": {"type": "object"},
+        "m5d": {"type": "object"},
         "quality_gates": {"$ref": "#/$defs/quality_gates_result"},
         "ai_diagnosis": {"$ref": "#/$defs/ai_diagnosis"},
         "triage": {"$ref": "#/$defs/triage_summary"},
@@ -2366,6 +2367,12 @@ class ReportComposer:
                 "Stored protocol/async results failed validation and were "
                 "not included in the report."
             )
+        from asta.m5d.reporting import validate_m5d_summary
+
+        measured_m5d = validate_m5d_summary(summary.get("m5d"))
+        if measured_m5d is None and summary.get("m5d") is not None:
+            integrity_issues.append(
+                "Stored M5d results failed validation and were not included.")
 
         # Bound quality-gate outcome (ASTA-210): sanitized passthrough so an
         # advisory breach (fail_on_gate_breach=false) is visible in reports.
@@ -2559,6 +2566,7 @@ class ReportComposer:
                 {"protocol_async": measured_protocol_async}
                 if measured_protocol_async is not None else {}
             ),
+            **({"m5d": measured_m5d} if measured_m5d is not None else {}),
             **(
                 {"quality_gates": measured_quality_gates}
                 if measured_quality_gates is not None
@@ -3271,6 +3279,11 @@ class ReportComposer:
             from asta.protocols.reporting import render_markdown_lines
 
             lines.extend(render_markdown_lines(protocol_async_obj))
+        m5d_obj = report.get("m5d")
+        if isinstance(m5d_obj, dict):
+            from asta.m5d.reporting import render_markdown_lines as _m5d_md
+
+            lines.extend(_m5d_md(m5d_obj))
         gates_obj = report.get("quality_gates")
         if isinstance(gates_obj, dict):
             if gates_obj.get("passed"):
@@ -3558,6 +3571,11 @@ class ReportComposer:
             protocol_async_section = render_html_section(_protocol_async)
         else:
             protocol_async_section = ""
+        _m5d = report.get("m5d") if isinstance(report, dict) else None
+        if isinstance(_m5d, dict):
+            from asta.m5d.reporting import render_html_section as _m5d_html
+
+            protocol_async_section += _m5d_html(_m5d)
 
         ai_diag = report.get("ai_diagnosis")
         ai_diagnosis_panel = ""

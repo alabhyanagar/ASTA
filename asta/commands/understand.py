@@ -146,7 +146,7 @@ def sta_understand(
     if index.truncated:
         click.echo(f"Warning: index truncated; {len(index.omitted_files)} file(s) omitted.")
     if _signals:
-        click.echo(f"Protocol/async evidence: {len(_signals)} signal(s)")
+        click.echo(f"Protocol/async/M5d evidence: {len(_signals)} signal(s)")
         for signal in _signals[:20]:
             click.echo(
                 f"  [{signal['group']}/{signal['kind']}] "
@@ -154,7 +154,7 @@ def sta_understand(
             )
         click.echo(
             "Design checks with: asta cases <project> --types api "
-            "--techniques protocol (or --types integration --techniques async)"
+            "--techniques protocol (or integration/async, db_migration, authz, iac)"
         )
     _print_bundle(bundle)
     click.echo("Review with: asta usecases <project> --show UC-001 | --approve-all")

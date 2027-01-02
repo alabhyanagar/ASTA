@@ -339,6 +339,7 @@ def sta_report(
             {"protocol_async": summary.get("protocol_async")}
             if summary.get("protocol_async") else {}
         ),
+        **({"m5d": summary.get("m5d")} if summary.get("m5d") else {}),
         **(
             {
                 "triage": {
@@ -384,6 +385,10 @@ def sta_report(
         _pa = summary.get("protocol_async")
         if isinstance(_pa, dict):
             for line in _pa.get("summary_lines") or []:
+                click.echo(line)
+        _m5d = summary.get("m5d")
+        if isinstance(_m5d, dict):
+            for line in _m5d.get("summary_lines") or []:
                 click.echo(line)
         click.echo("Generated reports:")
         for item in generated:

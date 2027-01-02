@@ -130,6 +130,8 @@ class RunExecutionSummary:
     mocks: dict[str, Any] | None = None
     # M5c: protocol/async results aggregate; None for non-M5c plans.
     protocol_async: dict[str, Any] | None = None
+    # M5d aggregate; None for non-M5d plans.
+    m5d: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

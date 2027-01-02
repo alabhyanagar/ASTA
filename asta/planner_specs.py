@@ -303,6 +303,80 @@ def bind_execution_specs(
             if check.adapter_id == "playwright_adapter"
             else PYTEST_ADAPTER_MANIFEST.limits.timeout_seconds,
         )
+        if check.adapter_id == "m5d_adapter":
+            if check.state != "included":
+                continue
+            from asta.adapters.m5d_adapter import M5D_ADAPTER_MANIFEST
+            from asta.m5d.models import CAPABILITY_KIND
+            kind = CAPABILITY_KIND[check.capability_id]
+            payload = (authorization_manifest.get("m5d") or {}).get(kind) or {}
+            specs = list(payload.get("checks") or [])
+            if kind == "iac" and not specs:
+                specs = [{"id": "iac-default", "name": "IaC config checks", "kind": "iac"}]
+            if not specs:
+                check.state = "excluded"
+                check.reason = f"Excluded: no approved {kind} spec checks in this plan"
+                continue
+            # Sandbox-only target: app sidecar origin; IaC is offline.
+            if kind == "iac":
+                target_url = "http://sidecar/"
+                allowed_targets = ["http://sidecar"]
+            elif sidecar_cfg.get("enabled"):
+                port = int(sidecar_cfg.get("port", 8000) or 8000)
+                origin = "http://sidecar" if port == 80 else f"http://sidecar:{port}"
+                target_url = f"{origin}/"
+                allowed_targets = [origin]
+            else:
+                check.state = "blocked"
+                check.reason = (f"Blocked: {kind} checks are sandbox-only and require "
+                    "--sidecar --start-cmd ... (external/production targets rejected).")
+                continue
+            required = {"postgres"} if kind == "db" else set()
+            missing = sorted(required - set(service_sidecars))
+            if missing:
+                check.state = "blocked"
+                check.reason = ("Blocked: db checks require ASTA service sidecar(s) "
+                    + ", ".join(missing) + "; re-plan with "
+                    + " ".join(f"--service-sidecar {m}" for m in missing))
+                continue
+            refs = sorted({str(s["credential_reference"]) for s in specs if s.get("credential_reference")}
+                | {str(persona["credential_reference"]) for s in specs
+                   for persona in (s.get("personas") or []) if persona.get("credential_reference")})
+            if len(refs) > 1:
+                check.state = "blocked"
+                check.reason = ("Blocked: one M5d check group supports one credential_reference "
+                    f"(persona headers may carry non-secret identity), got {len(refs)}; split spec files.")
+                continue
+            total_timeout = int(min(900, sum(float(s.get("timeout_seconds", 60)) for s in specs) + 60))
+            limits_dict = _limits_from_manifest(M5D_ADAPTER_MANIFEST, timeout_override=total_timeout)
+            check.target = target_url
+            check.limits = dict(limits_dict)
+            spec_payload = {
+                "schema_version": "1.0", "adapter_id": "m5d_adapter",
+                "adapter_version": "1.0.0", "capability_id": check.capability_id,
+                "tool_name": "asta-m5d-worker",
+                "tool_versions": {"python": M5D_ADAPTER_MANIFEST.supported_runtime},
+                "command_argv": ["python", "-m", "asta.worker.m5d_worker",
+                                 "--input", "/workspace/outputs/api_input.json"],
+                "source_path": resolved_source, "target": target_url,
+                "target_url": target_url, "m5d_kind": kind, "checks": specs,
+                "spec_files": list(payload.get("files") or []),
+                "credential_reference": refs[0] if refs else None,
+                "credential_settings": {"header": "Authorization", "prefix": "Bearer "},
+                "network_policy": {"enabled": True, "allowed_targets": allowed_targets,
+                    "allowed_hosts": [], "allow_dns": True,
+                    "allow_private_targets": True, "allow_loopback_targets": False},
+                "limits": limits_dict, "expectation_source": "user_criteria",
+                "evidence_requirements": ["adapter_output", "request_response_evidence"],
+            }
+            if sidecar_cfg.get("enabled"):
+                spec_payload["sidecar"] = sidecar_cfg
+            bound = sorted(set(service_sidecars) | required)
+            if bound:
+                spec_payload["service_sidecars"] = bound
+            check.execution_spec = spec_payload
+            continue
+
         if check.adapter_id in {"protocol_adapter", "async_adapter"}:
             if check.state != "included":
                 continue

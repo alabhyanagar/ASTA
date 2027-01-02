@@ -64,6 +64,8 @@ class TestCapabilityRegistry:
             "schemathesis_api", "httpx_api_assert",
             # M5c non-REST protocol capabilities (opt-in spec files)
             "graphql_api", "websocket_api", "soap_api", "grpc_api",
+            # M5d opt-in spec capabilities
+            "authz_matrix", "dast_passive", "dast_zap",
         }
 
         integration_caps = registry.list_by_test_type("integration")
