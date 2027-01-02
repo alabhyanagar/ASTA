@@ -89,7 +89,10 @@ def test_avdmanager_gets_sdk_root_env_and_existing_avd_home(tmp_path, monkeypatc
     """Regression: avdmanager create avd NPE 'Path.getFileSystem path null'.
 
     It ran with no explicit env, no ANDROID_USER_HOME/HOME guarantee,
-    no --sdk_root, and ANDROID_AVD_HOME not yet on disk.
+    and ANDROID_AVD_HOME not yet on disk. Follow-up regression: the
+    --sdk_root global flag added for that NPE is rejected by this
+    avdmanager ('not a valid global flag'); SDK root must travel via
+    ANDROID_HOME/ANDROID_SDK_ROOT env only.
     """
     from asta.mobile.execution import run_mobile_check
     from asta.mobile.models import parse_mobile_check
@@ -137,13 +140,14 @@ def test_avdmanager_gets_sdk_root_env_and_existing_avd_home(tmp_path, monkeypatc
         tool_probe=lambda t: f"/usr/bin/{t}", sleep=lambda s: None)
     assert result["status"] == "passed", result
     argv, env = seen["argv"], seen["env"]
-    assert "--sdk_root=/opt/android-sdk" in argv
-    assert argv.index("--sdk_root=/opt/android-sdk") < argv.index("create")
+    assert not any(a.startswith("--sdk_root") for a in argv), argv
+    assert argv[1:3] == ["create", "avd"]
     assert "-p" in argv and argv[argv.index("-p") + 1].endswith(
         "asta-main.avd")
     assert env["HOME"] == str(out)
     assert env["ANDROID_USER_HOME"] == str(out / ".android")
     assert env["ANDROID_AVD_HOME"] == str(out / ".android" / "avd")
     assert env["ANDROID_HOME"] == "/opt/android-sdk"
+    assert env["ANDROID_SDK_ROOT"] == "/opt/android-sdk"
     assert env["JAVA_HOME"] == "/usr/lib/jvm/java-17-openjdk-amd64"
     assert seen["avd_home_existed"] is True

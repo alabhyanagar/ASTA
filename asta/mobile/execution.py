@@ -184,7 +184,9 @@ def run_mobile_check(
         # environment: the sandbox allowlist strips the image ENV, and
         # this call previously ran with no explicit env at all, before
         # ANDROID_AVD_HOME existed on disk. Build the full env first,
-        # create the dirs, pass --sdk_root + explicit AVD path/device.
+        # create the dirs, explicit AVD path/device. No --sdk_root
+        # flag: this avdmanager rejects it as a global flag; the
+        # ANDROID_HOME/ANDROID_SDK_ROOT env below carries the SDK root.
         sdk_root = (os.environ.get("ANDROID_HOME")
                     or os.environ.get("ANDROID_SDK_ROOT")
                     or ANDROID_SDK_ROOT)
@@ -201,7 +203,7 @@ def run_mobile_check(
         if credential:
             env[CREDENTIAL_ENV] = credential
         code, out, err = run(
-            [tools["avdmanager"], f"--sdk_root={sdk_root}",
+            [tools["avdmanager"],
              "create", "avd", "-n", avd_name, "-k",
              f"system-images;android-{ANDROID_API_LEVEL};google_apis;x86_64",
              "-d", "pixel_6",
