@@ -3997,10 +3997,13 @@ class WorkerRunner:
                 if (is_api_check and allow_loopback)
                 else None
             ),
+            # Always request /dev/kvm for mobile: on Windows the host has
+            # no /dev/kvm path, but the Docker Desktop/WSL2 Linux VM may
+            # provide it to containers. DockerSandbox retries without the
+            # device if create/start rejects it (software accel fallback).
             devices=(
                 ("/dev/kvm",)
                 if plan_check.adapter_id == "mobile_adapter"
-                and Path("/dev/kvm").exists()
                 else ()
             ),
         )

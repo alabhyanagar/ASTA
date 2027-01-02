@@ -152,7 +152,9 @@ class MobileCheckSpec(BaseModel):
     app_path: str | None = None
     device: DeviceProfile = Field(default_factory=DeviceProfile)
     steps: list[MobileStep] = Field(min_length=1, max_length=MAX_STEPS)
-    timeout_seconds: float = Field(default=300.0, gt=0, le=MAX_TIMEOUT)
+    # 480 default: software-accel (no KVM) first boot alone can take
+    # minutes; adapter limit is 900s, spec cap MAX_TIMEOUT=600.
+    timeout_seconds: float = Field(default=480.0, gt=0, le=MAX_TIMEOUT)
     max_screenshots: int = Field(default=10, ge=0, le=MAX_SCREENSHOTS)
     expected_source: Literal["spec", "evidence", "inferred"] = "spec"
     expected_confirmed: bool = False

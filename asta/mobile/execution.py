@@ -213,21 +213,43 @@ def run_mobile_check(
         if code != 0:
             raise RuntimeError(f"avdmanager create avd failed: {_redact(err or out, credential)[-500:]}")
         spawn = popen or subprocess.Popen
-        emulator_proc = spawn(
-            [tools["emulator"], "-avd", avd_name, "-no-window", "-no-audio",
-             "-no-boot-anim", "-gpu", "swiftshader_indirect",
-             "-memory", str(check.device.ram_mb), "-cores", "2",
-             "-no-snapshot-save", "-wipe-data"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+        # Capture emulator output to a log file: discarding it made boot
+        # failures undiagnosable ("exited during boot" with no reason).
+        emulator_log = artifact_dir / "emulator.log"
+        evidence["emulator_log"] = f"mobile_artifacts/{check.id}/emulator.log"
+        accel = "on" if evidence["kvm_available"] else "off"
+        evidence["emulator_accel"] = accel
+        log_fh = emulator_log.open("wb")
+        try:
+            emulator_proc = spawn(
+                [tools["emulator"], "-avd", avd_name, "-no-window", "-no-audio",
+                 "-no-boot-anim", "-gpu", "swiftshader_indirect",
+                 "-accel", accel,
+                 "-memory", str(check.device.ram_mb), "-cores", "2",
+                 "-no-snapshot-save", "-no-snapshot-load", "-wipe-data"],
+                stdout=log_fh, stderr=subprocess.STDOUT, env=env)
+        finally:
+            log_fh.close()
+
+        def emulator_tail() -> str:
+            try:
+                text = emulator_log.read_text(
+                    encoding="utf-8", errors="replace")
+            except OSError:
+                return ""
+            return _redact(text.strip(), credential)[-800:]
+
         # Wait for boot completion (environment error on timeout).
-        boot_deadline = min(deadline, time.monotonic() + 240)
+        # Software-accel first boot is slow: allow up to 360s within the
+        # check deadline (adapter limit 900s, default check 480s).
+        boot_deadline = min(deadline, time.monotonic() + 360)
         booted = False
         while time.monotonic() < boot_deadline:
             if emulator_proc.poll() is not None:
                 raise RuntimeError(
-                    "emulator exited during boot (KVM/nested virtualization "
-                    "may be unavailable; enable it or use the fallback "
-                    "criteria in the M6a manual script)")
+                    "emulator exited during boot "
+                    f"(accel={accel}, kvm={evidence['kvm_available']}): "
+                    f"{emulator_tail() or 'no emulator output captured'}")
             code, out, _ = run(
                 [tools["adb"], "-s", serial, "shell", "getprop", "sys.boot_completed"],
                 timeout=remaining(15), env=env)
@@ -238,7 +260,8 @@ def run_mobile_check(
         if not booted:
             raise RuntimeError(
                 "emulator boot timeout (environment; check KVM/nested "
-                "virtualization and Docker Desktop resources)")
+                "virtualization and Docker Desktop resources): "
+                f"{emulator_tail() or 'no emulator output captured'}")
         evidence["emulator_booted"] = True
         code, out, err = run(
             [tools["adb"], "-s", serial, "install", "-r", str(apk)],

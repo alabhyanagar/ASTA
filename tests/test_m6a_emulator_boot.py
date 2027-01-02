@@ -1,0 +1,161 @@
+"""M6a emulator boot: /dev/kvm request, device-rejection fallback,
+emulator stderr tail in Error detail (manual run m6a-run-7)."""
+import hashlib
+from pathlib import Path
+
+import pytest
+from docker.errors import APIError
+
+from asta.worker.docker_sandbox import DockerSandbox
+from asta.worker.mobile_worker import run_payload
+from asta.worker.sandbox import (
+    ExecutionRequest,
+    NetworkPolicy,
+    ResourceLimits,
+)
+
+CHECK = {
+    "id": "login", "name": "Login", "platform": "android",
+    "app_id": "com.example.app", "app_path": "app.apk",
+    "steps": [{"action": "launch"}, {"action": "assert_visible", "text": "Hi"}],
+}
+
+
+def test_runner_requests_kvm_without_host_path_check():
+    # Windows host has no /dev/kvm path; WSL2 VM may still provide it.
+    src = Path("asta/worker/runner.py").read_text(encoding="utf-8")
+    mobile = src[src.index("devices=("):]
+    assert 'Path("/dev/kvm").exists()' not in mobile[:400]
+    assert '"/dev/kvm"' in mobile[:400]
+
+
+class _FakeContainer:
+    short_id = "abc123"
+
+    def __init__(self):
+        self.started = False
+        self.removed = False
+
+    def start(self):
+        self.started = True
+
+    def remove(self, force=False):
+        self.removed = True
+
+
+class _FakeAPI:
+    def __init__(self, fail_first_with=None):
+        self.calls = []
+        self.fail_first_with = fail_first_with
+        self.container = _FakeContainer()
+
+    def create_host_config(self, **kwargs):
+        return dict(kwargs)
+
+    def create_container(self, **kwargs):
+        self.calls.append(kwargs)
+        if self.fail_first_with and len(self.calls) == 1:
+            raise APIError(self.fail_first_with)
+        return {"Id": "abc123"}
+
+
+class _FakeContainers:
+    def __init__(self, container):
+        self._container = container
+
+    def get(self, _id):
+        return self._container
+
+
+class _FakeClient:
+    def __init__(self, api):
+        self.api = api
+        self.containers = _FakeContainers(api.container)
+
+
+def _sandbox(api):
+    sb = DockerSandbox.__new__(DockerSandbox)
+    sb._docker_client = _FakeClient(api)
+    sb._docker_mounts = {}
+    sb._network_name = None
+    return sb
+
+
+def _request():
+    return ExecutionRequest(
+        command=["python", "-m", "asta.worker.mobile_worker"],
+        workdir="/workspace/source", env={},
+        resource_limits=ResourceLimits(), network_policy=NetworkPolicy(),
+        mounts=[], timeout_seconds=480, devices=("/dev/kvm",))
+
+
+def test_device_rejection_retries_without_kvm():
+    api = _FakeAPI(fail_first_with=(
+        "error gathering device information while adding custom device "
+        '"/dev/kvm": no such file or directory'))
+    sb = _sandbox(api)
+    req = _request()
+    container = sb._create_and_start_container(
+        request=req, host_config=sb._build_host_config(req),
+        phase="execution", create_kwargs={"image": "asta-worker-android:1.0"})
+    assert container.started
+    assert len(api.calls) == 2
+    assert api.calls[0]["host_config"]["devices"] == ["/dev/kvm:/dev/kvm:rwm"]
+    assert "devices" not in api.calls[1]["host_config"]
+
+
+def test_non_device_error_not_retried():
+    api = _FakeAPI(fail_first_with="image not found")
+    sb = _sandbox(api)
+    req = _request()
+    with pytest.raises(RuntimeError, match="image not found"):
+        sb._create_and_start_container(
+            request=req, host_config=sb._build_host_config(req),
+            phase="execution", create_kwargs={"image": "x"})
+    assert len(api.calls) == 1
+
+
+class _DeadProc:
+    def poll(self):
+        return 1
+
+    def wait(self, timeout=None):
+        return 1
+
+    def terminate(self):
+        pass
+
+
+def test_emulator_exit_error_includes_stderr_tail(tmp_path):
+    (tmp_path / "app.apk").write_bytes(b"fake-apk")
+    (tmp_path / "mobile.json").write_text("{}")
+    payload = {"spec": {
+        "adapter_id": "mobile_adapter", "tool_name": "asta-mobile-worker",
+        "mobile_platform": "android", "checks": [CHECK],
+        "spec_files": [{"file": "mobile.json",
+                        "sha256": hashlib.sha256(b"{}").hexdigest()}],
+        "bound_files": {"app.apk": hashlib.sha256(b"fake-apk").hexdigest()},
+    }}
+    captured = {}
+
+    def popen(argv, **kwargs):
+        captured["argv"] = list(argv)
+        kwargs["stdout"].write(b"PANIC: Broken AVD system path\n")
+        kwargs["stdout"].flush()
+        return _DeadProc()
+
+    def runner(argv, *, timeout, env=None, cwd=None):
+        return 0, "", ""
+
+    out = run_payload(payload, source_root=tmp_path,
+                      output_root=tmp_path / "out", runner=runner,
+                      popen=popen, tool_probe=lambda t: f"/usr/bin/{t}")
+    result = out["mobile_results"][0]
+    assert result["status"] == "error"
+    assert "PANIC: Broken AVD system path" in result["first_error"]
+    argv = captured["argv"]
+    for flag in ("-no-window", "-no-audio", "-no-boot-anim"):
+        assert flag in argv
+    assert argv[argv.index("-gpu") + 1] == "swiftshader_indirect"
+    assert argv[argv.index("-accel") + 1] in ("on", "off")
+    assert result["evidence"]["emulator_accel"] in ("on", "off")

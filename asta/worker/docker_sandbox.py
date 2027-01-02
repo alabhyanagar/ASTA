@@ -474,31 +474,23 @@ class DockerSandbox(BaseSandbox):
             }
 
             try:
-                created = self._client.api.create_container(
-                    image=self._image,
-                    command=install_cmd,
-                    working_dir=request.workdir,
-                    environment=install_env,
-                    host_config=host_config,
-                    user="1000:1000",
-                    stdin_open=False,
-                    labels=labels,
-                )
-                container = self._client.containers.get(created["Id"])
-            except (APIError, DockerException) as exc:
+                container = self._create_and_start_container(
+                    request=request, host_config=host_config,
+                    phase="dependency installation",
+                    create_kwargs={
+                        "image": self._image,
+                        "command": install_cmd,
+                        "working_dir": request.workdir,
+                        "environment": install_env,
+                        "user": "1000:1000",
+                        "stdin_open": False,
+                        "labels": labels,
+                    })
+            except RuntimeError:
                 self.cleanup()
-                raise RuntimeError(f"Failed to create dependency installation container: {exc}") from exc
+                raise
 
             self._container = container
-
-            if progress:
-                progress("preparing", f"Dependency container {container.short_id} created", 0.15)
-
-            try:
-                container.start()
-            except (APIError, DockerException) as exc:
-                self.cleanup()
-                raise RuntimeError(f"Failed to start dependency installation container: {exc}") from exc
 
             if progress:
                 progress("preparing", f"Dependency container {container.short_id} started", 0.2)
@@ -692,31 +684,22 @@ class DockerSandbox(BaseSandbox):
         }
 
         try:
-            created = self._client.api.create_container(
-                image=self._image,
-                command=request.command,
-                working_dir=request.workdir,
-                environment=container_env,
-                host_config=host_config,
-                user="1000:1000",
-                stdin_open=bool(request.stdin_input),
-                labels=labels,
-            )
-            container = self._client.containers.get(created["Id"])
-        except (APIError, DockerException) as exc:
+            container = self._create_and_start_container(
+                request=request, host_config=host_config, phase="execution",
+                create_kwargs={
+                    "image": self._image,
+                    "command": request.command,
+                    "working_dir": request.workdir,
+                    "environment": container_env,
+                    "user": "1000:1000",
+                    "stdin_open": bool(request.stdin_input),
+                    "labels": labels,
+                })
+        except RuntimeError:
             self.cleanup()
-            raise RuntimeError(f"Failed to create container: {exc}") from exc
+            raise
 
         self._container = container
-
-        if progress:
-            progress("starting", f"Container {container.short_id} created", 0.1)
-
-        try:
-            container.start()
-        except (APIError, DockerException) as exc:
-            self.cleanup()
-            raise RuntimeError(f"Failed to start container: {exc}") from exc
 
         if progress:
             progress("running", f"Container {container.short_id} started", 0.15)
@@ -1006,7 +989,53 @@ class DockerSandbox(BaseSandbox):
 
         return docker_mounts
 
-    def _build_host_config(self, request: ExecutionRequest) -> dict[str, Any]:
+    @staticmethod
+    def _is_device_error(exc: Exception) -> bool:
+        text = str(exc).lower()
+        return any(token in text for token in (
+            "/dev/kvm", "error gathering device", "device information",
+            "no such device", "invalid device", "device not found",
+        ))
+
+    def _create_and_start_container(
+        self, *, request: ExecutionRequest, create_kwargs: dict[str, Any],
+        host_config: dict[str, Any], phase: str,
+    ) -> Any:
+        """Create+start, retrying once without /dev/kvm if Docker rejects
+        the device (e.g. WSL2 VM without nested virtualization). The
+        emulator then falls back to software acceleration (-accel off)
+        instead of the whole check erroring at container creation."""
+        for attempt in (0, 1):
+            container = None
+            try:
+                created = self._client.api.create_container(
+                    host_config=host_config, **create_kwargs)
+                container = self._client.containers.get(created["Id"])
+                container.start()
+                return container
+            except (APIError, DockerException) as exc:
+                if container is not None:
+                    try:
+                        container.remove(force=True)
+                    except Exception:
+                        pass
+                if attempt == 0 and request.devices and self._is_device_error(exc):
+                    logger.warning(
+                        "Docker rejected device %s (%s); retrying without it",
+                        request.devices, exc)
+                    network_mode = host_config.get("network_mode")
+                    host_config = self._build_host_config(
+                        request, include_devices=False)
+                    if network_mode:
+                        host_config["network_mode"] = network_mode
+                    continue
+                raise RuntimeError(
+                    f"Failed to create/start {phase} container: {exc}") from exc
+        raise RuntimeError(f"Failed to create/start {phase} container")  # unreachable
+
+    def _build_host_config(
+        self, request: ExecutionRequest, *, include_devices: bool = True,
+    ) -> dict[str, Any]:
         """Build hardened Docker host config with resource ceilings."""
         limits = request.resource_limits
         cpu_quota = max(10000, int(limits.cpu_cores * 100000))
@@ -1032,7 +1061,8 @@ class DockerSandbox(BaseSandbox):
             host_cfg_kwargs["extra_hosts"] = dict(request.extra_hosts)
         # Only KVM may be passed through (Android emulator acceleration);
         # anything else is refused, never silently granted.
-        devices = [d for d in (request.devices or ()) if d == "/dev/kvm"]
+        devices = [d for d in (request.devices or ()) if d == "/dev/kvm"] \
+            if include_devices else []
         if devices:
             host_cfg_kwargs["devices"] = [f"{d}:{d}:rwm" for d in devices]
 
