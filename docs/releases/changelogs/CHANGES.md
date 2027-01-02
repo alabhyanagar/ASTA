@@ -6,6 +6,8 @@
 
 ## Unreleased - M6a mobile + doctor (v2.6.0)
 
+- Manual-testing fix: approved mobile checks never executed — plan `--types unit --mobile-check specs/mobile.json` included android_mobile + ios_mobile and approve confirmed 5 checks, but run executed only the 3 unit checks (total=3) with verdict Passed. The executor preflight re-filtered included checks by selected types (mobile adopts `system`), and `bind_execution_specs` overwrote `check.limits`, losing the planner's `spec_selected` marker. Spec-selected checks (mobile + M5d, same latent bug) now survive binding and execute regardless of `--types`; iOS counts as unsupported. Regression test plans/approves/validates with `--types unit` for both mobile and M5d spec checks.
+
 - Manual-testing fix: `asta doctor --wheel` failed on the user's uv-managed `.venv` with `No module named pip` (uv venvs ship no pip) and its fix text wrongly suggested `pip install -e`. The wheel smoke now tries `uv build --wheel` first, then `python -m build`, then `python -m pip wheel`; the success line names the builder used and the failure fix names `uv build --wheel --out-dir dist`. Android image `asta-worker-android:1.0` built OK on the user's machine.
 - Manual-testing fix: Android image build still failed at `groupadd: not found` after installing `passwd` — that package installs `groupadd`/`useradd` under `/usr/sbin`, which the image's custom `PATH` omits. The user-creation step now calls `/usr/sbin/groupadd` and `/usr/sbin/useradd` by full path (changing the early `PATH` would invalidate the cached SDK/Maestro download layers); regression test asserts the full paths. Other worker Dockerfiles do not override `PATH`, so their bare `groupadd`/`useradd` are unaffected.
 

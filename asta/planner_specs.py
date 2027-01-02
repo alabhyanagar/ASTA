@@ -244,6 +244,10 @@ def bind_execution_specs(
         SecurityAdapter,
     )
 
+    # Spec-flag opt-in marker must survive the per-adapter limits
+    # overwrite below; execution preflight uses it to keep approved
+    # spec checks (mobile/M5d) regardless of --types.
+    _spec_selected = {id(c) for c in checks if c.limits.get("spec_selected")}
     authorization_manifest = authorization_manifest or {}
     visual_cfg = authorization_manifest.get("visual_config")
     api = authorization_manifest.get("api_execution") or {}
@@ -1843,4 +1847,7 @@ def bind_execution_specs(
                 f"target project: {', '.join(missing)}"
             )
 
+    for check in checks:
+        if id(check) in _spec_selected:
+            check.limits = {**check.limits, "spec_selected": True}
     return checks

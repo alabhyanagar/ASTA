@@ -320,8 +320,16 @@ def validate_approval_and_execution_bindings(
         )
 
     selected_set = set(selected_types)
+    # Spec-flag opt-in checks (mobile/M5d) were explicitly selected by
+    # the approved spec file, not by --types: the planner includes them
+    # regardless of scope types (limits.spec_selected), so execution
+    # must not silently drop them when their adopted test_type is
+    # outside the selected types (M6a manual run: android/ios mobile
+    # approved but never executed, verdict falsely Passed).
     included_checks = [
-        check for check in plan.get_included_checks() if check.test_type in selected_set
+        check
+        for check in plan.get_included_checks()
+        if check.test_type in selected_set or check.limits.get("spec_selected")
     ]
     if not included_checks:
         raise PreflightError(
