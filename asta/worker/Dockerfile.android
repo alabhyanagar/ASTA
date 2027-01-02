@@ -97,7 +97,12 @@ RUN test -x /opt/android-sdk/platform-tools/adb \
     && test -x /opt/maestro/bin/maestro \
     && /opt/android-sdk/platform-tools/adb version
 
-ENV PYTHONPATH=/opt/asta
+# Late ENV (cache-safe): avdmanager needs a writable user home; the
+# sandbox allowlist strips image ENV, so the runner/worker also set
+# these explicitly — this keeps manual `docker run` use working too.
+ENV PYTHONPATH=/opt/asta \
+    HOME=/workspace/outputs \
+    ANDROID_USER_HOME=/workspace/outputs/.android
 
 WORKDIR /workspace/source
 USER 1000:1000

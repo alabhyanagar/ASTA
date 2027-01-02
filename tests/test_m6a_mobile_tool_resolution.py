@@ -61,7 +61,10 @@ def test_runner_passes_android_env_to_container():
                    "/opt/android-sdk/emulator",
                    "/opt/maestro/bin",
                    'req_env["ANDROID_HOME"] = "/opt/android-sdk"',
-                   'req_env["ANDROID_AVD_HOME"]'):
+                   'req_env["ANDROID_AVD_HOME"]',
+                   'req_env["ANDROID_USER_HOME"]',
+                   'req_env["HOME"] = "/workspace/outputs"',
+                   'req_env["JAVA_HOME"]'):
         assert needle in text
 
 
@@ -80,3 +83,67 @@ def test_dockerfile_installs_and_verifies_sdk_packages():
     assert "test -x /opt/android-sdk/platform-tools/adb" in text
     assert "test -x /opt/android-sdk/emulator/emulator" in text
     assert "platform-tools/adb version" in text
+
+
+def test_avdmanager_gets_sdk_root_env_and_existing_avd_home(tmp_path, monkeypatch):
+    """Regression: avdmanager create avd NPE 'Path.getFileSystem path null'.
+
+    It ran with no explicit env, no ANDROID_USER_HOME/HOME guarantee,
+    no --sdk_root, and ANDROID_AVD_HOME not yet on disk.
+    """
+    from asta.mobile.execution import run_mobile_check
+    from asta.mobile.models import parse_mobile_check
+
+    monkeypatch.delenv("ANDROID_HOME", raising=False)
+    monkeypatch.delenv("ANDROID_SDK_ROOT", raising=False)
+    (tmp_path / "app.apk").write_bytes(b"fake")
+    check = parse_mobile_check({
+        "id": "main", "name": "Main", "platform": "android",
+        "app_id": "com.example.app", "app_path": "app.apk",
+        "steps": [{"action": "launch"},
+                  {"action": "assert_visible", "text": "Home"}]})
+    seen = {}
+
+    def runner(argv, *, timeout, env=None, cwd=None):
+        if "avdmanager" in argv[0]:
+            seen["argv"] = list(argv)
+            seen["env"] = dict(env or {})
+            seen["avd_home_existed"] = Path(
+                seen["env"]["ANDROID_AVD_HOME"]).is_dir()
+            return 0, "", ""
+        if "getprop" in argv:
+            return 0, "1\n", ""
+        if "install" in argv:
+            return 0, "Success", ""
+        return 0, "ok", ""
+
+    class Proc:
+        killed = False
+
+        def poll(self):
+            return 0 if self.killed else None
+
+        def wait(self, timeout=None):
+            self.killed = True
+            return 0
+
+        def terminate(self):
+            self.killed = True
+
+    out = tmp_path / "out"
+    result = run_mobile_check(
+        check, spec={}, source_root=tmp_path, output_root=out,
+        runner=runner, popen=lambda *a, **k: Proc(),
+        tool_probe=lambda t: f"/usr/bin/{t}", sleep=lambda s: None)
+    assert result["status"] == "passed", result
+    argv, env = seen["argv"], seen["env"]
+    assert "--sdk_root=/opt/android-sdk" in argv
+    assert argv.index("--sdk_root=/opt/android-sdk") < argv.index("create")
+    assert "-p" in argv and argv[argv.index("-p") + 1].endswith(
+        "asta-main.avd")
+    assert env["HOME"] == str(out)
+    assert env["ANDROID_USER_HOME"] == str(out / ".android")
+    assert env["ANDROID_AVD_HOME"] == str(out / ".android" / "avd")
+    assert env["ANDROID_HOME"] == "/opt/android-sdk"
+    assert env["JAVA_HOME"] == "/usr/lib/jvm/java-17-openjdk-amd64"
+    assert seen["avd_home_existed"] is True

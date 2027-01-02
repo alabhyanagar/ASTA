@@ -96,7 +96,7 @@ def _default_runner(argv: list[str], *, timeout: float,
     try:
         proc = subprocess.run(argv, capture_output=True, text=True,
                               timeout=timeout, env=env, cwd=cwd,
-                              check=False)
+                              stdin=subprocess.DEVNULL, check=False)
         return proc.returncode, proc.stdout or "", proc.stderr or ""
     except subprocess.TimeoutExpired as exc:
         return 124, exc.stdout or "", f"timeout after {timeout}s: {argv[0]}"
@@ -179,20 +179,37 @@ def run_mobile_check(
         evidence["kvm_available"] = Path("/dev/kvm").exists()
         artifact_dir.mkdir(parents=True, exist_ok=True)
         avd_name = f"asta-{check.id}"
-        code, out, err = run(
-            [tools["avdmanager"], "create", "avd", "-n", avd_name, "-k",
-             f"system-images;android-{ANDROID_API_LEVEL};google_apis;x86_64",
-             "--force"],
-            timeout=remaining(120))
-        if code != 0:
-            raise RuntimeError(f"avdmanager create avd failed: {_redact(err or out, credential)[-500:]}")
+        # avdmanager NPEs ('Path.getFileSystem() because path is null')
+        # when it cannot derive the SDK/user/AVD locations from the
+        # environment: the sandbox allowlist strips the image ENV, and
+        # this call previously ran with no explicit env at all, before
+        # ANDROID_AVD_HOME existed on disk. Build the full env first,
+        # create the dirs, pass --sdk_root + explicit AVD path/device.
+        sdk_root = (os.environ.get("ANDROID_HOME")
+                    or os.environ.get("ANDROID_SDK_ROOT")
+                    or ANDROID_SDK_ROOT)
+        android_user_home = outputs / ".android"
+        avd_home = android_user_home / "avd"
+        avd_home.mkdir(parents=True, exist_ok=True)
         env = {**os.environ, "ANDROID_SERIAL": serial}
-        env.setdefault("ANDROID_HOME", ANDROID_SDK_ROOT)
-        env.setdefault("ANDROID_SDK_ROOT", ANDROID_SDK_ROOT)
-        env.setdefault("ANDROID_AVD_HOME", "/workspace/outputs/.android/avd")
-        env.setdefault("JAVA_HOME", "/usr/lib/jvm/java-17-openjdk-amd64")
+        env["HOME"] = str(outputs)
+        env["ANDROID_HOME"] = sdk_root
+        env["ANDROID_SDK_ROOT"] = sdk_root
+        env["ANDROID_USER_HOME"] = str(android_user_home)
+        env["ANDROID_AVD_HOME"] = str(avd_home)
+        env["JAVA_HOME"] = "/usr/lib/jvm/java-17-openjdk-amd64"
         if credential:
             env[CREDENTIAL_ENV] = credential
+        code, out, err = run(
+            [tools["avdmanager"], f"--sdk_root={sdk_root}",
+             "create", "avd", "-n", avd_name, "-k",
+             f"system-images;android-{ANDROID_API_LEVEL};google_apis;x86_64",
+             "-d", "pixel_6",
+             "-p", str(avd_home / f"{avd_name}.avd"),
+             "--force"],
+            timeout=remaining(120), env=env)
+        if code != 0:
+            raise RuntimeError(f"avdmanager create avd failed: {_redact(err or out, credential)[-500:]}")
         spawn = popen or subprocess.Popen
         emulator_proc = spawn(
             [tools["emulator"], "-avd", avd_name, "-no-window", "-no-audio",

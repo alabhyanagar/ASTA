@@ -3928,6 +3928,8 @@ class WorkerRunner:
             req_env["ANDROID_HOME"] = "/opt/android-sdk"
             req_env["ANDROID_SDK_ROOT"] = "/opt/android-sdk"
             req_env["ANDROID_AVD_HOME"] = "/workspace/outputs/.android/avd"
+            req_env["ANDROID_USER_HOME"] = "/workspace/outputs/.android"
+            req_env["HOME"] = "/workspace/outputs"
             req_env["JAVA_HOME"] = "/usr/lib/jvm/java-17-openjdk-amd64"
         if plan_check.adapter_id == "go_test_adapter":
             # /tmp tmpfs may be mounted noexec in hardened Docker engines; keep
