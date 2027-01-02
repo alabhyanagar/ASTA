@@ -61,3 +61,5 @@ def test_android_dockerfile_pinned():
     assert "system-images;android-${ANDROID_API_LEVEL};google_apis;x86_64" in text
     assert "asta-worker-android" in text
     assert "USER 1000:1000" in text
+    # slim-bookworm has no groupadd/useradd without passwd.
+    assert "install -y --no-install-recommends passwd" in text
