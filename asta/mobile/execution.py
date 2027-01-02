@@ -235,13 +235,17 @@ def run_mobile_check(
         evidence["emulator_tcg"] = tcg
         if tcg:
             emulator_env["ANDROID_I_WANT_MY_TCG"] = "yes"
-        # -no-metrics/-no-netsim/-no-sim: sandbox has no network, and
-        # netsim/modem/update-check only add boot noise + stalls under
+        # -no-metrics/-no-sim: sandbox has no network, and
+        # metrics/modem/update-check only add boot noise + stalls under
         # TCG (m6a-run-10: modem chardev '::1' resolution failure,
-        # UpdateCheck failure). Flags verified in emulator 37 help.
+        # UpdateCheck failure). Both flags are in emulator help.
+        # NOTE: there is no -no-netsim flag (m6a-run-11: emulator 37
+        # exited 'unknown option: -no-netsim'); netsim/modem noise is
+        # acceptable and the runner's localhost extra_host helps the
+        # modem chardev resolve.
         emulator_argv = [
             tools["emulator"], "-avd", avd_name, "-no-window", "-no-audio",
-            "-no-boot-anim", "-no-metrics", "-no-netsim", "-no-sim",
+            "-no-boot-anim", "-no-metrics", "-no-sim",
             "-gpu", "swiftshader_indirect",
             "-accel", accel,
             "-memory", str(min(check.device.ram_mb, 2048) if tcg
