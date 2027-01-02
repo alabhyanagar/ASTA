@@ -10,7 +10,14 @@ from __future__ import annotations
 from typing import Any
 
 from asta.adapters.manifest import validate_manifest
-from asta.mobile.models import ANDROID_DISK_MB, ANDROID_IMAGE, MAESTRO_VERSION
+from asta.mobile.models import (
+    ANDROID_CPU_CORES,
+    ANDROID_DISK_MB,
+    ANDROID_IMAGE,
+    ANDROID_MAX_PROCESSES,
+    ANDROID_MEMORY_MB,
+    MAESTRO_VERSION,
+)
 
 _OUTPUT_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -87,10 +94,13 @@ def _manifest(adapter_id: str, capability: str, tool: str) -> Any:
             "inferred_unconfirmed": "Inconclusive",
             "unsupported_host_or_feature": "Unsupported",
         },
-        "limits": {"timeout_seconds": 900, "cpu_cores": 2.0,
-                   "memory_mb": 4096 if android else 512,
+        "limits": {"timeout_seconds": 900,
+                   "cpu_cores": ANDROID_CPU_CORES if android else 2.0,
+                   "memory_mb": ANDROID_MEMORY_MB if android else 512,
                    "disk_mb": ANDROID_DISK_MB if android else 128,
-                   "max_processes": 50, "output_mb": 20},
+                   "max_processes": (
+                       ANDROID_MAX_PROCESSES if android else 50),
+                   "output_mb": 20},
         "unsupported_conditions": (
             ("No approved mobile spec checks",
              "AAB artifacts (bundletool deferred; use APK)",

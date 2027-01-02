@@ -50,6 +50,15 @@ MAX_APP_BYTES = 500 * 1024 * 1024
 # disk_limit_exceeded in manual testing). 16 GiB bounds a single
 # emulator run while leaving headroom for AVD growth + screenshots.
 ANDROID_DISK_MB = 16 * 1024
+# Sandbox process/CPU caps for the Android adapter only: Docker's
+# pids_limit counts threads, and qemu (TCG software emulation) +
+# adb + Maestro JVM spawn far more than the generic 50 -- manual run
+# m6a-run-9 died with qemu_thread_create "Resource temporarily
+# unavailable". 1024 pids / 4 cores bound a single emulator run;
+# memory stays 4096 MB in the adapter manifest.
+ANDROID_MAX_PROCESSES = 1024
+ANDROID_CPU_CORES = 4.0
+ANDROID_MEMORY_MB = 4096
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _APP_ID = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$")
 _SECRET = re.compile(

@@ -82,7 +82,7 @@ class AdapterLimits(BaseModel):
     cpu_cores: float = Field(default=2.0, gt=0.0, le=8.0)
     memory_mb: int = Field(default=2048, ge=64, le=8192)
     disk_mb: int = Field(default=1024, ge=16, le=20480)
-    max_processes: int = Field(default=50, ge=1, le=256)
+    max_processes: int = Field(default=50, ge=1, le=1024)
     output_mb: int = Field(default=5, ge=1, le=50)
     junit_max_bytes: int = Field(default=5 * 1024 * 1024, ge=1024, le=50 * 1024 * 1024)
 
