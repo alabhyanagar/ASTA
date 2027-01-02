@@ -320,8 +320,16 @@ def validate_approval_and_execution_bindings(
         )
 
     selected_set = set(selected_types)
+    # Spec-flag opt-in checks (mobile/M5d) were explicitly selected by
+    # the approved spec file, not by --types: the planner includes them
+    # regardless of scope types (limits.spec_selected), so execution
+    # must not silently drop them when their adopted test_type is
+    # outside the selected types (M6a manual run: android/ios mobile
+    # approved but never executed, verdict falsely Passed).
     included_checks = [
-        check for check in plan.get_included_checks() if check.test_type in selected_set
+        check
+        for check in plan.get_included_checks()
+        if check.test_type in selected_set or check.limits.get("spec_selected")
     ]
     if not included_checks:
         raise PreflightError(
@@ -391,6 +399,8 @@ def validate_approval_and_execution_bindings(
             "protocol_adapter",
             "async_adapter",
             "m5d_adapter",
+            "mobile_adapter",
+            "mobile_ios_adapter",
         }:
             raise PreflightError(
                 f"Check '{check.capability_id}' ({check.adapter_id}) carries an auth_session "
@@ -834,12 +844,42 @@ def validate_approval_and_execution_bindings(
                 raise PreflightError(f"Invalid bound M5d specs: {exc}") from exc
             if kind == "db" and "postgres" not in set(spec.get("service_sidecars") or []):
                 raise PreflightError("DB check requires postgres service sidecar bound in plan.")
+        elif check.adapter_id in {"mobile_adapter", "mobile_ios_adapter"}:
+            if spec.get("command_argv") != ["python", "-m", "asta.worker.mobile_worker",
+                                            "--input", "/workspace/outputs/api_input.json"]:
+                raise PreflightError(f"Mobile check '{check.capability_id}' uses an unapproved worker command.")
+            if net_policy.get("allow_metadata_endpoints", False):
+                raise PreflightError("Cloud metadata endpoints cannot be enabled for mobile checks.")
+            # Network isolated unless a declared sidecar is the only target.
+            if net_policy.get("enabled"):
+                targets = net_policy.get("allowed_targets") or []
+                from urllib.parse import urlsplit as _msplit
+                if len(targets) != 1 or (_msplit(str(targets[0])).hostname or "") != "sidecar":
+                    raise PreflightError(
+                        f"Mobile check '{check.capability_id}' network target "
+                        "is not the declared sandbox sidecar (external rejected).")
+            from asta.mobile.models import CAPABILITY_PLATFORM, parse_mobile_check
+            platform = CAPABILITY_PLATFORM.get(check.capability_id)
+            if platform is None or spec.get("mobile_platform") != platform:
+                raise PreflightError(f"Mobile check '{check.capability_id}' platform binding mismatch.")
+            raw_specs = spec.get("checks") or []
+            if not raw_specs:
+                raise PreflightError(f"Mobile check '{check.capability_id}' has no bound spec checks.")
+            try:
+                for sp in raw_specs:
+                    parsed = parse_mobile_check(sp)
+                    if parsed.platform != platform:
+                        raise ValueError(f"check {parsed.id!r} platform mismatch")
+                    if platform == "android" and parsed.app_path not in (spec.get("bound_files") or {}):
+                        raise ValueError(f"check {parsed.id!r} app artifact not hash-bound")
+            except ValueError as exc:
+                raise PreflightError(f"Invalid bound mobile specs: {exc}") from exc
         else:
             raise PreflightError(
                 f"Adapter '{check.adapter_id}' is not permitted for sandboxed execution."
             )
 
-        if check.adapter_id in {"httpx_adapter", "schemathesis_adapter", "security_adapter", "protocol_adapter", "async_adapter", "m5d_adapter"}:
+        if check.adapter_id in {"httpx_adapter", "schemathesis_adapter", "security_adapter", "protocol_adapter", "async_adapter", "m5d_adapter", "mobile_adapter", "mobile_ios_adapter"}:
             continue
 
         lang_binding = boundary_engine.determine_binding(

@@ -82,7 +82,7 @@ class AdapterLimits(BaseModel):
     cpu_cores: float = Field(default=2.0, gt=0.0, le=8.0)
     memory_mb: int = Field(default=2048, ge=64, le=8192)
     disk_mb: int = Field(default=1024, ge=16, le=20480)
-    max_processes: int = Field(default=50, ge=1, le=256)
+    max_processes: int = Field(default=50, ge=1, le=1024)
     output_mb: int = Field(default=5, ge=1, le=50)
     junit_max_bytes: int = Field(default=5 * 1024 * 1024, ge=1024, le=50 * 1024 * 1024)
 
@@ -406,6 +406,12 @@ def __getattr__(name: str):
     elif name == "M5D_ADAPTER_MANIFEST":
         from asta.adapters.m5d_adapter import M5D_ADAPTER_MANIFEST
         return M5D_ADAPTER_MANIFEST
+    elif name == "MOBILE_ADAPTER_MANIFEST":
+        from asta.adapters.mobile_adapter import MOBILE_ADAPTER_MANIFEST
+        return MOBILE_ADAPTER_MANIFEST
+    elif name == "IOS_ADAPTER_MANIFEST":
+        from asta.adapters.mobile_adapter import IOS_ADAPTER_MANIFEST
+        return IOS_ADAPTER_MANIFEST
     raise AttributeError(f"module 'asta.adapters.manifest' has no attribute '{name}'")
 
 
@@ -421,6 +427,7 @@ class AdapterRegistry:
             from asta.adapters.jest_adapter import JEST_ADAPTER_MANIFEST
             from asta.adapters.junit_adapter import JUNIT_ADAPTER_MANIFEST
             from asta.adapters.m5d_adapter import M5D_ADAPTER_MANIFEST
+            from asta.adapters.mobile_adapter import IOS_ADAPTER_MANIFEST, MOBILE_ADAPTER_MANIFEST
             from asta.adapters.mutmut_adapter import MUTMUT_ADAPTER_MANIFEST
             from asta.adapters.playwright_adapter import PLAYWRIGHT_ADAPTER_MANIFEST
             from asta.adapters.protocol_adapter import (
@@ -446,6 +453,8 @@ class AdapterRegistry:
             self.register(PROTOCOL_ADAPTER_MANIFEST)
             self.register(ASYNC_ADAPTER_MANIFEST)
             self.register(M5D_ADAPTER_MANIFEST)
+            self.register(MOBILE_ADAPTER_MANIFEST)
+            self.register(IOS_ADAPTER_MANIFEST)
 
     def register(self, manifest: AdapterManifest | dict[str, Any]) -> AdapterManifest:
         validated = validate_manifest(manifest)

@@ -132,6 +132,8 @@ class RunExecutionSummary:
     protocol_async: dict[str, Any] | None = None
     # M5d aggregate; None for non-M5d plans.
     m5d: dict[str, Any] | None = None
+    # M6a mobile aggregate; None for non-mobile plans.
+    mobile: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -409,6 +411,7 @@ def parse_api_adapter_output(
     plan_check: PlanCheck,
     exit_code: int,
     stdout: str,
+    stderr: str = "",
     duration_seconds: float,
     timed_out: bool,
     killed: bool,
@@ -447,6 +450,11 @@ def parse_api_adapter_output(
         except Exception as exc:
             raw_outcome = "malformed_output"
             reason = f"Invalid API adapter output: {type(exc).__name__}: {exc}"
+            # Surface the worker's own (already redacted) stderr tail:
+            # an import-time crash otherwise hides behind JSONDecodeError.
+            tail = " ".join((stderr or "").strip().splitlines()[-3:])[:500]
+            if tail:
+                reason = f"{reason}; worker stderr: {tail}"
 
     manifest = adapter_registry.get(adapter_id)
     tool_version = manifest.tool_version if manifest is not None else "unknown"

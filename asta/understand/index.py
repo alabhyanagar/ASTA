@@ -107,9 +107,14 @@ def build_index(
     extractor = SymbolContextExtractor(root, char_budget=10_000_000)
     extensions = {**SUPPORTED_EXTENSIONS, **_DOC_EXTENSIONS, **_PROTOCOL_EXTENSIONS}
 
+    from asta.mobile.discovery import is_mobile_discovery_file
+
     candidates: list[Path] = []
     for path in iter_pruned_files(root, ("*",), ignore_dirs=IGNORED_CONTEXT_DIRS):
-        if path.is_file() and path.suffix.lower() in extensions and not path.is_symlink():
+        if not path.is_file() or path.is_symlink():
+            continue
+        rel_posix = path.relative_to(root).as_posix()
+        if path.suffix.lower() in extensions or is_mobile_discovery_file(rel_posix):
             candidates.append(path)
     candidates.sort(key=lambda p: p.relative_to(root).as_posix())
 
@@ -146,7 +151,7 @@ def build_index(
             added += 1
         else:
             changed += 1
-        language = extensions[path.suffix.lower()]
+        language = extensions.get(path.suffix.lower(), "mobile")
         source = raw.decode("utf-8", errors="ignore")
         entry = IndexedFile(
             path=rel,
@@ -159,7 +164,7 @@ def build_index(
         from asta.protocols.discovery import scan_text
 
         entry.protocol_signals = scan_text(rel, source)
-        if language in {"graphql", "proto", "wsdl"}:
+        if language in {"graphql", "proto", "wsdl", "mobile"}:
             pass  # contract file: signals above are the evidence
         elif language == "markdown":
             entry.headings = [

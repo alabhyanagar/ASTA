@@ -146,6 +146,47 @@ def deterministic_candidates(
             )
         )
 
+    # M6a mobile surfaces (evidence-cited, deterministic).
+    _seen_mobile_uc: set[str] = set()
+    for signal in aggregate_signals(index):
+        if signal["group"] not in {"android", "ios", "mobile"}:
+            continue
+        if signal["kind"] in {"android_permission", "android_activity"}:
+            continue  # detail signals; manifest surface gets the use case
+        key = f"{signal['group']}:{signal['kind']}:{signal['file']}"
+        if key in _seen_mobile_uc:
+            continue
+        _seen_mobile_uc.add(key)
+        label = {"android": "Android app", "ios": "iOS app",
+                 "mobile": "Mobile app"}[signal["group"]]
+        add(
+            UseCase(
+                id="",
+                title=f"{label}: {signal['name'] or signal['file']}",
+                goal=(
+                    f"Verify the {label.lower()} main user journey "
+                    "(launch, tap/type, assert visible) via an approved "
+                    "--mobile-check spec with user-confirmed expectations"
+                ),
+                flows=[
+                    "Install/launch the app on an emulator (Android) or "
+                    "simulator (iOS, macOS only)",
+                    "Exercise the main journey and assert visible outcomes",
+                ],
+                evidence=[
+                    Evidence(
+                        file=signal["file"],
+                        line_start=signal["line"],
+                        symbol=signal["name"] or None,
+                        note=f"{signal['kind']} discovery evidence",
+                    )
+                ],
+                confidence="high",
+                source="code",
+                candidate_ids=[_candidate_id("mobile", key)],
+            )
+        )
+
     # Black-box pages/forms (observed; confidence capped at medium).
     for page in pages or []:
         url = str(getattr(page, "url", "") or "")

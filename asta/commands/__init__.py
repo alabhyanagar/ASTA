@@ -8,6 +8,7 @@ from asta.commands.cases import sta_cases
 from asta.commands.codegen import sta_codegen
 from asta.commands.defects import sta_defects
 from asta.commands.diff import sta_diff
+from asta.commands.doctor import sta_doctor
 from asta.commands.draft import sta_draft
 from asta.commands.explore import sta_explore
 from asta.commands.fix import sta_fix
@@ -68,4 +69,5 @@ __all__ = [
     "sta_defects",
     "sta_retest",
     "sta_mocks",
+    "sta_doctor",
 ]

@@ -949,6 +949,36 @@ class CapabilityRegistry:
             "Deterministic Dockerfile/Compose/K8s/Helm/Terraform rules to SARIF with explicit waivers",
             ["security","integration","system"]))
 
+        # M6a: mobile (opt-in spec, emulator-only Android, iOS host gate)
+        def _mobile_cap(cap_id, name, desc, adapter):
+            return Capability(
+                capability_id=cap_id, name=name, description=desc,
+                adapter_id=adapter, test_types=["system", "ui", "integration"],
+                risk_level="medium",
+                signals=[CapabilitySignal(name="mobile_spec", category="config",
+                    required=True,
+                    description="User-approved hash-bound mobile spec file checks")],
+                prerequisites=["Docker worker (asta-worker-android:1.0 for Android)"],
+                supported_os=["linux"], supported_python=">=3.12", version="1.0.0",
+                license="MIT", tool_versions={"maestro": "2.14.0"},
+                evidence_mapping={"all_assertions_pass": "Passed",
+                    "any_assertion_fail": "Failed",
+                    "transport_or_environment_error": "Error",
+                    "inferred_unconfirmed": "Inconclusive",
+                    "unsupported_host_or_feature": "Unsupported"},
+                limits={"timeout_seconds": 1500, "memory_mb": 4096,
+                        "cpu_cores": 2.0, "process_limit": 50, "output_mb": 20},
+                unsupported_conditions=[])
+        self.register(_mobile_cap("android_mobile", "Android Mobile Testing",
+            "Maestro user journeys on a headless Android emulator in the "
+            "asta-worker-android image (never a host/personal device); "
+            "screenshots + logcat evidence; not live-verified until user "
+            "manual test", "mobile_adapter"))
+        self.register(_mobile_cap("ios_mobile", "iOS Mobile Testing (host-gated)",
+            "iOS journeys are unsupported without macOS + Xcode simulator; "
+            "labelled unsupported with reason, never fake-passed",
+            "mobile_ios_adapter"))
+
     def register(self, capability: Capability) -> None:
         """Register a capability in the registry."""
         self.capabilities[capability.capability_id] = capability
@@ -1181,6 +1211,10 @@ class ApplicabilityEvaluator:
                 or bool((payload.get(kind) or {}).get("enabled"))
                 for kind in ("db", "authz", "load", "dast", "zap", "iac")
             )
+
+        elif signal.name == "mobile_spec":
+            payload = authorization_manifest.get("mobile") or {}
+            return bool(payload.get("checks"))
 
         elif signal.name == "assertion_definitions":
             assertions = authorization_manifest.get("api_assertions", [])

@@ -238,6 +238,10 @@ def sta_run(
         if isinstance(m5d_summary, dict):
             for line in m5d_summary.get("summary_lines") or []:
                 click.echo(f"  {line}")
+        mobile_summary = getattr(summary, "mobile", None)
+        if isinstance(mobile_summary, dict):
+            for line in mobile_summary.get("summary_lines") or []:
+                click.echo(f"  {line}")
         mocks = getattr(summary, "mocks", None)
         if isinstance(mocks, dict):
             journal = mocks.get("journal") or []

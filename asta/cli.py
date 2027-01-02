@@ -20,6 +20,7 @@ from asta.commands import (
     sta_codegen,
     sta_defects,
     sta_diff,
+    sta_doctor,
     sta_draft,
     sta_explore,
     sta_fix,
@@ -117,6 +118,7 @@ cli.add_command(sta_codegen)
 cli.add_command(sta_defects)
 cli.add_command(sta_retest)
 cli.add_command(sta_mocks)
+cli.add_command(sta_doctor)
 
 
 def main() -> None:

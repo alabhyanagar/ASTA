@@ -114,6 +114,10 @@ def scan_text(rel_path: str, source: str) -> list[dict[str, Any]]:
     for sig in scan_m5d_text(rel_path, source):
         if sig not in signals:
             signals.append(sig)
+    from asta.mobile.discovery import scan_mobile_text
+    for sig in scan_mobile_text(rel_path, source):
+        if sig not in signals and len(signals) < MAX_SIGNALS_PER_FILE:
+            signals.append(sig)
     return signals
 
 

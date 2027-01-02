@@ -8,7 +8,6 @@ only from protocol responses and asserted outcomes — never from AI.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import sys
@@ -24,68 +23,31 @@ from asta.protocols.models import (
     aggregate_results,
     finalize_check_result,
 )
+from asta.spec_files import (
+    MAX_SOURCE_FILE_BYTES,
+    SOURCE_ROOT,
+    load_bound_source_file,
+    scrub_secrets,
+    verify_spec_files,
+)
 from asta.worker.egress import EgressPolicyValidator, NetworkPhase, TargetPolicy
 
+# Hash-bound spec helpers live in asta.spec_files (stdlib only) so the
+# mobile worker can use them in the minimal Android runner image;
+# re-exported here for existing protocol/m5d callers.
 MAX_INPUT_BYTES = 2 * 1024 * 1024
-MAX_SOURCE_FILE_BYTES = 2 * 1024 * 1024
-SOURCE_ROOT = Path("/workspace/source")
 
-
-def load_bound_source_file(
-    rel: str, bound_files: dict[str, str], *, source_root: Path | None = None
-) -> bytes:
-    """Read a hash-bound schema/WSDL/proto file from the read-only mount."""
-    root = (source_root or SOURCE_ROOT).resolve()
-    candidate = (root / Path(*str(rel).split("/"))).resolve()
-    if root not in candidate.parents or not candidate.is_file():
-        raise ValueError(f"bound file must be inside the read-only source mount: {rel!r}")
-    raw = candidate.read_bytes()
-    if not raw or len(raw) > MAX_SOURCE_FILE_BYTES:
-        raise ValueError(f"bound file {rel!r} is empty or exceeds 2 MiB")
-    expected = (bound_files or {}).get(rel)
-    if not expected or hashlib.sha256(raw).hexdigest() != expected:
-        raise ValueError(f"bound file {rel!r} hash differs from the approved plan")
-    return raw
-
-
-def verify_spec_files(
-    spec_files: list[dict[str, Any]], *, source_root: Path | None = None
-) -> None:
-    root = (source_root or SOURCE_ROOT).resolve()
-    for entry in spec_files or []:
-        rel = str(entry.get("file") or "")
-        candidate = (root / Path(*rel.split("/"))).resolve()
-        if root not in candidate.parents or not candidate.is_file():
-            raise ValueError(f"spec file missing from source mount: {rel!r}")
-        raw = candidate.read_bytes()
-        if len(raw) > MAX_SOURCE_FILE_BYTES:
-            raise ValueError(f"spec file {rel!r} exceeds 2 MiB")
-        if hashlib.sha256(raw).hexdigest() != entry.get("sha256"):
-            raise ValueError(
-                f"spec file {rel!r} changed after approval; regenerate the plan"
-            )
+__all__ = [
+    "MAX_INPUT_BYTES", "MAX_SOURCE_FILE_BYTES", "SOURCE_ROOT",
+    "WorkerContext", "load_bound_source_file", "resolve_target_url",
+    "run_payload", "scrub_secrets", "verify_spec_files",
+]
 
 
 def resolve_target_url(base_url: str, target: str) -> str:
     if target.startswith(("http://", "https://", "ws://", "wss://", "grpc://", "grpcs://")):
         return target
     return urljoin(base_url.rstrip("/") + "/", target.lstrip("/"))
-
-
-def scrub_secrets(value: Any, secrets_values: list[str]) -> Any:
-    needles = [s for s in secrets_values if s]
-    if not needles:
-        return value
-    if isinstance(value, str):
-        out = value
-        for needle in needles:
-            out = out.replace(needle, "REDACTED")
-        return out
-    if isinstance(value, dict):
-        return {scrub_secrets(k, needles): scrub_secrets(v, needles) for k, v in value.items()}
-    if isinstance(value, list):
-        return [scrub_secrets(v, needles) for v in value]
-    return value
 
 
 class WorkerContext:

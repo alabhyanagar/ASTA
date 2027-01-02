@@ -3,7 +3,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 
 import { apiRequest } from '../api/client';
 import { streamSse } from '../api/sse';
-import type { AsyncResults, LeaseRow, MutationResults, ProtocolAsyncResult, ProtocolResults, M5dResults, RunCaseReport, RunCaseRow, RunCheckRow, RunDetail, RunMocks } from '../api/types';
+import type { AsyncResults, LeaseRow, MutationResults, ProtocolAsyncResult, ProtocolResults, M5dResults, MobileResults, RunCaseReport, RunCaseRow, RunCheckRow, RunDetail, RunMocks } from '../api/types';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { StatusBadge } from '../components/StatusBadge';
 
@@ -19,6 +19,7 @@ export function RunDetailPage() {
   const [protocol, setProtocol] = useState<ProtocolResults | null>(null);
   const [asyncResults, setAsyncResults] = useState<AsyncResults | null>(null);
   const [m5d, setM5d] = useState<M5dResults | null>(null);
+  const [mobile, setMobile] = useState<MobileResults | null>(null);
   const [expandedCase, setExpandedCase] = useState<string | null>(null);
   const [announcement, setAnnouncement] = useState('');
   const [error, setError] = useState<unknown>(null);
@@ -60,6 +61,9 @@ export function RunDetailPage() {
         void apiRequest<M5dResults>(
           `/api/v1/runs/${encodeURIComponent(runId)}/m5d`,
         ).then(setM5d).catch(() => setM5d(null));
+        void apiRequest<MobileResults>(
+          `/api/v1/runs/${encodeURIComponent(runId)}/mobile`,
+        ).then(setMobile).catch(() => setMobile(null));
       }
       return data;
     } catch (err) {
@@ -533,6 +537,26 @@ export function RunDetailPage() {
         ) : (
           <p>No DB/AuthZ/load/DAST/IaC results in this run. Plan with
             db/authz/load/dast spec files or IaC, approve, and run.</p>
+        )}
+      </div>
+
+      <div className="card">
+        <h2>Mobile</h2>
+        {mobile?.measured ? (
+          <>
+            {(mobile.summary_lines || []).map((line) => (
+              <p key={line}>{line}</p>
+            ))}
+            {Object.values(mobile.groups || {}).flatMap((g) => g.results || []).map((result) => (
+              <div key={`${result.kind}:${result.id}`}>
+                <h3>{result.kind}: {result.name} ({result.id}) — {result.status}</h3>
+                {result.first_error ? <p>First error: {result.first_error}</p> : null}
+              </div>
+            ))}
+          </>
+        ) : (
+          <p>No mobile results in this run. Plan with a --mobile-check spec
+            file, approve, and run. iOS is unsupported without macOS + Xcode.</p>
         )}
       </div>
 

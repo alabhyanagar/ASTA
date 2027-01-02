@@ -244,6 +244,10 @@ def bind_execution_specs(
         SecurityAdapter,
     )
 
+    # Spec-flag opt-in marker must survive the per-adapter limits
+    # overwrite below; execution preflight uses it to keep approved
+    # spec checks (mobile/M5d) regardless of --types.
+    _spec_selected = {id(c) for c in checks if c.limits.get("spec_selected")}
     authorization_manifest = authorization_manifest or {}
     visual_cfg = authorization_manifest.get("visual_config")
     api = authorization_manifest.get("api_execution") or {}
@@ -303,6 +307,113 @@ def bind_execution_specs(
             if check.adapter_id == "playwright_adapter"
             else PYTEST_ADAPTER_MANIFEST.limits.timeout_seconds,
         )
+        if check.adapter_id in {"mobile_adapter", "mobile_ios_adapter"}:
+            if check.state != "included":
+                continue
+            import hashlib as _hashlib
+
+            from asta.adapters.mobile_adapter import (
+                IOS_ADAPTER_MANIFEST,
+                MOBILE_ADAPTER_MANIFEST,
+            )
+            from asta.mobile.models import (
+                ANDROID_IMAGE,
+                CAPABILITY_PLATFORM,
+                MAESTRO_VERSION,
+                MAX_APP_BYTES,
+            )
+
+            platform = CAPABILITY_PLATFORM[check.capability_id]
+            manifest = (MOBILE_ADAPTER_MANIFEST if platform == "android"
+                        else IOS_ADAPTER_MANIFEST)
+            payload = authorization_manifest.get("mobile") or {}
+            specs = [s for s in (payload.get("checks") or [])
+                     if s.get("platform") == platform]
+            if not specs:
+                check.state = "excluded"
+                check.reason = f"Excluded: no approved {platform} mobile checks in this plan"
+                continue
+            refs = sorted({str(s["credential_reference"]) for s in specs
+                           if s.get("credential_reference")})
+            if len(refs) > 1:
+                check.state = "blocked"
+                check.reason = ("Blocked: one mobile check group supports one "
+                    f"credential_reference, got {len(refs)}; split spec files.")
+                continue
+            # Hash-bind app artifacts (APK/AAB/.app/.ipa) inside the project.
+            bound_files: dict[str, str] = {}
+            blocked = None
+            for s in specs:
+                rel = s.get("app_path")
+                if not rel or rel in bound_files:
+                    continue
+                candidate = (source_path / Path(*str(rel).split("/"))).resolve()
+                try:
+                    candidate.relative_to(source_path.resolve())
+                except ValueError:
+                    blocked = f"Blocked: app_path escapes the project: {rel!r}"
+                    break
+                if not candidate.is_file():
+                    blocked = (f"Blocked: app artifact not found in project: "
+                               f"{rel!r}; build/copy the APK there and re-plan")
+                    break
+                if candidate.stat().st_size > MAX_APP_BYTES:
+                    blocked = f"Blocked: app artifact exceeds 500 MiB cap: {rel!r}"
+                    break
+                digest = _hashlib.sha256()
+                with candidate.open("rb") as fh:
+                    for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                bound_files[str(rel)] = digest.hexdigest()
+            if blocked:
+                check.state = "blocked"
+                check.reason = blocked
+                continue
+            total_timeout = int(min(
+                1500, sum(float(s.get("timeout_seconds", 900)) for s in specs) + 180))
+            limits_dict = _limits_from_manifest(manifest, timeout_override=total_timeout)
+            # Network isolated by default; only a declared app sidecar
+            # (mock/backend under test) is reachable, at alias-at-create.
+            if sidecar_cfg.get("enabled"):
+                port = int(sidecar_cfg.get("port", 8000) or 8000)
+                origin = "http://sidecar" if port == 80 else f"http://sidecar:{port}"
+                target_url = f"{origin}/"
+                allowed_targets = [origin]
+                network_policy = {"enabled": True, "allowed_targets": allowed_targets,
+                    "allowed_hosts": [], "allow_dns": True,
+                    "allow_private_targets": True, "allow_loopback_targets": False}
+            else:
+                target_url = "mobile://emulator" if platform == "android" else "mobile://ios-host-gate"
+                network_policy = {"enabled": False, "allowed_targets": [],
+                    "allowed_hosts": [], "allow_dns": False,
+                    "allow_private_targets": False, "allow_loopback_targets": False}
+            check.target = target_url
+            check.limits = dict(limits_dict)
+            spec_payload = {
+                "schema_version": "1.0", "adapter_id": check.adapter_id,
+                "adapter_version": "1.0.0", "capability_id": check.capability_id,
+                "tool_name": manifest.tool_name,
+                "tool_versions": {"maestro": MAESTRO_VERSION,
+                                  "python": manifest.supported_runtime},
+                "command_argv": ["python", "-m", "asta.worker.mobile_worker",
+                                 "--input", "/workspace/outputs/api_input.json"],
+                "source_path": resolved_source, "target": target_url,
+                "target_url": target_url, "mobile_platform": platform,
+                "checks": specs,
+                "spec_files": list(payload.get("files") or []),
+                "bound_files": bound_files,
+                "worker_image": ANDROID_IMAGE if platform == "android" else None,
+                "credential_reference": refs[0] if refs else None,
+                "credential_settings": {"header": "Authorization", "prefix": "Bearer "},
+                "network_policy": network_policy,
+                "limits": limits_dict, "expectation_source": "user_criteria",
+                "evidence_requirements": ["adapter_output", "screenshots", "logcat"],
+            }
+            if sidecar_cfg.get("enabled"):
+                spec_payload["sidecar"] = sidecar_cfg
+            check.execution_spec = spec_payload
+            continue
+
         if check.adapter_id == "m5d_adapter":
             if check.state != "included":
                 continue
@@ -1736,4 +1847,7 @@ def bind_execution_specs(
                 f"target project: {', '.join(missing)}"
             )
 
+    for check in checks:
+        if id(check) in _spec_selected:
+            check.limits = {**check.limits, "spec_selected": True}
     return checks

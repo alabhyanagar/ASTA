@@ -150,6 +150,8 @@ class PlanProvenance:
     async_checks: dict | None = None
     # M5d: approved db/authz/load/dast/iac spec payloads (hash-bound)
     m5d: dict | None = None
+    # M6a: approved mobile spec payload (hash-bound when opted in)
+    mobile: dict | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -199,6 +201,7 @@ def compute_plan_content_hash(checks: list[PlanCheck], provenance: Any) -> str:
         **({"mocks": _prov("mocks")} if _prov("mocks") is not None else {}),
         **({"protocol": _prov("protocol")} if _prov("protocol") is not None else {}),
         **({"async_checks": _prov("async_checks")} if _prov("async_checks") is not None else {}),
+        **({"mobile": _prov("mobile")} if _prov("mobile") is not None else {}),
         "checks": [
             {
                 "key": c.key,
@@ -422,6 +425,9 @@ class DeterministicPlanner:
         checks = self._apply_m5d_opt_in(
             checks, project_scope, authorization_manifest
         )
+        checks = self._apply_mobile_opt_in(
+            checks, project_scope, authorization_manifest
+        )
         if mutation_config is not None:
             # Bind the resolved config for spec binding/provenance without
             # mutating the caller's manifest.
@@ -588,6 +594,7 @@ class DeterministicPlanner:
             protocol=authorization_manifest.get("protocol"),
             async_checks=authorization_manifest.get("async_checks"),
             m5d=authorization_manifest.get("m5d"),
+            mobile=authorization_manifest.get("mobile"),
         )
 
         # Compute content hash
@@ -942,6 +949,50 @@ class DeterministicPlanner:
                 )
         return checks
 
+    @staticmethod
+    def _apply_mobile_opt_in(checks, project_scope, authorization_manifest):
+        """Gate M6a mobile checks on approved spec files (opt-in, reasoned).
+
+        Spec-flag opt-in IS the selection (M5d lesson): approved mobile
+        checks are included regardless of --types, adopting a valid type,
+        never silently dropped by the scope filter.
+        """
+        from asta.mobile.models import (
+            CAPABILITY_PLATFORM,
+            MOBILE_TYPES,
+            ios_host_gate,
+        )
+
+        payload = authorization_manifest.get("mobile") or {}
+        all_specs = payload.get("checks") or []
+        for check in checks:
+            platform = CAPABILITY_PLATFORM.get(check.capability_id)
+            if not platform:
+                continue
+            check.technique = "mobile_test"
+            check.domain = "mobile"
+            specs = [s for s in all_specs if s.get("platform") == platform]
+            selected = [t for t in MOBILE_TYPES if t in project_scope.types]
+            if not specs:
+                check.state = "excluded"
+                check.reason = (
+                    f"{platform} mobile checks are opt-in: re-plan with "
+                    f"--mobile-check <spec-file> containing approved "
+                    f"{platform} checks (not measured until then)")
+            else:
+                check.test_type = selected[0] if selected else MOBILE_TYPES[0]
+                check.limits = {**check.limits, "spec_selected": True}
+                if check.state != "awaiting_authorization":
+                    check.state = "included"
+                gate = (f" iOS host gate: {ios_host_gate()}."
+                        if platform == "ios"
+                        else " Emulator-only; never a host/personal device.")
+                check.reason = (
+                    f"Included via --mobile-check ({len(specs)} approved "
+                    f"{platform} check(s); specs/app hash/caps/credential "
+                    f"refs bound in plan hash).{gate}")
+        return checks
+
     def _apply_scope_filter(
         self, checks: list[PlanCheck], project_scope: ProjectScope
     ) -> list[PlanCheck]:
@@ -988,6 +1039,7 @@ class DeterministicPlanner:
         protocol: dict | None = None,
         async_checks: dict | None = None,
         m5d: dict | None = None,
+        mobile: dict | None = None,
     ) -> PlanProvenance:
         """Generate provenance information."""
         evidence_sources = ["inspection", "capability_registry"]
@@ -1037,6 +1089,7 @@ class DeterministicPlanner:
             protocol=protocol,
             async_checks=async_checks,
             m5d=m5d,
+            mobile=mobile,
         )
 
     @staticmethod

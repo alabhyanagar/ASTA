@@ -203,6 +203,7 @@ REPORT_JSON_SCHEMA: dict[str, Any] = {
         "mutation": {"$ref": "#/$defs/mutation"},
         "protocol_async": {"type": "object"},
         "m5d": {"type": "object"},
+        "mobile": {"type": "object"},
         "quality_gates": {"$ref": "#/$defs/quality_gates_result"},
         "ai_diagnosis": {"$ref": "#/$defs/ai_diagnosis"},
         "triage": {"$ref": "#/$defs/triage_summary"},
@@ -2373,6 +2374,12 @@ class ReportComposer:
         if measured_m5d is None and summary.get("m5d") is not None:
             integrity_issues.append(
                 "Stored M5d results failed validation and were not included.")
+        from asta.mobile.reporting import validate_mobile_summary
+
+        measured_mobile = validate_mobile_summary(summary.get("mobile"))
+        if measured_mobile is None and summary.get("mobile") is not None:
+            integrity_issues.append(
+                "Stored mobile results failed validation and were not included.")
 
         # Bound quality-gate outcome (ASTA-210): sanitized passthrough so an
         # advisory breach (fail_on_gate_breach=false) is visible in reports.
@@ -2567,6 +2574,7 @@ class ReportComposer:
                 if measured_protocol_async is not None else {}
             ),
             **({"m5d": measured_m5d} if measured_m5d is not None else {}),
+            **({"mobile": measured_mobile} if measured_mobile is not None else {}),
             **(
                 {"quality_gates": measured_quality_gates}
                 if measured_quality_gates is not None
@@ -3284,6 +3292,11 @@ class ReportComposer:
             from asta.m5d.reporting import render_markdown_lines as _m5d_md
 
             lines.extend(_m5d_md(m5d_obj))
+        mobile_obj = report.get("mobile")
+        if isinstance(mobile_obj, dict):
+            from asta.mobile.reporting import render_markdown_lines as _mobile_md
+
+            lines.extend(_mobile_md(mobile_obj))
         gates_obj = report.get("quality_gates")
         if isinstance(gates_obj, dict):
             if gates_obj.get("passed"):
@@ -3576,6 +3589,11 @@ class ReportComposer:
             from asta.m5d.reporting import render_html_section as _m5d_html
 
             protocol_async_section += _m5d_html(_m5d)
+        _mobile = report.get("mobile") if isinstance(report, dict) else None
+        if isinstance(_mobile, dict):
+            from asta.mobile.reporting import render_html_section as _mobile_html
+
+            protocol_async_section += _mobile_html(_mobile)
 
         ai_diag = report.get("ai_diagnosis")
         ai_diagnosis_panel = ""
