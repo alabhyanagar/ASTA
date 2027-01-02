@@ -397,6 +397,12 @@ def __getattr__(name: str):
     elif name == "SECURITY_ADAPTER_MANIFEST":
         from asta.adapters.security_adapter import SECURITY_ADAPTER_MANIFEST
         return SECURITY_ADAPTER_MANIFEST
+    elif name == "PROTOCOL_ADAPTER_MANIFEST":
+        from asta.adapters.protocol_adapter import PROTOCOL_ADAPTER_MANIFEST
+        return PROTOCOL_ADAPTER_MANIFEST
+    elif name == "ASYNC_ADAPTER_MANIFEST":
+        from asta.adapters.protocol_adapter import ASYNC_ADAPTER_MANIFEST
+        return ASYNC_ADAPTER_MANIFEST
     raise AttributeError(f"module 'asta.adapters.manifest' has no attribute '{name}'")
 
 
@@ -413,6 +419,10 @@ class AdapterRegistry:
             from asta.adapters.junit_adapter import JUNIT_ADAPTER_MANIFEST
             from asta.adapters.mutmut_adapter import MUTMUT_ADAPTER_MANIFEST
             from asta.adapters.playwright_adapter import PLAYWRIGHT_ADAPTER_MANIFEST
+            from asta.adapters.protocol_adapter import (
+                ASYNC_ADAPTER_MANIFEST,
+                PROTOCOL_ADAPTER_MANIFEST,
+            )
             from asta.adapters.pytest_adapter import PYTEST_ADAPTER_MANIFEST
             from asta.adapters.schemathesis_adapter import SCHEMATHESIS_ADAPTER_MANIFEST
             from asta.adapters.security_adapter import SECURITY_ADAPTER_MANIFEST
@@ -429,6 +439,8 @@ class AdapterRegistry:
             self.register(SECURITY_ADAPTER_MANIFEST)
             self.register(MUTMUT_ADAPTER_MANIFEST)
             self.register(STRYKER_ADAPTER_MANIFEST)
+            self.register(PROTOCOL_ADAPTER_MANIFEST)
+            self.register(ASYNC_ADAPTER_MANIFEST)
 
     def register(self, manifest: AdapterManifest | dict[str, Any]) -> AdapterManifest:
         validated = validate_manifest(manifest)

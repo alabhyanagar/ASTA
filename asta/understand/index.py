@@ -24,6 +24,11 @@ from asta.understand.models import CodeIndex, IndexedFile, IndexStats
 MAX_FILE_BYTES = 512 * 1024
 DEFAULT_MAX_FILES = 5000
 _DOC_EXTENSIONS = {".md": "markdown"}
+# M5c: protocol contract files are indexed for discovery evidence.
+_PROTOCOL_EXTENSIONS = {
+    ".graphql": "graphql", ".graphqls": "graphql",
+    ".proto": "proto", ".wsdl": "wsdl",
+}
 _TEST_DIR_NAMES = {"tests", "test", "__tests__", "spec", "specs"}
 _JS_IMPORT_RE = re.compile(r"""(?:from|require\()\s*['"]([^'"]+)['"]""")
 _JS_TEST_RE = re.compile(r"""\b(?:it|test|describe)\s*\(\s*['"`]([^'"`]+)['"`]""")
@@ -100,7 +105,7 @@ def build_index(
     root = Path(root).resolve()
     prev_map = {} if (rebuild or previous is None) else previous.file_map()
     extractor = SymbolContextExtractor(root, char_budget=10_000_000)
-    extensions = {**SUPPORTED_EXTENSIONS, **_DOC_EXTENSIONS}
+    extensions = {**SUPPORTED_EXTENSIONS, **_DOC_EXTENSIONS, **_PROTOCOL_EXTENSIONS}
 
     candidates: list[Path] = []
     for path in iter_pruned_files(root, ("*",), ignore_dirs=IGNORED_CONTEXT_DIRS):
@@ -151,7 +156,12 @@ def build_index(
             content_hash=digest,
             is_test=is_test_path(rel),
         )
-        if language == "markdown":
+        from asta.protocols.discovery import scan_text
+
+        entry.protocol_signals = scan_text(rel, source)
+        if language in {"graphql", "proto", "wsdl"}:
+            pass  # contract file: signals above are the evidence
+        elif language == "markdown":
             entry.headings = [
                 _scrub(m.group(1).strip())[:160]
                 for line in source.splitlines()
@@ -191,6 +201,7 @@ def build_index(
         schemas=sum(len(f.schemas) for f in files),
         test_files=sum(1 for f in files if f.is_test),
         tests=sum(len(f.test_names) for f in files),
+        protocol_signals=sum(len(f.protocol_signals) for f in files),
     )
     return CodeIndex(
         project_id=project_id,

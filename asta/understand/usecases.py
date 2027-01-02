@@ -97,6 +97,55 @@ def deterministic_candidates(
                 )
             )
 
+    # M5c protocol/async surfaces (evidence-cited, deterministic).
+    from asta.protocols.discovery import aggregate_signals
+
+    _seen_signal_uc: set[str] = set()
+    for signal in aggregate_signals(index):
+        if signal["kind"] in {
+            "graphql_root_type", "grpc_method", "soap_operation",
+            "redis_usage", "kafka_usage",
+        }:
+            continue  # detail signals; parent surface gets the use case
+        key = f"{signal['group']}:{signal['kind']}:{signal['file']}:{signal['name']}"
+        if key in _seen_signal_uc:
+            continue
+        _seen_signal_uc.add(key)
+        group = signal["group"]
+        label = {
+            "graphql": "GraphQL API", "websocket": "WebSocket endpoint",
+            "soap": "SOAP service", "grpc": "gRPC service",
+            "async": "Async task",
+        }.get(group, group)
+        name = signal["name"] or signal["file"]
+        add(
+            UseCase(
+                id="",
+                title=f"{label}: {name}",
+                goal=(
+                    f"Verify the {label.lower()} {name} behaves per its "
+                    "contract (protocol/async check with user-confirmed "
+                    "expected values)"
+                ),
+                flows=[
+                    f"Exercise {name} via an approved "
+                    + ("async trigger/outcome" if group == "async" else f"{group} check"),
+                    "Verify response/outcome against confirmed expectations",
+                ],
+                evidence=[
+                    Evidence(
+                        file=signal["file"],
+                        line_start=signal["line"],
+                        symbol=signal["name"] or None,
+                        note=f"{signal['kind']} discovery evidence",
+                    )
+                ],
+                confidence="high",
+                source="code",
+                candidate_ids=[_candidate_id("protocol", key)],
+            )
+        )
+
     # Black-box pages/forms (observed; confidence capped at medium).
     for page in pages or []:
         url = str(getattr(page, "url", "") or "")

@@ -244,6 +244,8 @@ class AstaMCPService:
         requires_mocks: list[str] | None = None,
         mock_expect: list[str] | None = None,
         mock_runtime: str = "builtin",
+        protocol_checks: list[str] | None = None,
+        async_checks: list[str] | None = None,
     ) -> dict[str, Any]:
         """Generate and persist a content-hashed test plan via DeterministicPlanner."""
         if from_run_id is not None and not propose_next:
@@ -477,9 +479,71 @@ class AstaMCPService:
         selected_techniques = [
             str(x).strip().lower() for x in (techniques or []) if str(x).strip()
         ]
-        if selected_techniques and selected_techniques != ["mutation"]:
+        unknown_techniques = [
+            t for t in selected_techniques
+            if t not in {"mutation", "protocol", "async"}
+        ]
+        if unknown_techniques:
             return {"ok": False, "status": "invalid_usage",
-                    "error": "Valid plan techniques: mutation."}
+                    "error": "Valid plan techniques: mutation, protocol, async."}
+        if protocol_checks and "protocol" not in selected_techniques:
+            selected_techniques = [*selected_techniques, "protocol"]
+        if async_checks and "async" not in selected_techniques:
+            selected_techniques = [*selected_techniques, "async"]
+        if "protocol" in selected_techniques and not protocol_checks:
+            return {"ok": False, "status": "invalid_usage",
+                    "error": "techniques=['protocol'] requires protocol_checks "
+                             "(approved spec files inside the project)."}
+        if "async" in selected_techniques and not async_checks:
+            return {"ok": False, "status": "invalid_usage",
+                    "error": "techniques=['async'] requires async_checks "
+                             "(approved spec files inside the project)."}
+        if "protocol" in selected_techniques and not (
+                {"api", "integration", "system"} & set(project.scope.types)):
+            return {"ok": False, "status": "invalid_usage",
+                    "error": "Technique 'protocol' is valid for "
+                             "api/integration/system only."}
+        if "async" in selected_techniques and not (
+                {"integration", "system"} & set(project.scope.types)):
+            return {"ok": False, "status": "invalid_usage",
+                    "error": "Technique 'async' is valid for "
+                             "integration/system only."}
+        protocol_manifest = None
+        async_manifest = None
+        if protocol_checks or async_checks:
+            from asta.protocols.models import (
+                load_async_spec_file,
+                load_protocol_spec_file,
+                merge_spec_payloads,
+                validate_spec_targets,
+            )
+
+            try:
+                if protocol_checks:
+                    protocol_manifest = merge_spec_payloads(
+                        [load_protocol_spec_file(
+                            Path(raw), source_root=Path(project.source_path))
+                         for raw in protocol_checks], kind="protocol")
+                if async_checks:
+                    async_manifest = merge_spec_payloads(
+                        [load_async_spec_file(
+                            Path(raw), source_root=Path(project.source_path))
+                         for raw in async_checks], kind="async")
+                _sidecar_mode = bool(
+                    (api_execution.get("sidecar") or {}).get("enabled"))
+                validate_spec_targets(
+                    protocol_manifest, kind="protocol",
+                    allowed_targets=list(
+                        api_execution.get("allowed_targets") or []),
+                    sidecar_mode=_sidecar_mode)
+                validate_spec_targets(
+                    async_manifest, kind="async",
+                    allowed_targets=list(
+                        api_execution.get("allowed_targets") or []),
+                    sidecar_mode=_sidecar_mode)
+            except ValueError as exc:
+                return {"ok": False, "status": "invalid_usage",
+                        "error": str(exc)}
         if "mutation" in selected_techniques or mutation_paths:
             if "mutation" not in selected_techniques:
                 return {"ok": False, "status": "invalid_usage",
@@ -562,6 +626,10 @@ class AstaMCPService:
             **({"ai_advisory_used": True} if advisory_payload is not None else {}),
             **({"mutation": mutation_manifest} if mutation_manifest else {}),
             **({"mocks": mocks_manifest} if mocks_manifest else {}),
+            **({"protocol": protocol_manifest}
+               if protocol_manifest is not None else {}),
+            **({"async_checks": async_manifest}
+               if async_manifest is not None else {}),
         }
 
         existing_plans = project.list_plans(self.workspace_path)
@@ -1474,6 +1542,38 @@ class AstaMCPService:
         return {"ok": True, "status": "ok",
                 **mutation_payload(self.workspace_path, project, run_id=run_id)}
 
+    def protocol_results(
+        self, path_or_url: str, *, run_id: str | None = None
+    ) -> dict[str, Any]:
+        """Protocol results for a project or run (M5c). Read-only.
+
+        Never executes checks or approves specs via MCP.
+        """
+        from asta.api.routers.protocols import discovery_payload, protocol_payload
+
+        project = Project.load(path_or_url, self.workspace_path)
+        if project is None:
+            return {"ok": False, "status": "not_found", "error": "Project not found."}
+        return {"ok": True, "status": "ok",
+                **protocol_payload(self.workspace_path, project, run_id=run_id),
+                "discovery": discovery_payload(self.workspace_path, project)}
+
+    def async_results(
+        self, path_or_url: str, *, run_id: str | None = None
+    ) -> dict[str, Any]:
+        """Async results for a project or run (M5c). Read-only.
+
+        Never executes checks or approves specs via MCP.
+        """
+        from asta.api.routers.protocols import async_payload, discovery_payload
+
+        project = Project.load(path_or_url, self.workspace_path)
+        if project is None:
+            return {"ok": False, "status": "not_found", "error": "Project not found."}
+        return {"ok": True, "status": "ok",
+                **async_payload(self.workspace_path, project, run_id=run_id),
+                "discovery": discovery_payload(self.workspace_path, project)}
+
     def list_mocks(self, path_or_url: str) -> dict[str, Any]:
         """List mock stubs for a project (M5b). Read-only.
 
@@ -1593,6 +1693,8 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
         requires_mocks: list[str] | None = None,
         mock_expect: list[str] | None = None,
         mock_runtime: str = "builtin",
+        protocol_checks: list[str] | None = None,
+        async_checks: list[str] | None = None,
     ) -> dict[str, Any]:
         """Create and persist a deterministic content-hashed test plan."""
         return service.plan(
@@ -1633,6 +1735,8 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
             requires_mocks=requires_mocks,
             mock_expect=mock_expect,
             mock_runtime=mock_runtime,
+            protocol_checks=protocol_checks,
+            async_checks=async_checks,
         )
 
     @mcp.tool()
@@ -2805,6 +2909,26 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
         Never runs mutation; 'not measured' until a real mutation run.
         """
         return service.mutation_results(path_or_url, run_id=run_id)
+
+    @mcp.tool()
+    def asta_protocol_results(
+        path_or_url: str, run_id: str | None = None
+    ) -> dict[str, Any]:
+        """Protocol (GraphQL/WebSocket/SOAP/gRPC) results (M5c). Read-only.
+
+        Never executes checks or approves specs via MCP.
+        """
+        return service.protocol_results(path_or_url, run_id=run_id)
+
+    @mcp.tool()
+    def asta_async_results(
+        path_or_url: str, run_id: str | None = None
+    ) -> dict[str, Any]:
+        """Async trigger/poll/assert results (M5c). Read-only.
+
+        Never executes checks or approves specs via MCP.
+        """
+        return service.async_results(path_or_url, run_id=run_id)
 
     @mcp.tool()
     def asta_list_mocks(path_or_url: str) -> dict[str, Any]:

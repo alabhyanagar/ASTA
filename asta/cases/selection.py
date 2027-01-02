@@ -20,6 +20,10 @@ TECHNIQUE_TYPES: dict[str, frozenset[str]] = {
     "checklist": MANUAL_TYPES,
     # M5b: mutation measures unit/integration test strength only.
     "mutation": frozenset({"unit", "integration"}),
+    # M5c: protocol checks design api/integration/system cases; async
+    # outcome verification designs integration/system cases.
+    "protocol": frozenset({"api", "integration", "system"}),
+    "async": frozenset({"integration", "system"}),
 }
 
 # Type -> levels at which it can be designed.
@@ -157,6 +161,24 @@ def propose_selection(use_cases: list, index=None) -> Selection:  # type: ignore
             "equivalence/boundary: numeric inputs "
             + ", ".join(sorted(set(numeric_fields))[:4])
         )
+    if index is not None:
+        from asta.protocols.discovery import aggregate_signals
+
+        groups = {sig["group"] for sig in aggregate_signals(index)}
+        if groups & {"graphql", "websocket", "soap", "grpc"}:
+            if "api" not in types:
+                types.append("api")
+            techniques.append("protocol")
+            reasons.append(
+                "protocol: non-REST evidence indexed ("
+                + ", ".join(sorted(groups & {"graphql", "websocket", "soap", "grpc"}))
+                + ")"
+            )
+        if "async" in groups:
+            if "integration" not in types:
+                types.append("integration")
+            techniques.append("async")
+            reasons.append("async: Celery/Redis/Kafka evidence indexed")
     if has_flows and any(
         t in TECHNIQUE_TYPES["state_transition"] for t in types
     ):

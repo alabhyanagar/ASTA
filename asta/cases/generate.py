@@ -309,6 +309,149 @@ def _mutation_cases(uc: UseCase, case_type: str, technique: str,
     )]
 
 
+
+def _signals_for(uc: UseCase, index: CodeIndex | None, groups: set[str]) -> list[dict]:
+    if index is None:
+        return []
+    from asta.protocols.discovery import aggregate_signals
+
+    ev_files = {e.file for e in uc.evidence if e.file}
+    ev_notes = " ".join(e.note or "" for e in uc.evidence)
+    out = []
+    for signal in aggregate_signals(index):
+        if signal["group"] not in groups:
+            continue
+        if signal["file"] in ev_files or signal["kind"] in ev_notes:
+            out.append(signal)
+    return out
+
+
+def _protocol_cases(uc: UseCase, index, case_type: str, technique: str,
+                    selection: Selection) -> list[TestCase]:
+    """Protocol contract cases from discovery evidence (M5c).
+
+    Expected values are inferred until the user confirms them in an
+    approved spec file; without executable evidence the case is a manual
+    checklist, never fake-automated.
+    """
+    signals = _signals_for(uc, index, {"graphql", "websocket", "soap", "grpc"})
+    if not signals:
+        return [TestCase(
+            **{**_base(uc, case_type, technique, selection), "execution": "manual"},
+            title=f"{uc.title}: protocol contract (manual)",
+            steps=[CaseStep(
+                action="Manually exercise the non-REST protocol surface "
+                       "and record request/response evidence",
+                input="no GraphQL/WebSocket/SOAP/gRPC evidence was indexed",
+            )],
+            expected_result=(
+                "Protocol responses match the contract; errors use the "
+                "protocol's own error format (manual judgement)"
+            ),
+            expected_source="inferred", confidence="low",
+        )]
+    cases = []
+    seen_groups: set[str] = set()
+    for signal in signals:
+        group = signal["group"]
+        if group in seen_groups:
+            continue
+        seen_groups.add(group)
+        ev = [Evidence(file=signal["file"], line_start=signal["line"],
+                       symbol=signal["name"] or None,
+                       note=f"{signal['kind']} discovery evidence")]
+        checks = {
+            "graphql": (
+                "schema matches contract; query returns expected data shape/values; "
+                "errors reported in GraphQL errors[]; unauthenticated calls rejected",
+                "Run approved GraphQL checks from a --protocol-check spec file "
+                "(introspection snapshot/diff + query assertions)",
+            ),
+            "websocket": (
+                "connect succeeds; replies match expected messages within timeout; "
+                "close code as expected; unauthenticated connect rejected",
+                "Run approved WebSocket checks from a --protocol-check spec file "
+                "(bounded message exchange)",
+            ),
+            "soap": (
+                "WSDL operations match contract; envelope call returns expected "
+                "XML values; SOAP Fault asserted for invalid input",
+                "Run approved SOAP checks from a --protocol-check spec file "
+                "(WSDL listing + envelope assertions)",
+            ),
+            "grpc": (
+                "reflection lists expected services/methods; unary call returns "
+                "expected fields; error status as expected",
+                "Run approved gRPC checks from a --protocol-check spec file "
+                "(reflection listing + unary assertions)",
+            ),
+        }[group]
+        cases.append(TestCase(
+            **_base(uc, case_type, technique, selection, evidence=ev),
+            title=f"{uc.title}: {group} contract",
+            steps=[CaseStep(action=checks[1], input=signal["citation"])],
+            expected_result=checks[0],
+            expected_source="inferred", confidence="medium",
+        ))
+    return cases
+
+
+def _async_cases(uc: UseCase, index, case_type: str, technique: str,
+                 selection: Selection) -> list[TestCase]:
+    """Async outcome cases: trigger -> observable outcome within a window."""
+    signals = _signals_for(uc, index, {"async"})
+    if not signals:
+        return [TestCase(
+            **{**_base(uc, case_type, technique, selection), "execution": "manual"},
+            title=f"{uc.title}: async outcome (manual)",
+            steps=[CaseStep(
+                action="Manually trigger the background work and observe "
+                       "the outcome; record timing evidence",
+                input="no Celery/Redis/Kafka evidence was indexed",
+            )],
+            expected_result=(
+                "Outcome appears within the agreed window; poison messages "
+                "land in the DLQ (manual judgement)"
+            ),
+            expected_source="inferred", confidence="low",
+        )]
+    ev = [Evidence(file=s["file"], line_start=s["line"],
+                   symbol=s["name"] or None,
+                   note=f"{s['kind']} discovery evidence") for s in signals[:4]]
+    return [
+        TestCase(
+            **_base(uc, case_type, technique, selection, evidence=ev),
+            title=f"{uc.title}: async outcome verified",
+            steps=[
+                CaseStep(action="Trigger the work (HTTP call or publish to "
+                                "Redis/Kafka sidecar) from an approved "
+                                "--async-check spec file"),
+                CaseStep(action="Poll the observable outcome (Redis key/stream, "
+                                "Kafka topic, or HTTP state) until timeout"),
+            ],
+            expected_result=(
+                "Outcome matches the confirmed expectation before the "
+                "approved timeout, with polling evidence recorded"
+            ),
+            expected_source="inferred", confidence="medium",
+        ),
+        TestCase(
+            **_base(uc, case_type, technique, selection, evidence=ev),
+            title=f"{uc.title}: poison message lands in DLQ",
+            steps=[
+                CaseStep(action="Publish a poison message via an approved "
+                                "--async-check spec file"),
+                CaseStep(action="Assert the DLQ topic/stream contains it "
+                                "with the expected error field"),
+            ],
+            expected_result=(
+                "Poison message is dead-lettered (not retried forever, "
+                "not silently dropped)"
+            ),
+            expected_source="inferred", confidence="medium",
+        ),
+    ]
+
 def _manual_cases(uc: UseCase, case_type: str, technique: str,
                   selection: Selection) -> list[TestCase]:
     prompts = {
@@ -366,6 +509,10 @@ def generate_cases(
                         produced += _route_cases(uc, index, case_type, technique, selection)
                     elif technique == "mutation":
                         produced += _mutation_cases(uc, case_type, technique, selection)
+                    elif technique == "protocol":
+                        produced += _protocol_cases(uc, index, case_type, technique, selection)
+                    elif technique == "async":
+                        produced += _async_cases(uc, index, case_type, technique, selection)
                     elif technique == "error_guessing":
                         produced += _route_cases(uc, index, case_type, technique, selection)
                         produced += _flow_cases(uc, case_type, technique, selection)

@@ -114,6 +114,16 @@ async def create_plan(
         mutation_timeout_seconds=payload.mutation_timeout_seconds,
         mutation_per_mutant_timeout_seconds=(
             payload.mutation_per_mutant_timeout_seconds),
+        protocol_checks=(
+            _contain_paths_within(
+                Path(project.source_path), payload.protocol_checks,
+                field_name="protocol_checks")
+            if payload.protocol_checks else None),
+        async_checks=(
+            _contain_paths_within(
+                Path(project.source_path), payload.async_checks,
+                field_name="async_checks")
+            if payload.async_checks else None),
         requires_mocks=payload.requires_mocks,
         mock_expect=payload.mock_expect,
         mock_runtime=payload.mock_runtime,

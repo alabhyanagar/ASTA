@@ -825,6 +825,24 @@ class DeterministicEvaluator:
                 authoritative_oracle=True,
             )
 
+        if raw_outcome == "inconclusive":
+            return AttemptEvaluation(
+                status=AttemptStatus.INCONCLUSIVE,
+                expectation_source=norm_source,
+                reason=failure_reason or "Check outcome inconclusive (nothing verified)",
+                evidence_verified=True,
+                authoritative_oracle=authoritative,
+            )
+
+        if raw_outcome == "unsupported":
+            return AttemptEvaluation(
+                status=AttemptStatus.UNSUPPORTED,
+                expectation_source=norm_source,
+                reason=failure_reason or "Unsupported protocol/async feature",
+                evidence_verified=True,
+                authoritative_oracle=authoritative,
+            )
+
         if raw_outcome == "passed":
             if not raw.get("junit_valid") or int(raw.get("tests_executed", 0)) <= 0:
                 return AttemptEvaluation(

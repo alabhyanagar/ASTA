@@ -388,6 +388,8 @@ def validate_approval_and_execution_bindings(
             "httpx_adapter",
             "schemathesis_adapter",
             "playwright_adapter",
+            "protocol_adapter",
+            "async_adapter",
         }:
             raise PreflightError(
                 f"Check '{check.capability_id}' ({check.adapter_id}) carries an auth_session "
@@ -719,12 +721,95 @@ def validate_approval_and_execution_bindings(
                     raise PreflightError(
                         "OpenAPI specification SHA-256 binding is missing or malformed."
                     )
+        elif check.adapter_id in {"protocol_adapter", "async_adapter"}:
+            expected_argv = [
+                "python", "-m", "asta.worker.protocol_worker",
+                "--input", "/workspace/outputs/api_input.json",
+            ]
+            if spec.get("command_argv") != expected_argv:
+                raise PreflightError(
+                    f"Protocol/async check '{check.capability_id}' uses an "
+                    "unapproved worker command."
+                )
+            if net_policy.get("enabled") is not True or not net_policy.get("allowed_targets"):
+                raise PreflightError(
+                    f"Protocol/async check '{check.capability_id}' lacks an "
+                    "explicit target-scoped egress policy."
+                )
+            if net_policy.get("allow_metadata_endpoints", False):
+                raise PreflightError(
+                    "Cloud metadata endpoints cannot be enabled for protocol/async checks."
+                )
+            target_url = spec.get("target_url")
+            if not isinstance(target_url, str) or not target_url:
+                raise PreflightError(
+                    f"Protocol/async check '{check.capability_id}' has no target URL."
+                )
+            from urllib.parse import urlsplit
+
+            from asta.protocols.models import (
+                AsyncCheckSpec,
+                ProtocolCheckSpec,
+                validate_credential_reference,
+                validate_spec_targets,
+            )
+
+            parsed = urlsplit(target_url)
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname \
+                    or parsed.username or parsed.password:
+                raise PreflightError(
+                    f"Protocol/async check '{check.capability_id}' target URL is invalid."
+                )
+            host = (
+                f"[{parsed.hostname.lower()}]"
+                if ":" in parsed.hostname else parsed.hostname.lower()
+            )
+            port = parsed.port
+            default_port = 443 if parsed.scheme == "https" else 80
+            expected_origin = f"{parsed.scheme}://{host}" + (
+                f":{port}" if port and port != default_port else ""
+            )
+            if net_policy.get("allowed_targets") != [expected_origin]:
+                raise PreflightError(
+                    f"Protocol/async check '{check.capability_id}' target is "
+                    "not exactly bound to its approved origin."
+                )
+            is_async = check.adapter_id == "async_adapter"
+            raw_specs = spec.get("async_checks" if is_async else "protocol_checks") or []
+            if not raw_specs:
+                raise PreflightError(
+                    f"Protocol/async check '{check.capability_id}' has no bound spec checks."
+                )
+            try:
+                model = AsyncCheckSpec if is_async else ProtocolCheckSpec
+                parsed_specs = [model.model_validate(sp) for sp in raw_specs]
+                validate_credential_reference(spec.get("credential_reference"))
+                validate_spec_targets(
+                    {"checks": raw_specs},
+                    kind="async" if is_async else "protocol",
+                    allowed_targets=list(net_policy.get("allowed_targets") or []),
+                    sidecar_mode=bool((spec.get("sidecar") or {}).get("enabled")),
+                )
+            except ValueError as exc:
+                raise PreflightError(
+                    f"Invalid bound protocol/async specs: {exc}"
+                ) from exc
+            if is_async:
+                required = set()
+                for sp in parsed_specs:
+                    required.update(sp.required_sidecars)  # type: ignore[attr-defined]
+                missing = sorted(required - set(spec.get("service_sidecars") or []))
+                if missing:
+                    raise PreflightError(
+                        "Async check requires ASTA service sidecar(s) "
+                        f"{', '.join(missing)} bound in the plan."
+                    )
         else:
             raise PreflightError(
                 f"Adapter '{check.adapter_id}' is not permitted for sandboxed execution."
             )
 
-        if check.adapter_id in {"httpx_adapter", "schemathesis_adapter", "security_adapter"}:
+        if check.adapter_id in {"httpx_adapter", "schemathesis_adapter", "security_adapter", "protocol_adapter", "async_adapter"}:
             continue
 
         lang_binding = boundary_engine.determine_binding(

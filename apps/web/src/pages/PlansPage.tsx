@@ -20,6 +20,8 @@ export function PlansPage() {
   const [mutation, setMutation] = useState(false);
   const [mutationPaths, setMutationPaths] = useState('');
   const [mutationMaxMutants, setMutationMaxMutants] = useState(200);
+  const [protocolChecks, setProtocolChecks] = useState('');
+  const [asyncChecks, setAsyncChecks] = useState('');
   const [requiresMocks, setRequiresMocks] = useState('');
   const [mockExpect, setMockExpect] = useState('');
   const [mockRuntime, setMockRuntime] = useState('builtin');
@@ -94,16 +96,43 @@ export function PlansPage() {
             scope_types: scopeTypes,
             plan_name: planName.trim() || undefined,
             no_ai: true,
-            ...(mutation
-              ? {
-                  techniques: ['mutation'],
-                  mutation_paths: mutationPaths
-                    .split(',')
-                    .map((s) => s.trim())
-                    .filter(Boolean),
-                  mutation_max_mutants: mutationMaxMutants,
-                }
-              : {}),
+            ...(() => {
+              const techniques = [
+                ...(mutation ? ['mutation'] : []),
+                ...(protocolChecks.trim() ? ['protocol'] : []),
+                ...(asyncChecks.trim() ? ['async'] : []),
+              ];
+              return techniques.length
+                ? {
+                    techniques,
+                    ...(mutation
+                      ? {
+                          mutation_paths: mutationPaths
+                            .split(',')
+                            .map((s) => s.trim())
+                            .filter(Boolean),
+                          mutation_max_mutants: mutationMaxMutants,
+                        }
+                      : {}),
+                    ...(protocolChecks.trim()
+                      ? {
+                          protocol_checks: protocolChecks
+                            .split(',')
+                            .map((s) => s.trim())
+                            .filter(Boolean),
+                        }
+                      : {}),
+                    ...(asyncChecks.trim()
+                      ? {
+                          async_checks: asyncChecks
+                            .split(',')
+                            .map((s) => s.trim())
+                            .filter(Boolean),
+                        }
+                      : {}),
+                  }
+                : {};
+            })(),
             ...(requiresMocks.trim()
               ? {
                   requires_mocks: requiresMocks
@@ -247,6 +276,30 @@ export function PlansPage() {
                 />
               </>
             ) : null}
+          </div>
+          <div className="field" style={{ marginBottom: 0 }}>
+            <label htmlFor="protocol-checks">
+              Protocol spec files (JSON/YAML in project, comma-separated;
+              technique protocol, api/integration/system)
+            </label>
+            <input
+              id="protocol-checks"
+              type="text"
+              value={protocolChecks}
+              onChange={(e) => setProtocolChecks(e.target.value)}
+              placeholder="specs/protocol.json"
+            />
+            <label htmlFor="async-checks">
+              Async spec files (JSON/YAML in project, comma-separated;
+              technique async, integration/system)
+            </label>
+            <input
+              id="async-checks"
+              type="text"
+              value={asyncChecks}
+              onChange={(e) => setAsyncChecks(e.target.value)}
+              placeholder="specs/async.json"
+            />
           </div>
           <div className="field" style={{ marginBottom: 0 }}>
             <label htmlFor="requires-mocks">

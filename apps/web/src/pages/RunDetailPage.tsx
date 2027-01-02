@@ -3,7 +3,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 
 import { apiRequest } from '../api/client';
 import { streamSse } from '../api/sse';
-import type { LeaseRow, MutationResults, RunCaseReport, RunCaseRow, RunCheckRow, RunDetail, RunMocks } from '../api/types';
+import type { AsyncResults, LeaseRow, MutationResults, ProtocolAsyncResult, ProtocolResults, RunCaseReport, RunCaseRow, RunCheckRow, RunDetail, RunMocks } from '../api/types';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { StatusBadge } from '../components/StatusBadge';
 
@@ -16,6 +16,8 @@ export function RunDetailPage() {
   const [caseReport, setCaseReport] = useState<RunCaseReport | null>(null);
   const [mutation, setMutation] = useState<MutationResults | null>(null);
   const [runMocks, setRunMocks] = useState<RunMocks | null>(null);
+  const [protocol, setProtocol] = useState<ProtocolResults | null>(null);
+  const [asyncResults, setAsyncResults] = useState<AsyncResults | null>(null);
   const [expandedCase, setExpandedCase] = useState<string | null>(null);
   const [announcement, setAnnouncement] = useState('');
   const [error, setError] = useState<unknown>(null);
@@ -48,6 +50,12 @@ export function RunDetailPage() {
         void apiRequest<RunMocks>(
           `/api/v1/runs/${encodeURIComponent(runId)}/mocks`,
         ).then(setRunMocks).catch(() => setRunMocks(null));
+        void apiRequest<ProtocolResults>(
+          `/api/v1/runs/${encodeURIComponent(runId)}/protocol`,
+        ).then(setProtocol).catch(() => setProtocol(null));
+        void apiRequest<AsyncResults>(
+          `/api/v1/runs/${encodeURIComponent(runId)}/async`,
+        ).then(setAsyncResults).catch(() => setAsyncResults(null));
       }
       return data;
     } catch (err) {
@@ -437,6 +445,68 @@ export function RunDetailPage() {
             Mutation score: not measured. Plan with technique{' '}
             <span className="mono">mutation</span> (unit/integration), approve,
             and run to measure test strength.
+          </p>
+        )}
+      </div>
+
+      <div className="card">
+        <h2>Protocol &amp; Async</h2>
+        {protocol?.measured || asyncResults?.measured ? (
+          <>
+            {(protocol?.summary_lines || []).map((line) => (
+              <p key={line}>{line}</p>
+            ))}
+            {(asyncResults?.summary_lines || []).map((line) => (
+              <p key={line}>{line}</p>
+            ))}
+            {[
+              ...Object.values(protocol?.protocols || {}).flatMap(
+                (group) => group.results || [],
+              ),
+              ...(asyncResults?.async.results || []),
+            ].map((result: ProtocolAsyncResult) => (
+              <div key={`${result.kind}:${result.id}`}>
+                <h3>
+                  {result.kind}: {result.name} ({result.id}) — {result.status}
+                </h3>
+                {result.expected_source === 'inferred' &&
+                !result.expected_confirmed ? (
+                  <p>Expected result: inferred, not user-confirmed</p>
+                ) : null}
+                {(result.assertions || []).map((assertion, i) => (
+                  <p key={i} className="mono">
+                    [{assertion.passed ? 'PASS' : 'FAIL'}] {assertion.name}: expected{' '}
+                    {JSON.stringify(assertion.expected)} actual{' '}
+                    {JSON.stringify(assertion.actual)}
+                    {assertion.message ? ` — ${assertion.message}` : ''}
+                  </p>
+                ))}
+                {result.schema_diff?.length ? (
+                  <p>
+                    GraphQL schema breaking changes:{' '}
+                    {result.schema_diff.join('; ')}
+                  </p>
+                ) : null}
+                {result.soap_fault ? <p>SOAP Fault: {result.soap_fault}</p> : null}
+                {result.polling ? (
+                  <p>
+                    Polling: {result.polling.attempts} attempts,{' '}
+                    {result.polling.elapsed_seconds}s /{' '}
+                    {result.polling.timeout_seconds}s; last observed:{' '}
+                    {JSON.stringify(result.polling.last_observed)}
+                  </p>
+                ) : null}
+                {result.first_error ? <p>First error: {result.first_error}</p> : null}
+                {result.unsupported_reason ? (
+                  <p>Unsupported: {result.unsupported_reason}</p>
+                ) : null}
+              </div>
+            ))}
+          </>
+        ) : (
+          <p>
+            No protocol/async results in this run. Plan with protocol/async
+            spec files, approve, and run.
           </p>
         )}
       </div>

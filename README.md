@@ -1,8 +1,8 @@
-# ASTA — Autonomous Software Testing Platform (`v2.3.1`)
+# ASTA — Autonomous Software Testing Platform (`v2.4.0` candidate)
 
 ASTA is a local-first, user-directed testing platform that inspects projects statically, generates deterministic reviewable test plans, executes approved checks inside isolated Docker containers, evaluates results without AI verdicts, and produces evidence-backed reports.
 
-- **Current Version:** `2.3.1` (Milestones **M1 + M2a–M2d + M3a–M3d + M4a–M4c + M5a** implemented; **G1–G4** merged; **M5b** implemented on `feat/m5b-mutation-mocks`, unmerged pending manual verification)
+- **Current Version:** `2.4.0` candidate (Milestones **M1 + M2a–M2d + M3a–M3d + M4a–M4c + M5a** implemented; **G1–G4 + M5b** merged; **M5c** protocol + async implemented on `feat/m5c-protocols-async`, unmerged pending manual verification)
 - **Runtime Baseline:** Windows 11 · Python `>= 3.12` (`.venv\`) · Docker Desktop / Linux containers (WSL2) · Node `>= 20` (optional for Web UI dev/build)
 - **Documentation:** [Full Reference Overview](docs/reference/README.md) · [CLI User Guide (`v2.3.1`)](docs/reference/CLI_USER_GUIDE.md) · [All Commands Reference](docs/reference/ASTA_ALL_COMMANDS_REFERENCE.txt)
 - **Agent Guides:** [CLAUDE.md](CLAUDE.md) · [AGENTS.md](AGENTS.md)

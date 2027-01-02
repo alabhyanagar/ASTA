@@ -336,6 +336,10 @@ def sta_report(
         **({"coverage": measured_coverage} if measured_coverage is not None else {}),
         **({"mutation": measured_mutation} if measured_mutation is not None else {}),
         **(
+            {"protocol_async": summary.get("protocol_async")}
+            if summary.get("protocol_async") else {}
+        ),
+        **(
             {
                 "triage": {
                     "cluster_count": final_triage.cluster_count,
@@ -377,6 +381,10 @@ def sta_report(
             f"Measurements: coverage={coverage_label}; "
             f"mutation_score={mutation_label}"
         )
+        _pa = summary.get("protocol_async")
+        if isinstance(_pa, dict):
+            for line in _pa.get("summary_lines") or []:
+                click.echo(line)
         click.echo("Generated reports:")
         for item in generated:
             click.echo(f"  {item.path}  SHA-256: {item.sha256}  Artifact: {item.artifact_id}")

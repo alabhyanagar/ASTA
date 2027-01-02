@@ -60,8 +60,11 @@ class TestCapabilityRegistry:
         }
 
         api_caps = registry.list_by_test_type("api")
-        assert len(api_caps) == 2
-        assert {c.capability_id for c in api_caps} == {"schemathesis_api", "httpx_api_assert"}
+        assert {c.capability_id for c in api_caps} == {
+            "schemathesis_api", "httpx_api_assert",
+            # M5c non-REST protocol capabilities (opt-in spec files)
+            "graphql_api", "websocket_api", "soap_api", "grpc_api",
+        }
 
         integration_caps = registry.list_by_test_type("integration")
         assert {c.capability_id for c in integration_caps} >= {
