@@ -132,6 +132,8 @@ class RunExecutionSummary:
     protocol_async: dict[str, Any] | None = None
     # M5d aggregate; None for non-M5d plans.
     m5d: dict[str, Any] | None = None
+    # M6a mobile aggregate; None for non-mobile plans.
+    mobile: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

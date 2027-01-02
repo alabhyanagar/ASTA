@@ -201,3 +201,48 @@ def run_m5d(run_id: str, request: Request,
     project = _run_project(request, run_id, principal)
     workspace: Path = request.app.state.settings.workspace_path
     return m5d_payload(workspace, project, run_id=run_id)
+
+
+def mobile_payload(workspace: Path, project: Project,
+                   run_id: str | None = None) -> dict[str, Any]:
+    """Latest M6a mobile results (read-only, validated/recomputed)."""
+    from asta.mobile.reporting import validate_mobile_summary
+
+    entries = [
+        e for e in Project.get_runs(workspace)
+        if e.get("project_id") == project.id
+        and (run_id is None or e.get("run_id") == run_id)
+        and isinstance(e.get("mobile"), dict)
+    ]
+    validated = validate_mobile_summary(entries[-1]["mobile"]) if entries else None
+    if validated is None:
+        return {"project_id": project.id, "project_name": project.name,
+                "run_id": run_id, "measured": False, "groups": {},
+                "summary_lines": [],
+                "notice": "No mobile results yet. Plan with "
+                          "--mobile-check <spec-file>, approve, then run. "
+                          "iOS is unsupported without macOS + Xcode simulator."}
+    return {"project_id": project.id, "project_name": project.name,
+            "run_id": entries[-1].get("run_id"), "measured": True,
+            "groups": validated.get("groups") or {},
+            "summary_lines": validated.get("summary_lines") or [],
+            "notice": None}
+
+
+@router.get("/projects/{project_id}/mobile")
+def project_mobile(project_id: str, request: Request,
+                   principal: Principal = Depends(get_current_principal),
+                   ) -> dict[str, Any]:
+    project = _project(request, project_id, principal)
+    workspace: Path = request.app.state.settings.workspace_path
+    return {**mobile_payload(workspace, project),
+            "discovery": discovery_payload(workspace, project)}
+
+
+@router.get("/runs/{run_id}/mobile")
+def run_mobile(run_id: str, request: Request,
+               principal: Principal = Depends(get_current_principal),
+               ) -> dict[str, Any]:
+    project = _run_project(request, run_id, principal)
+    workspace: Path = request.app.state.settings.workspace_path
+    return mobile_payload(workspace, project, run_id=run_id)

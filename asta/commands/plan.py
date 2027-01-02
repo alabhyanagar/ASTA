@@ -691,6 +691,10 @@ def _render_plan_list(project: Any, rows: list[dict[str, Any]]) -> None:
     help="Enable IaC/container config checks (deterministic rules, SARIF).")
 @click.option("--iac-check", "iac_checks", multiple=True,
     help="Approved IaC spec file (hash-bound): rule selection/waivers/max_findings.")
+@click.option("--mobile-check", "mobile_checks", multiple=True,
+    help="Approved mobile spec file (hash-bound): Android emulator flows "
+         "(Maestro, APK in project) and/or iOS checks (host-gated "
+         "unsupported without macOS + Xcode). Implies --techniques mobile.")
 @click.option("--json", "json_mode", is_flag=True, help="Output structured JSON.")
 def sta_plan(
     path: str | None,
@@ -742,6 +746,7 @@ def sta_plan(
     dast_checks: tuple[str, ...] = (),
     iac_enabled: bool = False,
     iac_checks: tuple[str, ...] = (),
+    mobile_checks: tuple[str, ...] = (),
 ) -> None:
     """Create and persist a versioned plan from the explicit project scope."""
     workspace_path = resolve_workspace_path()
@@ -1258,12 +1263,12 @@ def sta_plan(
     if selected_techniques:
         unknown = [
             t for t in selected_techniques
-            if t not in {"mutation", "protocol", "async", "db_migration", "authz", "load", "dast", "iac"}
+            if t not in {"mutation", "protocol", "async", "db_migration", "authz", "load", "dast", "iac", "mobile", "mobile_test"}
         ]
         if unknown:
             raise AstaCliError(
                 f"Unknown plan technique(s): {', '.join(unknown)}. "
-                "Valid plan techniques: mutation, protocol, async, db_migration, authz, load, dast, iac.",
+                "Valid plan techniques: mutation, protocol, async, db_migration, authz, load, dast, iac, mobile.",
                 exit_code=EXIT_BLOCKED_OR_INVALID,
                 status="invalid_usage",
                 error_code="unknown_technique",
@@ -1464,6 +1469,27 @@ def sta_plan(
             raise AstaCliError(str(exc), exit_code=EXIT_BLOCKED_OR_INVALID,
                 status="invalid_usage", error_code="invalid_m5d_spec", command="plan") from exc
 
+    # M6a mobile: approved spec files only, hash-bound, emulator-only.
+    mobile_manifest: dict | None = None
+    if mobile_checks and not ({"mobile", "mobile_test"} & set(selected_techniques)):
+        selected_techniques = [*selected_techniques, "mobile"]
+    if {"mobile", "mobile_test"} & set(selected_techniques) and not mobile_checks:
+        raise AstaCliError(
+            "--techniques mobile requires --mobile-check <spec-file> "
+            "(approved Android/iOS checks).",
+            exit_code=EXIT_BLOCKED_OR_INVALID, status="invalid_usage",
+            error_code="missing_mobile_spec", command="plan")
+    if mobile_checks:
+        from asta.mobile.models import load_mobile_spec_file, merge_mobile_payloads
+        try:
+            mobile_manifest = merge_mobile_payloads(
+                [load_mobile_spec_file(Path(r), source_root=Path(project.source_path))
+                 for r in mobile_checks])
+        except (ValueError, OSError) as exc:
+            raise AstaCliError(str(exc), exit_code=EXIT_BLOCKED_OR_INVALID,
+                status="invalid_usage", error_code="invalid_mobile_spec",
+                command="plan") from exc
+
     # M5b mocks: approved stubs only, sandbox-only, hash-bound.
     mocks_manifest: dict | None = None
     mock_services: list[str] = []
@@ -1543,6 +1569,7 @@ def sta_plan(
         **({"protocol": protocol_manifest} if protocol_manifest is not None else {}),
         **({"async_checks": async_manifest} if async_manifest is not None else {}),
         **({"m5d": m5d_manifest} if m5d_manifest is not None else {}),
+        **({"mobile": mobile_manifest} if mobile_manifest is not None else {}),
         **(
             {"regression": case_payload["regression"]}
             if case_payload and case_payload.get("regression") else {}

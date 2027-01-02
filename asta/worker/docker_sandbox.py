@@ -1030,6 +1030,11 @@ class DockerSandbox(BaseSandbox):
         }
         if request.extra_hosts:
             host_cfg_kwargs["extra_hosts"] = dict(request.extra_hosts)
+        # Only KVM may be passed through (Android emulator acceleration);
+        # anything else is refused, never silently granted.
+        devices = [d for d in (request.devices or ()) if d == "/dev/kvm"]
+        if devices:
+            host_cfg_kwargs["devices"] = [f"{d}:{d}:rwm" for d in devices]
 
         return self._client.api.create_host_config(**host_cfg_kwargs)
 

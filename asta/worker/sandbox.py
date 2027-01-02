@@ -81,6 +81,7 @@ class ExecutionRequest:
     stdin_input: str | None = None
     output_format: str | None = None  # "json" enables syntax-preserving secret redaction
     extra_hosts: dict[str, str] | None = None  # Explicit container /etc/hosts entries (e.g. host-gateway)
+    devices: tuple[str, ...] = ()  # Host devices (allowlisted: /dev/kvm for Android emulator)
 
 
 @dataclass(frozen=True)

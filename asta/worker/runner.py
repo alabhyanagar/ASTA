@@ -1025,6 +1025,8 @@ class WorkerRunner:
         "protocol_adapter": DockerSandbox.DEFAULT_IMAGE,
         "async_adapter": DockerSandbox.DEFAULT_IMAGE,
         "m5d_adapter": DockerSandbox.DEFAULT_IMAGE,
+        "mobile_adapter": "asta-worker-android:1.0",
+        "mobile_ios_adapter": DockerSandbox.DEFAULT_IMAGE,
     }
 
     def _image_for_adapter(self, adapter_id: str) -> str:
@@ -1032,6 +1034,7 @@ class WorkerRunner:
         if adapter_id in {
             "pytest_adapter", "httpx_adapter", "schemathesis_adapter",
             "mutmut_adapter", "protocol_adapter", "async_adapter", "m5d_adapter",
+            "mobile_ios_adapter",
         }:
             return self.worker_image
         return self.ADAPTER_WORKER_IMAGES.get(adapter_id, self.worker_image)
@@ -1934,6 +1937,7 @@ class WorkerRunner:
                         plan_check.adapter_id in {
                             "httpx_adapter", "schemathesis_adapter",
                             "protocol_adapter", "async_adapter", "m5d_adapter",
+                            "mobile_adapter", "mobile_ios_adapter",
                         }
                         or _is_bb_pw_header_auth
                     ):
@@ -2408,11 +2412,12 @@ class WorkerRunner:
         # inside approved scope exactly like generated nodes.
         spec_nodes: dict[str, str] = {}
         if isinstance(provenance, dict):
-            for section in ("protocol", "async_checks"):
+            for section in ("protocol", "async_checks", "mobile"):
                 section_payload = provenance.get(section) or {}
                 for spec_check in section_payload.get("checks") or []:
                     if isinstance(spec_check, dict) and spec_check.get("case_id"):
-                        kind = str(spec_check.get("kind") or "async")
+                        kind = str(spec_check.get("kind")
+                                   or spec_check.get("platform") or "async")
                         spec_nodes[f"{kind}:{spec_check.get('id')}"] = str(
                             spec_check.get("id"))
         pytest_nodes = [n for n in nodes if n in approved_nodes]
@@ -2431,7 +2436,7 @@ class WorkerRunner:
         if selected_spec_nodes:
             wanted_ids = {spec_nodes[n] for n in selected_spec_nodes}
             for check in included_checks:
-                if check.adapter_id not in ("protocol_adapter", "async_adapter", "m5d_adapter"):
+                if check.adapter_id not in ("protocol_adapter", "async_adapter", "m5d_adapter", "mobile_adapter", "mobile_ios_adapter"):
                     continue
                 spec = dict(check.execution_spec or {})
                 checks = [
@@ -2923,6 +2928,9 @@ class WorkerRunner:
         from asta.m5d.reporting import summarize_m5d
 
         run_m5d = summarize_m5d(check_details)
+        from asta.mobile.reporting import summarize_mobile
+
+        run_mobile = summarize_mobile(check_details)
         # Journal fetched while mock sidecars are still up; cleanup
         # happens in the finally paths below / execute_run finally.
         run_mocks = self._fetch_mock_verification(run_ctx)
@@ -2994,6 +3002,7 @@ class WorkerRunner:
                     mocks=run_eval.mocks,
                     protocol_async=run_protocol_async,
                     m5d=run_m5d,
+                    mobile=run_mobile,
                     run_name=run_name,
                     prior_run_id=prior_run_id,
                     flake_check=flake_check,
@@ -3073,6 +3082,7 @@ class WorkerRunner:
             mocks=run_eval.mocks,
             protocol_async=run_protocol_async,
                     m5d=run_m5d,
+                    mobile=run_mobile,
             run_name=run_name,
             prior_run_id=prior_run_id,
             flake_check=flake_check,
@@ -3821,6 +3831,7 @@ class WorkerRunner:
         is_api_check = plan_check.adapter_id in {
             "httpx_adapter", "schemathesis_adapter",
             "protocol_adapter", "async_adapter", "m5d_adapter",
+            "mobile_adapter", "mobile_ios_adapter",
         }
         is_playwright = plan_check.adapter_id == "playwright_adapter"
         network_cfg = spec.get("network_policy", {})
@@ -3952,7 +3963,7 @@ class WorkerRunner:
             resource_limits=limits,
             network_policy=(
                 NetworkPolicy(
-                    enabled=True,
+                    enabled=bool(network_cfg.get("enabled", True)),
                     allowed_hosts=list(network_cfg.get("allowed_hosts", [])),
                     allow_dns=True,
                     scoped_api_egress=True,
@@ -3968,6 +3979,12 @@ class WorkerRunner:
                 {"host.docker.internal": "host-gateway"}
                 if (is_api_check and allow_loopback)
                 else None
+            ),
+            devices=(
+                ("/dev/kvm",)
+                if plan_check.adapter_id == "mobile_adapter"
+                and Path("/dev/kvm").exists()
+                else ()
             ),
         )
 
@@ -4292,6 +4309,23 @@ class WorkerRunner:
                         continue
                     collected_media_bytes += len(media_bytes)
                     pw_media.append((rel, kind, media_bytes))
+            if plan_check.adapter_id == "mobile_adapter" and exec_result is not None:
+                collected = 0
+                for rel in sorted(exec_result.artifacts or []):
+                    if not rel.startswith("mobile_artifacts/") \
+                            or not rel.lower().endswith(".png"):
+                        continue
+                    if len(pw_media) >= 50:
+                        break
+                    try:
+                        media_bytes = sandbox.read_output_file(
+                            rel, max_bytes=10 * 1024 * 1024)
+                    except ValueError:
+                        continue
+                    if media_bytes is None or collected + len(media_bytes) > 50 * 1024 * 1024:
+                        continue
+                    collected += len(media_bytes)
+                    pw_media.append((rel, "screenshot", media_bytes))
             if plan_check.adapter_id == "security_adapter" and not is_api_check:
                 scan_rel = str(spec.get("output_path") or "")
                 if scan_rel.startswith("/workspace/outputs/"):

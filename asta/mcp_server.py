@@ -252,6 +252,7 @@ class AstaMCPService:
         dast_checks: list[str] | None = None,
         iac: bool = False,
         iac_checks: list[str] | None = None,
+        mobile_checks: list[str] | None = None,
     ) -> dict[str, Any]:
         """Generate and persist a content-hashed test plan via DeterministicPlanner."""
         if from_run_id is not None and not propose_next:
@@ -487,11 +488,11 @@ class AstaMCPService:
         ]
         unknown_techniques = [
             t for t in selected_techniques
-            if t not in {"mutation", "protocol", "async", "db_migration", "authz", "load", "dast", "iac"}
+            if t not in {"mutation", "protocol", "async", "db_migration", "authz", "load", "dast", "iac", "mobile", "mobile_test"}
         ]
         if unknown_techniques:
             return {"ok": False, "status": "invalid_usage",
-                    "error": "Valid plan techniques: mutation, protocol, async, db_migration, authz, load, dast, iac."}
+                    "error": "Valid plan techniques: mutation, protocol, async, db_migration, authz, load, dast, iac, mobile."}
         if protocol_checks and "protocol" not in selected_techniques:
             selected_techniques = [*selected_techniques, "protocol"]
         if async_checks and "async" not in selected_techniques:
@@ -590,6 +591,21 @@ class AstaMCPService:
                                          target_url=api_execution.get("target_url"))
             except (ValueError, OSError) as exc:
                 return {"ok": False, "status": "invalid_usage", "error": str(exc)}
+        mobile_manifest = None
+        if mobile_checks and not ({"mobile", "mobile_test"} & set(selected_techniques)):
+            selected_techniques = [*selected_techniques, "mobile"]
+        if {"mobile", "mobile_test"} & set(selected_techniques) and not mobile_checks:
+            return {"ok": False, "status": "invalid_usage",
+                    "error": "techniques=['mobile'] requires mobile_checks "
+                             "(approved spec files inside the project)."}
+        if mobile_checks:
+            from asta.mobile.models import load_mobile_spec_file, merge_mobile_payloads
+            try:
+                mobile_manifest = merge_mobile_payloads(
+                    [load_mobile_spec_file(Path(r), source_root=Path(project.source_path))
+                     for r in mobile_checks])
+            except (ValueError, OSError) as exc:
+                return {"ok": False, "status": "invalid_usage", "error": str(exc)}
         if "mutation" in selected_techniques or mutation_paths:
             if "mutation" not in selected_techniques:
                 return {"ok": False, "status": "invalid_usage",
@@ -677,6 +693,7 @@ class AstaMCPService:
             **({"async_checks": async_manifest}
                if async_manifest is not None else {}),
             **({"m5d": m5d_manifest} if m5d_manifest is not None else {}),
+            **({"mobile": mobile_manifest} if mobile_manifest is not None else {}),
         }
 
         existing_plans = project.list_plans(self.workspace_path)
@@ -1637,6 +1654,21 @@ class AstaMCPService:
                 **m5d_payload(self.workspace_path, project, run_id=run_id, kind=kind),
                 "discovery": discovery_payload(self.workspace_path, project)}
 
+    def mobile_results(self, path_or_url: str, *, run_id: str | None = None,
+                       ) -> dict[str, Any]:
+        """Mobile (Android/iOS) results (M6a). Read-only.
+
+        Never executes emulator flows or approves specs via MCP.
+        """
+        from asta.api.routers.protocols import discovery_payload, mobile_payload
+
+        project = Project.load(path_or_url, self.workspace_path)
+        if project is None:
+            return {"ok": False, "status": "not_found", "error": "Project not found."}
+        return {"ok": True, "status": "ok",
+                **mobile_payload(self.workspace_path, project, run_id=run_id),
+                "discovery": discovery_payload(self.workspace_path, project)}
+
     def list_mocks(self, path_or_url: str) -> dict[str, Any]:
         """List mock stubs for a project (M5b). Read-only.
 
@@ -1764,6 +1796,7 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
         dast_checks: list[str] | None = None,
         iac: bool = False,
         iac_checks: list[str] | None = None,
+        mobile_checks: list[str] | None = None,
     ) -> dict[str, Any]:
         """Create and persist a deterministic content-hashed test plan."""
         return service.plan(
@@ -1808,7 +1841,7 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
             async_checks=async_checks,
             db_checks=db_checks, authz_checks=authz_checks,
             load_checks=load_checks, dast_checks=dast_checks,
-            iac=iac, iac_checks=iac_checks,
+            iac=iac, iac_checks=iac_checks, mobile_checks=mobile_checks,
         )
 
     @mcp.tool()
@@ -3017,6 +3050,11 @@ def create_mcp_server(workspace_path: Path | None = None) -> MCPServer:
     def asta_iac_findings(path_or_url: str, run_id: str | None = None) -> dict[str, Any]:
         """IaC findings (M5d). Read-only."""
         return service.m5d_results(path_or_url, run_id=run_id, kind="iac")
+
+    @mcp.tool()
+    def asta_mobile_results(path_or_url: str, run_id: str | None = None) -> dict[str, Any]:
+        """Mobile Android/iOS results (M6a). Read-only; never runs emulator flows."""
+        return service.mobile_results(path_or_url, run_id=run_id)
 
     @mcp.tool()
     def asta_list_mocks(path_or_url: str) -> dict[str, Any]:

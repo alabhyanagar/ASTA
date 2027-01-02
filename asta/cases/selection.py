@@ -29,6 +29,7 @@ TECHNIQUE_TYPES: dict[str, frozenset[str]] = {
     "load": frozenset({"integration", "system", "security"}),
     "dast": frozenset({"api", "integration", "system", "security"}),
     "iac": frozenset({"integration", "system", "security"}),
+    "mobile_test": frozenset({"system", "ui", "integration"}),
 }
 
 # Type -> levels at which it can be designed.
@@ -188,6 +189,13 @@ def propose_selection(use_cases: list, index=None) -> Selection:  # type: ignore
                     types.append(types_needed)
                 techniques.append(tech)
                 reasons.append(f"{tech}: {group} evidence indexed")
+        if groups & {"android", "ios", "mobile"}:
+            if "system" not in types:
+                types.append("system")
+            techniques.append("mobile_test")
+            reasons.append(
+                "mobile_test: mobile evidence indexed ("
+                + ", ".join(sorted(groups & {"android", "ios", "mobile"})) + ")")
         if "async" in groups:
             if "integration" not in types:
                 types.append("integration")

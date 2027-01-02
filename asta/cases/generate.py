@@ -483,6 +483,62 @@ def _m5d_cases(uc, index, case_type, technique, selection):
         expected_result=expected, expected_source="inferred", confidence="medium")]
 
 
+def _mobile_cases(uc, index, case_type, technique, selection):
+    """Mobile journey cases from discovery evidence (M6a).
+
+    Expected values are inferred until confirmed in an approved
+    --mobile-check spec; without mobile evidence the case is a manual
+    checklist, never fake-automated. iOS cases note the host gate.
+    """
+    signals = _signals_for(uc, index, {"android", "ios", "mobile"})
+    if not signals:
+        return [TestCase(
+            **{**_base(uc, case_type, technique, selection), "execution": "manual"},
+            title=f"{uc.title}: mobile journey (manual)",
+            steps=[CaseStep(
+                action="Manually exercise the app journey on a device/emulator "
+                       "and record screenshots/evidence",
+                input="no Android/iOS/mobile evidence was indexed")],
+            expected_result=(
+                "Main journey completes with expected visible outcomes "
+                "(manual judgement)"),
+            expected_source="inferred", confidence="low")]
+    ev = [Evidence(file=s["file"], line_start=s["line"],
+                   symbol=s["name"] or None,
+                   note=f"{s['kind']} discovery evidence") for s in signals[:4]]
+    cases = [TestCase(
+        **_base(uc, case_type, technique, selection, evidence=ev),
+        title=f"{uc.title}: mobile main journey",
+        steps=[
+            CaseStep(action="Run approved Android checks from a "
+                            "--mobile-check spec file on the emulator "
+                            "(install hash-bound APK, launch, tap/type/swipe)",
+                     input=signals[0]["citation"]),
+            CaseStep(action="Assert visible text/elements, permissions and "
+                            "offline behaviour per confirmed expectations; "
+                            "collect screenshots + logcat"),
+        ],
+        expected_result=(
+            "Journey assertions pass on the emulator; screenshots/logcat "
+            "evidence recorded; iOS labelled unsupported without macOS "
+            "+ Xcode simulator"),
+        expected_source="inferred", confidence="medium")]
+    if any(s["group"] == "android" for s in signals):
+        cases.append(TestCase(
+            **_base(uc, case_type, technique, selection, evidence=ev),
+            title=f"{uc.title}: mobile permission denied + offline",
+            steps=[
+                CaseStep(action="Deny a runtime permission and enable "
+                                "airplane mode via approved mobile spec steps"),
+                CaseStep(action="Exercise the affected feature"),
+            ],
+            expected_result=(
+                "App degrades gracefully with a clear message; no crash "
+                "in logcat"),
+            expected_source="inferred", confidence="low"))
+    return cases
+
+
 def _manual_cases(uc: UseCase, case_type: str, technique: str,
                   selection: Selection) -> list[TestCase]:
     prompts = {
@@ -546,6 +602,8 @@ def generate_cases(
                         produced += _async_cases(uc, index, case_type, technique, selection)
                     elif technique in {"db_migration", "authz", "load", "dast", "iac"}:
                         produced += _m5d_cases(uc, index, case_type, technique, selection)
+                    elif technique == "mobile_test":
+                        produced += _mobile_cases(uc, index, case_type, technique, selection)
                     elif technique == "error_guessing":
                         produced += _route_cases(uc, index, case_type, technique, selection)
                         produced += _flow_cases(uc, case_type, technique, selection)

@@ -1,6 +1,6 @@
 # ASTA CLI User Guide & Command Manual
 
-**Latest ASTA Version:** `v2.5.0` *(Package metadata: `asta 2.5.0` · Milestone baseline: `M1 + M2a–M2d + M3a–M3d + M4a Parallel Pool + M4b REST API & Web UI + M4c PR/Issue Sync + M5a Visual Regression & Cross-Browser Matrix`)*  
+**Latest ASTA Version:** `v2.6.0` *(Package metadata: `asta 2.6.0` · Milestone baseline: `M1 + M2a–M2d + M3a–M3d + M4a Parallel Pool + M4b REST API & Web UI + M4c PR/Issue Sync + M5a Visual Regression & Cross-Browser Matrix`)*  
 **CLI Entrypoints:** `asta` (`python -m asta.cli`)  
 **Required Runtime:** Host Python `>= 3.12` (`.venv/`), Docker Desktop / Linux Docker Engine (worker containers run Python `3.12` inside `asta-worker:1.0`)
 
@@ -1535,3 +1535,18 @@ Worker containers run as non-root `1000:1000` with read-only rootfs, `--cap-drop
   Archived projects block mutating operations. Run `asta project update <path> --status active` to re-enable planning and execution.
 - **`No active run to cancel` (Exit code `2`)**  
   There is no running job; inspect the final state with `asta status <path>`.
+
+## Mobile testing + doctor (M6a, v2.6.0 candidate)
+
+- `asta doctor [--port 8000] [--wheel] [--json]` — read-only checks of
+  Python, Docker daemon, worker images, serve port, disk, Android
+  KVM/emulator readiness and the iOS host gate, each with the exact fix
+  command. `--wheel` also runs the wheel build smoke (temp dir).
+- `asta plan <project> --mobile-check specs/mobile.json` — approved,
+  hash-bound mobile spec (Android APK in project + Maestro journey
+  steps; iOS checks host-gated unsupported without macOS + Xcode).
+  Spec flag selects the mobile checks regardless of `--types`.
+  Android runs only on a headless emulator in `asta-worker-android:1.0`
+  (build: `docker build -t asta-worker-android:1.0 -f asta/worker/Dockerfile.android .`),
+  never a host/personal device. Manual script:
+  `docs/manual-test-script-m6a.md`.

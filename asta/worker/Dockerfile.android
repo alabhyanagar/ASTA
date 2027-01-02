@@ -1,0 +1,74 @@
+# ASTA Android emulator runner (M6a). Pinned SDK/Maestro versions.
+# Build: docker build -t asta-worker-android:1.0 -f asta/worker/Dockerfile.android .
+# Emulator needs KVM (/dev/kvm) for usable speed; without it boot is very
+# slow and the worker labels the run Error (environment), never Failed.
+# NOT live-verified until the user manual test on Windows/Docker Desktop.
+FROM python:3.12-slim
+
+LABEL org.opencontainers.image.title="asta-worker-android" \
+      org.opencontainers.image.version="1.0.0" \
+      org.opencontainers.image.description="ASTA Android emulator + Maestro mobile testing worker"
+
+ARG ANDROID_CMDLINE_TOOLS=11076708
+ARG ANDROID_API_LEVEL=34
+ARG MAESTRO_VERSION=2.14.0
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    ANDROID_HOME=/opt/android-sdk \
+    ANDROID_SDK_ROOT=/opt/android-sdk \
+    ANDROID_AVD_HOME=/workspace/outputs/.android/avd \
+    HOME=/home/asta \
+    JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64 \
+    PATH=/opt/android-sdk/cmdline-tools/latest/bin:/opt/android-sdk/platform-tools:/opt/android-sdk/emulator:/opt/maestro/bin:/usr/local/bin:/usr/bin:/bin
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        openjdk-17-jdk-headless curl unzip ca-certificates \
+        libgl1 libpulse0 libx11-6 libxcb1 libnss3 libasound2 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip install --no-cache-dir pytest==8.4.2 httpx==0.28.1 PyYAML==6.0.2 jsonschema==4.26.0 pydantic==2.14.4
+
+# Android SDK: platform-tools (adb), emulator, platform + system image.
+RUN mkdir -p /opt/android-sdk/cmdline-tools \
+    && curl -fsSL -o /tmp/cmdline-tools.zip \
+        "https://dl.google.com/android/repository/commandlinetools-linux-${ANDROID_CMDLINE_TOOLS}_latest.zip" \
+    && unzip -q /tmp/cmdline-tools.zip -d /opt/android-sdk/cmdline-tools \
+    && mv /opt/android-sdk/cmdline-tools/cmdline-tools /opt/android-sdk/cmdline-tools/latest \
+    && rm /tmp/cmdline-tools.zip \
+    && yes | sdkmanager --licenses > /dev/null \
+    && sdkmanager \
+        "platform-tools" \
+        "emulator" \
+        "platforms;android-${ANDROID_API_LEVEL}" \
+        "system-images;android-${ANDROID_API_LEVEL};google_apis;x86_64"
+
+# Maestro CLI (Apache-2.0), pinned release zip.
+RUN curl -fsSL -o /tmp/maestro.zip \
+        "https://github.com/mobile-dev-inc/Maestro/releases/download/cli-${MAESTRO_VERSION}/maestro.zip" \
+    && mkdir -p /tmp/maestro-extract /opt/maestro \
+    && unzip -q /tmp/maestro.zip -d /tmp/maestro-extract \
+    && MAESTRO_BIN="$(find /tmp/maestro-extract -type f -path '*/bin/maestro' | head -n 1)" \
+    && test -n "$MAESTRO_BIN" \
+    && cp -r "$(dirname "$(dirname "$MAESTRO_BIN")")"/. /opt/maestro/ \
+    && rm -rf /tmp/maestro.zip /tmp/maestro-extract \
+    && chmod +x /opt/maestro/bin/maestro
+
+RUN groupadd -g 1000 asta \
+    && useradd -u 1000 -g asta -m -d /home/asta -s /bin/sh asta \
+    && mkdir -p /workspace /workspace/source /workspace/outputs \
+    && chown -R asta:asta /workspace /home/asta
+
+COPY --chown=asta:asta asta/worker/entrypoint.py /usr/local/bin/asta-worker-entrypoint
+COPY --chown=asta:asta asta /opt/asta/asta
+RUN chmod 0755 /usr/local/bin/asta-worker-entrypoint
+
+ENV PYTHONPATH=/opt/asta
+
+WORKDIR /workspace/source
+USER 1000:1000
+
+ENTRYPOINT ["python", "/usr/local/bin/asta-worker-entrypoint"]

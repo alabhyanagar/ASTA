@@ -1,0 +1,271 @@
+"""Android emulator execution (M6a step 4) + iOS host gate (step 5).
+
+Transport/environment failures (emulator boot, adb, install, missing
+tools/KVM) are Error, never Failed. Assertion failures reported by
+Maestro are Failed. Inferred expectations cannot pass/fail. The
+emulator is always killed and cleanup verified; screenshots and a
+redacted logcat tail are evidence. Fake-faithful tests inject a command
+runner + emulator process; live emulator execution is NOT verified
+until the user manual test (no Docker/KVM in the build environment).
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from asta.mobile.maestro import CREDENTIAL_ENV, flow_segments, render_flow_yaml
+from asta.mobile.models import (
+    ANDROID_API_LEVEL,
+    MobileCheckSpec,
+    finalize_result,
+    ios_host_gate,
+)
+
+CommandRunner = Callable[..., tuple[int, str, str]]
+_SECRET_RE = re.compile(
+    r"(password|passwd|secret|token|api[_-]?key|authorization)\s*[:=]\s*\S+",
+    re.I)
+_ASSERTION_HINTS = (
+    "assertion is false", "element not found", "assertvisible",
+    "assertnotvisible", "no element found", "is false",
+)
+
+
+def _redact(text: str, credential: str | None) -> str:
+    out = _SECRET_RE.sub(r"\1=REDACTED", text or "")
+    if credential:
+        out = out.replace(credential, "REDACTED")
+    return out
+
+
+def _default_runner(argv: list[str], *, timeout: float,
+                    env: dict[str, str] | None = None,
+                    cwd: Path | None = None) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True,
+                              timeout=timeout, env=env, cwd=cwd,
+                              check=False)
+        return proc.returncode, proc.stdout or "", proc.stderr or ""
+    except subprocess.TimeoutExpired as exc:
+        return 124, exc.stdout or "", f"timeout after {timeout}s: {argv[0]}"
+    except OSError as exc:
+        return 127, "", f"{type(exc).__name__}: {exc}"
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def run_mobile_check(
+    check: MobileCheckSpec, *, spec: dict[str, Any],
+    source_root: Path | None = None, output_root: Path | None = None,
+    credential: str | None = None,
+    runner: CommandRunner | None = None,
+    popen: Callable[..., Any] | None = None,
+    tool_probe: Callable[[str], str | None] | None = None,
+    host_platform: str | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    started = time.monotonic()
+    if check.platform == "ios":
+        return finalize_result(
+            check, assertions=[], duration=time.monotonic() - started,
+            unsupported=ios_host_gate(host_platform),
+            evidence={"host_gate": True, "live_verified": False,
+                      "host_platform": host_platform or sys.platform,
+                      "cleanup_verified": True})
+    run = runner or _default_runner
+    probe = tool_probe or shutil.which
+    source = (source_root or Path("/workspace/source")).resolve()
+    outputs = (output_root or Path("/workspace/outputs")).resolve()
+    artifact_dir = outputs / "mobile_artifacts" / check.id
+    evidence: dict[str, Any] = {
+        "platform": "android", "app_id": check.app_id,
+        "device_profile": check.device.model_dump(),
+        "live_verified": False,
+        "verification_label": "not-live-verified (emulator manual test pending)",
+        "screenshots": [], "cleanup_verified": False,
+    }
+    assertions: list[dict[str, Any]] = []
+    emulator_proc: Any = None
+    serial = "emulator-5554"
+    deadline = started + check.timeout_seconds
+
+    def remaining(cap: float) -> float:
+        return max(1.0, min(cap, deadline - time.monotonic()))
+
+    try:
+        if check.app_path and check.app_path.lower().endswith(".aab"):
+            return finalize_result(
+                check, assertions=[], duration=time.monotonic() - started,
+                unsupported="AAB artifacts unsupported in v1 (bundletool "
+                            "deferred); provide an APK",
+                evidence=evidence)
+        if check.device.api_level != ANDROID_API_LEVEL:
+            return finalize_result(
+                check, assertions=[], duration=time.monotonic() - started,
+                unsupported=f"runner image contains Android API "
+                            f"{ANDROID_API_LEVEL} system image only; spec "
+                            f"requests API {check.device.api_level}",
+                evidence=evidence)
+        apk = (source / Path(*str(check.app_path).split("/"))).resolve()
+        if source not in apk.parents or not apk.is_file():
+            raise RuntimeError(f"app artifact missing in source mount: {check.app_path!r}")
+        bound = (spec.get("bound_files") or {}).get(check.app_path)
+        actual_hash = _sha256_file(apk)
+        evidence["app_sha256"] = actual_hash
+        if bound and bound != actual_hash:
+            raise RuntimeError(
+                "app artifact changed after approval (hash mismatch); "
+                "regenerate the plan and re-approve")
+        for tool in ("adb", "emulator", "maestro", "avdmanager"):
+            if not probe(tool):
+                raise RuntimeError(
+                    f"mobile tool {tool!r} not found in runner image; "
+                    "rebuild asta-worker-android:1.0 "
+                    "(docker build -t asta-worker-android:1.0 "
+                    "-f asta/worker/Dockerfile.android .)")
+        evidence["kvm_available"] = Path("/dev/kvm").exists()
+        artifact_dir.mkdir(parents=True, exist_ok=True)
+        avd_name = f"asta-{check.id}"
+        code, out, err = run(
+            ["avdmanager", "create", "avd", "-n", avd_name, "-k",
+             f"system-images;android-{ANDROID_API_LEVEL};google_apis;x86_64",
+             "--force"],
+            timeout=remaining(120))
+        if code != 0:
+            raise RuntimeError(f"avdmanager create avd failed: {_redact(err or out, credential)[-500:]}")
+        env = {**os.environ, "ANDROID_SERIAL": serial}
+        if credential:
+            env[CREDENTIAL_ENV] = credential
+        spawn = popen or subprocess.Popen
+        emulator_proc = spawn(
+            ["emulator", "-avd", avd_name, "-no-window", "-no-audio",
+             "-no-boot-anim", "-gpu", "swiftshader_indirect",
+             "-memory", str(check.device.ram_mb), "-cores", "2",
+             "-no-snapshot-save", "-wipe-data"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+        # Wait for boot completion (environment error on timeout).
+        boot_deadline = min(deadline, time.monotonic() + 240)
+        booted = False
+        while time.monotonic() < boot_deadline:
+            if emulator_proc.poll() is not None:
+                raise RuntimeError(
+                    "emulator exited during boot (KVM/nested virtualization "
+                    "may be unavailable; enable it or use the fallback "
+                    "criteria in the M6a manual script)")
+            code, out, _ = run(
+                ["adb", "-s", serial, "shell", "getprop", "sys.boot_completed"],
+                timeout=remaining(15), env=env)
+            if code == 0 and out.strip() == "1":
+                booted = True
+                break
+            sleep(2)
+        if not booted:
+            raise RuntimeError(
+                "emulator boot timeout (environment; check KVM/nested "
+                "virtualization and Docker Desktop resources)")
+        evidence["emulator_booted"] = True
+        code, out, err = run(
+            ["adb", "-s", serial, "install", "-r", str(apk)],
+            timeout=remaining(180), env=env)
+        if code != 0 or "Success" not in (out + err):
+            raise RuntimeError(
+                f"adb install failed: {_redact(err or out, credential)[-500:]}")
+        assertions.append({"name": "app_installs", "passed": True,
+                           "message": f"APK installed ({check.app_id})"})
+        # Ordered segments: Maestro flows interleaved with adb steps.
+        for index, segment in enumerate(flow_segments(check)):
+            if time.monotonic() > deadline:
+                raise RuntimeError("mobile check timeout exceeded")
+            if segment["kind"] == "adb":
+                step = segment["step"]
+                if step["action"] == "permission":
+                    verb = "grant" if step["grant"] else "revoke"
+                    argv = ["adb", "-s", serial, "shell", "pm", verb,
+                            check.app_id, step["permission"]]
+                    label = f"permission {verb} {step['permission']}"
+                else:
+                    verb = "enable" if step["enabled"] else "disable"
+                    argv = ["adb", "-s", serial, "shell", "cmd", "connectivity",
+                            "airplane-mode", verb]
+                    label = f"airplane_mode {verb}"
+                code, out, err = run(argv, timeout=remaining(30), env=env)
+                if code != 0:
+                    raise RuntimeError(
+                        f"{label} failed (environment): "
+                        f"{_redact(err or out, credential)[-300:]}")
+                assertions.append({"name": label.replace(" ", "_"),
+                                   "passed": True, "message": label})
+                continue
+            flow_path = artifact_dir / f"flow-{index}.yaml"
+            flow_path.write_text(
+                render_flow_yaml(check, segment["commands"]), encoding="utf-8")
+            code, out, err = run(
+                ["maestro", "test", str(flow_path)],
+                timeout=remaining(check.timeout_seconds), env=env,
+                cwd=artifact_dir)
+            tail = _redact((out + "\n" + err).strip(), credential)[-2000:]
+            if code == 0:
+                assertions.append({
+                    "name": f"maestro_segment_{index}", "passed": True,
+                    "message": f"Maestro segment {index} passed"})
+            elif any(hint in tail.lower() for hint in _ASSERTION_HINTS):
+                assertions.append({
+                    "name": f"maestro_segment_{index}", "passed": False,
+                    "message": f"Maestro assertion failed in segment "
+                               f"{index}: {tail[-500:]}"})
+                break
+            else:
+                raise RuntimeError(
+                    f"Maestro execution error (environment/transport) in "
+                    f"segment {index}: {tail[-500:]}")
+        # Evidence: screenshots (capped) + redacted logcat tail.
+        shots = sorted(artifact_dir.rglob("*.png"))[: check.max_screenshots]
+        evidence["screenshots"] = [
+            {"file": f"mobile_artifacts/{check.id}/{p.relative_to(artifact_dir).as_posix()}",
+             "bytes": p.stat().st_size, "sha256": _sha256_file(p)}
+            for p in shots]
+        code, out, _ = run(
+            ["adb", "-s", serial, "logcat", "-d", "-t", "200"],
+            timeout=remaining(30), env=env)
+        evidence["logcat_tail"] = _redact(out, credential)[-8000:]
+        return finalize_result(
+            check, assertions=assertions,
+            duration=time.monotonic() - started, evidence=evidence)
+    except Exception as exc:  # environment/transport => Error, never Failed
+        return finalize_result(
+            check, assertions=assertions,
+            duration=time.monotonic() - started,
+            error=f"{type(exc).__name__}: {_redact(str(exc), credential)}",
+            evidence=evidence)
+    finally:
+        # Cleanup always: kill emulator, verify the process is gone.
+        try:
+            run(["adb", "-s", serial, "emu", "kill"], timeout=15)
+        except Exception:
+            pass
+        if emulator_proc is not None:
+            try:
+                emulator_proc.wait(timeout=20)
+            except Exception:
+                try:
+                    emulator_proc.terminate()
+                    emulator_proc.wait(timeout=10)
+                except Exception:
+                    pass
+            evidence["cleanup_verified"] = emulator_proc.poll() is not None
+        else:
+            evidence["cleanup_verified"] = True

@@ -65,6 +65,7 @@ SLASH_COMMANDS: tuple[tuple[str, str, str], ...] = (
     ("/authz", "[path]", "Show latest AuthZ/IDOR results (read-only)"),
     ("/load", "[path]", "Show latest bounded load results (read-only)"),
     ("/iac", "[path]", "Show latest IaC findings (read-only)"),
+    ("/mobile", "[path]", "Show latest mobile results (read-only)"),
     ("/mocks", "<generate|list|show|approve|reject|edit> [path] [opts]", "Review/approve sandbox mock stubs"),
     ("/draft", "[path]", "Draft test scaffolding safely inside .asta/"),
     ("/explore", "[path|url] [opts]", "Run bounded exploratory Playwright agent in Docker"),
@@ -112,6 +113,7 @@ _VALUE_OPTIONS: dict[str, frozenset[str]] = {
             "--mock-runtime",
             "--protocol-check",
             "--async-check",
+            "--mobile-check",
         }
     ),
     "approve": frozenset(
@@ -680,6 +682,10 @@ class AstaInteractiveShell:
             from asta.api.routers.protocols import m5d_payload
 
             payload = m5d_payload(self.workspace_path, proj, kind=kind)
+        elif kind == "mobile":
+            from asta.api.routers.protocols import mobile_payload
+
+            payload = mobile_payload(self.workspace_path, proj)
         else:
             payload = (
                 protocol_payload(self.workspace_path, proj)
@@ -695,7 +701,7 @@ class AstaInteractiveShell:
                 list((payload.get("protocols") or {}).values())
                 if kind == "protocol"
                 else list((payload.get("groups") or {}).values())
-                if kind in {"authz", "load", "iac"}
+                if kind in {"authz", "load", "iac", "mobile"}
                 else [payload.get("async") or {}]
             )
             for group in groups:
@@ -1095,7 +1101,7 @@ class AstaInteractiveShell:
             if slash == "/mocks":
                 self._handle_mocks(args)
                 return True
-            if slash in {"/protocol", "/async", "/authz", "/load", "/iac"}:
+            if slash in {"/protocol", "/async", "/authz", "/load", "/iac", "/mobile"}:
                 self._handle_protocol_async(args, kind=slash[1:])
                 return True
             if slash == "/add":
