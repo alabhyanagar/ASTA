@@ -372,6 +372,21 @@ class DeterministicPlanner:
         Returns:
             Plan object with all checks classified
         """
+        # Risk approval in scope authorizes high/critical checks up to
+        # that level (e.g. bounded load with --risk-approval high);
+        # without it they stay awaiting_authorization, never included.
+        _risk_rank = {"low": 0, "medium": 1, "high": 2, "critical": 3}
+        _approved_rank = _risk_rank.get(
+            str(project_scope.risk_approval or "low").lower(), 0
+        )
+        authorization_manifest = {
+            **authorization_manifest,
+            "authorized_risks": sorted(
+                set(authorization_manifest.get("authorized_risks") or [])
+                | {r for r, rank in _risk_rank.items() if rank <= _approved_rank}
+            ),
+        }
+
         # Evaluate all capabilities
         applicability_results = self.evaluator.evaluate_all_capabilities(
             inspection_facts=inspection_facts,
@@ -905,18 +920,26 @@ class DeterministicPlanner:
                 check.state = "excluded"
                 check.reason = (f"{kind} checks are opt-in: re-plan with {flag} "
                     f"<spec-file> containing approved {kind} checks (not measured until then)")
-            elif not selected:
-                check.state = "excluded"
-                check.reason = (f"Technique '{KIND_TECHNIQUE[kind]}' is valid for "
-                    f"{'/'.join(KIND_TYPES[kind])} only; selected types: "
-                    f"{', '.join(project_scope.types) or 'none'}")
             else:
-                check.test_type = selected[0]
-                if check.state == "included":
-                    n = len(specs) if specs else 1
-                    risk = " HIGH RISK load/active-security gate;" if kind in {"load","zap"} else ""
-                    check.reason = (f"Included via {flag} ({n} approved {kind} check(s);{risk} "
-                        "specs/targets/caps/thresholds/credential refs bound in plan hash; sandbox-only)")
+                # Spec-flag opt-in IS the selection: approved spec checks
+                # are included regardless of --types (adopting a valid
+                # type), never silently dropped by the scope filter.
+                # High-risk kinds without risk approval stay visibly
+                # awaiting_authorization instead of included.
+                check.test_type = selected[0] if selected else KIND_TYPES[kind][0]
+                check.limits = {**check.limits, "spec_selected": True}
+                if check.state != "awaiting_authorization":
+                    check.state = "included"
+                n = len(specs) if specs else 1
+                risk = " HIGH RISK load/active-security gate;" if kind in {"load","zap"} else ""
+                included_reason = (
+                    f"Included via {flag} ({n} approved {kind} check(s);{risk} "
+                    "specs/targets/caps/thresholds/credential refs bound in plan hash; sandbox-only)"
+                )
+                check.reason = (
+                    included_reason if check.state == "included"
+                    else f"{included_reason} Awaiting authorization: {check.reason}"
+                )
         return checks
 
     def _apply_scope_filter(
@@ -925,9 +948,14 @@ class DeterministicPlanner:
         """Filter checks to only those within user-approved scope."""
         filtered = []
         for check in checks:
-            # Check if check's test_type is in user scope
-            if check.test_type in project_scope.types:
-                # Within scope - keep current state
+            # Spec-flag opt-in checks were explicitly selected by the
+            # user; already-excluded checks keep their specific reason
+            # (e.g. opt-in) instead of a generic scope message.
+            if (
+                check.test_type in project_scope.types
+                or check.limits.get("spec_selected")
+                or check.state == "excluded"
+            ):
                 filtered.append(check)
             else:
                 # Outside user scope - mark as excluded

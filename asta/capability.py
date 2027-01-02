@@ -1174,6 +1174,14 @@ class ApplicabilityEvaluator:
             payload = authorization_manifest.get(key) or {}
             return bool(payload.get("checks"))
 
+        elif signal.name == "m5d_spec":
+            payload = authorization_manifest.get("m5d") or {}
+            return any(
+                bool((payload.get(kind) or {}).get("checks"))
+                or bool((payload.get(kind) or {}).get("enabled"))
+                for kind in ("db", "authz", "load", "dast", "zap", "iac")
+            )
+
         elif signal.name == "assertion_definitions":
             assertions = authorization_manifest.get("api_assertions", [])
             return isinstance(assertions, list) and len(assertions) > 0

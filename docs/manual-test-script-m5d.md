@@ -197,10 +197,14 @@ Over-cap load: edit a copy of load spec with `"users": 500` — plan must reject
 ## 5. Plan, approve, run (expect IDOR + IaC findings, DB/load/DAST pass)
 
 ```powershell
-asta plan D:\Alabhya\ASTA-manual-test\polycalc-copy --types "api,integration,security" --sidecar --start-cmd "uvicorn backend.m5d_fixture:app --host 0.0.0.0 --port 8000" --health-url /health --sidecar-port 8000 --service-sidecar postgres --db-check specs/db.json --authz-check specs/authz.json --load-check specs/load.json --dast-check specs/dast.json --iac-check specs/iac.json --no-ai --name m5d-plan
+asta plan D:\Alabhya\ASTA-manual-test\polycalc-copy --types "api,integration" --risk-approval high --sidecar --start-cmd "uvicorn backend.m5d_fixture:app --host 0.0.0.0 --port 8000" --health-url /health --sidecar-port 8000 --service-sidecar postgres --db-check specs/db.json --authz-check specs/authz.json --load-check specs/load.json --dast-check specs/dast.json --iac-check specs/iac.json --no-ai --name m5d-plan
 ```
 Expected: included `db_migration`, `authz_matrix`, `load_performance`
 (HIGH RISK named), `dast_passive`, `iac_config`; `dast_zap` excluded opt-in.
+`--risk-approval high` is the explicit authorization for the high-risk
+bounded load check (without it load stays awaiting authorization and
+is not approved/run). `--types` stays `api,integration` so SAST/SCA/OSV
+scanners are not pulled in; the spec flags select the M5d checks.
 ```powershell
 asta approve D:\Alabhya\ASTA-manual-test\polycalc-copy --plan m5d-plan --confirm-all
 ```
@@ -234,7 +238,7 @@ USER 1000
 '@ | Set-Content -Encoding utf8 D:\Alabhya\ASTA-manual-test\polycalc-copy\Dockerfile.m5d
 ```
 ```powershell
-asta plan D:\Alabhya\ASTA-manual-test\polycalc-copy --types "api,integration,security" --sidecar --start-cmd "uvicorn backend.m5d_fixture:app --host 0.0.0.0 --port 8000" --health-url /health --sidecar-port 8000 --service-sidecar postgres --db-check specs/db.json --authz-check specs/authz.json --load-check specs/load.json --dast-check specs/dast.json --iac-check specs/iac.json --no-ai --name m5d-plan-2
+asta plan D:\Alabhya\ASTA-manual-test\polycalc-copy --types "api,integration" --risk-approval high --sidecar --start-cmd "uvicorn backend.m5d_fixture:app --host 0.0.0.0 --port 8000" --health-url /health --sidecar-port 8000 --service-sidecar postgres --db-check specs/db.json --authz-check specs/authz.json --load-check specs/load.json --dast-check specs/dast.json --iac-check specs/iac.json --no-ai --name m5d-plan-2
 ```
 ```powershell
 asta approve D:\Alabhya\ASTA-manual-test\polycalc-copy --plan m5d-plan-2 --confirm-all
